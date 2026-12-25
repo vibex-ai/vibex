@@ -1,4 +1,11 @@
-use std::{env, fs, io::Read as _, path::PathBuf, process::ExitCode};
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{Read as _, Write as _},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -286,25 +293,97 @@ fn signing_key_from_environment() -> Result<SigningKey, String> {
     Ok(SigningKey::from_bytes(&bytes))
 }
 
-fn write_atomic(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
+static MANIFEST_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_manifest_temp(path: &Path, file_name: &str) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = MANIFEST_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary output file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_manifest_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("output has no file name: {}", path.display()))?;
+    if let Some(parent) = path
         .parent()
-        .ok_or_else(|| format!("output has no parent: {}", path.display()))?;
-    fs::create_dir_all(parent).map_err(|_| {
-        format!(
-            "output directory could not be created: {}",
-            parent.display()
-        )
-    })?;
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&temporary, bytes).map_err(|_| {
-        format!(
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|_| {
+            format!(
+                "output directory could not be created: {}",
+                parent.display()
+            )
+        })?;
+    }
+    let (temporary, mut file) = create_unique_manifest_temp(path, &file_name)
+        .map_err(|_| format!("temporary output could not be created: {}", path.display()))?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!(
             "temporary output could not be written: {}",
             temporary.display()
-        )
-    })?;
-    fs::rename(&temporary, path)
-        .map_err(|_| format!("output could not be committed: {}", path.display()))
+        ));
+    }
+    if rename_manifest_replacing(&temporary, path).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("output could not be committed: {}", path.display()));
+    }
+    Ok(())
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -315,4 +394,147 @@ fn hex_lower(bytes: &[u8]) -> String {
         output.push(HEX[(byte & 0x0f) as usize] as char);
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn manifest_tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read manifest dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_atomic_enforces_0600_overwrite_symlink_safety_and_cleanup() {
+        let dir = tempdir().expect("tempdir");
+        let out_dir = dir.path().join("release");
+        let manifest_path = out_dir.join("manifest.json");
+
+        write_atomic(&manifest_path, b"{\"version\":\"0.2.0\"}\n").expect("initial write");
+        assert_eq!(
+            fs::read(&manifest_path).expect("read initial"),
+            b"{\"version\":\"0.2.0\"}\n"
+        );
+        assert!(manifest_tmp_entries(&out_dir).is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&manifest_path)
+                .expect("manifest metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "manifest file must have 0600 permissions");
+        }
+
+        // Atomic overwrite replaces content cleanly.
+        write_atomic(&manifest_path, b"{\"version\":\"0.2.1\"}\n").expect("overwrite manifest");
+        assert_eq!(
+            fs::read(&manifest_path).expect("read overwritten"),
+            b"{\"version\":\"0.2.1\"}\n"
+        );
+        assert!(manifest_tmp_entries(&out_dir).is_empty());
+
+        // Symlink at output path is replaced without modifying the symlink target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = dir.path().join("sentinel.json");
+            fs::write(&sentinel, b"sentinel-untouched").expect("write sentinel");
+            fs::remove_file(&manifest_path).expect("remove manifest");
+            symlink(&sentinel, &manifest_path).expect("symlink manifest");
+
+            write_atomic(&manifest_path, b"{\"version\":\"0.2.2\"}\n")
+                .expect("atomic replace symlinked manifest");
+            assert_eq!(
+                fs::read(&sentinel).expect("read sentinel"),
+                b"sentinel-untouched"
+            );
+            let meta = fs::symlink_metadata(&manifest_path).expect("symlink metadata");
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        // Blocking directory at target cleans up temporary file on rename failure.
+        let blocking_dir = out_dir.join("blocked-manifest.json");
+        fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        let err = write_atomic(&blocking_dir, b"{}\n")
+            .expect_err("renaming manifest over directory must fail");
+        assert!(
+            err.contains("output could not be committed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            manifest_tmp_entries(&out_dir).is_empty(),
+            "failed rename must clean up sibling .tmp. files"
+        );
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by write_atomic_supports_bare_relative_filename"]
+    fn write_atomic_bare_relative_helper() {
+        if env::var_os("VIBEX_UPDATE_MANIFEST_BARE_RELATIVE_TEST").is_none() {
+            return;
+        }
+        let path = Path::new("manifest.json");
+        assert_eq!(path.parent(), Some(Path::new("")));
+        write_atomic(path, b"{\"channel\":\"stable\"}\n")
+            .expect("bare relative write_atomic must succeed");
+    }
+
+    #[test]
+    fn write_atomic_supports_bare_relative_filename() {
+        let dir = tempdir().expect("tempdir");
+        let output = Command::new(env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "tests::write_atomic_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_UPDATE_MANIFEST_BARE_RELATIVE_TEST", "1")
+            .output()
+            .expect("run bare relative helper");
+        assert!(
+            output.status.success(),
+            "bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written = dir.path().join("manifest.json");
+        assert_eq!(
+            fs::read(&written).expect("read bare relative manifest"),
+            b"{\"channel\":\"stable\"}\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&written)
+                .expect("bare relative metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(
+            manifest_tmp_entries(dir.path()).is_empty(),
+            "bare relative write must leave no sibling .tmp. files"
+        );
+    }
 }

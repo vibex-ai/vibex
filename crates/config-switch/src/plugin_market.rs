@@ -3,8 +3,8 @@
 //! and version-switching engine for [`PluginConfigService`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -158,13 +158,65 @@ fn market_cache_slot(key: &MarketCacheKey) -> Arc<MarketCacheSlot> {
     slot
 }
 
+static CACHE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_cache_temp(path: &Path, file_name: &str) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(err);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary cache file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_cache_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn write_cache_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static CACHE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy())
@@ -175,13 +227,20 @@ fn write_cache_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
                 "cache path has no file name",
             )
         })?;
-    let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    if let Err(err) = fs::write(&tmp, bytes) {
+    if let Some(parent) = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("."))
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let (tmp, mut file) = create_unique_cache_temp(path, &file_name)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp, path) {
+    if let Err(err) = rename_cache_file_replacing(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -4631,5 +4690,55 @@ mod tests {
         }
 
         drop(active_slot);
+    }
+
+    #[test]
+    fn write_cache_file_atomic_enforces_0600_symlink_safety_and_cleanup_on_rename_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("market-cache");
+        let target = cache_dir.join("catalog.v1.json");
+
+        write_cache_file_atomic(&target, br#"{"schemaVersion":"1"}"#)
+            .expect("initial cache file write");
+        assert_eq!(fs::read(&target).unwrap(), br#"{"schemaVersion":"1"}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "cache file must have 0600 permissions");
+        }
+
+        // Symlink at target path is replaced without overwriting the symlink target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = dir.path().join("sentinel-cache.json");
+            fs::write(&sentinel, b"sentinel-untouched").unwrap();
+            fs::remove_file(&target).unwrap();
+            symlink(&sentinel, &target).unwrap();
+
+            write_cache_file_atomic(&target, br#"{"schemaVersion":"2"}"#)
+                .expect("atomic replace symlinked cache file");
+            assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel-untouched");
+            let meta = fs::symlink_metadata(&target).unwrap();
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::read(&target).unwrap(), br#"{"schemaVersion":"2"}"#);
+        }
+
+        // Blocking directory at target cleans up sibling temp file on rename failure.
+        let blocking_dir = cache_dir.join("blocked-cache.json");
+        fs::create_dir_all(&blocking_dir).unwrap();
+        let err = write_cache_file_atomic(&blocking_dir, b"{}")
+            .expect_err("renaming cache file over directory must fail");
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let leftovers: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }

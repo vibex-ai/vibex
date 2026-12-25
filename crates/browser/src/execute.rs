@@ -5,7 +5,10 @@
 //! runtime knows the session, the tool, the element and the outcome without
 //! parsing anything from an agent's event stream.
 
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -2666,22 +2669,7 @@ impl BrowserService {
             ));
         }
         let path = self.baseline_path(key.trim())?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                BrowserError::storage(
-                    "browser_baseline_write_failed",
-                    "the baseline directory could not be created",
-                )
-                .with_diagnostic("error", error.to_string())
-            })?;
-        }
-        std::fs::write(&path, &bytes).map_err(|error| {
-            BrowserError::storage(
-                "browser_baseline_write_failed",
-                "the baseline could not be written",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
+        write_baseline_atomic(&path, &bytes)?;
         let record = self
             .record(
                 ctx,
@@ -3189,6 +3177,115 @@ fn fill_ledger_summary(name: &str, value: &str) -> String {
     format!("filled `{name}` with `{prefix}...(truncated)`")
 }
 
+static BASELINE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_baseline_temp(path: &Path, file_name: &str) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = BASELINE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary baseline file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_baseline_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_baseline_atomic(path: &Path, bytes: &[u8]) -> BrowserResult<()> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            BrowserError::storage(
+                "browser_baseline_write_failed",
+                "the baseline path must include a file name",
+            )
+        })?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            BrowserError::storage(
+                "browser_baseline_write_failed",
+                "the baseline directory could not be created",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    }
+    let (tmp, mut file) = create_unique_baseline_temp(path, &file_name).map_err(|error| {
+        BrowserError::storage(
+            "browser_baseline_write_failed",
+            "the baseline temporary file could not be created",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(BrowserError::storage(
+            "browser_baseline_write_failed",
+            "the baseline could not be written",
+        )
+        .with_diagnostic("error", error.to_string()));
+    }
+    if let Err(error) = rename_baseline_replacing(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(BrowserError::storage(
+            "browser_baseline_write_failed",
+            "the baseline could not be written",
+        )
+        .with_diagnostic("error", error.to_string()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3299,5 +3396,94 @@ mod tests {
         assert!(!path.to_string_lossy().contains(".."));
         assert!(path.to_string_lossy().contains("home_page"));
         assert!(service.baseline_path("///").is_err());
+    }
+
+    fn baseline_tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read baseline dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_baseline_atomic_enforces_0600_overwrite_symlink_safety_and_cleanup() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let baseline_dir = temp_dir.path().join("baselines");
+        let baseline_path = baseline_dir.join("landing.png");
+
+        // Initial write creates parent dir and writes atomically with 0600 mode.
+        let v1 = b"\x89PNG\r\n\x1a\nbaseline-v1";
+        write_baseline_atomic(&baseline_path, v1).expect("initial baseline write");
+        assert_eq!(fs::read(&baseline_path).expect("read v1"), v1);
+        assert!(
+            baseline_tmp_entries(&baseline_dir).is_empty(),
+            "successful write must leave no sibling .tmp. files"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&baseline_path)
+                .expect("v1 metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "baseline PNG must have 0600 mode");
+        }
+
+        // Atomic overwrite replaces content cleanly while preserving 0600 mode.
+        let v2 = b"\x89PNG\r\n\x1a\nbaseline-v2-updated";
+        write_baseline_atomic(&baseline_path, v2).expect("overwrite baseline");
+        assert_eq!(fs::read(&baseline_path).expect("read v2"), v2);
+        assert!(baseline_tmp_entries(&baseline_dir).is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&baseline_path)
+                .expect("v2 metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Symlink at target path is replaced without modifying the symlink target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = temp_dir.path().join("sentinel.png");
+            fs::write(&sentinel, b"do-not-overwrite").expect("write sentinel");
+            fs::remove_file(&baseline_path).expect("remove existing baseline");
+            symlink(&sentinel, &baseline_path).expect("create symlink");
+
+            let v3 = b"\x89PNG\r\n\x1a\nbaseline-v3";
+            write_baseline_atomic(&baseline_path, v3).expect("replace symlink atomically");
+
+            assert_eq!(
+                fs::read(&sentinel).expect("read sentinel"),
+                b"do-not-overwrite"
+            );
+            let meta = fs::symlink_metadata(&baseline_path).expect("symlink metadata");
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::read(&baseline_path).expect("read v3"), v3);
+        }
+
+        // Rename error (blocking directory at target) maps to browser_baseline_write_failed and cleans up temp files.
+        let blocking_dir = baseline_dir.join("blocked.png");
+        fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        let err = write_baseline_atomic(&blocking_dir, v2)
+            .expect_err("renaming baseline over directory must fail");
+        assert_eq!(err.code, "browser_baseline_write_failed");
+        assert!(
+            baseline_tmp_entries(&baseline_dir).is_empty(),
+            "failed rename must clean up sibling .tmp. files"
+        );
     }
 }

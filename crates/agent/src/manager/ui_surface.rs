@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -38,6 +40,70 @@ pub const UI_SURFACE_DEFAULT_HTML_HEIGHT_PX: u32 = 420;
 pub const UI_SURFACE_STRICT_CSP_HEADER: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 static NEXT_UI_BLOB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn ui_surface_blob_is_present(target: &Path, bytes: &[u8]) -> bool {
+    std::fs::symlink_metadata(target)
+        .is_ok_and(|meta| meta.file_type().is_file() && (bytes.is_empty() || meta.len() > 0))
+}
+
+fn create_unique_ui_blob_temp(
+    target: &Path,
+    artifact_id: &str,
+) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NEXT_UI_BLOB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = target.with_file_name(format!(".{artifact_id}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(err);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary UI surface blob for {}",
+            target.display()
+        ),
+    ))
+}
+
+fn rename_ui_blob_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(err) => Err(err),
+    }
+}
 
 impl AgentManager {
     /// Set the runtime-wide Intelligent UI mode.
@@ -713,19 +779,26 @@ impl AgentManager {
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let artifact_id = format!("{hex}.{ext}");
         let target = dir.join(&artifact_id);
-        if !target.is_file() {
-            let seq = NEXT_UI_BLOB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = dir.join(format!(".{artifact_id}.tmp-{}-{seq}", std::process::id()));
-            if let Err(err) = std::fs::write(&tmp, bytes) {
+        if !ui_surface_blob_is_present(&target, bytes) {
+            let (tmp, mut file) =
+                create_unique_ui_blob_temp(&target, &artifact_id).map_err(|err| {
+                    VibexError::storage(
+                        "ui_surface_blob_write_failed",
+                        format!("failed to create temporary ui-surface artifact: {err}"),
+                    )
+                })?;
+            let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+            drop(file);
+            if let Err(err) = write_result {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(VibexError::storage(
                     "ui_surface_blob_write_failed",
                     format!("failed to write ui-surface artifact: {err}"),
                 ));
             }
-            if let Err(err) = std::fs::rename(&tmp, &target) {
+            if let Err(err) = rename_ui_blob_replacing(&tmp, &target) {
                 let _ = std::fs::remove_file(&tmp);
-                if !target.is_file() {
+                if !ui_surface_blob_is_present(&target, bytes) {
                     return Err(VibexError::storage(
                         "ui_surface_blob_commit_failed",
                         format!("failed to commit ui-surface artifact: {err}"),
@@ -2306,11 +2379,85 @@ mod tests {
         let leftover_temps: Vec<String> = std::fs::read_dir(manager.ui_surface_blob_dir())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".tmp-") || name.starts_with('.'))
+            .filter(|name| {
+                name.contains(".tmp-") || name.contains(".tmp.") || name.starts_with('.')
+            })
             .collect();
         assert!(
             leftover_temps.is_empty(),
             "failed rename must clean up temp files: {leftover_temps:?}"
+        );
+    }
+
+    #[test]
+    fn store_ui_surface_blob_repairs_zero_byte_file_enforces_0600_and_avoids_symlink_traversal() {
+        use sha2::{Digest, Sha256};
+
+        let (dir, manager, _session_id) = setup_manager_with_session();
+        let payload = b"\x89PNG\r\n\x1a\nrepaired-ui-surface-payload";
+        let digest = Sha256::digest(payload);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let artifact_id = format!("{hex}.png");
+        let blob_dir = manager.ui_surface_blob_dir();
+        let target = blob_dir.join(&artifact_id);
+
+        // Pre-populate a 0-byte truncated artifact (simulating a prior crash).
+        std::fs::create_dir_all(&blob_dir).unwrap();
+        std::fs::write(&target, b"").unwrap();
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), 0);
+
+        let stored_id = manager
+            .store_ui_surface_blob("png", payload)
+            .expect("0-byte truncated artifact must be repaired");
+        assert_eq!(stored_id, artifact_id);
+        assert_eq!(
+            manager.load_ui_surface_blob(&stored_id).unwrap().as_slice(),
+            payload
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "stored UI surface blob must have 0600 mode");
+        }
+
+        // Symlink at target path is replaced atomically without modifying the symlink target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = dir.path().join("sentinel-blob.png");
+            std::fs::write(&sentinel, b"sentinel-untouched").unwrap();
+            std::fs::remove_file(&target).unwrap();
+            symlink(&sentinel, &target).unwrap();
+
+            let stored_id = manager
+                .store_ui_surface_blob("png", payload)
+                .expect("symlinked artifact path must be atomically replaced");
+            assert_eq!(stored_id, artifact_id);
+            assert_eq!(
+                std::fs::read(&sentinel).unwrap().as_slice(),
+                b"sentinel-untouched"
+            );
+            let meta = std::fs::symlink_metadata(&target).unwrap();
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                manager.load_ui_surface_blob(&stored_id).unwrap().as_slice(),
+                payload
+            );
+        }
+
+        let leftover_temps: Vec<String> = std::fs::read_dir(&blob_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.contains(".tmp-") || name.contains(".tmp.") || name.starts_with('.')
+            })
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "no temporary files may remain in ui_surface_blob_dir: {leftover_temps:?}"
         );
     }
 }

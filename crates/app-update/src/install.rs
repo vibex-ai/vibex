@@ -1,7 +1,9 @@
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
+    io::Write as _,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -695,29 +697,126 @@ fn sync_directory(path: &Path) -> AppUpdateResult<()> {
     Ok(())
 }
 
+static INSTALL_MARKER_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_marker_temp(path: &Path, file_name: &str) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = INSTALL_MARKER_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary marker file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_marker_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn write_json_atomic(path: &Path, value: &impl Serialize) -> AppUpdateResult<()> {
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            AppUpdateError::new(
+                "app_update_install_marker_write_failed",
+                "the update recovery marker could not be written",
+            )
+        })?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|_| {
+            AppUpdateError::new(
+                "app_update_install_marker_write_failed",
+                "the update recovery marker could not be written",
+            )
+        })?;
+    }
     let bytes = serde_json::to_vec(value).map_err(|_| {
         AppUpdateError::new(
             "app_update_install_marker_invalid",
             "the update recovery marker could not be encoded",
         )
     })?;
-    fs::write(&temporary, bytes).map_err(|_| {
+    let (temporary, mut file) = create_unique_marker_temp(path, &file_name).map_err(|_| {
         AppUpdateError::new(
             "app_update_install_marker_write_failed",
             "the update recovery marker could not be written",
         )
     })?;
-    sync_file(&temporary)?;
-    fs::rename(&temporary, path).map_err(|_| {
+    if file.write_all(&bytes).is_err() {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(AppUpdateError::new(
+            "app_update_install_marker_write_failed",
+            "the update recovery marker could not be written",
+        ));
+    }
+    if file.sync_all().is_err() {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(AppUpdateError::new(
+            "app_update_install_sync_failed",
+            "the updated application could not be committed to disk",
+        ));
+    }
+    drop(file);
+    rename_marker_replacing(&temporary, path).map_err(|_| {
         let _ = fs::remove_file(&temporary);
         AppUpdateError::new(
             "app_update_install_marker_replace_failed",
             "the update recovery marker could not be committed",
         )
     })?;
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         sync_directory(parent)?;
     }
     Ok(())
@@ -1072,5 +1171,147 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(reaped, "child {pid} remained unreaped");
+    }
+
+    fn marker_tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read marker dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_json_atomic_enforces_0600_overwrite_symlink_safety_and_cleanup() {
+        let dir = tempdir().expect("tempdir");
+        let marker_dir = dir.path().join("updates");
+        let marker_path = marker_dir.join(PENDING_INSTALL_FILE);
+
+        let first = PendingInstall {
+            version: "0.2.0".to_string(),
+            target: PathBuf::from("/opt/vibex/Vibex.AppImage"),
+            backup: PathBuf::from("/opt/vibex/.Vibex.AppImage.vibex-backup"),
+        };
+        write_json_atomic(&marker_path, &first).expect("initial marker write");
+        let decoded: PendingInstall =
+            serde_json::from_slice(&fs::read(&marker_path).expect("read first marker"))
+                .expect("decode first marker");
+        assert_eq!(decoded.version, "0.2.0");
+        assert!(marker_tmp_entries(&marker_dir).is_empty());
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&marker_path)
+                .expect("first marker metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "marker file must have 0600 permissions");
+        }
+
+        // Atomic overwrite updates marker cleanly.
+        let second = PendingInstall {
+            version: "0.2.1".to_string(),
+            target: first.target.clone(),
+            backup: first.backup.clone(),
+        };
+        write_json_atomic(&marker_path, &second).expect("overwrite marker");
+        let decoded: PendingInstall =
+            serde_json::from_slice(&fs::read(&marker_path).expect("read second marker"))
+                .expect("decode second marker");
+        assert_eq!(decoded.version, "0.2.1");
+        assert!(marker_tmp_entries(&marker_dir).is_empty());
+
+        // Symlink at target is replaced without modifying the symlink target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let sentinel = dir.path().join("sentinel.json");
+            fs::write(&sentinel, b"sentinel-untouched").expect("write sentinel");
+            fs::remove_file(&marker_path).expect("remove marker");
+            symlink(&sentinel, &marker_path).expect("create symlink");
+
+            write_json_atomic(&marker_path, &second).expect("atomic replace symlinked marker");
+            assert_eq!(
+                fs::read(&sentinel).expect("read sentinel"),
+                b"sentinel-untouched"
+            );
+            let meta = fs::symlink_metadata(&marker_path).expect("symlink metadata");
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        // Blocking directory at target triggers replace failure and cleans up sibling temp files.
+        let blocking_dir = marker_dir.join("blocked-marker.json");
+        fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        let err = write_json_atomic(&blocking_dir, &second)
+            .expect_err("renaming marker over directory must fail");
+        assert_eq!(err.code, "app_update_install_marker_replace_failed");
+        assert!(
+            marker_tmp_entries(&marker_dir).is_empty(),
+            "failed rename must clean up sibling .tmp. files"
+        );
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by write_json_atomic_supports_bare_relative_filename"]
+    fn write_json_atomic_bare_relative_helper() {
+        if std::env::var_os("VIBEX_APP_UPDATE_BARE_RELATIVE_TEST").is_none() {
+            return;
+        }
+        let path = Path::new("pending-install.json");
+        assert_eq!(path.parent(), Some(Path::new("")));
+        let marker = PendingInstall {
+            version: "0.2.2".to_string(),
+            target: PathBuf::from("Vibex.AppImage"),
+            backup: PathBuf::from(".Vibex.AppImage.vibex-backup"),
+        };
+        write_json_atomic(path, &marker).expect("bare relative write_json_atomic must succeed");
+    }
+
+    #[test]
+    fn write_json_atomic_supports_bare_relative_filename() {
+        let dir = tempdir().expect("tempdir");
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "install::tests::write_json_atomic_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_APP_UPDATE_BARE_RELATIVE_TEST", "1")
+            .output()
+            .expect("run bare relative helper");
+        assert!(
+            output.status.success(),
+            "bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written = dir.path().join("pending-install.json");
+        let decoded: PendingInstall =
+            serde_json::from_slice(&fs::read(&written).expect("read bare relative marker"))
+                .expect("decode bare relative marker");
+        assert_eq!(decoded.version, "0.2.2");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&written)
+                .expect("bare relative metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(
+            marker_tmp_entries(dir.path()).is_empty(),
+            "bare relative write must leave no sibling .tmp. files"
+        );
     }
 }

@@ -22,8 +22,11 @@
 //! start it: the process that spawns the engine is the process its OS grants
 //! attach to, and a gateway's identity is not the user's desktop identity.
 
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -446,6 +449,70 @@ pub struct HelperOwnerLock {
     path: PathBuf,
 }
 
+static HELPER_OWNER_LOCK_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_lock_temp(path: &Path, file_name: &str) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = HELPER_OWNER_LOCK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary lock file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_lock_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn lock_storage_error(message: &str, error: std::io::Error) -> ComputerError {
+    ComputerError::storage("computer_helper_lock_failed", message)
+        .with_diagnostic("error", error.to_string())
+}
+
 impl HelperOwnerLock {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -453,36 +520,168 @@ impl HelperOwnerLock {
 
     /// Claims the lock, returning an error when a live helper owns it.
     pub fn claim(&self) -> ComputerResult<()> {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Some(existing) = std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok())
-            && existing != std::process::id() as i32
-            && process_is_alive(existing)
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
         {
-            return Err(ComputerError::conflict(
+            std::fs::create_dir_all(parent).map_err(|error| {
+                lock_storage_error(
+                    "the computer-use helper could not create its lock directory",
+                    error,
+                )
+            })?;
+        }
+
+        let my_pid = std::process::id() as i32;
+        let payload = format!("{my_pid}\n");
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+
+        match options.open(&self.path) {
+            Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&self.path);
+                        return Err(lock_storage_error(
+                            "the computer-use helper could not secure its lock file",
+                            error,
+                        ));
+                    }
+                }
+                let write_result = file
+                    .write_all(payload.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(error) = write_result {
+                    let _ = std::fs::remove_file(&self.path);
+                    return Err(lock_storage_error(
+                        "the computer-use helper could not claim its lock file",
+                        error,
+                    ));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(lock_storage_error(
+                    "the computer-use helper could not claim its lock file",
+                    error,
+                ));
+            }
+        }
+
+        let is_regular_file = std::fs::symlink_metadata(&self.path)
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false);
+        if is_regular_file
+            && let Some(existing) = std::fs::read_to_string(&self.path)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+        {
+            if existing == my_pid {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) =
+                        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
+                    {
+                        return Err(lock_storage_error(
+                            "the computer-use helper could not secure its lock file",
+                            error,
+                        ));
+                    }
+                }
+                return Ok(());
+            }
+            if process_is_alive(existing) {
+                return Err(ComputerError::conflict(
+                    "computer_helper_already_owned",
+                    "another computer-use helper already owns this runtime",
+                )
+                .with_diagnostic("owner_pid", existing.to_string()));
+            }
+        }
+
+        let file_name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                ComputerError::storage(
+                    "computer_helper_lock_failed",
+                    "the computer-use helper lock path must include a file name",
+                )
+            })?;
+
+        let (tmp, mut file) = create_unique_lock_temp(&self.path, &file_name).map_err(|error| {
+            lock_storage_error(
+                "the computer-use helper could not create a temporary lock file",
+                error,
+            )
+        })?;
+        let write_result = file
+            .write_all(payload.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(lock_storage_error(
+                "the computer-use helper could not write its temporary lock file",
+                error,
+            ));
+        }
+        if let Err(error) = rename_lock_file_replacing(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(lock_storage_error(
+                "the computer-use helper could not replace its stale lock file",
+                error,
+            ));
+        }
+
+        let confirmed_regular = std::fs::symlink_metadata(&self.path)
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false);
+        if !confirmed_regular {
+            return Err(ComputerError::storage(
+                "computer_helper_lock_failed",
+                "the computer-use helper lock file was replaced during claim",
+            ));
+        }
+        let observed = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok());
+        match observed {
+            Some(pid) if pid == my_pid => Ok(()),
+            Some(other) if process_is_alive(other) => Err(ComputerError::conflict(
                 "computer_helper_already_owned",
                 "another computer-use helper already owns this runtime",
             )
-            .with_diagnostic("owner_pid", existing.to_string()));
-        }
-        std::fs::write(&self.path, std::process::id().to_string()).map_err(|error| {
-            ComputerError::storage(
+            .with_diagnostic("owner_pid", other.to_string())),
+            _ => Err(ComputerError::storage(
                 "computer_helper_lock_failed",
-                "the computer-use helper could not claim its lock file",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
-        Ok(())
+                "the computer-use helper could not verify ownership of its lock file",
+            )),
+        }
     }
 
     /// Releases the lock when this process owns it.
     pub fn release(&self) {
-        if let Some(owner) = std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok())
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.file_type().is_file())
+            && let Some(owner) = std::fs::read_to_string(&self.path)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
             && owner == std::process::id() as i32
         {
             let _ = std::fs::remove_file(&self.path);
@@ -494,19 +693,44 @@ impl HelperOwnerLock {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_proc_stat_is_alive(stat: &str) -> bool {
+    !stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next())
+        .is_some_and(|state| matches!(state, 'Z' | 'X'))
+}
+
 fn process_is_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
     #[cfg(target_os = "linux")]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        if Path::new("/proc").is_dir() {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => return linux_proc_stat_is_alive(&stat),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+                Err(_) => {}
+            }
+        }
+        // SAFETY: `kill` with signal 0 only probes for the process's existence
+        // and changes nothing.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         // SAFETY: `kill` with signal 0 only probes for the process's existence
         // and changes nothing.
-        unsafe { libc::kill(pid, 0) == 0 }
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
     }
     #[cfg(windows)]
     {
@@ -2173,6 +2397,242 @@ mod tests {
         assert!(!parent_is_alive(2_147_483_646));
         #[cfg(windows)]
         assert!(parent_is_alive(current_pid));
+    }
+
+    #[test]
+    fn linux_proc_stat_parser_treats_zombie_and_dead_states_as_not_alive() {
+        assert!(linux_proc_stat_is_alive(
+            "1234 (vibex-helper) S 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(linux_proc_stat_is_alive(
+            "1234 (vibex-helper) R 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(linux_proc_stat_is_alive(
+            "1234 (vibex (nested) name) D 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(!linux_proc_stat_is_alive(
+            "1234 (vibex-helper) Z 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(!linux_proc_stat_is_alive(
+            "1234 (vibex (nested) name) Z 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(!linux_proc_stat_is_alive(
+            "1234 (vibex-helper) X 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(linux_proc_stat_is_alive("malformed-without-paren"));
+    }
+
+    fn helper_lock_tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("read lock dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn owner_lock_claim_enforces_0600_replaces_stale_and_refuses_live_pid() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = HelperOwnerLock::new(directory.path().join("nested").join("helper.owner"));
+
+        // Fresh exclusive claim writes current pid with 0600 permissions.
+        lock.claim().unwrap();
+        let recorded = std::fs::read_to_string(lock.path())
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert_eq!(recorded, std::process::id());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(lock.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "fresh lock file must have 0600 permissions");
+
+            // Re-claiming an owned regular lock file tightens looser permissions back to 0600.
+            std::fs::set_permissions(lock.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+            lock.claim().unwrap();
+            let tightened = std::fs::metadata(lock.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600, "re-claim must tighten lock file to 0600");
+        }
+
+        // Stale PID and corrupt lock files are atomically replaced with 0600 permissions.
+        std::fs::write(lock.path(), "2147483646\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(lock.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        lock.claim().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(lock.path()).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(lock.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "replaced stale lock file must be 0600");
+        }
+        assert!(
+            helper_lock_tmp_entries(lock.path().parent().unwrap()).is_empty(),
+            "stale lock replacement must leave no sibling .tmp. files"
+        );
+
+        std::fs::write(lock.path(), "not-a-pid").unwrap();
+        lock.claim().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(lock.path()).unwrap().trim(),
+            std::process::id().to_string()
+        );
+
+        // Live foreign PID is refused with computer_helper_already_owned and owner_pid diagnostic.
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn live foreign process");
+            let child_pid = child.id();
+            std::fs::write(lock.path(), format!("{child_pid}\n")).unwrap();
+
+            let err = lock
+                .claim()
+                .expect_err("live foreign owner must be refused");
+            assert_eq!(err.code, "computer_helper_already_owned");
+            assert_eq!(
+                err.diagnostics
+                    .iter()
+                    .find(|(key, _)| key == "owner_pid")
+                    .map(|(_, value)| value.as_str()),
+                Some(child_pid.to_string().as_str())
+            );
+            assert_eq!(
+                std::fs::read_to_string(lock.path()).unwrap().trim(),
+                child_pid.to_string(),
+                "refused claim must not overwrite live owner's lock file"
+            );
+
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        // Blocked parent directory returns computer_helper_lock_failed instead of panicking.
+        let blocked_parent = directory.path().join("blocked-parent");
+        std::fs::write(&blocked_parent, b"file-not-dir").unwrap();
+        let blocked_lock = HelperOwnerLock::new(blocked_parent.join("helper.owner"));
+        let err = blocked_lock
+            .claim()
+            .expect_err("file blocking parent directory must fail");
+        assert_eq!(err.code, "computer_helper_lock_failed");
+
+        // Blocking directory at lock path cleans up temp file on rename failure.
+        let dir_lock_path = directory.path().join("blocking-dir.owner");
+        std::fs::create_dir_all(&dir_lock_path).unwrap();
+        let dir_lock = HelperOwnerLock::new(&dir_lock_path);
+        let err = dir_lock
+            .claim()
+            .expect_err("directory at lock path must fail");
+        assert_eq!(err.code, "computer_helper_lock_failed");
+        assert!(
+            helper_lock_tmp_entries(directory.path()).is_empty(),
+            "failed lock replacement must clean up sibling .tmp. files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_lock_claim_replaces_symlink_without_overwriting_target() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let victim = directory.path().join("victim.txt");
+        let victim_content = format!("{}\n", std::process::id());
+        std::fs::write(&victim, &victim_content).unwrap();
+
+        let lock_path = directory.path().join("helper.owner");
+        symlink(&victim, &lock_path).unwrap();
+
+        let lock = HelperOwnerLock::new(&lock_path);
+        lock.claim().unwrap();
+
+        let meta = std::fs::symlink_metadata(&lock_path).unwrap();
+        assert!(
+            meta.file_type().is_file() && !meta.file_type().is_symlink(),
+            "lock path must be replaced with a regular file"
+        );
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            victim_content,
+            "symlink target must remain untouched"
+        );
+
+        // Also test dangling symlink replacement.
+        std::fs::remove_file(&lock_path).unwrap();
+        let dangling_target = directory.path().join("does-not-exist.txt");
+        symlink(&dangling_target, &lock_path).unwrap();
+
+        lock.claim().unwrap();
+        let meta = std::fs::symlink_metadata(&lock_path).unwrap();
+        assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must not be created"
+        );
+        assert!(
+            helper_lock_tmp_entries(directory.path()).is_empty(),
+            "symlink replacement must leave no sibling .tmp. files"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_unreaped_zombie_pid_is_treated_as_dead_and_lock_is_reclaimed() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let zombie_pid = child.id() as i32;
+
+        // Wait briefly for the child to exit and transition to zombie state ('Z').
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut became_zombie = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{zombie_pid}/stat"))
+                && !linux_proc_stat_is_alive(&stat)
+            {
+                became_zombie = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            became_zombie,
+            "child {zombie_pid} did not enter zombie state"
+        );
+        assert!(
+            !process_is_alive(zombie_pid),
+            "unreaped Linux zombie must not be treated as alive"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let lock = HelperOwnerLock::new(directory.path().join("helper.owner"));
+        std::fs::write(lock.path(), format!("{zombie_pid}\n")).unwrap();
+        lock.claim()
+            .expect("lock owned by an unreaped zombie must be reclaimed");
+        assert_eq!(
+            std::fs::read_to_string(lock.path()).unwrap().trim(),
+            std::process::id().to_string()
+        );
+
+        let _ = child.wait();
     }
 
     #[tokio::test]
