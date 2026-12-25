@@ -123,7 +123,10 @@ impl HeldQueue {
         let Some(path) = path else {
             return Vec::new();
         };
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Ok(raw) = crate::user_home::read_private_regular_utf8_bounded(
+            path,
+            crate::user_home::TUI_PREFS_MAX_BYTES,
+        ) else {
             return Vec::new();
         };
         let Ok(held) = serde_json::from_str::<Self>(&raw) else {
@@ -225,9 +228,12 @@ impl HeldImage {
         // cannot be read is still an attachment — the runtime it is sent to is
         // the one that has to have it. A preview-less chip says so, which is
         // what a picture this client cannot decode already looks like.
-        let thumbnail = std::fs::read(&self.path)
-            .ok()
-            .and_then(|bytes| crate::preview::thumbnail(&bytes));
+        let thumbnail = crate::user_home::read_regular_image_file_bounded(
+            Path::new(&self.path),
+            crate::composer::IMAGE_MAX_BYTES,
+        )
+        .ok()
+        .and_then(|bytes| crate::preview::thumbnail(&bytes));
         Some((
             ImageAttachment {
                 label: self.label,
@@ -456,5 +462,51 @@ mod tests {
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
         PNG.to_vec()
+    }
+
+    #[test]
+    fn held_image_restore_skips_thumbnail_for_directory_or_oversized_file_while_keeping_attachment()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let huge_path = dir.path().join("huge.png");
+        let file = std::fs::File::create(&huge_path).unwrap();
+        file.set_len((crate::composer::IMAGE_MAX_BYTES as u64) + 1)
+            .unwrap();
+        drop(file);
+
+        let dir_held = HeldImage {
+            label: "[Image #1]".to_string(),
+            mime_type: "image/png".to_string(),
+            byte_len: 12,
+            path: dir.path().to_string_lossy().into_owned(),
+            inline_text_offset: 0,
+        };
+        let (dir_attachment, offset) = dir_held.restore().expect("attachment preserved");
+        assert_eq!(offset, 0);
+        assert!(dir_attachment.thumbnail.is_none());
+
+        let huge_held = HeldImage {
+            label: "[Image #2]".to_string(),
+            mime_type: "image/png".to_string(),
+            byte_len: crate::composer::IMAGE_MAX_BYTES + 1,
+            path: huge_path.to_string_lossy().into_owned(),
+            inline_text_offset: 3,
+        };
+        let (huge_attachment, offset) = huge_held.restore().expect("attachment preserved");
+        assert_eq!(offset, 3);
+        assert!(huge_attachment.thumbnail.is_none());
+
+        let ok_path = dir.path().join("ok.png");
+        std::fs::write(&ok_path, small_png()).unwrap();
+        let ok_held = HeldImage {
+            label: "[Image #3]".to_string(),
+            mime_type: "image/png".to_string(),
+            byte_len: small_png().len(),
+            path: ok_path.to_string_lossy().into_owned(),
+            inline_text_offset: 5,
+        };
+        let (ok_attachment, offset) = ok_held.restore().expect("attachment preserved");
+        assert_eq!(offset, 5);
+        assert!(ok_attachment.thumbnail.is_some());
     }
 }

@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -38,6 +38,68 @@ pub const MIN_UI_SURFACE_WAIT_TIMEOUT_MS: u64 = 1000;
 pub const UI_SURFACE_DEFAULT_HTML_HEIGHT_PX: u32 = 420;
 /// Strict offline Content-Security-Policy enforced for Tier-2 sandboxed HTML documents.
 pub const UI_SURFACE_STRICT_CSP_HEADER: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+
+/// Maximum UI surface blob size read from disk (16 MiB).
+const MAX_UI_SURFACE_BLOB_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
 
 static NEXT_UI_BLOB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -822,12 +884,62 @@ impl AgentManager {
             ));
         }
         let path = self.ui_surface_blob_dir().join(artifact_id);
-        std::fs::read(&path).map_err(|err| {
+        let read_err = |detail: String| {
             VibexError::storage(
                 "ui_surface_artifact_missing",
-                format!("failed to read UI surface artifact `{artifact_id}`: {err}"),
+                format!("failed to read UI surface artifact `{artifact_id}`: {detail}"),
             )
-        })
+        };
+        let lstat = std::fs::symlink_metadata(&path).map_err(|err| read_err(err.to_string()))?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+            return Err(read_err(
+                "refusing symlink or non-regular artifact".to_string(),
+            ));
+        }
+        if lstat.len() > MAX_UI_SURFACE_BLOB_BYTES as u64 {
+            return Err(read_err(format!(
+                "artifact exceeds {MAX_UI_SURFACE_BLOB_BYTES}-byte limit"
+            )));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(unix_o_nofollow_flag());
+        }
+        let file = options
+            .open(&path)
+            .map_err(|err| read_err(err.to_string()))?;
+        let fstat = file.metadata().map_err(|err| read_err(err.to_string()))?;
+        if !fstat.file_type().is_file() {
+            return Err(read_err("refusing non-regular artifact".to_string()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+                return Err(read_err("artifact changed while opening".to_string()));
+            }
+        }
+        if fstat.len() > MAX_UI_SURFACE_BLOB_BYTES as u64 {
+            return Err(read_err(format!(
+                "artifact exceeds {MAX_UI_SURFACE_BLOB_BYTES}-byte limit"
+            )));
+        }
+        let cap = usize::try_from(fstat.len())
+            .unwrap_or(0)
+            .min(MAX_UI_SURFACE_BLOB_BYTES);
+        let mut bytes = Vec::with_capacity(cap);
+        file.take((MAX_UI_SURFACE_BLOB_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| read_err(err.to_string()))?;
+        if bytes.len() > MAX_UI_SURFACE_BLOB_BYTES {
+            return Err(read_err(format!(
+                "artifact exceeds {MAX_UI_SURFACE_BLOB_BYTES}-byte limit"
+            )));
+        }
+        Ok(bytes)
     }
 
     /// Persists a sandboxed HTML UI surface (Tier-2) along with its optional PNG
@@ -2459,5 +2571,40 @@ mod tests {
             leftover_temps.is_empty(),
             "no temporary files may remain in ui_surface_blob_dir: {leftover_temps:?}"
         );
+    }
+
+    #[test]
+    fn load_ui_surface_blob_rejects_symlinks_directories_and_oversized_files() {
+        let (dir, manager, _session_id) = setup_manager_with_session();
+        let blob_dir = manager.ui_surface_blob_dir();
+        std::fs::create_dir_all(&blob_dir).unwrap();
+
+        // Directory is rejected.
+        let dir_artifact = "dir-blob.html";
+        std::fs::create_dir(blob_dir.join(dir_artifact)).unwrap();
+        let dir_err = manager.load_ui_surface_blob(dir_artifact).unwrap_err();
+        assert_eq!(dir_err.code, "ui_surface_artifact_missing");
+
+        // Oversized (> 16 MiB) sparse regular file is rejected.
+        let huge_artifact = "huge-blob.html";
+        let huge_file = std::fs::File::create(blob_dir.join(huge_artifact)).unwrap();
+        huge_file
+            .set_len((super::MAX_UI_SURFACE_BLOB_BYTES as u64) + 1)
+            .unwrap();
+        drop(huge_file);
+        let huge_err = manager.load_ui_surface_blob(huge_artifact).unwrap_err();
+        assert_eq!(huge_err.code, "ui_surface_artifact_missing");
+
+        // Symlink to an external regular file is rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret = dir.path().join("outside.html");
+            std::fs::write(&secret, b"<h1>secret</h1>").unwrap();
+            let link_artifact = "link-blob.html";
+            symlink(&secret, blob_dir.join(link_artifact)).unwrap();
+            let link_err = manager.load_ui_surface_blob(link_artifact).unwrap_err();
+            assert_eq!(link_err.code, "ui_surface_artifact_missing");
+        }
     }
 }

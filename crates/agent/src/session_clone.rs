@@ -18,8 +18,8 @@
 //! adapter reports `NotFound` or `Unsupported`).
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -2768,6 +2768,101 @@ fn stage_exported_native_artifact(
     })
 }
 
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn open_non_symlink_regular_file(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink or non-regular file: {}", path.display()),
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("file changed while opening: {}", path.display()),
+            ));
+        }
+    }
+    Ok((file, fstat))
+}
+
 fn download_artifact_chunk_blocking(
     db_path: &Path,
     request: SessionCloneDownloadArtifactChunkRequest,
@@ -2777,14 +2872,16 @@ fn download_artifact_chunk_blocking(
     sweep_expired_staging_files(&staging_dir);
 
     let export_path = staging_dir.join(format!("{transfer_id}.export.json"));
-    let bytes = fs::read(&export_path).map_err(|error| {
+    let (mut file, fstat) = open_non_symlink_regular_file(&export_path).map_err(|error| {
         VibexError::validation(
             "session_clone_staged_artifact_not_found",
             "Staged session clone artifact was not found or has expired",
         )
         .with_diagnostic("error", error.to_string())
     })?;
-    let total_chunks = u32::try_from(bytes.len().div_ceil(SESSION_CLONE_ARTIFACT_CHUNK_BYTES))
+    let file_len = usize::try_from(fstat.len()).ok();
+    let total_chunks = file_len
+        .and_then(|len| u32::try_from(len.div_ceil(SESSION_CLONE_ARTIFACT_CHUNK_BYTES)).ok())
         .unwrap_or(MAX_SESSION_CLONE_ARTIFACT_CHUNKS + 1);
     if total_chunks == 0
         || total_chunks > MAX_SESSION_CLONE_ARTIFACT_CHUNKS
@@ -2795,12 +2892,38 @@ fn download_artifact_chunk_blocking(
             "Requested session clone artifact chunk index is out of range",
         ));
     }
+    let file_len = file_len.expect("file_len is valid when total_chunks is within range");
 
     let start = (request.chunk_index as usize) * SESSION_CLONE_ARTIFACT_CHUNK_BYTES;
     let end = start
         .saturating_add(SESSION_CLONE_ARTIFACT_CHUNK_BYTES)
-        .min(bytes.len());
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes[start..end]);
+        .min(file_len);
+    let expected_len = end.saturating_sub(start);
+    file.seek(SeekFrom::Start(start as u64)).map_err(|error| {
+        VibexError::validation(
+            "session_clone_staged_artifact_not_found",
+            "Staged session clone artifact was not found or has expired",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    let mut chunk_buf = Vec::with_capacity(expected_len);
+    (&mut file)
+        .take(expected_len as u64)
+        .read_to_end(&mut chunk_buf)
+        .map_err(|error| {
+            VibexError::validation(
+                "session_clone_staged_artifact_not_found",
+                "Staged session clone artifact was not found or has expired",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    if chunk_buf.len() != expected_len {
+        return Err(VibexError::validation(
+            "session_clone_staged_artifact_not_found",
+            "Staged session clone artifact was not found or has expired",
+        ));
+    }
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&chunk_buf);
     Ok(SessionCloneDownloadArtifactChunkResponse {
         transfer_id,
         chunk_index: request.chunk_index,
@@ -2874,14 +2997,35 @@ fn resolve_staged_native_artifact(
     let result = (|| {
         let mut assembled = Vec::new();
         for path in &chunk_paths {
-            let chunk = fs::read(path).map_err(|error| {
+            let (file, fstat) = open_non_symlink_regular_file(path).map_err(|error| {
                 VibexError::validation(
                     "session_clone_staged_chunk_missing",
                     "Uploaded session clone artifact chunk is missing",
                 )
                 .with_diagnostic("error", error.to_string())
             })?;
-            if assembled.len().saturating_add(chunk.len()) > MAX_STAGED_ARTIFACT_JSON_BYTES {
+            if fstat.len() > SESSION_CLONE_ARTIFACT_CHUNK_BYTES as u64 {
+                return Err(VibexError::validation(
+                    "session_clone_native_artifact_too_large",
+                    "Reassembled staged native artifact exceeds the safety byte limit",
+                ));
+            }
+            let cap = usize::try_from(fstat.len())
+                .unwrap_or(0)
+                .min(SESSION_CLONE_ARTIFACT_CHUNK_BYTES);
+            let mut chunk = Vec::with_capacity(cap);
+            file.take((SESSION_CLONE_ARTIFACT_CHUNK_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut chunk)
+                .map_err(|error| {
+                    VibexError::validation(
+                        "session_clone_staged_chunk_missing",
+                        "Uploaded session clone artifact chunk is missing",
+                    )
+                    .with_diagnostic("error", error.to_string())
+                })?;
+            if chunk.len() > SESSION_CLONE_ARTIFACT_CHUNK_BYTES
+                || assembled.len().saturating_add(chunk.len()) > MAX_STAGED_ARTIFACT_JSON_BYTES
+            {
                 return Err(VibexError::validation(
                     "session_clone_native_artifact_too_large",
                     "Reassembled staged native artifact exceeds the safety byte limit",
@@ -4155,6 +4299,102 @@ mod tests {
                     .join(format!("{upload_transfer_id}.upload.{chunk_index}.part"))
                     .exists()
             );
+        }
+    }
+
+    #[test]
+    fn download_artifact_chunk_seeks_per_chunk_and_rejects_symlinks_and_oversized_upload_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("clone.db");
+
+        // Stage a 3-chunk artifact and download chunks out of order to verify
+        // seek-based slicing matches exact byte ranges.
+        let payload = format!(
+            "{{\"type\":\"user\",\"text\":\"{}\"}}\n",
+            "z".repeat(SESSION_CLONE_ARTIFACT_CHUNK_BYTES * 2 + 123)
+        );
+        let original = NativeSessionCloneArtifact::ClaudeTranscript {
+            jsonl_utf8: payload,
+        };
+        let expected_bytes = serde_json::to_vec(&original).unwrap();
+        let staged = stage_exported_native_artifact(&db_path, &original).unwrap();
+        let NativeSessionCloneArtifact::StagedRef {
+            transfer_id,
+            total_bytes,
+            total_chunks,
+        } = staged
+        else {
+            panic!("expected StagedRef");
+        };
+        assert_eq!(total_bytes, expected_bytes.len());
+        assert_eq!(total_chunks, 3);
+
+        for chunk_index in [2_u32, 0, 1] {
+            let res = download_artifact_chunk_blocking(
+                &db_path,
+                SessionCloneDownloadArtifactChunkRequest {
+                    transfer_id: transfer_id.clone(),
+                    chunk_index,
+                },
+            )
+            .expect("chunk download must succeed");
+            assert_eq!(res.total_chunks, total_chunks);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&res.data_base64)
+                .unwrap();
+            let start = (chunk_index as usize) * SESSION_CLONE_ARTIFACT_CHUNK_BYTES;
+            let end = (start + SESSION_CLONE_ARTIFACT_CHUNK_BYTES).min(expected_bytes.len());
+            assert_eq!(decoded, expected_bytes[start..end]);
+        }
+
+        let oob = download_artifact_chunk_blocking(
+            &db_path,
+            SessionCloneDownloadArtifactChunkRequest {
+                transfer_id: transfer_id.clone(),
+                chunk_index: total_chunks,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(oob.code, "session_clone_chunk_index_invalid");
+
+        // Oversized upload chunk (> SESSION_CLONE_ARTIFACT_CHUNK_BYTES) is rejected.
+        let staging_dir = session_clone_staging_dir(&db_path);
+        let huge_transfer = new_session_clone_transfer_id();
+        let huge_part = staging_dir.join(format!("{huge_transfer}.upload.0.part"));
+        let file = File::create(&huge_part).unwrap();
+        file.set_len((SESSION_CLONE_ARTIFACT_CHUNK_BYTES as u64) + 1)
+            .unwrap();
+        drop(file);
+        let huge_err = resolve_staged_native_artifact(&db_path, &huge_transfer, 1).unwrap_err();
+        assert_eq!(huge_err.code, "session_clone_native_artifact_too_large");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinked export file is rejected by download_artifact_chunk_blocking.
+            let target = dir.path().join("outside.json");
+            fs::write(&target, &expected_bytes).unwrap();
+            let link_transfer = new_session_clone_transfer_id();
+            let export_link = staging_dir.join(format!("{link_transfer}.export.json"));
+            symlink(&target, &export_link).unwrap();
+            let link_err = download_artifact_chunk_blocking(
+                &db_path,
+                SessionCloneDownloadArtifactChunkRequest {
+                    transfer_id: link_transfer,
+                    chunk_index: 0,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(link_err.code, "session_clone_staged_artifact_not_found");
+
+            // Symlinked upload part is rejected by resolve_staged_native_artifact.
+            let upload_link_transfer = new_session_clone_transfer_id();
+            let part_link = staging_dir.join(format!("{upload_link_transfer}.upload.0.part"));
+            symlink(&target, &part_link).unwrap();
+            let part_err =
+                resolve_staged_native_artifact(&db_path, &upload_link_transfer, 1).unwrap_err();
+            assert_eq!(part_err.code, "session_clone_staged_chunk_missing");
         }
     }
 }

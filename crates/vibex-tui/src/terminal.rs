@@ -392,8 +392,13 @@ pub fn edit_in_editor(title: &str, body: &str) -> BackendResult<Option<String>> 
     let program = parts.next().unwrap_or("vi").to_string();
     let mut arguments = parts.map(str::to_string).collect::<Vec<_>>();
     arguments.push(scratch.path.to_string_lossy().to_string());
+    const EDITOR_SCRATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
     let status = run_child(&program, &arguments);
-    let edited = std::fs::read_to_string(&scratch.path).ok();
+    let edited = crate::user_home::read_private_regular_utf8_bounded(
+        &scratch.path,
+        EDITOR_SCRATCH_MAX_BYTES,
+    )
+    .ok();
     status?;
     Ok(edited)
 }

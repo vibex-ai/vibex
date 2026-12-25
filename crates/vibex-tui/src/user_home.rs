@@ -12,10 +12,191 @@
 //! [`user_home`], so the two clients agree about where that is.
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum size accepted when loading TUI preference and state files.
+pub(crate) const TUI_PREFS_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+/// Error returned by [`read_regular_image_file_bounded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundedImageReadError {
+    /// The file exceeds the configured image byte cap.
+    TooLarge,
+    /// The path does not exist, is not a regular file, changed during open, or
+    /// could not be read.
+    Unavailable,
+}
+
+/// Reads an image file up to `max_bytes` from a single regular-file handle.
+///
+/// Symlinks that resolve to a regular file are permitted (so users can attach
+/// symlinked screenshots), while directories, FIFOs, and special devices are
+/// rejected before opening and verified against TOCTOU swaps via `(dev, ino)`
+/// on Unix.
+pub(crate) fn read_regular_image_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedImageReadError> {
+    let pre_meta = fs::metadata(path).map_err(|_| BoundedImageReadError::Unavailable)?;
+    if !pre_meta.is_file() {
+        return Err(BoundedImageReadError::Unavailable);
+    }
+    if pre_meta.len() > max_bytes as u64 {
+        return Err(BoundedImageReadError::TooLarge);
+    }
+    let file = File::open(path).map_err(|_| BoundedImageReadError::Unavailable)?;
+    let post_meta = file
+        .metadata()
+        .map_err(|_| BoundedImageReadError::Unavailable)?;
+    if !post_meta.is_file() {
+        return Err(BoundedImageReadError::Unavailable);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if pre_meta.dev() != post_meta.dev() || pre_meta.ino() != post_meta.ino() {
+            return Err(BoundedImageReadError::Unavailable);
+        }
+    }
+    if post_meta.len() > max_bytes as u64 {
+        return Err(BoundedImageReadError::TooLarge);
+    }
+    let cap = usize::try_from(post_meta.len()).unwrap_or(0).min(max_bytes);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| BoundedImageReadError::Unavailable)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedImageReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Reads a private non-symlink regular UTF-8 file up to `max_bytes`, defending
+/// against symlink traversal and TOCTOU path swaps via `symlink_metadata`,
+/// `O_NOFOLLOW`, and Unix `(dev, ino)` verification.
+pub(crate) fn read_private_regular_utf8_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<String> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing symlink or non-regular file: {}", path.display()),
+        ));
+    }
+    if lstat.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte limit: {}", path.display()),
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file changed while opening: {}", path.display()),
+            ));
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte limit: {}", path.display()),
+        ));
+    }
+    let cap = usize::try_from(fstat.len()).unwrap_or(0).min(max_bytes);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte limit: {}", path.display()),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
 
 static PRIVATE_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -389,5 +570,88 @@ mod tests {
             assert_eq!(mode, 0o600, "expected 0600 mode for {}", path.display());
         }
         assert!(tmp_entries(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn read_private_regular_utf8_bounded_enforces_type_symlink_and_size_caps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Missing file preserves NotFound.
+        let missing = read_private_regular_utf8_bounded(&dir.path().join("absent.json"), 64)
+            .expect_err("missing file must fail");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        // Directory is rejected.
+        let directory_err = read_private_regular_utf8_bounded(dir.path(), 64)
+            .expect_err("directory must be rejected");
+        assert_eq!(directory_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Regular file within cap succeeds.
+        let ok_path = dir.path().join("ok.json");
+        fs::write(&ok_path, "{\"ok\":true}").unwrap();
+        assert_eq!(
+            read_private_regular_utf8_bounded(&ok_path, 64).unwrap(),
+            "{\"ok\":true}"
+        );
+
+        // Oversized regular file is rejected.
+        let oversized = dir.path().join("big.json");
+        fs::write(&oversized, "x".repeat(65)).unwrap();
+        let big_err = read_private_regular_utf8_bounded(&oversized, 64)
+            .expect_err("oversized file must be rejected");
+        assert_eq!(big_err.kind(), io::ErrorKind::InvalidData);
+
+        // Symlink to regular file is rejected for private prefs/scratch.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link.json");
+            symlink(&ok_path, &link).unwrap();
+            let link_err =
+                read_private_regular_utf8_bounded(&link, 64).expect_err("symlink must be rejected");
+            assert_eq!(link_err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn read_regular_image_file_bounded_allows_regular_symlinks_and_rejects_dirs_and_oversized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        assert_eq!(
+            read_regular_image_file_bounded(dir.path(), 64),
+            Err(BoundedImageReadError::Unavailable)
+        );
+
+        let image = dir.path().join("pic.png");
+        fs::write(&image, b"png-bytes").unwrap();
+        assert_eq!(
+            read_regular_image_file_bounded(&image, 64).unwrap(),
+            b"png-bytes"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("pic-link.png");
+            symlink(&image, &link).unwrap();
+            assert_eq!(
+                read_regular_image_file_bounded(&link, 64).unwrap(),
+                b"png-bytes"
+            );
+
+            let dir_link = dir.path().join("dir-link.png");
+            symlink(dir.path(), &dir_link).unwrap();
+            assert_eq!(
+                read_regular_image_file_bounded(&dir_link, 64),
+                Err(BoundedImageReadError::Unavailable)
+            );
+        }
+
+        let big = dir.path().join("big.png");
+        fs::write(&big, vec![0u8; 65]).unwrap();
+        assert_eq!(
+            read_regular_image_file_bounded(&big, 64),
+            Err(BoundedImageReadError::TooLarge)
+        );
     }
 }

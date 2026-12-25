@@ -8279,6 +8279,9 @@ fn resolved_browse_roots(roots: &[PathBuf]) -> VibexResult<Vec<PathBuf>> {
     Ok(resolved)
 }
 
+const MAX_BROWSE_DIRECTORY_SCAN_ENTRIES: usize = 16_384;
+const MAX_BROWSE_DIRECTORY_RETURN_ENTRIES: usize = 2_048;
+
 /// Subdirectories of `root`, hidden entries excluded and sorted
 /// case-insensitively, so an authority-side browse reads exactly like the
 /// desktop's local picker.
@@ -8289,6 +8292,18 @@ fn resolved_browse_roots(roots: &[PathBuf]) -> VibexResult<Vec<PathBuf>> {
 fn list_browse_directories(
     root: &Path,
 ) -> VibexResult<Vec<vibex_core::RemoteWorkspaceDirectoryEntry>> {
+    list_browse_directories_with_limits(
+        root,
+        MAX_BROWSE_DIRECTORY_SCAN_ENTRIES,
+        MAX_BROWSE_DIRECTORY_RETURN_ENTRIES,
+    )
+}
+
+fn list_browse_directories_with_limits(
+    root: &Path,
+    max_scan_entries: usize,
+    max_return_entries: usize,
+) -> VibexResult<Vec<vibex_core::RemoteWorkspaceDirectoryEntry>> {
     let read_dir = std::fs::read_dir(root).map_err(|error| {
         VibexError::storage(
             "remote_directory_list_failed",
@@ -8297,7 +8312,7 @@ fn list_browse_directories(
         .with_diagnostic("error", error.to_string())
     })?;
     let mut entries = Vec::new();
-    for entry in read_dir.flatten() {
+    for entry in read_dir.take(max_scan_entries).flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -8330,6 +8345,7 @@ fn list_browse_directories(
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.name.cmp(&right.name))
     });
+    entries.truncate(max_return_entries);
     Ok(entries)
 }
 
@@ -17968,6 +17984,31 @@ mod tests {
                 .as_deref()
                 .is_some_and(|uri| uri.starts_with("data:image/png;base64,")),
             "20-byte image within remaining 24-byte budget should be inlined"
+        );
+    }
+
+    #[test]
+    fn list_browse_directories_caps_scanned_and_returned_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for index in 0..(MAX_BROWSE_DIRECTORY_RETURN_ENTRIES + 32) {
+            std::fs::create_dir(dir.path().join(format!("dir_{index:04}"))).unwrap();
+        }
+
+        let listed = list_browse_directories(dir.path()).expect("list directories");
+        assert_eq!(listed.len(), MAX_BROWSE_DIRECTORY_RETURN_ENTRIES);
+        assert_eq!(listed.first().map(|e| e.name.as_str()), Some("dir_0000"));
+        assert_eq!(
+            listed.last().map(|e| e.name.as_str()),
+            Some("dir_2047"),
+            "returned entries must be sorted before truncating to 2,048"
+        );
+
+        let scan_capped =
+            list_browse_directories_with_limits(dir.path(), 7, 100).expect("scan-capped listing");
+        assert_eq!(
+            scan_capped.len(),
+            7,
+            "directory scan cap must stop reading entries after max_scan_entries"
         );
     }
 }

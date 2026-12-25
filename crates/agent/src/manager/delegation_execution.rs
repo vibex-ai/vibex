@@ -173,12 +173,10 @@ impl AgentManager {
     /// Starts a detached, deduplicated observer for exactly one durable round.
     /// The caller's request lifetime never owns either the worker or observer.
     pub fn start_execution_observer(self: &Arc<Self>, id: &VibexExecutionId) -> VibexResult<()> {
-        let mut observers = self.execution_observers.lock().map_err(|_| {
-            VibexError::process(
-                "vibex_use_observer_unavailable",
-                "execution observer registry is unavailable",
-            )
-        })?;
+        let mut observers = self
+            .execution_observers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !observers.insert(id.clone()) {
             return Ok(());
         }
@@ -193,9 +191,11 @@ impl AgentManager {
                     Some(&error.message),
                 );
             }
-            if let Ok(mut observers) = manager.execution_observers.lock() {
-                observers.remove(&id);
-            }
+            manager
+                .execution_observers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&id);
         });
         Ok(())
     }

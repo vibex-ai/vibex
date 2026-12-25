@@ -1923,7 +1923,10 @@ impl Keymap {
     /// the affected binding keeps its default.
     pub fn load(path: &Path) -> Self {
         let mut keymap = Self::built_in();
-        let raw = match std::fs::read_to_string(path) {
+        let raw = match crate::user_home::read_private_regular_utf8_bounded(
+            path,
+            crate::user_home::TUI_PREFS_MAX_BYTES,
+        ) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return keymap,
             Err(error) => {
@@ -2528,5 +2531,44 @@ mod tests {
         assert!("ctrl".parse::<Chord>().is_err());
         assert!("ctrl+a+b".parse::<Chord>().is_err());
         assert!("ctrl+notakey".parse::<Chord>().is_err());
+    }
+
+    #[test]
+    fn keymap_load_warns_and_falls_back_on_oversized_or_symlinked_file() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let huge_path = dir.path().join("huge.toml");
+        let file = std::fs::File::create(&huge_path).unwrap();
+        file.set_len((crate::user_home::TUI_PREFS_MAX_BYTES as u64) + 1)
+            .unwrap();
+        drop(file);
+        let huge = Keymap::load(&huge_path);
+        assert!(
+            !huge.warnings.is_empty(),
+            "oversized keymap file must emit a warning"
+        );
+        assert_eq!(
+            huge.chord_for(Intent::OpenCommandPalette),
+            Some(Chord::ctrl('p'))
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = dir.path().join("target.toml");
+            std::fs::write(&target, "open_command_palette = \"ctrl+j\"\n").unwrap();
+            let link = dir.path().join("link.toml");
+            symlink(&target, &link).unwrap();
+            let linked = Keymap::load(&link);
+            assert!(
+                !linked.warnings.is_empty(),
+                "symlinked keymap file must emit a warning"
+            );
+            assert_eq!(
+                linked.chord_for(Intent::OpenCommandPalette),
+                Some(Chord::ctrl('p')),
+                "symlinked keymap must not apply overrides"
+            );
+        }
     }
 }

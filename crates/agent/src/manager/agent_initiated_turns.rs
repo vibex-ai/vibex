@@ -104,8 +104,8 @@ pub(super) fn agent_initiated_turn_open(
 ) -> bool {
     turns
         .lock()
-        .map(|turns| turns.contains_key(session_id.as_str()))
-        .unwrap_or(true)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(session_id.as_str())
 }
 
 /// Whether `payload` is the end of a row in an Agent's background task list.
@@ -179,8 +179,8 @@ impl SessionEventPump {
     fn prompt_turn_in_flight(&self) -> bool {
         self.prompt_turns
             .lock()
-            .map(|sessions| sessions.contains(self.session_id.as_str()))
-            .unwrap_or(true)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(self.session_id.as_str())
     }
 
     fn begin_turn(&self, conn: &mut DbConnection, turn_id: String) -> VibexResult<()> {
@@ -249,11 +249,12 @@ impl SessionEventPump {
         if event.session_title.is_some() {
             return Ok(());
         }
-        let first_sequence = self.agent_turns.lock().ok().and_then(|turns| {
-            turns
-                .get(self.session_id.as_str())
-                .map(|turn| turn.first_sequence)
-        });
+        let first_sequence = self
+            .agent_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(self.session_id.as_str())
+            .map(|turn| turn.first_sequence);
         let Some(first_sequence) = first_sequence else {
             // Once a prompt turn has taken the session over, late turn output
             // from the yielded agent turn must not append after the new user
@@ -320,10 +321,14 @@ impl SessionEventPump {
                 None,
             )?
         };
-        if let Ok(mut turns) = self.agent_turns.lock()
-            && let Some(turn) = turns.get_mut(self.session_id.as_str())
         {
-            turn.last_item = Some(item.clone());
+            let mut turns = self
+                .agent_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(turn) = turns.get_mut(self.session_id.as_str()) {
+                turn.last_item = Some(item.clone());
+            }
         }
         self.publish_item(item.clone());
         if waits_on_user {

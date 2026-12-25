@@ -917,7 +917,10 @@ impl SidebarArrangement {
         let Some(path) = path else {
             return Self::default();
         };
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Ok(raw) = crate::user_home::read_private_regular_utf8_bounded(
+            path,
+            crate::user_home::TUI_PREFS_MAX_BYTES,
+        ) else {
             return Self::default();
         };
         serde_json::from_str(&raw).unwrap_or_default()
@@ -9055,23 +9058,29 @@ impl App {
         let Some(mime) = crate::composer::image_mime_for_path(trimmed) else {
             return Err(self.strings.image_unsupported().to_string());
         };
-        let metadata = std::fs::metadata(trimmed)
-            .map_err(|_| format!("{}: {trimmed}", self.strings.image_not_found()))?;
-        if metadata.len() as usize > crate::composer::IMAGE_MAX_BYTES {
-            return Err(self.strings.image_too_large().to_string());
-        }
-        // The picture is read here, once, because the preview is the only
-        // reader that wants its pixels and a preview is drawn on every frame
-        // the caret rests on the chip. A file that cannot be read is still an
-        // attachment: the runtime it is sent to is the one that has to have it.
-        let thumbnail = std::fs::read(trimmed)
-            .ok()
-            .and_then(|bytes| crate::preview::thumbnail(&bytes));
+        // Read once through a regular-file bounded handle so directories/FIFOs
+        // are rejected before opening, size limits cannot be bypassed via
+        // metadata->read TOCTOU, and `byte_len` + `thumbnail` match the exact
+        // bytes inspected.
+        let bytes = crate::user_home::read_regular_image_file_bounded(
+            std::path::Path::new(trimmed),
+            crate::composer::IMAGE_MAX_BYTES,
+        )
+        .map_err(|error| match error {
+            crate::user_home::BoundedImageReadError::TooLarge => {
+                self.strings.image_too_large().to_string()
+            }
+            crate::user_home::BoundedImageReadError::Unavailable => {
+                format!("{}: {trimmed}", self.strings.image_not_found())
+            }
+        })?;
+        let byte_len = bytes.len();
+        let thumbnail = crate::preview::thumbnail(&bytes);
         self.composer
             .insert_image(crate::composer::AttachedImage {
                 mime_type: mime.to_string(),
                 source: crate::composer::ImageSource::Path(trimmed.to_string()),
-                byte_len: metadata.len() as usize,
+                byte_len,
                 thumbnail,
             })
             .ok_or_else(|| self.strings.image_cap().to_string())
@@ -12081,5 +12090,54 @@ mod tests {
             Some("18% left")
         );
         assert!(!summary.needs_sign_in);
+    }
+
+    #[test]
+    fn attach_image_path_rejects_directories_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            vibex_backend::DisconnectedBackend::facade(),
+            AppOptions::default(),
+        );
+
+        let fake_image_dir = dir.path().join("folder.png");
+        std::fs::create_dir(&fake_image_dir).unwrap();
+        let dir_err = app
+            .attach_image_path(&fake_image_dir.to_string_lossy())
+            .expect_err("directory with image extension must be rejected");
+        assert!(
+            dir_err.starts_with(app.strings.image_not_found()),
+            "expected image_not_found error, got: {dir_err}"
+        );
+
+        let oversized_path = dir.path().join("huge.png");
+        let file = std::fs::File::create(&oversized_path).unwrap();
+        file.set_len((crate::composer::IMAGE_MAX_BYTES as u64) + 1)
+            .unwrap();
+        drop(file);
+        let size_err = app
+            .attach_image_path(&oversized_path.to_string_lossy())
+            .expect_err("oversized image must be rejected");
+        assert_eq!(size_err, app.strings.image_too_large());
+
+        // A valid regular image attaches cleanly.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let ok_path = dir.path().join("ok.png");
+        std::fs::write(&ok_path, PNG_1X1).unwrap();
+        assert!(app.attach_image_path(&ok_path.to_string_lossy()).is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_path = dir.path().join("link.png");
+            symlink(&ok_path, &link_path).unwrap();
+            assert!(app.attach_image_path(&link_path.to_string_lossy()).is_ok());
+        }
     }
 }

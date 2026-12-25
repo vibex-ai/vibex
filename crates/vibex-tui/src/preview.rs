@@ -444,7 +444,13 @@ fn picture_bytes(
     }
     let raw = match source {
         crate::composer::ImageSource::Bytes(bytes) => bytes.clone(),
-        crate::composer::ImageSource::Path(path) => Arc::new(std::fs::read(path).ok()?),
+        crate::composer::ImageSource::Path(path) => Arc::new(
+            crate::user_home::read_regular_image_file_bounded(
+                std::path::Path::new(path),
+                crate::composer::IMAGE_MAX_BYTES,
+            )
+            .ok()?,
+        ),
     };
     let prepared = support.prepare(&raw)?;
     picture.bytes = Some(prepared.clone());
@@ -1175,5 +1181,55 @@ mod tests {
             "the old picture was left behind: {escapes:?}"
         );
         assert!(!picture.is_holding());
+    }
+
+    #[test]
+    fn picture_bytes_rejects_directories_and_oversized_files() {
+        use crate::composer::ImageSource;
+        use crate::terminal_image::{ImageProtocol, ImageSupport};
+
+        let dir = tempfile::tempdir().unwrap();
+        let support = ImageSupport::forced(ImageProtocol::Kitty);
+
+        let mut picture = PlacedPicture::default();
+        assert!(
+            picture_bytes(
+                &support,
+                &mut picture,
+                "[Image #1]",
+                &ImageSource::Path(dir.path().to_string_lossy().into_owned()),
+            )
+            .is_none(),
+            "directory paths must be rejected without reading"
+        );
+
+        let huge_path = dir.path().join("huge.png");
+        let file = std::fs::File::create(&huge_path).unwrap();
+        file.set_len((crate::composer::IMAGE_MAX_BYTES as u64) + 1)
+            .unwrap();
+        drop(file);
+        assert!(
+            picture_bytes(
+                &support,
+                &mut picture,
+                "[Image #2]",
+                &ImageSource::Path(huge_path.to_string_lossy().into_owned()),
+            )
+            .is_none(),
+            "oversized image files must be rejected before reading"
+        );
+
+        let valid_path = dir.path().join("ok.png");
+        std::fs::write(&valid_path, png(8, 8)).unwrap();
+        assert!(
+            picture_bytes(
+                &support,
+                &mut picture,
+                "[Image #3]",
+                &ImageSource::Path(valid_path.to_string_lossy().into_owned()),
+            )
+            .is_some(),
+            "bounded regular image files must still load"
+        );
     }
 }

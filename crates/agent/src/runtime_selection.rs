@@ -1017,12 +1017,11 @@ impl RuntimeSelectionService {
             return Ok(());
         }
         {
-            let mut watched = self.inner.watched_switches.lock().map_err(|_| {
-                VibexError::process(
-                    "runtime_selection_watcher_lock_poisoned",
-                    "runtime selection watcher registry is unavailable",
-                )
-            })?;
+            let mut watched = self
+                .inner
+                .watched_switches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !watched.insert(record.switch_id.clone()) {
                 return Ok(());
             }
@@ -1108,9 +1107,12 @@ impl RuntimeSelectionService {
                     ));
                 }
             }
-            if let Ok(mut watched) = service.inner.watched_switches.lock() {
-                watched.remove(&switch_id);
-            }
+            service
+                .inner
+                .watched_switches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&switch_id);
         });
         Ok(())
     }

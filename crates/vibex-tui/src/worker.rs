@@ -382,8 +382,23 @@ impl Worker {
 ///
 /// `path` of `None` opens on the reader's home, which is where a directory
 /// starts being worth choosing from.
+const MAX_LOCAL_DIRECTORY_SCAN_ENTRIES: usize = 16_384;
+const MAX_LOCAL_DIRECTORY_RETURN_ENTRIES: usize = 2_048;
+
 fn local_directory_listing(
     path: Option<String>,
+) -> BackendResult<vibex_core::RemoteWorkspaceDirectoryListing> {
+    local_directory_listing_with_limits(
+        path,
+        MAX_LOCAL_DIRECTORY_SCAN_ENTRIES,
+        MAX_LOCAL_DIRECTORY_RETURN_ENTRIES,
+    )
+}
+
+fn local_directory_listing_with_limits(
+    path: Option<String>,
+    max_scan_entries: usize,
+    max_return_entries: usize,
 ) -> BackendResult<vibex_core::RemoteWorkspaceDirectoryListing> {
     let requested = match path {
         Some(path) if !path.trim().is_empty() => std::path::PathBuf::from(path),
@@ -410,7 +425,7 @@ fn local_directory_listing(
         )
     })?;
     let mut entries = Vec::new();
-    for entry in read_dir.flatten() {
+    for entry in read_dir.take(max_scan_entries).flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -443,6 +458,7 @@ fn local_directory_listing(
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.name.cmp(&right.name))
     });
+    entries.truncate(max_return_entries);
     Ok(vibex_core::RemoteWorkspaceDirectoryListing {
         roots: Vec::new(),
         path: canonical.to_string_lossy().into_owned(),
@@ -3769,5 +3785,37 @@ mod tests {
         let error = local_directory_listing(Some(file.to_string_lossy().into_owned()))
             .expect_err("a file is not a directory to browse");
         assert_eq!(error.code, "directory_list_failed");
+    }
+
+    #[test]
+    fn a_local_listing_caps_scanned_and_returned_entries() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        for index in 0..(MAX_LOCAL_DIRECTORY_RETURN_ENTRIES + 32) {
+            std::fs::create_dir(root.path().join(format!("dir_{index:04}"))).unwrap();
+        }
+
+        let listed = local_directory_listing(Some(root.path().to_string_lossy().into_owned()))
+            .expect("the directory lists");
+        assert_eq!(listed.entries.len(), MAX_LOCAL_DIRECTORY_RETURN_ENTRIES);
+        assert_eq!(
+            listed.entries.first().map(|e| e.name.as_str()),
+            Some("dir_0000")
+        );
+        assert_eq!(
+            listed.entries.last().map(|e| e.name.as_str()),
+            Some("dir_2047")
+        );
+
+        let scan_capped = local_directory_listing_with_limits(
+            Some(root.path().to_string_lossy().into_owned()),
+            7,
+            100,
+        )
+        .expect("scan-capped listing");
+        assert_eq!(
+            scan_capped.entries.len(),
+            7,
+            "local directory scan cap must stop reading after max_scan_entries"
+        );
     }
 }

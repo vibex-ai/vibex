@@ -32,6 +32,8 @@ pub use identity::*;
 const MAX_DIFF_BYTES: usize = 512 * 1024;
 const DIFF_STREAM_CEILING_BYTES: usize = MAX_DIFF_BYTES + 64 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+const MAX_GIT_METADATA_FILE_BYTES: usize = 64 * 1024;
+const MAX_CONFLICT_BINARY_PROBE_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_GIT_READ_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const GIT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HISTORY_LIMIT: u32 = 100;
@@ -261,6 +263,123 @@ pub fn git_status(repo_path: impl AsRef<Path>) -> VibexResult<GitStatusSummary> 
     status(WorkspaceId::new(), repo_path)
 }
 
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn open_non_symlink_regular_file(path: &Path) -> std::io::Result<(File, std::fs::Metadata)> {
+    let lstat = std::fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink or non-regular file: {}", path.display()),
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("file changed while opening: {}", path.display()),
+            ));
+        }
+    }
+    Ok((file, fstat))
+}
+
+fn read_regular_utf8_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let (file, fstat) = open_non_symlink_regular_file(path)?;
+    if fstat.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte limit: {}", path.display()),
+        ));
+    }
+    let cap = usize::try_from(fstat.len()).unwrap_or(0).min(max_bytes);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte limit: {}", path.display()),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 /// Reads the checked-out local branch name directly from `.git/HEAD` (or a
 /// linked worktree's `.git` `gitdir:` target) without spawning any `git`
 /// subprocess.
@@ -279,7 +398,7 @@ pub fn current_branch_fast(repo_path: impl AsRef<Path>) -> Option<String> {
         if dot_git.is_dir() {
             Some(Some(dot_git))
         } else if dot_git.is_file() {
-            let parsed = std::fs::read_to_string(&dot_git)
+            let parsed = read_regular_utf8_bounded(&dot_git, MAX_GIT_METADATA_FILE_BYTES)
                 .ok()
                 .and_then(|raw| {
                     let first_line = raw.lines().next()?.trim();
@@ -301,7 +420,8 @@ pub fn current_branch_fast(repo_path: impl AsRef<Path>) -> Option<String> {
         }
     })??;
 
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head =
+        read_regular_utf8_bounded(&git_dir.join("HEAD"), MAX_GIT_METADATA_FILE_BYTES).ok()?;
     let target = head.trim().strip_prefix("ref:")?.trim();
     let branch = target.strip_prefix("refs/heads/")?.trim();
     (!branch.is_empty()).then(|| branch.to_string())
@@ -2622,13 +2742,7 @@ fn merge_status_numstat(stats: &mut HashMap<String, (u32, u32)>, output: &str) {
 
 fn count_untracked_file_lines(root: &Path, path: &str) -> u32 {
     let full_path = root.join(path);
-    let Ok(metadata) = std::fs::metadata(&full_path) else {
-        return 0;
-    };
-    if !metadata.is_file() || metadata.len() > MAX_DIFF_BYTES as u64 {
-        return 0;
-    }
-    let Ok(content) = std::fs::read_to_string(full_path) else {
+    let Ok(content) = read_regular_utf8_bounded(&full_path, MAX_DIFF_BYTES) else {
         return 0;
     };
     if content.is_empty() {
@@ -2675,10 +2789,18 @@ fn conflict_has_stage(root: &Path, path: &str, expected_stage: u8) -> VibexResul
 }
 
 fn conflict_path_is_binary(root: &Path, path: &str) -> bool {
-    let Ok(bytes) = std::fs::read(root.join(path)) else {
+    let Ok((file, _metadata)) = open_non_symlink_regular_file(&root.join(path)) else {
         return false;
     };
-    bytes.iter().take(8 * 1024).any(|byte| *byte == 0)
+    let mut bytes = Vec::with_capacity(MAX_CONFLICT_BINARY_PROBE_BYTES);
+    if file
+        .take(MAX_CONFLICT_BINARY_PROBE_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
+    bytes.contains(&0)
 }
 
 fn verify_merge_scene(
@@ -2843,7 +2965,7 @@ fn rebase_state_value(root: &Path, name: &str) -> VibexResult<Option<String>> {
     let git_dir = PathBuf::from(run_git_read(root, &["rev-parse", "--absolute-git-dir"])?.trim());
     for directory in ["rebase-merge", "rebase-apply"] {
         let path = git_dir.join(directory).join(name);
-        match std::fs::read_to_string(&path) {
+        match read_regular_utf8_bounded(&path, MAX_GIT_METADATA_FILE_BYTES) {
             Ok(value) => return Ok(Some(value.trim().to_string())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -8011,5 +8133,147 @@ mod tests {
             let err = ensure_git_stdout_within_cap(&bounded).unwrap_err();
             assert_eq!(err.code, "git_output_too_large");
         }
+    }
+
+    #[test]
+    fn conflict_path_is_binary_probes_at_most_8kib_and_rejects_symlinks() {
+        let dir = temp_repo("conflict-binary-probe");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A 1 GiB sparse file whose first 8 KiB are ASCII text followed by NUL
+        // holes beyond 8 KiB must return `false` without slurping the file.
+        let huge_text_prefix = dir.join("huge-text-prefix.bin");
+        let mut file = File::create(&huge_text_prefix).unwrap();
+        file.write_all(&vec![b'a'; MAX_CONFLICT_BINARY_PROBE_BYTES])
+            .unwrap();
+        file.set_len(1024 * 1024 * 1024).unwrap();
+        drop(file);
+        assert!(
+            !conflict_path_is_binary(&dir, "huge-text-prefix.bin"),
+            "NUL bytes beyond the first 8 KiB must not be read"
+        );
+
+        // A 1 GiB sparse file with a NUL byte inside the first 8 KiB returns `true`.
+        let huge_binary_prefix = dir.join("huge-binary-prefix.bin");
+        let mut file = File::create(&huge_binary_prefix).unwrap();
+        file.write_all(b"abc\0def").unwrap();
+        file.set_len(1024 * 1024 * 1024).unwrap();
+        drop(file);
+        assert!(conflict_path_is_binary(&dir, "huge-binary-prefix.bin"));
+
+        // Directory returns `false`.
+        std::fs::create_dir(dir.join("subdir")).unwrap();
+        assert!(!conflict_path_is_binary(&dir, "subdir"));
+
+        // Symlink to a binary file is rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_bin = dir.join("real.bin");
+            std::fs::write(&real_bin, b"\0\x01\x02").unwrap();
+            let link = dir.join("link.bin");
+            symlink(&real_bin, &link).unwrap();
+            assert!(
+                !conflict_path_is_binary(&dir, "link.bin"),
+                "conflict_path_is_binary must not follow symlinks"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_untracked_file_lines_and_git_metadata_readers_reject_symlinks_and_oversized_files() {
+        let dir = temp_repo("bounded-git-readers");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Regular UTF-8 file counts lines.
+        let ok = dir.join("ok.txt");
+        std::fs::write(&ok, "one\ntwo\nthree\n").unwrap();
+        assert_eq!(count_untracked_file_lines(&dir, "ok.txt"), 3);
+
+        // Oversized (> MAX_DIFF_BYTES) regular file returns 0 without slurping.
+        let huge = dir.join("huge.txt");
+        let file = File::create(&huge).unwrap();
+        file.set_len((MAX_DIFF_BYTES as u64) + 1).unwrap();
+        drop(file);
+        assert_eq!(count_untracked_file_lines(&dir, "huge.txt"), 0);
+
+        // Symlink to regular UTF-8 file returns 0.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.join("link.txt");
+            symlink(&ok, &link).unwrap();
+            assert_eq!(
+                count_untracked_file_lines(&dir, "link.txt"),
+                0,
+                "count_untracked_file_lines must reject symlinks"
+            );
+        }
+
+        // `current_branch_fast` rejects oversized or symlinked HEAD files.
+        let oversized_repo = dir.join("oversized-head");
+        std::fs::create_dir_all(oversized_repo.join(".git")).unwrap();
+        let mut oversized_head = String::from("ref: refs/heads/main\n");
+        oversized_head.push_str(&"x".repeat(MAX_GIT_METADATA_FILE_BYTES + 1));
+        std::fs::write(oversized_repo.join(".git").join("HEAD"), oversized_head).unwrap();
+        assert_eq!(current_branch_fast(&oversized_repo), None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let symlink_repo = dir.join("symlink-head");
+            std::fs::create_dir_all(symlink_repo.join(".git")).unwrap();
+            let external_head = dir.join("external-HEAD");
+            std::fs::write(&external_head, "ref: refs/heads/main\n").unwrap();
+            symlink(&external_head, symlink_repo.join(".git").join("HEAD")).unwrap();
+            assert_eq!(
+                current_branch_fast(&symlink_repo),
+                None,
+                "current_branch_fast must reject symlinked HEAD"
+            );
+        }
+
+        // `rebase_state_value` returns Ok(None) on missing files, Ok(Some) on
+        // regular files, and Err on oversized or symlinked rebase metadata.
+        let rebase_repo = temp_repo("rebase-state-bounded");
+        std::fs::create_dir_all(&rebase_repo).unwrap();
+        init_test_repo(&rebase_repo);
+        assert_eq!(rebase_state_value(&rebase_repo, "orig-head").unwrap(), None);
+        let rebase_merge = rebase_repo.join(".git").join("rebase-merge");
+        std::fs::create_dir_all(&rebase_merge).unwrap();
+        std::fs::write(rebase_merge.join("orig-head"), "abc123\n").unwrap();
+        assert_eq!(
+            rebase_state_value(&rebase_repo, "orig-head")
+                .unwrap()
+                .as_deref(),
+            Some("abc123")
+        );
+        let huge_onto = File::create(rebase_merge.join("onto")).unwrap();
+        huge_onto
+            .set_len((MAX_GIT_METADATA_FILE_BYTES as u64) + 1)
+            .unwrap();
+        drop(huge_onto);
+        assert_eq!(
+            rebase_state_value(&rebase_repo, "onto").unwrap_err().code,
+            "worktree_rebase_state_read_failed"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let external = dir.join("external-head-name");
+            std::fs::write(&external, "refs/heads/main\n").unwrap();
+            symlink(&external, rebase_merge.join("head-name")).unwrap();
+            assert_eq!(
+                rebase_state_value(&rebase_repo, "head-name")
+                    .unwrap_err()
+                    .code,
+                "worktree_rebase_state_read_failed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&rebase_repo);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

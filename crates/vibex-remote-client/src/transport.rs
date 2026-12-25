@@ -1721,13 +1721,12 @@ static EXTRA_CLIENT_CAPABILITIES: std::sync::OnceLock<Mutex<Vec<String>>> =
 /// virtual-screen control).
 pub fn set_extra_client_capability(capability: &str, enabled: bool) {
     let lock = EXTRA_CLIENT_CAPABILITIES.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(mut caps) = lock.lock() {
-        let already = caps.iter().any(|existing| existing == capability);
-        if enabled && !already {
-            caps.push(capability.to_string());
-        } else if !enabled && already {
-            caps.retain(|existing| existing != capability);
-        }
+    let mut caps = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let already = caps.iter().any(|existing| existing == capability);
+    if enabled && !already {
+        caps.push(capability.to_string());
+    } else if !enabled && already {
+        caps.retain(|existing| existing != capability);
     }
 }
 
@@ -1743,8 +1742,11 @@ fn direct_hello_capabilities(config: &RemoteClientConfig) -> Vec<String> {
 pub fn extra_client_capabilities() -> Vec<String> {
     EXTRA_CLIENT_CAPABILITIES
         .get()
-        .and_then(|lock| lock.lock().ok())
-        .map(|caps| caps.clone())
+        .map(|lock| {
+            lock.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
         .unwrap_or_default()
 }
 
@@ -1931,15 +1933,13 @@ impl TransportInner {
     fn connection_auth(&self) -> bool {
         self.server_info
             .lock()
-            .ok()
-            .and_then(|info| {
-                info.as_ref().map(|info| {
-                    info.capabilities.iter().any(|capability| {
-                        capability == vibex_core::REMOTE_CAPABILITY_CONNECTION_AUTH_V1
-                    })
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|info| {
+                info.capabilities.iter().any(|capability| {
+                    capability == vibex_core::REMOTE_CAPABILITY_CONNECTION_AUTH_V1
                 })
             })
-            .unwrap_or(false)
     }
 
     /// The `replay` field of a handshake subscription, or `None` for a server
@@ -1953,7 +1953,10 @@ impl TransportInner {
         {
             return None;
         }
-        let mut stored = self.replay.lock().ok()?;
+        let mut stored = self
+            .replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let catalog = stored
             .catalog
             .take()
@@ -2078,9 +2081,36 @@ struct ControlWaiterGuard {
 
 impl Drop for ControlWaiterGuard {
     fn drop(&mut self) {
-        if let Ok(mut waiters) = self.inner.control_waiters.lock() {
-            waiters.retain(|waiter| waiter.id != self.id);
-        }
+        let mut waiters = self
+            .inner
+            .control_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        waiters.retain(|waiter| waiter.id != self.id);
+    }
+}
+
+struct PendingRequestGuard {
+    pending: Shared<Mutex<BTreeMap<String, oneshot::Sender<BackendResult<RemoteRpcResponseV2>>>>>,
+    chunks: Shared<Mutex<crate::chunked::ChunkAssemblies>>,
+    key: String,
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.remove(&self.key);
+        drop(pending);
+        // A request no longer waited for (answered, timed out, or
+        // its caller gave up) keeps nothing of a chunked answer.
+        let mut chunks = self
+            .chunks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        chunks.remove(&self.key);
     }
 }
 
@@ -2171,7 +2201,12 @@ impl DirectWebSocketTransport {
             for attempt in 0..=self.config.max_reconnect_attempts {
                 if attempt > 0 {
                     let delay = self.backoff_delay(attempt - 1);
-                    if let Ok(mut state) = self.inner.state.lock() {
+                    {
+                        let mut state = self
+                            .inner
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         state.reconnect_attempt = attempt;
                         state.next_retry_at_ms = Some(
                             unix_timestamp_ms()
@@ -2184,7 +2219,12 @@ impl DirectWebSocketTransport {
                 match self.connect_inner().await {
                     Ok(info) => return Ok(info),
                     Err(error) => {
-                        if let Ok(mut state) = self.inner.state.lock() {
+                        {
+                            let mut state = self
+                                .inner
+                                .state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
                             state.record_error(&error);
                             if error.code == "remote_device_revoked" {
                                 state.transition(RemoteConnectionState::Revoked);
@@ -2205,7 +2245,12 @@ impl DirectWebSocketTransport {
                     }
                 }
             }
-            if let Ok(mut state) = self.inner.state.lock() {
+            {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 state.transition(RemoteConnectionState::Offline);
             }
             Err(last_error.unwrap_or_else(|| {
@@ -2219,13 +2264,16 @@ impl DirectWebSocketTransport {
             match self.probe_inner().await {
                 Ok(info) => Ok(info),
                 Err(error) => {
-                    if let Ok(mut state) = self.inner.state.lock() {
-                        state.record_error(&error);
-                        if error.code == "remote_protocol_incompatible" {
-                            state.transition(RemoteConnectionState::Incompatible);
-                        } else {
-                            state.transition(RemoteConnectionState::Offline);
-                        }
+                    let mut state = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.record_error(&error);
+                    if error.code == "remote_protocol_incompatible" {
+                        state.transition(RemoteConnectionState::Incompatible);
+                    } else {
+                        state.transition(RemoteConnectionState::Offline);
                     }
                     Err(error)
                 }
@@ -2397,18 +2445,25 @@ impl DirectWebSocketTransport {
     }
 
     pub(crate) fn seed_gateway_info(&self, info: RemoteGatewayInfo) {
-        if let Ok(mut seeded) = self.inner.seeded_gateway_info.lock() {
-            *seeded = Some(info.clone());
-        }
-        if let Ok(mut stored) = self.inner.gateway_info.lock() {
-            *stored = Some(info);
-        }
+        *self
+            .inner
+            .seeded_gateway_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(info.clone());
+        *self
+            .inner
+            .gateway_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(info);
     }
 
     pub fn mark_mutation_unknown(&self, request_id: &RequestId) {
-        if let Ok(mut pending) = self.inner.pending_mutations.lock()
-            && let Some(record) = pending.get_mut(request_id.as_str())
-        {
+        let mut pending = self
+            .inner
+            .pending_mutations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(record) = pending.get_mut(request_id.as_str()) {
             record.unknown = true;
         }
     }
@@ -2417,14 +2472,11 @@ impl DirectWebSocketTransport {
         self.inner
             .pending_mutations
             .lock()
-            .map(|pending| {
-                pending
-                    .values()
-                    .filter(|value| value.unknown)
-                    .map(|value| value.idempotency_key.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|value| value.unknown)
+            .map(|value| value.idempotency_key.clone())
+            .collect()
     }
 
     async fn probe_inner(&self) -> BackendResult<RemoteGatewayInfo> {
@@ -2466,9 +2518,11 @@ impl DirectWebSocketTransport {
                 "remote server does not support protocol v2",
             ));
         }
-        if let Ok(mut stored) = self.inner.gateway_info.lock() {
-            *stored = Some(info.clone());
-        }
+        *self
+            .inner
+            .gateway_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(info.clone());
         Ok(info)
     }
 
@@ -2505,8 +2559,8 @@ impl DirectWebSocketTransport {
             .inner
             .seeded_gateway_info
             .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         let gateway = match seeded_gateway {
             Some(info) => info,
             None => self.probe_inner().await?,
@@ -2646,9 +2700,12 @@ impl DirectWebSocketTransport {
             .state()
             .session_epoch
             .is_some_and(|epoch| epoch != server_info.session_epoch)
-            && let Ok(mut sync) = self.inner.sync.lock()
         {
-            sync.reset_for_session_epoch();
+            self.inner
+                .sync
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .reset_for_session_epoch();
         }
 
         let deflate = server_info
@@ -2661,10 +2718,17 @@ impl DirectWebSocketTransport {
             reader,
         )
         .await;
-        if let Ok(mut stored) = self.inner.server_info.lock() {
-            *stored = Some(server_info.clone());
-        }
-        if let Ok(mut state) = self.inner.state.lock() {
+        *self
+            .inner
+            .server_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(server_info.clone());
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.session_epoch = Some(server_info.session_epoch);
             state.transition(RemoteConnectionState::Syncing);
         }
@@ -2675,7 +2739,12 @@ impl DirectWebSocketTransport {
         // handshake earns is followed by live events the client can apply
         // instead of reading them as duplicates of the previous connection.
         let cursors = self.cursors();
-        if let Ok(mut sync) = self.inner.sync.lock() {
+        {
+            let mut sync = self
+                .inner
+                .sync
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             sync.rewind_connection_channel("agent_session");
             sync.rewind_connection_channel("agent_notification");
             sync.rewind_connection_channel("bot");
@@ -2761,33 +2830,13 @@ impl DirectWebSocketTransport {
                 "remote idempotency key must be non-empty and at most 128 bytes",
             ));
         }
-        struct PendingRequestGuard {
-            pending: Shared<
-                Mutex<BTreeMap<String, oneshot::Sender<BackendResult<RemoteRpcResponseV2>>>>,
-            >,
-            chunks: Shared<Mutex<crate::chunked::ChunkAssemblies>>,
-            key: String,
-        }
-        impl Drop for PendingRequestGuard {
-            fn drop(&mut self) {
-                if let Ok(mut pending) = self.pending.lock() {
-                    pending.remove(&self.key);
-                }
-                // A request no longer waited for (answered, timed out, or
-                // its caller gave up) keeps nothing of a chunked answer.
-                if let Ok(mut chunks) = self.chunks.lock() {
-                    chunks.remove(&self.key);
-                }
-            }
-        }
         let (sender, receiver) = oneshot::channel();
         {
-            let mut pending = self.inner.pending.lock().map_err(|_| {
-                BackendError::failed(
-                    "remote_pending_registry_poisoned",
-                    "remote request registry is unavailable",
-                )
-            })?;
+            let mut pending = self
+                .inner
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if pending.contains_key(&key) {
                 return Err(BackendError::conflict(
                     "remote_request_id_duplicate",
@@ -2805,12 +2854,7 @@ impl DirectWebSocketTransport {
             self.inner
                 .pending_mutations
                 .lock()
-                .map_err(|_| {
-                    BackendError::failed(
-                        "remote_pending_registry_poisoned",
-                        "remote request registry is unavailable",
-                    )
-                })?
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(
                     request_id.as_str().to_string(),
                     PendingMutation {
@@ -2832,11 +2876,11 @@ impl DirectWebSocketTransport {
             .send_json_marked(RemoteJsonMessageV2::RpcRequest(request), compressible)
             .await;
         if let Err(error) = send_result {
-            let _ = self
-                .inner
+            self.inner
                 .pending
                 .lock()
-                .map(|mut pending| pending.remove(&key));
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&key);
             self.mark_mutation_unknown(&request_id);
             return Err(error);
         }
@@ -2848,20 +2892,20 @@ impl DirectWebSocketTransport {
                     Err(error) if error.code == "remote_rpc_result_unknown"
                 );
                 if !result_unknown {
-                    let _ = self
-                        .inner
+                    self.inner
                         .pending_mutations
                         .lock()
-                        .map(|mut pending| pending.remove(&key));
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&key);
                 }
                 result
             }
             Some(Err(_)) => {
-                let _ = self
-                    .inner
+                self.inner
                     .pending
                     .lock()
-                    .map(|mut pending| pending.remove(&key));
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&key);
                 self.mark_mutation_unknown(&request_id);
                 Err(BackendError::offline(
                     "remote_rpc_result_unknown",
@@ -2870,11 +2914,11 @@ impl DirectWebSocketTransport {
                 .with_recovery_hint("query the mutation result by idempotency key before retrying"))
             }
             None => {
-                let _ = self
-                    .inner
+                self.inner
                     .pending
                     .lock()
-                    .map(|mut pending| pending.remove(&key));
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&key);
                 self.mark_mutation_unknown(&request_id);
                 Err(BackendError::failed(
                     "remote_rpc_timeout",
@@ -2928,24 +2972,22 @@ impl DirectWebSocketTransport {
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
         {
-            let mut queue = self.inner.control_queue.lock().map_err(|_| {
-                BackendError::failed(
-                    "remote_control_queue_poisoned",
-                    "remote control queue is unavailable",
-                )
-            })?;
+            let mut queue = self
+                .inner
+                .control_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(index) = queue.iter().position(|control| kind.matches(control)) {
                 let _ = sender.send(Ok(queue
                     .remove(index)
                     .expect("control queue index was just found")));
                 return Ok((waiter_id, receiver));
             }
-            let mut waiters = self.inner.control_waiters.lock().map_err(|_| {
-                BackendError::failed(
-                    "remote_control_queue_poisoned",
-                    "remote control queue is unavailable",
-                )
-            })?;
+            let mut waiters = self
+                .inner
+                .control_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Recheck the queue while both locks are held.  `dispatch_control`
             // uses the same queue -> waiter order, preventing a response from
             // landing between the first check and waiter registration.
@@ -3026,21 +3068,19 @@ impl DirectWebSocketTransport {
     async fn next_event_inner(&self) -> BackendResult<Option<RemoteTransportEvent>> {
         let (sender, receiver) = oneshot::channel();
         {
-            let mut events = self.inner.events.lock().map_err(|_| {
-                BackendError::failed(
-                    "remote_event_queue_poisoned",
-                    "remote event queue is unavailable",
-                )
-            })?;
+            let mut events = self
+                .inner
+                .events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(event) = events.pop_front() {
                 return Ok(Some(event));
             }
-            let mut waiters = self.inner.event_waiters.lock().map_err(|_| {
-                BackendError::failed(
-                    "remote_event_queue_poisoned",
-                    "remote event queue is unavailable",
-                )
-            })?;
+            let mut waiters = self
+                .inner
+                .event_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Check the state while holding the waiter lock.  Disconnect
             // drains this same queue after publishing Offline, so a waiter
             // cannot be registered after the disconnect notification.
@@ -3068,12 +3108,11 @@ impl DirectWebSocketTransport {
     ) -> BackendResult<Option<RemoteTransportEvent>> {
         let (sender, receiver) = oneshot::channel();
         {
-            let mut events = self.inner.binary_events.lock().map_err(|_| {
-                BackendError::failed(
-                    "remote_binary_queue_poisoned",
-                    "remote binary event queue is unavailable",
-                )
-            })?;
+            let mut events = self
+                .inner
+                .binary_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(index) = events
                 .iter()
                 .position(|event| binary_event_matches(stream_id.as_deref(), event))
@@ -3083,12 +3122,11 @@ impl DirectWebSocketTransport {
                     .expect("binary event index was just found");
                 return Ok(Some(event));
             }
-            let mut waiters = self.inner.binary_event_waiters.lock().map_err(|_| {
-                BackendError::failed(
-                    "remote_binary_queue_poisoned",
-                    "remote binary event queue is unavailable",
-                )
-            })?;
+            let mut waiters = self
+                .inner
+                .binary_event_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if matches!(
                 self.state().state,
                 RemoteConnectionState::Offline
@@ -3110,21 +3148,19 @@ impl DirectWebSocketTransport {
     async fn next_bot_event_inner(&self) -> BackendResult<Option<RemoteTransportEvent>> {
         let (sender, receiver) = oneshot::channel();
         {
-            let mut events = self.inner.bot_events.lock().map_err(|_| {
-                BackendError::failed(
-                    "remote_bot_queue_poisoned",
-                    "remote bot event queue is unavailable",
-                )
-            })?;
+            let mut events = self
+                .inner
+                .bot_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(event) = events.pop_front() {
                 return Ok(Some(event));
             }
-            let mut waiters = self.inner.bot_event_waiters.lock().map_err(|_| {
-                BackendError::failed(
-                    "remote_bot_queue_poisoned",
-                    "remote bot event queue is unavailable",
-                )
-            })?;
+            let mut waiters = self
+                .inner
+                .bot_event_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if matches!(
                 self.state().state,
                 RemoteConnectionState::Offline
@@ -3190,7 +3226,12 @@ impl RelayE2eeTransport {
             for attempt in 0..=self.config.remote.max_reconnect_attempts {
                 if attempt > 0 {
                     let delay = relay_backoff_delay(&self.config.remote, attempt - 1);
-                    if let Ok(mut state) = self.inner.state.lock() {
+                    {
+                        let mut state = self
+                            .inner
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         state.reconnect_attempt = attempt;
                         state.next_retry_at_ms = Some(
                             unix_timestamp_ms()
@@ -3594,9 +3635,12 @@ impl RelayE2eeTransport {
             .state()
             .session_epoch
             .is_some_and(|epoch| epoch != server_info.session_epoch)
-            && let Ok(mut sync) = self.inner.sync.lock()
         {
-            sync.reset_for_session_epoch();
+            self.inner
+                .sync
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .reset_for_session_epoch();
         }
         let flow = relay_reader.flow.clone();
         // Uploads go as raw bytes only to a desktop that opens them.
@@ -3610,10 +3654,17 @@ impl RelayE2eeTransport {
         // After the writer is installed, so the first acknowledgement has a
         // socket to go out on.
         flow.enable(&server_info.capabilities);
-        if let Ok(mut stored) = self.inner.server_info.lock() {
-            *stored = Some(server_info.clone());
-        }
-        if let Ok(mut state) = self.inner.state.lock() {
+        *self
+            .inner
+            .server_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(server_info.clone());
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.session_epoch = Some(server_info.session_epoch);
             state.transition(RemoteConnectionState::Syncing);
         }
@@ -3621,7 +3672,12 @@ impl RelayE2eeTransport {
         // Agent timeline cursor must be rewound exactly as the Direct handshake
         // rewinds it: see `rewind_connection_channel`.
         let cursors = self.cursors();
-        if let Ok(mut sync) = self.inner.sync.lock() {
+        {
+            let mut sync = self
+                .inner
+                .sync
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             sync.rewind_connection_channel("agent_session");
             sync.rewind_connection_channel("agent_notification");
             sync.rewind_connection_channel("bot");
@@ -3775,28 +3831,24 @@ impl RemoteTransport for DirectWebSocketTransport {
         self.inner
             .state
             .lock()
-            .map(|state| state.clone())
-            .unwrap_or_else(|_| {
-                let mut state = RemoteConnectionSnapshot::default();
-                state.transition(RemoteConnectionState::Degraded);
-                state
-            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn server_info(&self) -> Option<RemoteServerInfoV2> {
         self.inner
             .server_info
             .lock()
-            .ok()
-            .and_then(|info| info.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn gateway_info(&self) -> Option<RemoteGatewayInfo> {
         self.inner
             .gateway_info
             .lock()
-            .ok()
-            .and_then(|info| info.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn connect(&self) -> BackendFuture<'_, RemoteServerInfoV2> {
@@ -3804,15 +3856,18 @@ impl RemoteTransport for DirectWebSocketTransport {
             match self.connect_inner().await {
                 Ok(info) => Ok(info),
                 Err(error) => {
-                    if let Ok(mut state) = self.inner.state.lock() {
-                        state.record_error(&error);
-                        if error.code == "remote_device_revoked" {
-                            state.transition(RemoteConnectionState::Revoked);
-                        } else if error.code.starts_with("remote_protocol") {
-                            state.transition(RemoteConnectionState::Incompatible);
-                        } else {
-                            state.transition(RemoteConnectionState::Offline);
-                        }
+                    let mut state = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.record_error(&error);
+                    if error.code == "remote_device_revoked" {
+                        state.transition(RemoteConnectionState::Revoked);
+                    } else if error.code.starts_with("remote_protocol") {
+                        state.transition(RemoteConnectionState::Incompatible);
+                    } else {
+                        state.transition(RemoteConnectionState::Offline);
                     }
                     Err(error)
                 }
@@ -3995,7 +4050,12 @@ impl RemoteTransport for DirectWebSocketTransport {
 
     fn apply_lifecycle_signal(&self, signal: RemoteLifecycleSignal) {
         let mut should_reconnect = false;
-        if let Ok(mut state) = self.inner.state.lock() {
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             match signal {
                 RemoteLifecycleSignal::VisibilityChanged { visible } => {
                     if visible
@@ -4046,50 +4106,64 @@ impl RemoteTransport for DirectWebSocketTransport {
         self.inner
             .sync
             .lock()
-            .map(|sync| sync.cursors())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cursors()
     }
 
     fn seed_cursors(&self, cursors: Vec<RemoteStreamCursor>) {
-        if let Ok(mut sync) = self.inner.sync.lock() {
-            sync.seed_cursors(&cursors);
-        }
+        self.inner
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .seed_cursors(&cursors);
     }
 
     fn set_replay_timelines(&self, cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {
-        if let Ok(mut replay) = self.inner.replay.lock() {
-            replay.timelines = cursors;
-        }
+        self.inner
+            .replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .timelines = cursors;
     }
 
     fn seed_replay(&self, seeded: vibex_core::RemoteReplayCursors) {
-        if let Ok(mut replay) = self.inner.replay.lock() {
-            *replay = seeded;
-        }
+        *self
+            .inner
+            .replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = seeded;
     }
 
     fn clear_unknown_mutation(&self, request_id: &RequestId) {
-        if let Ok(mut pending) = self.inner.pending_mutations.lock() {
-            pending.remove(request_id.as_str());
-        }
+        self.inner
+            .pending_mutations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(request_id.as_str());
     }
 
     fn acknowledge_domain_resync(&self, domain: &str, generation: u64, sequence: u64) {
-        if let Ok(mut sync) = self.inner.sync.lock() {
-            sync.acknowledge_resync(domain, generation, sequence);
-        }
+        self.inner
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .acknowledge_resync(domain, generation, sequence);
     }
 
     fn set_device_rpc_handler(&self, handler: Option<DeviceRpcHandler>) {
-        if let Ok(mut slot) = self.inner.device_rpc_handler.lock() {
-            *slot = handler;
-        }
+        *self
+            .inner
+            .device_rpc_handler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handler;
     }
 
     fn set_phone_frame_ack_handler(&self, handler: Option<PhoneFrameAckHandler>) {
-        if let Ok(mut slot) = self.inner.phone_frame_ack_handler.lock() {
-            *slot = handler;
-        }
+        *self
+            .inner
+            .phone_frame_ack_handler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handler;
     }
 
     fn send_device_rpc_response(
@@ -4128,28 +4202,24 @@ impl RemoteTransport for RelayE2eeTransport {
         self.inner
             .state
             .lock()
-            .map(|state| state.clone())
-            .unwrap_or_else(|_| {
-                let mut state = RemoteConnectionSnapshot::default();
-                state.transition(RemoteConnectionState::Degraded);
-                state
-            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn server_info(&self) -> Option<RemoteServerInfoV2> {
         self.inner
             .server_info
             .lock()
-            .ok()
-            .and_then(|info| info.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn gateway_info(&self) -> Option<RemoteGatewayInfo> {
         self.inner
             .gateway_info
             .lock()
-            .ok()
-            .and_then(|info| info.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn connect(&self) -> BackendFuture<'_, RemoteServerInfoV2> {
@@ -4402,9 +4472,11 @@ impl RemoteTransport for RelayE2eeTransport {
 
     fn apply_lifecycle_signal(&self, signal: RemoteLifecycleSignal) {
         let should_reconnect = {
-            let Ok(mut state) = self.inner.state.lock() else {
-                return;
-            };
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             match signal {
                 RemoteLifecycleSignal::ComputerSuspended
                 | RemoteLifecycleSignal::AppBackgrounded
@@ -4442,50 +4514,64 @@ impl RemoteTransport for RelayE2eeTransport {
         self.inner
             .sync
             .lock()
-            .map(|sync| sync.cursors())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cursors()
     }
 
     fn seed_cursors(&self, cursors: Vec<RemoteStreamCursor>) {
-        if let Ok(mut sync) = self.inner.sync.lock() {
-            sync.seed_cursors(&cursors);
-        }
+        self.inner
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .seed_cursors(&cursors);
     }
 
     fn set_replay_timelines(&self, cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {
-        if let Ok(mut replay) = self.inner.replay.lock() {
-            replay.timelines = cursors;
-        }
+        self.inner
+            .replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .timelines = cursors;
     }
 
     fn seed_replay(&self, seeded: vibex_core::RemoteReplayCursors) {
-        if let Ok(mut replay) = self.inner.replay.lock() {
-            *replay = seeded;
-        }
+        *self
+            .inner
+            .replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = seeded;
     }
 
     fn clear_unknown_mutation(&self, request_id: &RequestId) {
-        if let Ok(mut pending) = self.inner.pending_mutations.lock() {
-            pending.remove(request_id.as_str());
-        }
+        self.inner
+            .pending_mutations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(request_id.as_str());
     }
 
     fn acknowledge_domain_resync(&self, domain: &str, generation: u64, sequence: u64) {
-        if let Ok(mut sync) = self.inner.sync.lock() {
-            sync.acknowledge_resync(domain, generation, sequence);
-        }
+        self.inner
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .acknowledge_resync(domain, generation, sequence);
     }
 
     fn set_device_rpc_handler(&self, handler: Option<DeviceRpcHandler>) {
-        if let Ok(mut slot) = self.inner.device_rpc_handler.lock() {
-            *slot = handler;
-        }
+        *self
+            .inner
+            .device_rpc_handler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handler;
     }
 
     fn set_phone_frame_ack_handler(&self, handler: Option<PhoneFrameAckHandler>) {
-        if let Ok(mut slot) = self.inner.phone_frame_ack_handler.lock() {
-            *slot = handler;
-        }
+        *self
+            .inner
+            .phone_frame_ack_handler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handler;
     }
 
     fn is_relay_route(&self) -> bool {
@@ -4525,12 +4611,11 @@ fn set_state(
     state: RemoteConnectionState,
     error: Option<&BackendError>,
 ) {
-    if let Ok(mut current) = cell.lock() {
-        if let Some(error) = error {
-            current.record_error(error);
-        }
-        current.transition(state);
+    let mut current = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(error) = error {
+        current.record_error(error);
     }
+    current.transition(state);
 }
 
 fn endpoint_url(base: &Url, path: &str) -> BackendResult<Url> {
@@ -5044,9 +5129,9 @@ fn monotonic_ms() -> i64 {
 fn monotonic_ms() -> i64 {
     static CLOCK: Mutex<(i64, i64)> = Mutex::new((0, 0));
     let wall = unix_timestamp_ms();
-    let Ok(mut clock) = CLOCK.lock() else {
-        return wall;
-    };
+    let mut clock = CLOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (last_wall, elapsed) = &mut *clock;
     if *last_wall != 0 && wall > *last_wall {
         *elapsed = elapsed.saturating_add(wall - *last_wall);
@@ -5098,16 +5183,17 @@ impl RelayFlowAck {
         if !supported {
             return;
         }
-        let (ack, arm) = match self.state.lock() {
-            Ok(mut state) => {
-                state.enabled = true;
-                // The handshake's frames may already be owed one.
-                let ack = state.tracker.due(monotonic_ms());
-                let arm = state.tracker.deadline_ms().is_some()
-                    && !std::mem::replace(&mut state.timer_armed, true);
-                (ack, arm)
-            }
-            Err(_) => return,
+        let (ack, arm) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.enabled = true;
+            // The handshake's frames may already be owed one.
+            let ack = state.tracker.due(monotonic_ms());
+            let arm = state.tracker.deadline_ms().is_some()
+                && !std::mem::replace(&mut state.timer_armed, true);
+            (ack, arm)
         };
         if let Some(ack) = ack {
             self.spawn_send(ack);
@@ -5118,28 +5204,30 @@ impl RelayFlowAck {
     }
 
     fn close(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.closed = true;
-        }
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed = true;
     }
 
     /// Records one opened frame and sends whatever acknowledgement is due.
     fn on_frame(self: &Shared<Self>, counter: u64, bytes: usize) {
         let now_ms = monotonic_ms();
-        let (ack, arm) = match self.state.lock() {
-            Ok(mut state) => {
-                state
-                    .tracker
-                    .observe(counter, u64::try_from(bytes).unwrap_or(u64::MAX), now_ms);
-                if !state.enabled {
-                    // Held until the desktop says it understands them.
-                    return;
-                }
-                let ack = state.tracker.due(now_ms);
-                let arm = ack.is_none() && !std::mem::replace(&mut state.timer_armed, true);
-                (ack, arm)
+        let (ack, arm) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .tracker
+                .observe(counter, u64::try_from(bytes).unwrap_or(u64::MAX), now_ms);
+            if !state.enabled {
+                // Held until the desktop says it understands them.
+                return;
             }
-            Err(_) => return,
+            let ack = state.tracker.due(now_ms);
+            let arm = ack.is_none() && !std::mem::replace(&mut state.timer_armed, true);
+            (ack, arm)
         };
         if let Some(ack) = ack {
             self.spawn_send(ack);
@@ -5157,9 +5245,10 @@ impl RelayFlowAck {
         spawn_background(async move {
             loop {
                 let wait_ms = {
-                    let Ok(mut state) = flow.state.lock() else {
-                        return;
-                    };
+                    let mut state = flow
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let deadline = state.tracker.deadline_ms();
                     let Some(deadline) = deadline.filter(|_| !state.closed) else {
                         state.timer_armed = false;
@@ -5174,8 +5263,9 @@ impl RelayFlowAck {
                 let ack = flow
                     .state
                     .lock()
-                    .ok()
-                    .and_then(|mut state| state.tracker.due(monotonic_ms()));
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .tracker
+                    .due(monotonic_ms());
                 if let Some(ack) = ack {
                     flow.send(ack).await;
                 }
@@ -5189,7 +5279,12 @@ impl RelayFlowAck {
     }
 
     async fn send(&self, ack: vibex_core::RemoteFlowAckV1) {
-        if self.state.lock().map(|state| state.closed).unwrap_or(true) {
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+        {
             return;
         }
         let mut writer = self.writer.lock().await;
@@ -6116,21 +6211,31 @@ async fn install_socket<R>(
     }
     *writer = Some(new_writer);
     drop(writer);
-    if let Ok(mut controls) = inner.control_queue.lock() {
-        controls.clear();
-    }
-    if let Ok(mut events) = inner.events.lock() {
-        events.clear();
-    }
-    if let Ok(mut events) = inner.binary_events.lock() {
-        events.clear();
-    }
-    if let Ok(mut events) = inner.bot_events.lock() {
-        events.clear();
-    }
-    if let Ok(mut chunks) = inner.chunks.lock() {
-        chunks.clear();
-    }
+    inner
+        .control_queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    inner
+        .events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    inner
+        .binary_events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    inner
+        .bot_events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    inner
+        .chunks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
     spawn_dispatcher(inner.clone(), reader, generation, direct);
 }
 
@@ -6170,12 +6275,14 @@ where
                             }
                         }
                         None => {
-                            if let Ok(mut state) = inner.state.lock() {
-                                state.record_error(&BackendError::failed(
+                            inner
+                                .state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .record_error(&BackendError::failed(
                                     "remote_frame_invalid",
                                     "remote server sent a compressed frame that could not be inflated",
                                 ));
-                            }
                             break;
                         }
                     }
@@ -6202,18 +6309,20 @@ where
                 }
                 Ok(Some(WireMessage::Closed)) => break,
                 Err(error) => {
-                    if let Ok(mut state) = inner.state.lock() {
-                        state.record_error(&error);
-                        if matches!(
-                            error.code.as_str(),
-                            "remote_device_revoked" | "relay_session_revoked"
-                        ) {
-                            state.transition(RemoteConnectionState::Revoked);
-                        } else if error.code == "remote_protocol_incompatible"
-                            || error.code == "relay_unsupported_protocol"
-                        {
-                            state.transition(RemoteConnectionState::Incompatible);
-                        }
+                    let mut state = inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.record_error(&error);
+                    if matches!(
+                        error.code.as_str(),
+                        "remote_device_revoked" | "relay_session_revoked"
+                    ) {
+                        state.transition(RemoteConnectionState::Revoked);
+                    } else if error.code == "remote_protocol_incompatible"
+                        || error.code == "relay_unsupported_protocol"
+                    {
+                        state.transition(RemoteConnectionState::Incompatible);
                     }
                     break;
                 }
@@ -6271,8 +6380,8 @@ fn dispatch_text(inner: &Shared<TransportInner>, text: &str) -> bool {
             let handler = inner
                 .device_rpc_handler
                 .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             if let Some(handler) = handler {
                 handler(request);
             } else {
@@ -6308,8 +6417,8 @@ fn complete_request(inner: &Shared<TransportInner>, response: RemoteRpcResponseV
     let sender = inner
         .pending
         .lock()
-        .ok()
-        .and_then(|mut pending| pending.remove(response.request_id.as_str()));
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(response.request_id.as_str());
     if let Some(sender) = sender {
         let result = if let Some(error) = response.error.clone() {
             Err(BackendError::from(error.error))
@@ -6325,8 +6434,8 @@ fn fail_request(inner: &Shared<TransportInner>, request_id: &str, error: Backend
     let sender = inner
         .pending
         .lock()
-        .ok()
-        .and_then(|mut pending| pending.remove(request_id));
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(request_id);
     if let Some(sender) = sender {
         let _ = sender.send(Err(error));
     }
@@ -6340,11 +6449,12 @@ fn dispatch_response_chunk(inner: &Shared<TransportInner>, chunk: RemoteRpcRespo
     let waiting = inner
         .pending
         .lock()
-        .map(|pending| pending.contains_key(&key))
-        .unwrap_or(false);
-    let Ok(mut chunks) = inner.chunks.lock() else {
-        return;
-    };
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&key);
+    let mut chunks = inner
+        .chunks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !waiting {
         chunks.remove(&key);
         return;
@@ -6365,22 +6475,17 @@ fn dispatch_response_chunk(inner: &Shared<TransportInner>, chunk: RemoteRpcRespo
 
 /// Applies one live event.
 fn dispatch_event(inner: &Shared<TransportInner>, event: RemoteEventV2) {
-    let decision = inner
-        .sync
-        .lock()
-        .map(|mut sync| {
-            if is_projection_invalidation_channel(&event.channel) {
-                sync.observe_invalidation(event.clone())
-            } else {
-                sync.observe(event.clone())
-            }
-        })
-        .unwrap_or(SyncDecision::Resync {
-            domain: event.channel.clone(),
-            generation: event.generation,
-            reason: "sync state unavailable".to_string(),
-            authoritative_operation: event.channel.clone(),
-        });
+    let decision = {
+        let mut sync = inner
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if is_projection_invalidation_channel(&event.channel) {
+            sync.observe_invalidation(event.clone())
+        } else {
+            sync.observe(event.clone())
+        }
+    };
     push_event(
         inner,
         RemoteTransportEvent::Event(RemoteInboundEvent { event, decision }),
@@ -6433,178 +6538,192 @@ fn push_event(inner: &Shared<TransportInner>, event: RemoteTransportEvent) {
 }
 
 fn push_bot_event(inner: &Shared<TransportInner>, event: RemoteTransportEvent) {
-    if let Ok(mut queue) = inner.bot_events.lock()
-        && let Ok(mut waiters) = inner.bot_event_waiters.lock()
-    {
-        if matches!(
-            event,
-            RemoteTransportEvent::Control(RemoteControlMessageV2::Close(_))
-                | RemoteTransportEvent::Closed
-        ) {
-            queue.clear();
-            let mut delivered = false;
-            for waiter in waiters.drain(..) {
-                if waiter.send(Some(event.clone())).is_ok() {
-                    delivered = true;
-                }
+    let mut queue = inner
+        .bot_events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut waiters = inner
+        .bot_event_waiters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if matches!(
+        event,
+        RemoteTransportEvent::Control(RemoteControlMessageV2::Close(_))
+            | RemoteTransportEvent::Closed
+    ) {
+        queue.clear();
+        let mut delivered = false;
+        for waiter in waiters.drain(..) {
+            if waiter.send(Some(event.clone())).is_ok() {
+                delivered = true;
             }
-            if !delivered {
-                queue.push_back(event);
+        }
+        if !delivered {
+            queue.push_back(event);
+        }
+        return;
+    }
+    if !waiters.is_empty() {
+        let mut delivered = false;
+        for waiter in waiters.drain(..) {
+            if waiter.send(Some(event.clone())).is_ok() {
+                delivered = true;
             }
+        }
+        if delivered {
             return;
         }
-        if !waiters.is_empty() {
-            let mut delivered = false;
-            for waiter in waiters.drain(..) {
-                if waiter.send(Some(event.clone())).is_ok() {
-                    delivered = true;
-                }
-            }
-            if delivered {
-                return;
-            }
-        }
-        if queue.len() >= inner.event_queue_capacity {
-            queue.pop_front();
-        }
-        queue.push_back(event);
     }
+    if queue.len() >= inner.event_queue_capacity {
+        queue.pop_front();
+    }
+    queue.push_back(event);
 }
 
 fn push_domain_event(inner: &Shared<TransportInner>, event: RemoteTransportEvent) {
     // Keep the same lock order as `next_event_inner`: events, then waiters.
     // This makes queue inspection and waiter registration atomic with respect
     // to an inbound frame.
-    if let Ok(mut queue) = inner.events.lock()
-        && let Ok(mut waiters) = inner.event_waiters.lock()
-    {
-        if matches!(
-            event,
-            RemoteTransportEvent::Control(RemoteControlMessageV2::Close(_))
-                | RemoteTransportEvent::Closed
-        ) {
-            queue.clear();
-            let mut delivered = false;
-            for waiter in waiters.drain(..) {
-                if waiter.send(Some(event.clone())).is_ok() {
-                    delivered = true;
-                }
-            }
-            if !delivered {
-                queue.push_back(event);
-            }
-            return;
-        }
-        if !waiters.is_empty() {
-            let mut delivered = false;
-            for waiter in waiters.drain(..) {
-                if waiter.send(Some(event.clone())).is_ok() {
-                    delivered = true;
-                }
-            }
-            if delivered {
-                return;
+    let mut queue = inner
+        .events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut waiters = inner
+        .event_waiters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if matches!(
+        event,
+        RemoteTransportEvent::Control(RemoteControlMessageV2::Close(_))
+            | RemoteTransportEvent::Closed
+    ) {
+        queue.clear();
+        let mut delivered = false;
+        for waiter in waiters.drain(..) {
+            if waiter.send(Some(event.clone())).is_ok() {
+                delivered = true;
             }
         }
-        if let Some(channel) = projection_invalidation_channel(&event) {
-            if let Some(index) = queue
-                .iter()
-                .position(|queued| projection_invalidation_channel(queued) == Some(channel))
-            {
-                queue[index] = event;
-            } else {
-                debug_assert!(
-                    queue
-                        .iter()
-                        .filter_map(projection_invalidation_channel)
-                        .count()
-                        < PROJECTION_INVALIDATION_CHANNEL_COUNT
-                );
-                queue.push_back(event);
-            }
-            return;
+        if !delivered {
+            queue.push_back(event);
         }
-        let retained_business_events = queue
-            .iter()
-            .filter(|queued| projection_invalidation_channel(queued).is_none())
-            .count();
-        if retained_business_events >= inner.event_queue_capacity {
-            // A domain event was received but could not be retained.  The
-            // cursor was already observed at the wire boundary, so retain a
-            // single explicit resync marker instead of allowing later queued
-            // events to look contiguous to a slow consumer. Projection-only
-            // invalidations live in coalesced reserve slots and survive this
-            // business-stream recovery marker.
-            if let RemoteTransportEvent::Event(inbound) = &event {
-                if let Ok(mut sync) = inner.sync.lock() {
-                    sync.pause_domain(&inbound.event.channel);
-                }
-                // Projection invalidations and the resync notices already
-                // queued (a handshake's, say) survive: dropping a notice
-                // would leave its domain looking current.
-                let projections = queue
-                    .iter()
-                    .filter(|queued| {
-                        projection_invalidation_channel(queued).is_some()
-                            || matches!(
-                                queued,
-                                RemoteTransportEvent::Control(
-                                    RemoteControlMessageV2::ResyncRequired(_)
-                                )
-                            )
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                queue.clear();
-                queue.push_back(RemoteTransportEvent::Event(RemoteInboundEvent {
-                    event: inbound.event.clone(),
-                    decision: SyncDecision::Resync {
-                        domain: inbound.event.channel.clone(),
-                        generation: inbound.event.generation,
-                        reason: "bounded domain event queue overflow".to_string(),
-                        authoritative_operation: inbound.event.channel.clone(),
-                    },
-                }));
-                queue.extend(projections);
-                return;
-            }
-            if let Some(index) = queue
-                .iter()
-                .position(|queued| projection_invalidation_channel(queued).is_none())
-            {
-                queue.remove(index);
-            }
-        }
-        queue.push_back(event);
+        return;
     }
+    if !waiters.is_empty() {
+        let mut delivered = false;
+        for waiter in waiters.drain(..) {
+            if waiter.send(Some(event.clone())).is_ok() {
+                delivered = true;
+            }
+        }
+        if delivered {
+            return;
+        }
+    }
+    if let Some(channel) = projection_invalidation_channel(&event) {
+        if let Some(index) = queue
+            .iter()
+            .position(|queued| projection_invalidation_channel(queued) == Some(channel))
+        {
+            queue[index] = event;
+        } else {
+            debug_assert!(
+                queue
+                    .iter()
+                    .filter_map(projection_invalidation_channel)
+                    .count()
+                    < PROJECTION_INVALIDATION_CHANNEL_COUNT
+            );
+            queue.push_back(event);
+        }
+        return;
+    }
+    let retained_business_events = queue
+        .iter()
+        .filter(|queued| projection_invalidation_channel(queued).is_none())
+        .count();
+    if retained_business_events >= inner.event_queue_capacity {
+        // A domain event was received but could not be retained.  The
+        // cursor was already observed at the wire boundary, so retain a
+        // single explicit resync marker instead of allowing later queued
+        // events to look contiguous to a slow consumer. Projection-only
+        // invalidations live in coalesced reserve slots and survive this
+        // business-stream recovery marker.
+        if let RemoteTransportEvent::Event(inbound) = &event {
+            inner
+                .sync
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pause_domain(&inbound.event.channel);
+            // Projection invalidations and the resync notices already
+            // queued (a handshake's, say) survive: dropping a notice
+            // would leave its domain looking current.
+            let projections = queue
+                .iter()
+                .filter(|queued| {
+                    projection_invalidation_channel(queued).is_some()
+                        || matches!(
+                            queued,
+                            RemoteTransportEvent::Control(RemoteControlMessageV2::ResyncRequired(
+                                _
+                            ))
+                        )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            queue.clear();
+            queue.push_back(RemoteTransportEvent::Event(RemoteInboundEvent {
+                event: inbound.event.clone(),
+                decision: SyncDecision::Resync {
+                    domain: inbound.event.channel.clone(),
+                    generation: inbound.event.generation,
+                    reason: "bounded domain event queue overflow".to_string(),
+                    authoritative_operation: inbound.event.channel.clone(),
+                },
+            }));
+            queue.extend(projections);
+            return;
+        }
+        if let Some(index) = queue
+            .iter()
+            .position(|queued| projection_invalidation_channel(queued).is_none())
+        {
+            queue.remove(index);
+        }
+    }
+    queue.push_back(event);
 }
 
 fn push_binary_event(inner: &Shared<TransportInner>, event: RemoteTransportEvent) {
-    if let Ok(mut queue) = inner.binary_events.lock()
-        && let Ok(mut waiters) = inner.binary_event_waiters.lock()
-    {
-        if !waiters.is_empty() {
-            let mut delivered = false;
-            let mut remaining = VecDeque::with_capacity(waiters.len());
-            for waiter in waiters.drain(..) {
-                if binary_event_matches(waiter.stream_id.as_deref(), &event) {
-                    if waiter.sender.send(Some(event.clone())).is_ok() {
-                        delivered = true;
-                    }
-                } else {
-                    remaining.push_back(waiter);
+    let mut queue = inner
+        .binary_events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut waiters = inner
+        .binary_event_waiters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !waiters.is_empty() {
+        let mut delivered = false;
+        let mut remaining = VecDeque::with_capacity(waiters.len());
+        for waiter in waiters.drain(..) {
+            if binary_event_matches(waiter.stream_id.as_deref(), &event) {
+                if waiter.sender.send(Some(event.clone())).is_ok() {
+                    delivered = true;
                 }
-            }
-            *waiters = remaining;
-            if delivered {
-                return;
+            } else {
+                remaining.push_back(waiter);
             }
         }
-        if queue.len() >= inner.binary_queue_capacity {
-            queue.pop_front();
+        *waiters = remaining;
+        if delivered {
+            return;
         }
-        queue.push_back(event);
     }
+    if queue.len() >= inner.binary_queue_capacity {
+        queue.pop_front();
+    }
+    queue.push_back(event);
 }
 
 fn binary_event_matches(stream_id: Option<&str>, event: &RemoteTransportEvent) -> bool {
@@ -6637,8 +6756,8 @@ fn dispatch_control(inner: &Shared<TransportInner>, control: RemoteControlMessag
         let handler = inner
             .phone_frame_ack_handler
             .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         if let Some(handler) = handler {
             handler(ack);
         }
@@ -6654,24 +6773,28 @@ fn dispatch_control(inner: &Shared<TransportInner>, control: RemoteControlMessag
     }
     let is_close = matches!(control, RemoteControlMessageV2::Close(_));
     if let RemoteControlMessageV2::Close(reason) = &control {
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(
             reason.code,
             vibex_core::RemoteCloseCode::AuthenticationRequired
                 | vibex_core::RemoteCloseCode::DeviceRevoked
         ) {
-            if let Ok(mut state) = inner.state.lock() {
-                state.transition(RemoteConnectionState::Revoked);
-            }
-        } else if matches!(reason.code, vibex_core::RemoteCloseCode::UnsupportedVersion)
-            && let Ok(mut state) = inner.state.lock()
-        {
+            state.transition(RemoteConnectionState::Revoked);
+        } else if matches!(reason.code, vibex_core::RemoteCloseCode::UnsupportedVersion) {
             state.transition(RemoteConnectionState::Incompatible);
-        } else if let Ok(mut state) = inner.state.lock() {
+        } else {
             state.transition(RemoteConnectionState::Offline);
         }
     }
     push_domain_event(inner, RemoteTransportEvent::Control(control.clone()));
-    if let Ok(mut queue) = inner.control_queue.lock() {
+    {
+        let mut queue = inner
+            .control_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let capacity = inner.event_queue_capacity.max(16);
         if queue.len() >= capacity {
             queue.pop_front();
@@ -6685,15 +6808,20 @@ fn deliver_control_to_waiter(
     inner: &Shared<TransportInner>,
     control: &RemoteControlMessageV2,
 ) -> bool {
-    let Ok(_queue_guard) = inner.control_queue.lock() else {
-        return false;
-    };
-    let waiter = inner.control_waiters.lock().ok().and_then(|mut waiters| {
+    let _queue_guard = inner
+        .control_queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let waiter = {
+        let mut waiters = inner
+            .control_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         waiters
             .iter()
             .position(|waiter| waiter.kind.matches(control))
             .map(|index| waiters.remove(index).expect("waiter index was found"))
-    });
+    };
     if let Some(waiter) = waiter {
         let _ = waiter.sender.send(Ok(control.clone()));
         true
@@ -6730,50 +6858,75 @@ async fn invalidate_connection(inner: &Shared<TransportInner>) {
 }
 
 fn mark_disconnected(inner: &Shared<TransportInner>) {
-    if let Ok(mut state) = inner.state.lock()
-        && !matches!(
+    {
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(
             state.state,
             RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
-        )
-    {
-        state.transition(RemoteConnectionState::Offline);
+        ) {
+            state.transition(RemoteConnectionState::Offline);
+        }
     }
-    if let Ok(mut sync) = inner.sync.lock() {
-        sync.reset_for_reconnect();
-    }
-    let pending = inner
-        .pending
+    inner
+        .sync
         .lock()
-        .map(|mut pending| std::mem::take(&mut *pending))
-        .unwrap_or_default();
-    if let Ok(mut chunks) = inner.chunks.lock() {
-        chunks.clear();
-    }
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .reset_for_reconnect();
+    let pending = std::mem::take(
+        &mut *inner
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    inner
+        .chunks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
     for (request_id, sender) in pending {
-        if let Ok(mut mutations) = inner.pending_mutations.lock()
-            && let Some(mutation) = mutations.get_mut(&request_id)
         {
-            mutation.unknown = true;
+            let mut mutations = inner
+                .pending_mutations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(mutation) = mutations.get_mut(&request_id) {
+                mutation.unknown = true;
+            }
         }
         let _ = sender.send(Err(BackendError::offline(
             "remote_rpc_result_unknown",
             "remote RPC result is unknown after the socket closed",
         )));
     }
-    if let Ok(mut queue) = inner.control_queue.lock() {
+    {
+        let mut queue = inner
+            .control_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.clear();
-        if let Ok(mut waiters) = inner.control_waiters.lock() {
-            for waiter in waiters.drain(..) {
-                let _ = waiter.sender.send(Err(BackendError::offline(
-                    "remote_socket_down",
-                    "remote WebSocket closed while waiting for control",
-                )));
-            }
+        let mut waiters = inner
+            .control_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for waiter in waiters.drain(..) {
+            let _ = waiter.sender.send(Err(BackendError::offline(
+                "remote_socket_down",
+                "remote WebSocket closed while waiting for control",
+            )));
         }
     }
-    if let Ok(mut queue) = inner.events.lock()
-        && let Ok(mut waiters) = inner.event_waiters.lock()
     {
+        let mut queue = inner
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut waiters = inner
+            .event_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for sender in waiters.drain(..) {
             let _ = sender.send(Some(RemoteTransportEvent::Closed));
         }
@@ -6782,9 +6935,15 @@ fn mark_disconnected(inner: &Shared<TransportInner>) {
         }
         queue.push_back(RemoteTransportEvent::Closed);
     }
-    if let Ok(mut queue) = inner.binary_events.lock()
-        && let Ok(mut waiters) = inner.binary_event_waiters.lock()
     {
+        let mut queue = inner
+            .binary_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut waiters = inner
+            .binary_event_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for waiter in waiters.drain(..) {
             let _ = waiter.sender.send(Some(RemoteTransportEvent::Closed));
         }
@@ -6793,9 +6952,15 @@ fn mark_disconnected(inner: &Shared<TransportInner>) {
         }
         queue.push_back(RemoteTransportEvent::Closed);
     }
-    if let Ok(mut queue) = inner.bot_events.lock()
-        && let Ok(mut waiters) = inner.bot_event_waiters.lock()
     {
+        let mut queue = inner
+            .bot_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut waiters = inner
+            .bot_event_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for sender in waiters.drain(..) {
             let _ = sender.send(Some(RemoteTransportEvent::Closed));
         }
@@ -7131,8 +7296,8 @@ impl AutoRemoteTransport {
             timelines: self
                 .replay_timelines
                 .lock()
-                .map(|timelines| timelines.clone())
-                .unwrap_or_default(),
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
             catalog: match self.session_catalog.cursor() {
                 (Some(catalog_epoch), Some(revision)) => Some(vibex_core::RemoteCatalogCursor {
                     catalog_epoch,
@@ -7144,10 +7309,10 @@ impl AutoRemoteTransport {
     }
 
     pub fn active_route(&self) -> ActiveRemoteRoute {
-        self.active
+        *self
+            .active
             .lock()
-            .map(|route| *route)
-            .unwrap_or(ActiveRemoteRoute::None)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn config(&self) -> &AutoRemoteTransportConfig {
@@ -7164,13 +7329,16 @@ impl AutoRemoteTransport {
     }
 
     async fn selected_for_operation(&self) -> BackendResult<Shared<dyn RemoteTransport>> {
-        if let Ok(state) = self.state.lock()
-            && matches!(
-                state.state,
-                RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
-            )
-        {
-            return Err(match state.state {
+        let terminal_state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .state;
+        if matches!(
+            terminal_state,
+            RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
+        ) {
+            return Err(match terminal_state {
                 RemoteConnectionState::Revoked => BackendError::permission(
                     "remote_device_revoked",
                     "remote device access has been revoked",
@@ -7206,12 +7374,13 @@ impl AutoRemoteTransport {
     }
 
     async fn selected_for_event_wait(&self) -> BackendResult<Shared<dyn RemoteTransport>> {
-        let terminal_state = self.state.lock().ok().is_some_and(|state| {
-            matches!(
-                state.state,
-                RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
-            )
-        });
+        let terminal_state = matches!(
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state,
+            RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
+        );
         if terminal_state {
             return self.selected_for_operation().await;
         }
@@ -7239,13 +7408,16 @@ impl AutoRemoteTransport {
 
     async fn reselect_inner(&self, force: bool) -> BackendResult<RemoteServerInfoV2> {
         let _guard = self.transition.lock().await;
-        if let Ok(state) = self.state.lock()
-            && matches!(
-                state.state,
-                RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
-            )
-        {
-            return Err(match state.state {
+        let current_state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .state;
+        if matches!(
+            current_state,
+            RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
+        ) {
+            return Err(match current_state {
                 RemoteConnectionState::Revoked => BackendError::permission(
                     "remote_device_revoked",
                     "remote device access has been revoked",
@@ -7278,15 +7450,17 @@ impl AutoRemoteTransport {
                     "remote protocol version is incompatible",
                 ));
             }
-            if let Ok(mut cursors) = self.cursors.lock() {
-                *cursors = selected.cursors();
-            }
+            *self
+                .cursors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = selected.cursors();
             let _ = selected.disconnect().await;
             *self.selected.lock().await = None;
         }
-        if let Ok(mut active) = self.active.lock() {
-            *active = ActiveRemoteRoute::None;
-        }
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ActiveRemoteRoute::None;
         self.connect_route().await
     }
 
@@ -7299,30 +7473,38 @@ impl AutoRemoteTransport {
         let handler = self
             .device_rpc_handler
             .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         transport.set_device_rpc_handler(handler);
         let frame_ack_handler = self
             .phone_frame_ack_handler
             .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         transport.set_phone_frame_ack_handler(frame_ack_handler);
         *self.selected.lock().await = Some(transport.clone());
         self.selected_close_reported.store(false, Ordering::Release);
-        if let Ok(mut active) = self.active.lock() {
-            *active = route;
-        }
-        if let Ok(mut cursors) = self.cursors.lock() {
-            *cursors = transport.cursors();
-        }
-        if let Ok(mut server_info) = self.last_server_info.lock() {
-            *server_info = Some(info.clone());
-        }
-        if let Ok(mut gateway_info) = self.last_gateway_info.lock() {
-            *gateway_info = transport.gateway_info();
-        }
-        if let Ok(mut state) = self.state.lock() {
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = route;
+        *self
+            .cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = transport.cursors();
+        *self
+            .last_server_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(info.clone());
+        *self
+            .last_gateway_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = transport.gateway_info();
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.session_epoch = Some(info.session_epoch);
             state.transition(RemoteConnectionState::Online);
         }
@@ -7379,8 +7561,8 @@ impl AutoRemoteTransport {
         let handoff_cursors = self
             .cursors
             .lock()
-            .map(|cursors| cursors.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let has_direct = !self.config.direct_candidates.is_empty();
         let relay_config = self.config.relay.clone();
 
@@ -7529,7 +7711,11 @@ impl AutoRemoteTransport {
             }
             if attempt > 0 {
                 let delay = self.reselection_backoff_delay(attempt - 1);
-                if let Ok(mut state) = self.state.lock() {
+                {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     state.reconnect_attempt = attempt;
                     state.next_retry_at_ms = Some(
                         unix_timestamp_ms() + i64::try_from(delay.as_millis()).unwrap_or(i64::MAX),
@@ -7561,7 +7747,11 @@ impl AutoRemoteTransport {
                     } else {
                         None
                     };
-                    if let Ok(mut state) = self.state.lock() {
+                    {
+                        let mut state = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         state.record_error(&error);
                         state.transition(terminal.unwrap_or(RemoteConnectionState::Reconnecting));
                     }
@@ -7586,8 +7776,11 @@ impl AutoRemoteTransport {
         self.reselection_generation.fetch_add(1, Ordering::AcqRel);
         self.reselection_active_id.store(0, Ordering::Release);
         #[cfg(not(target_family = "wasm"))]
-        if let Ok(mut slot) = self.reselection_abort.lock()
-            && let Some((_, handle)) = slot.take()
+        if let Some((_, handle)) = self
+            .reselection_abort
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
         {
             handle.abort();
         }
@@ -7614,11 +7807,13 @@ impl AutoRemoteTransport {
             .as_deref()
             .is_some_and(is_relay_refusal_no_retry_code)
         {
-            if let Ok(mut state) = self.state.lock() {
-                state.last_error_code = snapshot.last_error_code;
-                state.last_error_message = snapshot.last_error_message;
-                state.transition(RemoteConnectionState::Offline);
-            }
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.last_error_code = snapshot.last_error_code;
+            state.last_error_message = snapshot.last_error_message;
+            state.transition(RemoteConnectionState::Offline);
             return;
         }
         self.schedule_reselection(force);
@@ -7661,10 +7856,14 @@ impl AutoRemoteTransport {
                     Ordering::Acquire,
                 );
                 #[cfg(not(target_family = "wasm"))]
-                if let Ok(mut slot) = self.abort_slot.lock()
-                    && slot.as_ref().is_some_and(|(id, _)| *id == self.task_id)
                 {
-                    *slot = None;
+                    let mut slot = self
+                        .abort_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if slot.as_ref().is_some_and(|(id, _)| *id == self.task_id) {
+                        *slot = None;
+                    }
                 }
             }
         }
@@ -7698,14 +7897,16 @@ impl AutoRemoteTransport {
                 );
                 return;
             };
-            if let Ok(mut slot) = self.reselection_abort.lock() {
-                if self.reselection_active_id.load(Ordering::Acquire) == task_id {
-                    if let Some((_, previous)) = slot.replace((task_id, handle)) {
-                        previous.abort();
-                    }
-                } else {
-                    handle.abort();
+            let mut slot = self
+                .reselection_abort
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.reselection_active_id.load(Ordering::Acquire) == task_id {
+                if let Some((_, previous)) = slot.replace((task_id, handle)) {
+                    previous.abort();
                 }
+            } else {
+                handle.abort();
             }
         }
         #[cfg(target_family = "wasm")]
@@ -7769,37 +7970,37 @@ impl RemoteTransport for AutoRemoteTransport {
         // Auto wrapper's snapshot for probing/fallback only, so terminal
         // states such as a revoked device are never hidden by a stale Online
         // wrapper state.
-        if let Ok(state) = self.state.lock()
-            && matches!(
-                state.state,
-                RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
-            )
-        {
-            return state.clone();
+        let wrapper_state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if matches!(
+            wrapper_state.state,
+            RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
+        ) {
+            return wrapper_state;
         }
         if let Some(selected) = self.selected.try_lock()
             && let Some(transport) = selected.as_ref()
         {
             return transport.state();
         }
-        self.state
-            .lock()
-            .map(|state| state.clone())
-            .unwrap_or_default()
+        wrapper_state
     }
 
     fn server_info(&self) -> Option<RemoteServerInfoV2> {
         self.last_server_info
             .lock()
-            .ok()
-            .and_then(|info| info.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn gateway_info(&self) -> Option<RemoteGatewayInfo> {
         self.last_gateway_info
             .lock()
-            .ok()
-            .and_then(|info| info.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn connect(&self) -> BackendFuture<'_, RemoteServerInfoV2> {
@@ -7832,14 +8033,16 @@ impl RemoteTransport for AutoRemoteTransport {
             self.cancel_reselection();
             let _guard = self.transition.lock().await;
             if let Some(selected) = self.selected.lock().await.take() {
-                if let Ok(mut cursors) = self.cursors.lock() {
-                    *cursors = selected.cursors();
-                }
+                *self
+                    .cursors
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = selected.cursors();
                 selected.disconnect().await?;
             }
-            if let Ok(mut active) = self.active.lock() {
-                *active = ActiveRemoteRoute::None;
-            }
+            *self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = ActiveRemoteRoute::None;
             set_state(&self.state, RemoteConnectionState::Offline, None);
             Ok(())
         })
@@ -8110,20 +8313,22 @@ impl RemoteTransport for AutoRemoteTransport {
     fn cursors(&self) -> Vec<RemoteStreamCursor> {
         self.cursors
             .lock()
-            .map(|cursors| cursors.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn seed_cursors(&self, cursors: Vec<RemoteStreamCursor>) {
-        if let Ok(mut stored) = self.cursors.lock() {
-            *stored = cursors;
-        }
+        *self
+            .cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cursors;
     }
 
     fn set_replay_timelines(&self, cursors: Vec<vibex_core::RemoteAgentTimelineCursor>) {
-        if let Ok(mut stored) = self.replay_timelines.lock() {
-            *stored = cursors;
-        }
+        *self
+            .replay_timelines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cursors;
     }
 
     fn clear_unknown_mutation(&self, request_id: &RequestId) {
@@ -8147,9 +8352,10 @@ impl RemoteTransport for AutoRemoteTransport {
     }
 
     fn set_device_rpc_handler(&self, handler: Option<DeviceRpcHandler>) {
-        if let Ok(mut slot) = self.device_rpc_handler.lock() {
-            *slot = handler.clone();
-        }
+        *self
+            .device_rpc_handler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handler.clone();
         let transport = self.clone();
         spawn_background(async move {
             if let Ok(selected) = transport.selected().await {
@@ -8159,9 +8365,10 @@ impl RemoteTransport for AutoRemoteTransport {
     }
 
     fn set_phone_frame_ack_handler(&self, handler: Option<PhoneFrameAckHandler>) {
-        if let Ok(mut slot) = self.phone_frame_ack_handler.lock() {
-            *slot = handler.clone();
-        }
+        *self
+            .phone_frame_ack_handler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handler.clone();
         let transport = self.clone();
         spawn_background(async move {
             if let Ok(selected) = transport.selected().await {
@@ -11196,5 +11403,234 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[test]
+    fn poisoned_transport_mutexes_recover_in_pending_request_guard_and_disconnect_cleanup() {
+        fn poison_mutex<T>(mutex: &Mutex<T>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = mutex.lock().unwrap();
+                panic!("simulated panic while holding transport mutex");
+            }));
+            assert!(mutex.is_poisoned());
+        }
+
+        let transport =
+            DirectWebSocketTransport::new(test_config("https://desktop.example")).unwrap();
+
+        // 1. Seed a pending request + partial chunk assembly, poison both
+        //    `pending` and `chunks`, then verify `PendingRequestGuard::drop`
+        //    still removes both entries cleanly.
+        let guarded_id = RequestId::new();
+        let (guarded_tx, _guarded_rx) = oneshot::channel();
+        transport
+            .inner
+            .pending
+            .lock()
+            .unwrap()
+            .insert(guarded_id.as_str().to_string(), guarded_tx);
+        let response = RemoteRpcResponseV2 {
+            request_id: guarded_id.clone(),
+            correlation_id: None,
+            payload: Some(serde_json::json!({ "files": vec!["src/lib.rs"; 500] })),
+            error: None,
+            metadata: Default::default(),
+            completed_at_ms: 0,
+        };
+        let encoded =
+            serde_json::to_string(&RemoteJsonMessageV2::RpcResponse(response.clone())).unwrap();
+        let chunks = vibex_core::split_rpc_response_chunks(&guarded_id, &encoded, 1000).unwrap();
+        assert!(chunks.len() > 1);
+        dispatch_text(
+            &transport.inner,
+            &serde_json::to_string(&RemoteJsonMessageV2::RpcResponseChunk(chunks[0].clone()))
+                .unwrap(),
+        );
+        assert_eq!(transport.inner.chunks.lock().unwrap().len(), 1);
+
+        poison_mutex(&transport.inner.pending);
+        poison_mutex(&transport.inner.chunks);
+        {
+            let _guard = PendingRequestGuard {
+                pending: transport.inner.pending.clone(),
+                chunks: transport.inner.chunks.clone(),
+                key: guarded_id.as_str().to_string(),
+            };
+        }
+        assert!(
+            transport
+                .inner
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "PendingRequestGuard::drop must remove pending entry even when poisoned"
+        );
+        assert_eq!(
+            transport
+                .inner
+                .chunks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            0,
+            "PendingRequestGuard::drop must remove partial chunks even when poisoned"
+        );
+
+        // 2. Seed an in-flight mutation, chunk assembly, control waiter,
+        //    event waiter, and Online state; poison all transport mutexes and
+        //    verify `mark_disconnected`, `ControlWaiterGuard::drop`, and
+        //    transport getters/setters recover cleanly without stranding waiters.
+        let inflight_id = RequestId::new();
+        let (inflight_tx, mut inflight_rx) = oneshot::channel();
+        transport
+            .inner
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(inflight_id.as_str().to_string(), inflight_tx);
+        transport.inner.pending_mutations.lock().unwrap().insert(
+            inflight_id.as_str().to_string(),
+            PendingMutation {
+                idempotency_key: "idem-poison-1".to_string(),
+                unknown: false,
+            },
+        );
+        let inflight_response = RemoteRpcResponseV2 {
+            request_id: inflight_id.clone(),
+            ..response
+        };
+        let inflight_encoded =
+            serde_json::to_string(&RemoteJsonMessageV2::RpcResponse(inflight_response)).unwrap();
+        let inflight_chunks =
+            vibex_core::split_rpc_response_chunks(&inflight_id, &inflight_encoded, 1000).unwrap();
+        dispatch_text(
+            &transport.inner,
+            &serde_json::to_string(&RemoteJsonMessageV2::RpcResponseChunk(
+                inflight_chunks[0].clone(),
+            ))
+            .unwrap(),
+        );
+        let (control_tx, mut control_rx) = oneshot::channel();
+        let (guarded_control_tx, _guarded_control_rx) = oneshot::channel();
+        transport.inner.control_waiters.lock().unwrap().extend([
+            ControlWaiter {
+                id: 1,
+                kind: ControlWaitKind::Heartbeat(42),
+                sender: control_tx,
+            },
+            ControlWaiter {
+                id: 2,
+                kind: ControlWaitKind::Heartbeat(43),
+                sender: guarded_control_tx,
+            },
+        ]);
+        let (event_tx, mut event_rx) = oneshot::channel();
+        transport
+            .inner
+            .event_waiters
+            .lock()
+            .unwrap()
+            .push_back(event_tx);
+        transport
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .transition(RemoteConnectionState::Online);
+
+        poison_mutex(&transport.inner.state);
+        poison_mutex(&transport.inner.sync);
+        poison_mutex(&transport.inner.replay);
+        poison_mutex(&transport.inner.pending_mutations);
+        poison_mutex(&transport.inner.control_queue);
+        poison_mutex(&transport.inner.control_waiters);
+        poison_mutex(&transport.inner.events);
+        poison_mutex(&transport.inner.event_waiters);
+        poison_mutex(&transport.inner.server_info);
+        poison_mutex(&transport.inner.gateway_info);
+        poison_mutex(&transport.inner.seeded_gateway_info);
+        poison_mutex(&transport.inner.device_rpc_handler);
+        poison_mutex(&transport.inner.phone_frame_ack_handler);
+
+        {
+            let _waiter_guard = ControlWaiterGuard {
+                inner: transport.inner.clone(),
+                id: 2,
+            };
+        }
+        assert_eq!(
+            transport
+                .inner
+                .control_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1,
+            "ControlWaiterGuard::drop must remove its waiter when poisoned"
+        );
+
+        mark_disconnected(&transport.inner);
+
+        assert_eq!(transport.state().state, RemoteConnectionState::Offline);
+        assert_eq!(
+            inflight_rx.try_recv().unwrap().unwrap().unwrap_err().code,
+            "remote_rpc_result_unknown"
+        );
+        assert_eq!(
+            control_rx.try_recv().unwrap().unwrap().unwrap_err().code,
+            "remote_socket_down"
+        );
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            Some(Some(RemoteTransportEvent::Closed))
+        ));
+        assert_eq!(
+            transport.unknown_mutations(),
+            vec!["idem-poison-1".to_string()]
+        );
+        assert_eq!(
+            transport
+                .inner
+                .chunks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            0
+        );
+
+        // Verify setters/getters on poisoned metadata/handler mutexes still work.
+        transport.set_replay_timelines(vec![vibex_core::RemoteAgentTimelineCursor {
+            session_id: vibex_core::VibexSessionId::new(),
+            after_sequence: 7,
+        }]);
+        assert_eq!(
+            transport
+                .inner
+                .replay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .timelines
+                .len(),
+            1
+        );
+        transport.set_device_rpc_handler(Some(Arc::new(|_| {})));
+        assert!(
+            transport
+                .inner
+                .device_rpc_handler
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+        );
+        transport.set_phone_frame_ack_handler(Some(Arc::new(|_| {})));
+        assert!(
+            transport
+                .inner
+                .phone_frame_ack_handler
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+        );
     }
 }

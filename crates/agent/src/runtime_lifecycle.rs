@@ -246,7 +246,7 @@ impl RuntimeLifecycleService {
             .inner
             .runtime_selection
             .lock()
-            .map_err(|_| lifecycle_lock_error("runtimeSelection"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if installed.is_some() {
             return Err(VibexError::conflict(
                 "runtime_selection_service_already_installed",
@@ -261,8 +261,8 @@ impl RuntimeLifecycleService {
         self.inner
             .stream_id
             .lock()
-            .map(|stream_id| stream_id.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn current_stream_id(&self) -> RuntimeStreamId {
@@ -288,21 +288,23 @@ impl RuntimeLifecycleService {
             .inner
             .state
             .lock()
-            .map_err(|_| lifecycle_lock_error("state"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut task = self
             .inner
             .sweep_task
             .lock()
-            .map_err(|_| lifecycle_lock_error("sweepTask"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if task.is_some() {
             return Ok(());
         }
         state.stopping = false;
         state.next_sequence.clear();
         state.rings.clear();
-        if let Ok(mut stream_id) = self.inner.stream_id.lock() {
-            *stream_id = RuntimeStreamId::new();
-        }
+        *self
+            .inner
+            .stream_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = RuntimeStreamId::new();
         let weak = Arc::downgrade(&self.inner);
         let interval = self.inner.config.sweep_interval;
         *task = Some(runtime.spawn(async move {
@@ -330,7 +332,7 @@ impl RuntimeLifecycleService {
                 .inner
                 .state
                 .lock()
-                .map_err(|_| lifecycle_lock_error("state"))?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.stopping = true;
             state.leases.clear();
             state.next_sequence.clear();
@@ -339,7 +341,7 @@ impl RuntimeLifecycleService {
                 .inner
                 .sweep_task
                 .lock()
-                .map_err(|_| lifecycle_lock_error("sweepTask"))?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             task.take()
         };
         if let Some(task) = task {
@@ -395,7 +397,7 @@ impl RuntimeLifecycleService {
             .inner
             .state
             .lock()
-            .map_err(|_| lifecycle_lock_error("state"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = session_id.as_str();
         let ring = state.rings.get(key);
         let head = state.next_sequence.get(key).copied().unwrap_or(0);
@@ -657,7 +659,7 @@ impl RuntimeLifecycleService {
         self.inner
             .runtime_selection
             .lock()
-            .map_err(|_| lifecycle_lock_error("runtimeSelection"))?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .and_then(Weak::upgrade)
             .ok_or_else(|| {
@@ -775,7 +777,7 @@ impl RuntimeLifecycleService {
         self.inner
             .state
             .lock()
-            .map_err(|_| lifecycle_lock_error("state"))?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .leases
             .insert(lease_id.clone(), entry);
         self.publish_for(&session_id, RuntimeEventKind::LeaseChanged, None);
@@ -797,7 +799,7 @@ impl RuntimeLifecycleService {
             .inner
             .state
             .lock()
-            .map_err(|_| lifecycle_lock_error("state"))?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .leases
             .values()
             .map(|lease| lease.target.clone())
@@ -840,8 +842,10 @@ impl RuntimeLifecycleService {
         self.inner
             .state
             .lock()
-            .ok()
-            .and_then(|state| state.next_sequence.get(session_id.as_str()).copied())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_sequence
+            .get(session_id.as_str())
+            .copied()
             .unwrap_or(0)
     }
 
@@ -850,9 +854,11 @@ impl RuntimeLifecycleService {
         session_id: &VibexSessionId,
         attachment: Option<&RuntimeAttachmentSnapshot>,
     ) -> (u64, RuntimeLeaseRoleCounts) {
-        let Ok(state) = self.inner.state.lock() else {
-            return (0, RuntimeLeaseRoleCounts::default());
-        };
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let sequence = state
             .next_sequence
             .get(session_id.as_str())
@@ -878,7 +884,7 @@ impl RuntimeLifecycleService {
             .inner
             .session_locks
             .lock()
-            .map_err(|_| lifecycle_lock_error("sessionLocks"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(Arc::clone(
             locks
                 .entry(session_id.as_str().to_string())
@@ -891,7 +897,7 @@ impl RuntimeLifecycleService {
             .inner
             .state
             .lock()
-            .map_err(|_| lifecycle_lock_error("state"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.stopping {
             return Err(VibexError::conflict(
                 "runtime_lifecycle_stopping",
@@ -915,7 +921,7 @@ impl RuntimeLifecycleService {
             .inner
             .state
             .lock()
-            .map_err(|_| lifecycle_lock_error("state"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((id, lease)) = state.leases.iter_mut().find(|(_, lease)| {
             lease.session_id == *session_id
                 && lease.scope == scope
@@ -953,7 +959,7 @@ impl RuntimeLifecycleService {
             .inner
             .state
             .lock()
-            .map_err(|_| lifecycle_lock_error("state"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = state.leases.len();
         state.leases.retain(|_, lease| {
             !(lease.session_id == *session_id
@@ -971,7 +977,7 @@ impl RuntimeLifecycleService {
             .inner
             .state
             .lock()
-            .map_err(|_| lifecycle_lock_error("state"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut counts = RuntimeLeaseRoleCounts::default();
         for lease in state.leases.values() {
             let matches_process = match &lease.target {
@@ -993,7 +999,7 @@ impl RuntimeLifecycleService {
             .inner
             .state
             .lock()
-            .map_err(|_| lifecycle_lock_error("state"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut sessions = Vec::new();
         state.leases.retain(|_, lease| {
             let expired = lease.expires_at_ms.is_some_and(|deadline| deadline <= now);
@@ -1029,7 +1035,10 @@ impl RuntimeLifecyclePublisher {
         process_id: Option<RuntimeProcessId>,
     ) -> Option<RuntimeEventCursor> {
         let inner = self.inner.upgrade()?;
-        let mut state = inner.state.lock().ok()?;
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.stopping {
             return None;
         }
@@ -1045,9 +1054,8 @@ impl RuntimeLifecyclePublisher {
                 stream_id: inner
                     .stream_id
                     .lock()
-                    .ok()
-                    .map(|stream_id| stream_id.clone())
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
                 sequence: *sequence,
             },
             kind,
@@ -1081,12 +1089,13 @@ impl RuntimeLeaseGuard {
         let Some(inner) = self.service.upgrade() else {
             return;
         };
-        let removed = inner.state.lock().ok().and_then(|mut state| {
-            state
-                .leases
-                .remove(&lease_id)
-                .map(|lease| (lease.session_id, lease.target))
-        });
+        let removed = inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .leases
+            .remove(&lease_id)
+            .map(|lease| (lease.session_id, lease.target));
         if let Some((session_id, target)) = removed {
             let (binding_id, process_id) = match target {
                 RuntimeLeaseTarget::Process(process_id) => (None, Some(process_id)),
@@ -1151,19 +1160,12 @@ fn duration_ms_i64(duration: Duration) -> i64 {
     duration.as_millis().min(i64::MAX as u128) as i64
 }
 
-fn lifecycle_lock_error(scope: &'static str) -> VibexError {
-    VibexError::process(
-        "runtime_lifecycle_lock_poisoned",
-        format!("runtime lifecycle lock is poisoned: {scope}"),
-    )
-}
-
 impl RuntimeLifecycleInner {
     fn is_stopping(&self) -> bool {
         self.state
             .lock()
-            .map(|state| state.stopping)
-            .unwrap_or(true)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stopping
     }
 }
 
@@ -1669,5 +1671,81 @@ mod tests {
 
         service.start(runtime.handle()).unwrap();
         runtime.block_on(service.stop()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_lease_guard_drop_and_publish_recover_when_state_mutex_is_poisoned() {
+        let session = VibexSessionId::new();
+        let backend = Arc::new(FakeBackend::new(&session));
+        backend.set_attachment(&session);
+        let service = Arc::new(
+            RuntimeLifecycleService::with_clock(
+                backend,
+                RuntimeLifecycleConfig {
+                    heartbeat: Duration::from_millis(10),
+                    client_ttl: Duration::from_millis(30),
+                    event_capacity: 8,
+                    event_batch_limit: 4,
+                    sweep_interval: Duration::from_secs(1),
+                },
+                Arc::new(ManualClock::default()),
+            )
+            .unwrap(),
+        );
+        let mut events = service.subscribe();
+
+        let guard = service
+            .materialize_internal(
+                session.clone(),
+                RuntimeLeaseRole::BackgroundWorker,
+                "poison-test-worker",
+            )
+            .await
+            .expect("internal lease acquired");
+        assert_eq!(
+            service
+                .snapshot(&session)
+                .unwrap()
+                .attachment
+                .unwrap()
+                .lease_counts
+                .background_worker,
+            1
+        );
+        // Drain the initial LeaseChanged event from acquiring the lease.
+        let _ = events.try_recv();
+
+        // Poison both `state` and `stream_id` mutexes.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = service.inner.state.lock().unwrap();
+            panic!("simulated panic while holding lifecycle state lock");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = service.inner.stream_id.lock().unwrap();
+            panic!("simulated panic while holding lifecycle stream_id lock");
+        }));
+        assert!(service.inner.state.is_poisoned());
+        assert!(service.inner.stream_id.is_poisoned());
+
+        // Dropping the lease guard must still remove the lease and publish
+        // `LeaseChanged` even though both mutexes are poisoned.
+        drop(guard);
+
+        assert_eq!(
+            service
+                .snapshot(&session)
+                .unwrap()
+                .attachment
+                .unwrap()
+                .lease_counts
+                .background_worker,
+            0,
+            "RuntimeLeaseGuard::drop must release lease under poisoned state mutex"
+        );
+        let release_event = events
+            .try_recv()
+            .expect("RuntimeLifecyclePublisher::publish must emit LeaseChanged when poisoned");
+        assert_eq!(release_event.kind, RuntimeEventKind::LeaseChanged);
+        assert_eq!(release_event.cursor.stream_id, service.stream_id());
     }
 }
