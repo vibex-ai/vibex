@@ -10697,10 +10697,55 @@ fn remote_host_local_image_path_and_mime(
     Some((path, mime))
 }
 
+async fn read_bounded_async_bytes<R>(
+    reader: R,
+    remaining_budget: u64,
+    initial_capacity: usize,
+) -> Option<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    tokio::io::AsyncReadExt::take(reader, remaining_budget.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    let byte_len = bytes.len() as u64;
+    if byte_len == 0 || byte_len > remaining_budget {
+        return None;
+    }
+    Some(bytes)
+}
+
+async fn read_bounded_remote_image_file(
+    file: tokio::fs::File,
+    remaining_budget: u64,
+) -> Option<Vec<u8>> {
+    let metadata = file.metadata().await.ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > remaining_budget {
+        return None;
+    }
+    let initial_capacity = usize::try_from(metadata.len().min(remaining_budget)).unwrap_or(0);
+    read_bounded_async_bytes(file, remaining_budget, initial_capacity).await
+}
+
 /// Replaces host-local image attachment paths on a `UserMessage` detail item
 /// with `data:<mime>;base64,...` URIs so remote clients (SSH, LAN, Relay,
 /// mobile) can display pictures from sessions created locally on the host.
 async fn inline_remote_timeline_item_image_attachments(item: &mut vibex_core::TimelineItem) {
+    inline_remote_timeline_item_image_attachments_with_budget(
+        item,
+        MAX_REMOTE_INLINE_ITEM_IMAGE_BYTES,
+    )
+    .await;
+}
+
+async fn inline_remote_timeline_item_image_attachments_with_budget(
+    item: &mut vibex_core::TimelineItem,
+    max_inline_bytes: u64,
+) {
     use base64::Engine as _;
 
     let vibex_core::TimelinePayload::UserMessage(message) = &mut item.payload else {
@@ -10713,8 +10758,7 @@ async fn inline_remote_timeline_item_image_attachments(item: &mut vibex_core::Ti
         .filter(|uri| uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:"))
         .map(|uri| ((uri.len() as u64) * 3) / 4)
         .sum();
-    let mut remaining_budget =
-        MAX_REMOTE_INLINE_ITEM_IMAGE_BYTES.saturating_sub(existing_inline_raw_bytes);
+    let mut remaining_budget = max_inline_bytes.saturating_sub(existing_inline_raw_bytes);
 
     for attachment in message.attachments.iter_mut() {
         if remaining_budget == 0 {
@@ -10723,19 +10767,13 @@ async fn inline_remote_timeline_item_image_attachments(item: &mut vibex_core::Ti
         let Some((path, mime)) = remote_host_local_image_path_and_mime(attachment) else {
             continue;
         };
-        let Ok(metadata) = tokio::fs::metadata(&path).await else {
+        let Ok(file) = tokio::fs::File::open(&path).await else {
             continue;
         };
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > remaining_budget {
-            continue;
-        }
-        let Ok(bytes) = tokio::fs::read(&path).await else {
+        let Some(bytes) = read_bounded_remote_image_file(file, remaining_budget).await else {
             continue;
         };
         let byte_len = bytes.len() as u64;
-        if byte_len == 0 || byte_len > remaining_budget {
-            continue;
-        }
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
         remaining_budget = remaining_budget.saturating_sub(byte_len);
         attachment.uri = Some(format!("data:{mime};base64,{encoded}"));
@@ -17797,5 +17835,139 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home_dir);
         cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn inline_remote_timeline_item_image_attachments_enforces_single_open_budget() {
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+
+        struct CountingReader {
+            data: Vec<u8>,
+            pos: usize,
+            bytes_read: Arc<AtomicUsize>,
+        }
+
+        impl tokio::io::AsyncRead for CountingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.pos >= self.data.len() {
+                    return Poll::Ready(Ok(()));
+                }
+                let remaining = self.data.len() - self.pos;
+                let to_copy = remaining.min(buf.remaining());
+                buf.put_slice(&self.data[self.pos..self.pos + to_copy]);
+                self.pos += to_copy;
+                self.bytes_read.fetch_add(to_copy, Ordering::Relaxed);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Streaming read helper stops at `remaining_budget + 1` even if a
+        // file grows past its initial metadata size mid-read.
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            data: vec![0x89; 4096],
+            pos: 0,
+            bytes_read: Arc::clone(&bytes_read),
+        };
+        assert!(
+            read_bounded_async_bytes(reader, 64, 32).await.is_none(),
+            "oversized stream must be rejected"
+        );
+        assert_eq!(
+            bytes_read.load(Ordering::Relaxed),
+            65,
+            "stream reader must not pull more than remaining_budget + 1 bytes"
+        );
+
+        // 2. Single-open file materializer enforces remaining budget, skips
+        // empty files and directories, and updates subsequent remaining budget.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first_path = dir.path().join("first.png");
+        let too_big_path = dir.path().join("too_big.png");
+        let empty_path = dir.path().join("empty.png");
+        let subdir_path = dir.path().join("dir.png");
+        let small_path = dir.path().join("small.png");
+
+        std::fs::write(&first_path, vec![1u8; 40]).expect("write first");
+        std::fs::write(&too_big_path, vec![2u8; 30]).expect("write too_big");
+        std::fs::write(&empty_path, []).expect("write empty");
+        std::fs::create_dir(&subdir_path).expect("create subdir");
+        std::fs::write(&small_path, vec![3u8; 20]).expect("write small");
+
+        let make_attachment = |path: &std::path::Path| vibex_core::MessageAttachment {
+            label: path.file_name().unwrap().to_string_lossy().into_owned(),
+            uri: Some(path.to_string_lossy().into_owned()),
+            mime_type: Some("image/png".to_string()),
+            inline_text_offset: None,
+        };
+
+        let mut item = vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: vibex_core::VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 0,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                text: "images".to_string(),
+                attachments: vec![
+                    make_attachment(&first_path),
+                    make_attachment(&too_big_path),
+                    make_attachment(&empty_path),
+                    make_attachment(&subdir_path),
+                    make_attachment(&small_path),
+                ],
+                mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::human_input(),
+                delivery: vibex_core::UserMessageDelivery::Prompt,
+            }),
+        };
+
+        inline_remote_timeline_item_image_attachments_with_budget(&mut item, 64).await;
+
+        let vibex_core::TimelinePayload::UserMessage(message) = &item.payload else {
+            panic!("expected UserMessage payload");
+        };
+        assert!(
+            message.attachments[0]
+                .uri
+                .as_deref()
+                .is_some_and(|uri| uri.starts_with("data:image/png;base64,")),
+            "40-byte image within 64-byte budget should be inlined"
+        );
+        assert_eq!(
+            message.attachments[1].uri.as_deref(),
+            Some(too_big_path.to_string_lossy().as_ref()),
+            "30-byte image exceeding 24-byte remaining budget must be skipped"
+        );
+        assert_eq!(
+            message.attachments[2].uri.as_deref(),
+            Some(empty_path.to_string_lossy().as_ref()),
+            "empty image must be skipped"
+        );
+        assert_eq!(
+            message.attachments[3].uri.as_deref(),
+            Some(subdir_path.to_string_lossy().as_ref()),
+            "directory path must be skipped"
+        );
+        assert!(
+            message.attachments[4]
+                .uri
+                .as_deref()
+                .is_some_and(|uri| uri.starts_with("data:image/png;base64,")),
+            "20-byte image within remaining 24-byte budget should be inlined"
+        );
     }
 }

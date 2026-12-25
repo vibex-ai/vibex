@@ -50,28 +50,29 @@ impl SessionCatalogMirror {
     /// The `(catalog_epoch, revision)` a delta read starts from, or `None`s
     /// when the mirror holds nothing committed and the read must be whole.
     pub fn cursor(&self) -> (Option<u64>, Option<u64>) {
-        self.inner
+        let inner = self
+            .inner
             .lock()
-            .ok()
-            .and_then(|inner| {
-                inner
-                    .state
-                    .as_ref()
-                    .filter(|state| state.committed())
-                    .map(|state| (Some(state.epoch), Some(state.revision)))
-            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .state
+            .as_ref()
+            .filter(|state| state.committed())
+            .map(|state| (Some(state.epoch), Some(state.revision)))
             .unwrap_or((None, None))
     }
 
     /// Whether a `sidebar` event with this payload announces a revision the
     /// mirror already holds, committed.
     pub fn holds(&self, payload: &RemoteSidebarEventPayload) -> bool {
-        self.inner.lock().ok().is_some_and(|inner| {
-            inner.state.as_ref().is_some_and(|state| {
-                state.committed()
-                    && state.epoch == payload.catalog_epoch
-                    && state.revision >= payload.revision
-            })
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.state.as_ref().is_some_and(|state| {
+            state.committed()
+                && state.epoch == payload.catalog_epoch
+                && state.revision >= payload.revision
         })
     }
 
@@ -79,7 +80,10 @@ impl SessionCatalogMirror {
     /// its caller's commit is not reported: the mirror itself would not sync
     /// from it either.
     pub fn committed_snapshot(&self) -> Option<SessionCatalogSnapshot> {
-        let inner = self.inner.lock().ok()?;
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = inner.state.as_ref().filter(|state| state.committed())?;
         Some(SessionCatalogSnapshot {
             catalog_epoch: state.epoch,
@@ -92,9 +96,11 @@ impl SessionCatalogMirror {
     /// that already holds a catalogue keeps it: what this connection read is
     /// newer than anything on disk.
     pub fn seed(&self, snapshot: SessionCatalogSnapshot) {
-        if let Ok(mut inner) = self.inner.lock()
-            && inner.state.is_none()
-        {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.state.is_none() {
             let mut sessions = snapshot.sessions;
             sort_like_list_sessions(&mut sessions);
             inner.state = Some(MirrorState {
@@ -108,17 +114,22 @@ impl SessionCatalogMirror {
 
     /// Forgets the catalogue, so the next sync reads it whole.
     pub fn reset(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.state = None;
-        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.state = None;
     }
 
     /// Confirms the caller of the apply that returned `token` installed every
     /// projection its answer flagged. A token from an older apply commits
     /// nothing: a later apply's caller owns the mirror now.
     pub fn commit(&self, token: u64) {
-        if let Ok(mut inner) = self.inner.lock()
-            && let Some(state) = inner.state.as_mut()
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = inner.state.as_mut()
             && state.pending == Some(token)
         {
             state.pending = None;
@@ -131,7 +142,10 @@ impl SessionCatalogMirror {
     /// holds another epoch, while the read was on the wire); the caller then
     /// reads the catalogue whole.
     pub fn apply(&self, response: RemoteAgentSessionsSinceResponse) -> Option<SessionCatalogSync> {
-        let mut inner = self.inner.lock().ok()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.next_token = inner.next_token.wrapping_add(1);
         let token = inner.next_token;
         let flags = |sessions: Vec<AgentSession>,
@@ -474,5 +488,53 @@ mod tests {
             sessions: Vec::new(),
         });
         assert_eq!(mirror.cursor(), (Some(4), Some(11)));
+    }
+
+    #[test]
+    fn recovers_from_poisoned_mutex_across_all_methods() {
+        let mirror = SessionCatalogMirror::default();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mirror.inner.lock().unwrap();
+            panic!("poison catalog mirror");
+        }));
+        assert!(mirror.inner.is_poisoned());
+
+        mirror.seed(SessionCatalogSnapshot {
+            catalog_epoch: 9,
+            revision: 20,
+            sessions: vec![session("session_a", 10)],
+        });
+        assert_eq!(mirror.cursor(), (Some(9), Some(20)));
+        assert!(mirror.holds(&payload(9, 20)));
+        assert_eq!(
+            mirror.committed_snapshot().map(|snap| (
+                snap.catalog_epoch,
+                snap.revision,
+                snap.sessions.len()
+            )),
+            Some((9, 20, 1))
+        );
+
+        let delta = mirror
+            .apply(response(9, 21, false, vec![session("session_b", 30)], &[]))
+            .expect("apply should recover from poisoned mutex");
+        assert_eq!(ids(&delta), vec!["session_b", "session_a"]);
+        assert_eq!(mirror.cursor(), (None, None));
+        mirror.commit(delta.commit_token.expect("commit token"));
+        assert_eq!(mirror.cursor(), (Some(9), Some(21)));
+        assert!(mirror.holds(&payload(9, 21)));
+
+        mirror.reset();
+        assert_eq!(mirror.cursor(), (None, None));
+        assert!(!mirror.holds(&payload(9, 21)));
+        assert_eq!(mirror.committed_snapshot(), None);
+
+        let full = commit(
+            &mirror,
+            response(10, 1, true, vec![session("session_c", 40)], &[]),
+        )
+        .expect("full apply after reset should recover from poisoned mutex");
+        assert_eq!(ids(&full), vec!["session_c"]);
+        assert_eq!(mirror.cursor(), (Some(10), Some(1)));
     }
 }

@@ -2418,24 +2418,20 @@ impl OperatorPort for RuntimeOperatorPort {
                 {
                     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                     let mut command = tokio::process::Command::new("wsl.exe");
-                    command
-                        .args(["-l", "-q"])
-                        .stdin(std::process::Stdio::null())
-                        .creation_flags(CREATE_NO_WINDOW);
-                    let output = command.output().await.map_err(|error| {
+                    command.args(["-l", "-q"]).creation_flags(CREATE_NO_WINDOW);
+                    let output = run_bounded_async_probe(
+                        &mut command,
+                        WSL_DISCOVER_PROBE_TIMEOUT,
+                        WSL_DISCOVER_PROBE_MAX_BYTES,
+                    )
+                    .await
+                    .map_err(|error| {
                         VibexError::process(
                             "wsl_discover_failed",
                             format!("failed to run wsl.exe -l -q: {error}"),
                         )
                     })?;
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let distros: Vec<String> = stdout
-                        .replace('\0', "")
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(str::to_string)
-                        .collect();
+                    let distros = parse_wsl_distro_list(&output.stdout);
                     Ok(serde_json::json!({
                         "action": "discover_distros",
                         "supported": true,
@@ -5610,6 +5606,126 @@ async fn bridge_task_events_once(
     let _ = service.db().set_bridge_task_event_cursor(max_cursor);
 }
 
+#[cfg(any(target_os = "windows", test))]
+const WSL_DISCOVER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "windows", test))]
+const WSL_DISCOVER_PROBE_MAX_BYTES: usize = 256 * 1024;
+
+#[cfg(any(target_os = "windows", test))]
+async fn drain_pipe_bounded<R>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if out.len() < max_bytes {
+            let take = (max_bytes - out.len()).min(n);
+            out.extend_from_slice(&buf[..take]);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "windows", test))]
+async fn run_bounded_async_probe(
+    command: &mut tokio::process::Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> std::io::Result<std::process::Output> {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("failed to capture probe stdout pipe"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("failed to capture probe stderr pipe"))?;
+
+    let wait_result = tokio::time::timeout(timeout, async {
+        let (status, stdout_bytes, stderr_bytes) = tokio::try_join!(
+            child.wait(),
+            drain_pipe_bounded(stdout, max_bytes),
+            drain_pipe_bounded(stderr, max_bytes),
+        )?;
+        Ok::<std::process::Output, std::io::Error>(std::process::Output {
+            status,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+        })
+    })
+    .await;
+
+    match wait_result {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            Err(error)
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("probe command timed out after {}ms", timeout.as_millis()),
+            ))
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_wsl_distro_list(raw_stdout: &[u8]) -> Vec<String> {
+    let decoded = if let Some(rest) = raw_stdout.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(rest) = raw_stdout.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(rest) = raw_stdout.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(rest).into_owned()
+    } else if raw_stdout.len() >= 2
+        && raw_stdout.len().is_multiple_of(2)
+        && raw_stdout.chunks_exact(2).all(|pair| pair[1] == 0)
+    {
+        let units: Vec<u16> = raw_stdout
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(raw_stdout).into_owned()
+    };
+
+    decoded
+        .trim_start_matches('\u{feff}')
+        .replace('\0', "")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6311,5 +6427,89 @@ mod tests {
             env_dump.contains("LD_LIBRARY_PATH=/opt/host/lib\n"),
             "mount-local LD_LIBRARY_PATH should be stripped while preserving host paths: {env_dump}"
         );
+    }
+
+    #[test]
+    fn parse_wsl_distro_list_handles_utf8_utf16_bom_and_nul_bytes() {
+        // UTF-16LE with BOM, CRLF, surrounding whitespace, blank lines, and non-ASCII text.
+        let mut utf16le_bom = vec![0xFF, 0xFE];
+        for unit in "  Ubuntu-24.04  \r\n\r\nDebian\r\nUbuntu-测试\r\n".encode_utf16() {
+            utf16le_bom.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            parse_wsl_distro_list(&utf16le_bom),
+            vec!["Ubuntu-24.04", "Debian", "Ubuntu-测试"]
+        );
+
+        // UTF-16LE without BOM (typical wsl.exe -l -q ASCII output).
+        let mut utf16le_no_bom = Vec::new();
+        for unit in "Ubuntu\r\n  Alpine \r\n".encode_utf16() {
+            utf16le_no_bom.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            parse_wsl_distro_list(&utf16le_no_bom),
+            vec!["Ubuntu", "Alpine"]
+        );
+
+        // UTF-16BE with BOM.
+        let mut utf16be_bom = vec![0xFE, 0xFF];
+        for unit in "Fedora\nNixOS\n".encode_utf16() {
+            utf16be_bom.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(parse_wsl_distro_list(&utf16be_bom), vec!["Fedora", "NixOS"]);
+
+        // UTF-8 with BOM and embedded NUL bytes.
+        let utf8_with_nuls = b"\xEF\xBB\xBFUbuntu\0\r\n\0  Arch\0 \n\n";
+        assert_eq!(
+            parse_wsl_distro_list(utf8_with_nuls),
+            vec!["Ubuntu", "Arch"]
+        );
+
+        // Blank / NUL-only input returns empty list.
+        assert!(parse_wsl_distro_list(b"\0 \r\n\t\0").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_async_probe_kills_timed_out_child_and_drains_large_pipes() {
+        // 1. Timeout kills & reaps a hung child promptly.
+        let mut hung = tokio::process::Command::new("/bin/sh");
+        hung.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        let err = run_bounded_async_probe(
+            &mut hung,
+            Duration::from_millis(150),
+            WSL_DISCOVER_PROBE_MAX_BYTES,
+        )
+        .await
+        .expect_err("hung probe command must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed-out probe took too long to kill and reap: {:?}",
+            started.elapsed()
+        );
+
+        // 2. Concurrent >256 KiB stdout & stderr output drains to EOF without
+        // blocking the child, while capping stored output at WSL_DISCOVER_PROBE_MAX_BYTES.
+        let mut noisy = tokio::process::Command::new("/bin/sh");
+        noisy.args([
+            "-c",
+            r#"dd if=/dev/zero bs=4096 count=80 2>/dev/null | tr '\0' 'a' &
+dd if=/dev/zero bs=4096 count=80 2>/dev/null | tr '\0' 'b' >&2 &
+wait"#,
+        ]);
+        let output = run_bounded_async_probe(
+            &mut noisy,
+            WSL_DISCOVER_PROBE_TIMEOUT,
+            WSL_DISCOVER_PROBE_MAX_BYTES,
+        )
+        .await
+        .expect("large-output probe must drain to completion without hanging");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), WSL_DISCOVER_PROBE_MAX_BYTES);
+        assert_eq!(output.stderr.len(), WSL_DISCOVER_PROBE_MAX_BYTES);
+        assert!(output.stdout.iter().all(|&b| b == b'a'));
+        assert!(output.stderr.iter().all(|&b| b == b'b'));
     }
 }

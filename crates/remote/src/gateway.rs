@@ -222,14 +222,38 @@ impl RemoteGatewayTlsIdentity {
         certificate_chain_path: impl AsRef<std::path::Path>,
         private_key_path: impl AsRef<std::path::Path>,
     ) -> VibexResult<Self> {
-        let read = |path: &std::path::Path, what: &str| {
-            std::fs::read(path).map_err(|error| {
-                VibexError::validation(
-                    "remote_gateway_tls_identity_unreadable",
-                    format!("RemoteGateway TLS {what} file could not be read"),
-                )
-                .with_diagnostic("errorKind", format!("{:?}", error.kind()))
-            })
+        use std::io::Read as _;
+
+        let unreadable = |what: &str, kind: std::io::ErrorKind| {
+            VibexError::validation(
+                "remote_gateway_tls_identity_unreadable",
+                format!("RemoteGateway TLS {what} file could not be read"),
+            )
+            .with_diagnostic("errorKind", format!("{kind:?}"))
+        };
+        let read = |path: &std::path::Path, what: &str| -> VibexResult<Vec<u8>> {
+            let file = std::fs::File::open(path).map_err(|error| unreadable(what, error.kind()))?;
+            let metadata = file
+                .metadata()
+                .map_err(|error| unreadable(what, error.kind()))?;
+            if !metadata.is_file() {
+                return Err(unreadable(what, std::io::ErrorKind::InvalidInput));
+            }
+            let max_read = (Self::MAX_PEM_BYTES as u64).saturating_add(1);
+            let initial_cap = usize::try_from(metadata.len().min(max_read)).unwrap_or(0);
+            let mut bytes = Vec::with_capacity(initial_cap);
+            let mut taken = file.take(max_read);
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = taken
+                    .read(&mut buf)
+                    .map_err(|error| unreadable(what, error.kind()))?;
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            Ok(bytes)
         };
         Self::from_pem(
             read(certificate_chain_path.as_ref(), "certificate")?,
@@ -374,7 +398,10 @@ fn create_pairing_offer_with_routes(
     mut request: RemoteCreatePairingOfferRequest,
     routes: &Arc<Mutex<RemoteGatewayPairingRoutes>>,
 ) -> VibexResult<RemoteCreatePairingOfferResponse> {
-    let routes = routes.lock().map_err(|_| gateway_state_error())?.clone();
+    let routes = routes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     if routes.is_empty() {
         return Err(VibexError::capability(
             "remote_pairing_routes_unavailable",
@@ -1073,7 +1100,7 @@ impl RemoteGateway {
             .inner
             .pairing_routes
             .lock()
-            .map_err(|_| gateway_state_error())?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut state = self
             .inner
             .config_state
@@ -1102,7 +1129,7 @@ impl RemoteGateway {
             .inner
             .pairing_routes
             .lock()
-            .map_err(|_| gateway_state_error())?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut config = self
             .inner
             .config_state
@@ -1160,11 +1187,12 @@ impl RemoteGateway {
     }
 
     pub fn pairing_routes_available(&self) -> bool {
-        self.inner
+        !self
+            .inner
             .pairing_routes
             .lock()
-            .map(|routes| !routes.is_empty())
-            .unwrap_or(false)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
     }
 
     /// Pairing routes the gateway was constructed with.
@@ -1524,7 +1552,7 @@ impl RemoteGateway {
             .inner
             .pairing_routes
             .lock()
-            .map_err(|_| gateway_state_error())?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let local = self.local_lan_gateway_info().ok_or_else(|| {
             VibexError::capability(
@@ -1609,8 +1637,8 @@ impl RemoteGateway {
         self.inner
             .lifecycle
             .lock()
-            .ok()
-            .and_then(|lifecycle| lifecycle.zero_config_bound_addr)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .zero_config_bound_addr
     }
 
     async fn stop_zero_config_listener(&self) {
@@ -1637,9 +1665,11 @@ impl RemoteGateway {
             task.abort();
             let _ = task.await;
         }
-        if let Ok(mut sessions) = self.inner.zero_config_lan_sessions.lock() {
-            sessions.clear();
-        }
+        self.inner
+            .zero_config_lan_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     pub fn lan_pairing_window_status(&self) -> VibexResult<RemoteLanPairingWindowSnapshot> {
@@ -1969,9 +1999,10 @@ impl RemoteGateway {
                 // connection with no capabilities, and the error evicts the
                 // Relay session.
                 let server_info = self.relay_server_info(context, &hello)?;
-                if let Ok(mut subscriptions) = subscriptions.lock() {
-                    subscriptions.apply_hello_capabilities(&hello.capabilities);
-                }
+                subscriptions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .apply_hello_capabilities(&hello.capabilities);
                 state.registry.update_relay_device_capabilities(
                     &context.device_id,
                     &context.proof_challenge,
@@ -2011,8 +2042,8 @@ impl RemoteGateway {
                     let compressible = rpc_response_compressible(&request);
                     let chunked = subscriptions
                         .lock()
-                        .map(|subscriptions| subscriptions.chunked_responses)
-                        .unwrap_or(false);
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .chunked_responses;
                     rpcs.spawn(async move {
                         let response = Box::pin(run_rpc_isolated(
                             state,
@@ -3264,8 +3295,8 @@ impl PeerRateLimiter {
     fn tracked_peers(&self) -> usize {
         self.windows
             .lock()
-            .map(|windows| windows.len())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 }
 
@@ -3516,7 +3547,10 @@ impl ConnectionRegistry {
         relay: bool,
         relay_session_key: Option<String>,
     ) -> VibexResult<watch::Receiver<Option<RemoteCloseReason>>> {
-        let mut connections = self.connections.lock().map_err(|_| gateway_state_error())?;
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if connections.len() >= max_connections {
             return Err(VibexError::new(
                 ErrorCategory::Remote,
@@ -3547,33 +3581,37 @@ impl ConnectionRegistry {
     }
 
     fn touch_connection(&self, connection_id: &RequestId) {
-        if let Ok(mut connections) = self.connections.lock()
-            && let Some(connection) = connections.get_mut(connection_id)
-        {
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(connection) = connections.get_mut(connection_id) {
             connection.last_activity = tokio::time::Instant::now();
         }
     }
 
     fn touch_relay_connection(&self, device_id: &DeviceId, relay_session_key: &str) {
-        if let Ok(mut connections) = self.connections.lock() {
-            let now = tokio::time::Instant::now();
-            for connection in connections.values_mut() {
-                if connection.relay
-                    && &connection.device_id == device_id
-                    && connection.relay_session_key.as_deref() == Some(relay_session_key)
-                {
-                    connection.last_activity = now;
-                }
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = tokio::time::Instant::now();
+        for connection in connections.values_mut() {
+            if connection.relay
+                && &connection.device_id == device_id
+                && connection.relay_session_key.as_deref() == Some(relay_session_key)
+            {
+                connection.last_activity = now;
             }
         }
     }
 
     fn connection_idle(&self, connection_id: &RequestId) -> Option<Duration> {
-        self.connections.lock().ok().and_then(|connections| {
-            connections
-                .get(connection_id)
-                .map(|connection| connection.last_activity.elapsed())
-        })
+        self.connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(connection_id)
+            .map(|connection| connection.last_activity.elapsed())
     }
 
     fn update_relay_device_capabilities(
@@ -3582,37 +3620,45 @@ impl ConnectionRegistry {
         relay_session_key: &str,
         capabilities: Vec<String>,
     ) {
-        if let Ok(mut connections) = self.connections.lock() {
-            let now = unix_timestamp_ms();
-            for connection in connections.values_mut() {
-                if connection.relay
-                    && &connection.device_id == device_id
-                    && connection.relay_session_key.as_deref() == Some(relay_session_key)
-                {
-                    connection.capabilities = capabilities.clone();
-                    connection.updated_at_ms = now;
-                }
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = unix_timestamp_ms();
+        for connection in connections.values_mut() {
+            if connection.relay
+                && &connection.device_id == device_id
+                && connection.relay_session_key.as_deref() == Some(relay_session_key)
+            {
+                connection.capabilities = capabilities.clone();
+                connection.updated_at_ms = now;
             }
         }
     }
 
     fn unregister(&self, connection_id: &RequestId) {
-        let removed = if let Ok(mut connections) = self.connections.lock() {
+        let removed = {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             connections.remove(connection_id).map(|conn| {
                 let still_connected = connections
                     .values()
                     .any(|other| other.device_id == conn.device_id);
                 (conn.device_id, still_connected)
             })
-        } else {
-            None
         };
 
         let Some((device_id, still_connected)) = removed else {
             return;
         };
 
-        let failed = if let Ok(mut pending) = self.pending_device_rpcs.lock() {
+        let failed = {
+            let mut pending = self
+                .pending_device_rpcs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let keys: Vec<String> = pending
                 .iter()
                 .filter(|(_, item)| {
@@ -3624,8 +3670,6 @@ impl ConnectionRegistry {
             keys.into_iter()
                 .filter_map(|key| pending.remove(&key))
                 .collect::<Vec<_>>()
-        } else {
-            Vec::new()
         };
         for item in failed {
             let _ = item.tx.send(Err(VibexError::new(
@@ -3666,7 +3710,11 @@ impl ConnectionRegistry {
         // other role neither changes what its connections advertise nor
         // reaches the runtime's phone tooling through one.
         let mut from_non_client = false;
-        if let Ok(mut connections) = self.connections.lock() {
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let now = unix_timestamp_ms();
             for connection in connections.values_mut() {
                 if &connection.device_id != device_id {
@@ -3743,9 +3791,10 @@ impl ConnectionRegistry {
         request_id: &RequestId,
         payload: Vec<u8>,
     ) -> bool {
-        let Ok(mut pending) = self.pending_device_rpcs.lock() else {
-            return false;
-        };
+        let mut pending = self
+            .pending_device_rpcs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(entry) = pending.get_mut(request_id.as_str()) else {
             return false;
         };
@@ -3758,9 +3807,10 @@ impl ConnectionRegistry {
 
     fn complete_device_rpc(&self, device_id: &DeviceId, response: RemoteDeviceRpcResponseV2) {
         let entry = {
-            let Ok(mut pending) = self.pending_device_rpcs.lock() else {
-                return;
-            };
+            let mut pending = self
+                .pending_device_rpcs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let matches_device = pending
                 .get(response.request_id.as_str())
                 .is_some_and(|item| &item.device_id == device_id);
@@ -3803,7 +3853,10 @@ impl ConnectionRegistry {
             // only, whatever a connection advertises.
             let requirement = remote_device_rpc_capability_requirement(&request.method);
             let target_role = remote_device_rpc_target_role(&request.method);
-            let connections = self.connections.lock().map_err(|_| gateway_state_error())?;
+            let connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut best: Option<Candidate> = None;
             let mut device_connected = false;
             for (conn_id, conn) in connections.iter() {
@@ -3900,7 +3953,7 @@ impl ConnectionRegistry {
             let mut pending = self
                 .pending_device_rpcs
                 .lock()
-                .map_err(|_| gateway_state_error())?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             pending.insert(
                 request_key.clone(),
                 PendingDeviceRpc {
@@ -3917,9 +3970,10 @@ impl ConnectionRegistry {
             .await
             .is_err()
         {
-            if let Ok(mut pending) = self.pending_device_rpcs.lock() {
-                pending.remove(&request_key);
-            }
+            self.pending_device_rpcs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&request_key);
             return Err(VibexError::new(
                 ErrorCategory::Remote,
                 "remote_device_send_failed",
@@ -3935,9 +3989,10 @@ impl ConnectionRegistry {
                 "paired device RPC channel closed before completing",
             )),
             Err(_) => {
-                if let Ok(mut pending) = self.pending_device_rpcs.lock() {
-                    pending.remove(&request_key);
-                }
+                self.pending_device_rpcs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&request_key);
                 Err(VibexError::new(
                     ErrorCategory::Remote,
                     "remote_device_rpc_timeout",
@@ -3948,9 +4003,10 @@ impl ConnectionRegistry {
     }
 
     fn device_has_capability(&self, device_id: &DeviceId, capability: &str) -> bool {
-        let Ok(connections) = self.connections.lock() else {
-            return false;
-        };
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         connections.values().any(|conn| {
             &conn.device_id == device_id && conn.capabilities.iter().any(|cap| cap == capability)
         })
@@ -3965,9 +4021,10 @@ impl ConnectionRegistry {
     }
 
     fn connected_device_capabilities(&self) -> Vec<ConnectedDeviceCapabilitySnapshot> {
-        let Ok(connections) = self.connections.lock() else {
-            return Vec::new();
-        };
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut by_device: HashMap<DeviceId, ConnectedDeviceCapabilitySnapshot> = HashMap::new();
         for conn in connections.values() {
             let entry = by_device.entry(conn.device_id.clone()).or_insert_with(|| {
@@ -4000,29 +4057,34 @@ impl ConnectionRegistry {
     }
 
     fn disconnect_device(&self, device_id: &DeviceId, reason: RemoteCloseReason) {
-        if let Ok(connections) = self.connections.lock() {
-            for connection in connections.values() {
-                if &connection.device_id == device_id {
-                    let _ = connection.disconnect.send(Some(reason.clone()));
-                }
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for connection in connections.values() {
+            if &connection.device_id == device_id {
+                let _ = connection.disconnect.send(Some(reason.clone()));
             }
         }
     }
 
     fn disconnect_all(&self, reason: RemoteCloseReason) {
-        if let Ok(connections) = self.connections.lock() {
-            for connection in connections.values() {
-                let _ = connection.disconnect.send(Some(reason.clone()));
-            }
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for connection in connections.values() {
+            let _ = connection.disconnect.send(Some(reason.clone()));
         }
     }
 
     /// Device ids with at least one live connection, deduplicated and in a
     /// stable order so a device list does not reshuffle between reads.
     fn connected_device_ids(&self) -> Vec<DeviceId> {
-        let Ok(connections) = self.connections.lock() else {
-            return Vec::new();
-        };
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut device_ids = connections
             .values()
             .map(|connection| connection.device_id.clone())
@@ -4035,8 +4097,8 @@ impl ConnectionRegistry {
     fn active_count(&self) -> usize {
         self.connections
             .lock()
-            .map(|connections| connections.len())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 }
 
@@ -4122,17 +4184,16 @@ async fn zero_config_pairing_hello(
         Ok(value) => value,
         Err(error) => return protocol_error_response(status_for_error(&error), error),
     };
-    match state.zero_config_lan_sessions.lock() {
-        Ok(mut sessions) => {
-            sessions.retain(|_, session| session.expires_at_ms > unix_timestamp_ms());
-            if sessions.len() >= ZERO_CONFIG_PAIRING_MAX_SESSIONS {
-                return lan_pairing_busy_response();
-            }
-            sessions.insert(session.session_id.clone(), session);
-            Json(accepted).into_response()
-        }
-        Err(_) => protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, gateway_state_error()),
+    let mut sessions = state
+        .zero_config_lan_sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    sessions.retain(|_, session| session.expires_at_ms > unix_timestamp_ms());
+    if sessions.len() >= ZERO_CONFIG_PAIRING_MAX_SESSIONS {
+        return lan_pairing_busy_response();
     }
+    sessions.insert(session.session_id.clone(), session);
+    Json(accepted).into_response()
 }
 
 async fn zero_config_pairing_request(
@@ -4223,7 +4284,7 @@ fn open_zero_config_frame(
     let mut sessions = state
         .zero_config_lan_sessions
         .lock()
-        .map_err(|_| gateway_state_error())?;
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let session = sessions.get_mut(&frame.session_id).ok_or_else(|| {
         VibexError::new(
             ErrorCategory::Permission,
@@ -4260,15 +4321,10 @@ fn encrypted_zero_config_response<T: serde::Serialize>(
             );
         }
     };
-    let mut sessions = match state.zero_config_lan_sessions.lock() {
-        Ok(sessions) => sessions,
-        Err(_) => {
-            return protocol_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                gateway_state_error(),
-            );
-        }
-    };
+    let mut sessions = state
+        .zero_config_lan_sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(session) = sessions.get_mut(session_id) else {
         return protocol_error_response(
             StatusCode::UNAUTHORIZED,
@@ -4563,15 +4619,10 @@ async fn issue_ws_ticket(
     let ticket = secure_secret("ws");
     let proof_challenge = secure_secret("proof");
     let expires_at_ms = unix_timestamp_ms() + i64::from(state.config.ws_ticket_ttl_ms);
-    let mut tickets = match state.tickets.lock() {
-        Ok(tickets) => tickets,
-        Err(_) => {
-            return protocol_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                gateway_state_error(),
-            );
-        }
-    };
+    let mut tickets = state
+        .tickets
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     tickets.retain(|_, record| record.expires_at_ms > unix_timestamp_ms());
     tickets.insert(
         ticket.clone(),
@@ -4640,7 +4691,7 @@ async fn consume_ws_ticket(state: &GatewayState, ticket: &str) -> VibexResult<Ws
     let record = state
         .tickets
         .lock()
-        .map_err(|_| gateway_state_error())?
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(ticket)
         .ok_or_else(|| {
             VibexError::new(
@@ -5525,8 +5576,8 @@ async fn handle_active_text(
             let compressible = rpc_response_compressible(&request);
             let chunked = subscriptions
                 .lock()
-                .map(|subscriptions| subscriptions.chunked_responses)
-                .unwrap_or(false);
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .chunked_responses;
             rpcs.spawn(async move {
                 let response = Box::pin(run_rpc_isolated(
                     state,
@@ -6124,7 +6175,9 @@ async fn subscribe_with_replay(
         .as_ref()
         .filter(|replay| can_order && wants_timeline && !replay.timelines.is_empty())
         .and_then(|replay| {
-            let mut active = subscriptions.lock().ok()?;
+            let mut active = subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let pump = active.timeline_replay.clone()?;
             active.next_replay_id = active.next_replay_id.wrapping_add(1);
             let id = active.next_replay_id;
@@ -6155,17 +6208,17 @@ async fn subscribe_with_replay(
     let catalog_in_range = replay.catalog.is_some_and(|cursor| {
         catalog_current || catalog.answers_delta(cursor.catalog_epoch, cursor.revision)
     });
-    let cursors = subscriptions
-        .lock()
-        .map(|subscriptions| {
-            replay
-                .timelines
-                .iter()
-                .filter(|cursor| subscriptions.wants_timeline_session(&cursor.session_id))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let cursors = {
+        let subscriptions = subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        replay
+            .timelines
+            .iter()
+            .filter(|cursor| subscriptions.wants_timeline_session(&cursor.session_id))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     let replaying = timeline && !cursors.is_empty() && pump.is_some();
     let out_of_range = |domain: &str| RemoteResyncRequired {
         domain: domain.to_string(),
@@ -6224,7 +6277,10 @@ fn update_subscriptions(
     let timeline_sessions = request
         .session_ids
         .map(|sessions| sessions.into_iter().collect::<HashSet<_>>());
-    if let Ok(mut active) = subscriptions.lock() {
+    {
+        let mut active = subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         active.topics.clear();
         active.timeline_sessions = timeline_sessions;
         for topic in request.topics {
@@ -6400,8 +6456,8 @@ fn spawn_notification_events(
                 Ok(notification) => {
                     let subscribed = subscriptions
                         .lock()
-                        .map(|subscriptions| subscriptions.contains("agent_notification"))
-                        .unwrap_or(false);
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .contains("agent_notification");
                     if !subscribed {
                         continue;
                     }
@@ -6453,9 +6509,10 @@ fn spawn_timeline_events(
     let mut events = agent_manager.subscribe();
     let generation = state.session_epoch;
     let (replay_sender, mut replayed) = mpsc::unbounded_channel::<ReplayBatch>();
-    if let Ok(mut subscriptions) = subscriptions.lock() {
-        subscriptions.timeline_replay = Some(replay_sender);
-    }
+    subscriptions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .timeline_replay = Some(replay_sender);
     tokio::spawn(async move {
         let mut domain_sequence = 0_u64;
         loop {
@@ -6467,22 +6524,17 @@ fn spawn_timeline_events(
                     // batch: its rows then follow both.
                     let (held, lagged) = subscriptions
                         .lock()
-                        .ok()
-                        .and_then(|mut subscriptions| {
-                            subscriptions
-                                .replay_hold
-                                .take_if(|hold| hold.id == id)
-                        })
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .replay_hold
+                        .take_if(|hold| hold.id == id)
                         .map(|hold| (hold.held, hold.lagged))
                         .unwrap_or_default();
                     let held = held_after_replay(&batch, held);
                     for event in batch.into_iter().chain(held) {
                         let wanted = subscriptions
                             .lock()
-                            .map(|subscriptions| {
-                                subscriptions.wants_timeline_session(&event.session_id)
-                            })
-                            .unwrap_or(false);
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .wants_timeline_session(&event.session_id);
                         let Ok(event) = remote_timeline_event(event) else {
                             continue;
                         };
@@ -6514,18 +6566,19 @@ fn spawn_timeline_events(
             };
             match received {
                 Ok(event) => {
-                    let wanted = subscriptions
-                        .lock()
-                        .map(|mut subscriptions| {
-                            if let Some(hold) = subscriptions.replay_hold.as_mut()
-                                && hold.sessions.contains(&event.session_id)
-                            {
-                                hold.held.push(event.clone());
-                                return false;
-                            }
+                    let wanted = {
+                        let mut subscriptions = subscriptions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(hold) = subscriptions.replay_hold.as_mut()
+                            && hold.sessions.contains(&event.session_id)
+                        {
+                            hold.held.push(event.clone());
+                            false
+                        } else {
                             subscriptions.wants_timeline_session(&event.session_id)
-                        })
-                        .unwrap_or(false);
+                        }
+                    };
                     if !wanted {
                         continue;
                     }
@@ -6546,13 +6599,10 @@ fn spawn_timeline_events(
                     // must not reach the client ahead of `Subscribed`.
                     let holding = subscriptions
                         .lock()
-                        .ok()
-                        .and_then(|mut subscriptions| {
-                            subscriptions
-                                .replay_hold
-                                .as_mut()
-                                .map(|hold| hold.lagged = true)
-                        })
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .replay_hold
+                        .as_mut()
+                        .map(|hold| hold.lagged = true)
                         .is_some();
                     if !holding {
                         let _ = send_json(&outbound, timeline_lag_resync(generation)).await;
@@ -6663,11 +6713,14 @@ fn spawn_domain_events(
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    let event = subscriptions.lock().ok().and_then(|subscriptions| {
+                    let event = {
+                        let subscriptions = subscriptions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         subscriptions
                             .wants_domain_event(&event.channel)
                             .then(|| subscriptions.shape_event(event))
-                    });
+                    };
                     if let Some(event) = event
                         && domain_event_permitted(device_role, permission_level, &event.channel)
                         && colleague_bot_event_origin.as_deref().is_none_or(|origin| {
@@ -6681,20 +6734,20 @@ fn spawn_domain_events(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let active = subscriptions
-                        .lock()
-                        .map(|subscriptions| {
-                            [
-                                "file", "git", "sidebar", "provider", "device", "bot", "runtime",
-                            ]
-                            .into_iter()
-                            .filter(|topic| {
-                                subscriptions.wants_domain_event(topic)
-                                    && domain_event_permitted(device_role, permission_level, topic)
-                            })
-                            .collect::<Vec<_>>()
+                    let active = {
+                        let subscriptions = subscriptions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        [
+                            "file", "git", "sidebar", "provider", "device", "bot", "runtime",
+                        ]
+                        .into_iter()
+                        .filter(|topic| {
+                            subscriptions.wants_domain_event(topic)
+                                && domain_event_permitted(device_role, permission_level, topic)
                         })
-                        .unwrap_or_default();
+                        .collect::<Vec<_>>()
+                    };
                     for domain in active {
                         if send_json(
                             &outbound,
@@ -8068,7 +8121,7 @@ fn cached_rpc_response(
     let mut cache = state
         .idempotency
         .lock()
-        .map_err(|_| gateway_state_error())?;
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.retain(|_, value| now - value.created_at_ms <= IDEMPOTENCY_CACHE_TTL_MS);
     Ok(cache
         .get(key)
@@ -8095,7 +8148,7 @@ fn store_cached_rpc_response(
     let mut cache = state
         .idempotency
         .lock()
-        .map_err(|_| gateway_state_error())?;
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if cache.len() >= MAX_IDEMPOTENCY_CACHE_ENTRIES
         && let Some(oldest) = cache
             .iter()
@@ -9143,11 +9196,11 @@ fn gateway_features(state: &GatewayState) -> Vec<String> {
     }
     features.extend(
         pairing_features(
-            state
+            !state
                 .pairing_routes
                 .lock()
-                .map(|routes| !routes.is_empty())
-                .unwrap_or(false),
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
             state.dispatcher.has_lan_pairing_source(),
             state
                 .dispatcher
@@ -17472,5 +17525,281 @@ mod tests {
         if let Some(task) = task {
             task.abort();
         }
+    }
+
+    #[test]
+    fn tls_identity_from_pem_files_bounds_reads_rejects_non_regular_and_allows_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_cert = b"-----BEGIN CERTIFICATE-----\nMIIBtest\n-----END CERTIFICATE-----\n";
+        let valid_key = b"-----BEGIN PRIVATE KEY-----\nMIIEtest\n-----END PRIVATE KEY-----\n";
+
+        let cert_path = dir.path().join("fullchain.pem");
+        let key_path = dir.path().join("privkey.pem");
+        std::fs::write(&cert_path, valid_cert).expect("write cert");
+        std::fs::write(&key_path, valid_key).expect("write key");
+
+        let loaded = RemoteGatewayTlsIdentity::from_pem_files(&cert_path, &key_path)
+            .expect("valid regular PEM files must load");
+        assert_eq!(loaded.certificate_chain_pem, valid_cert);
+        assert_eq!(loaded.private_key_pem, valid_key);
+
+        // Oversized PEM (> MAX_PEM_BYTES) returns remote_gateway_tls_identity_invalid while
+        // streaming only up to MAX_PEM_BYTES + 1 bytes.
+        let mut oversized_cert = b"-----BEGIN CERTIFICATE-----\n".to_vec();
+        oversized_cert.resize(RemoteGatewayTlsIdentity::MAX_PEM_BYTES + 64 * 1024, b'A');
+        oversized_cert.extend_from_slice(b"\n-----END CERTIFICATE-----\n");
+        let oversized_cert_path = dir.path().join("oversized-cert.pem");
+        std::fs::write(&oversized_cert_path, &oversized_cert).expect("write oversized cert");
+
+        let oversized_err =
+            RemoteGatewayTlsIdentity::from_pem_files(&oversized_cert_path, &key_path)
+                .expect_err("oversized cert PEM must be rejected");
+        assert_eq!(oversized_err.code, "remote_gateway_tls_identity_invalid");
+
+        let mut oversized_key = b"-----BEGIN PRIVATE KEY-----\n".to_vec();
+        oversized_key.resize(RemoteGatewayTlsIdentity::MAX_PEM_BYTES + 64 * 1024, b'B');
+        oversized_key.extend_from_slice(b"\n-----END PRIVATE KEY-----\n");
+        let oversized_key_path = dir.path().join("oversized-key.pem");
+        std::fs::write(&oversized_key_path, &oversized_key).expect("write oversized key");
+
+        let oversized_key_err =
+            RemoteGatewayTlsIdentity::from_pem_files(&cert_path, &oversized_key_path)
+                .expect_err("oversized key PEM must be rejected");
+        assert_eq!(
+            oversized_key_err.code,
+            "remote_gateway_tls_identity_invalid"
+        );
+
+        // Non-regular directory path returns remote_gateway_tls_identity_unreadable.
+        let subdir = dir.path().join("not-a-file");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        let dir_err = RemoteGatewayTlsIdentity::from_pem_files(&subdir, &key_path)
+            .expect_err("directory path must fail as unreadable");
+        assert_eq!(dir_err.code, "remote_gateway_tls_identity_unreadable");
+
+        let missing_err =
+            RemoteGatewayTlsIdentity::from_pem_files(dir.path().join("missing.pem"), &key_path)
+                .expect_err("missing PEM must fail as unreadable");
+        assert_eq!(missing_err.code, "remote_gateway_tls_identity_unreadable");
+
+        // Symlinks resolving to regular files (such as Let's Encrypt / certbot live links)
+        // must succeed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let live_dir = dir.path().join("live");
+            std::fs::create_dir(&live_dir).expect("create live dir");
+            let cert_link = live_dir.join("fullchain.pem");
+            let key_link = live_dir.join("privkey.pem");
+            symlink(&cert_path, &cert_link).expect("symlink cert");
+            symlink(&key_path, &key_link).expect("symlink key");
+
+            let symlink_loaded = RemoteGatewayTlsIdentity::from_pem_files(&cert_link, &key_link)
+                .expect("symlinked regular PEM files must succeed");
+            assert_eq!(symlink_loaded.certificate_chain_pem, valid_cert);
+            assert_eq!(symlink_loaded.private_key_pem, valid_key);
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_connections_pending_rpcs_subscriptions_and_zero_config_sessions_recover_from_poison()
+     {
+        // 1. ConnectionRegistry: connections + pending_device_rpcs poison recovery on disconnect
+        // cleanup and subsequent RPC completion.
+        let registry = ConnectionRegistry::default();
+        let conn_id = RequestId::new();
+        let device_id = DeviceId::new();
+        let (outbound_tx, _outbound_rx) = mpsc::channel(4);
+        let disconnect_rx = registry
+            .register_connection(
+                conn_id.clone(),
+                device_id.clone(),
+                RemoteDeviceRole::Client,
+                outbound_tx,
+                vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+                8,
+                false,
+                None,
+            )
+            .expect("register connection");
+
+        let req_id = RequestId::new();
+        let (rpc_tx, rpc_rx) = oneshot::channel();
+        registry.pending_device_rpcs.lock().unwrap().insert(
+            req_id.as_str().to_string(),
+            PendingDeviceRpc {
+                device_id: device_id.clone(),
+                connection_id: conn_id.clone(),
+                tx: rpc_tx,
+                attached_frame: None,
+            },
+        );
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = registry.connections.lock().unwrap();
+            panic!("poison registry connections");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = registry.pending_device_rpcs.lock().unwrap();
+            panic!("poison pending_device_rpcs");
+        }));
+        assert!(registry.connections.is_poisoned());
+        assert!(registry.pending_device_rpcs.is_poisoned());
+
+        assert_eq!(registry.active_count(), 1);
+        assert_eq!(registry.connected_device_ids(), vec![device_id.clone()]);
+        assert!(registry.device_has_capability(&device_id, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1));
+        assert_eq!(registry.connected_device_capabilities().len(), 1);
+        assert!(registry.connection_idle(&conn_id).is_some());
+        registry.touch_connection(&conn_id);
+        assert!(registry.attach_device_frame(&device_id, &req_id, vec![1, 2, 3]));
+        registry.disconnect_device(
+            &device_id,
+            RemoteCloseReason {
+                code: RemoteCloseCode::ServerShutdown,
+                message: "shutdown".to_string(),
+                retry: RemoteRetryClass::Reconnect,
+            },
+        );
+        assert!(disconnect_rx.borrow().is_some());
+
+        // Unregistering must remove the connection slot AND fail the pending RPC sender.
+        registry.unregister(&conn_id);
+        assert_eq!(registry.active_count(), 0);
+        let rpc_err = rpc_rx
+            .await
+            .expect("pending device RPC sender must be notified rather than dropped")
+            .expect_err("pending device RPC must fail with disconnect error");
+        assert_eq!(rpc_err.code, "remote_device_disconnected");
+
+        // Subsequent registration and RPC completion also recover cleanly.
+        let conn_id_2 = RequestId::new();
+        let (outbound_tx_2, _outbound_rx_2) = mpsc::channel(4);
+        let _rx2 = registry
+            .register_connection(
+                conn_id_2.clone(),
+                device_id.clone(),
+                RemoteDeviceRole::Client,
+                outbound_tx_2,
+                Vec::new(),
+                8,
+                false,
+                None,
+            )
+            .expect("register_connection must recover from poisoned connections");
+        let req_id_2 = RequestId::new();
+        let (rpc_tx_2, rpc_rx_2) = oneshot::channel();
+        registry
+            .pending_device_rpcs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                req_id_2.as_str().to_string(),
+                PendingDeviceRpc {
+                    device_id: device_id.clone(),
+                    connection_id: conn_id_2,
+                    tx: rpc_tx_2,
+                    attached_frame: None,
+                },
+            );
+        registry.complete_device_rpc(
+            &device_id,
+            RemoteDeviceRpcResponseV2::success(
+                req_id_2,
+                Some(serde_json::json!({ "ok": true })),
+                false,
+            ),
+        );
+        let completed = rpc_rx_2
+            .await
+            .expect("complete_device_rpc must deliver outcome after poison")
+            .expect("outcome ok");
+        assert!(completed.response.ok);
+
+        // 2. Subscriptions mutex recovery.
+        let subscriptions = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = subscriptions.lock().unwrap();
+            panic!("poison subscriptions");
+        }));
+        assert!(subscriptions.is_poisoned());
+        let accepted = update_subscriptions(
+            &subscriptions,
+            RemoteSubscribeRequestV2 {
+                subscription_id: "poison-sub".to_string(),
+                topics: vec!["sidebar".to_string(), "agent_session".to_string()],
+                cursors: Vec::new(),
+                session_ids: None,
+                replay: None,
+            },
+            RemoteDeviceRole::Client,
+            RemoteDevicePermissionLevel::FullControl,
+        );
+        assert!(accepted.topics.iter().any(|t| t == "sidebar"));
+        assert!(accepted.topics.iter().any(|t| t == "agent_session"));
+        assert!(
+            subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains("sidebar")
+        );
+
+        // 3. zero_config_lan_sessions mutex recovery on cleanup.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gateway = RemoteGateway::new(
+            RemoteGatewayConfig::default(),
+            RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled()),
+            dir.path().join("zero-config-poison.db"),
+            dir.path().join("identity.json"),
+        );
+        let identity = gateway.identity().expect("gateway identity");
+        let client_keypair = RelayKeypair::generate();
+        let hello = RemoteZeroConfigLanPairingHello {
+            client_peer_id: RelayPeerId::new(),
+            client_ephemeral_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(client_keypair.public_key_bytes()),
+            client_nonce: "poison-test-nonce-0123456789".to_string(),
+        };
+        let discovery = RemoteLanPairingDiscoverySummary {
+            schema_version: "vibex-lan-pairing.v1".to_string(),
+            window_id: RequestId::new(),
+            server_id: identity.server_id().to_string(),
+            server_identity_public_key: identity.public_key_base64(),
+            protocol_range: RemoteProtocolVersionRange::v2(),
+            permission_level: RemoteDevicePermissionLevel::FullControl,
+            expires_at_ms: unix_timestamp_ms() + 60_000,
+        };
+        let (_accepted, session) = establish_server_session(
+            &identity,
+            discovery,
+            4443,
+            "dGVzdC1jZXJ0".to_string(),
+            hello,
+            unix_timestamp_ms(),
+        )
+        .expect("establish zero-config session");
+        gateway
+            .inner
+            .zero_config_lan_sessions
+            .lock()
+            .unwrap()
+            .insert(session.session_id.clone(), session);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gateway.inner.zero_config_lan_sessions.lock().unwrap();
+            panic!("poison zero_config_lan_sessions");
+        }));
+        assert!(gateway.inner.zero_config_lan_sessions.is_poisoned());
+
+        gateway.stop_zero_config_listener().await;
+        assert!(
+            gateway
+                .inner
+                .zero_config_lan_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "stop_zero_config_listener must clear zero_config_lan_sessions even when poisoned"
+        );
     }
 }

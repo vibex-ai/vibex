@@ -415,9 +415,8 @@ impl BotHandle {
     }
 
     pub fn attach_forge(&self, forge: crate::ForgeHandle) {
-        if let Ok(mut guard) = self.service.forge.lock() {
-            *guard = Some(forge);
-        }
+        let mut guard = self.service.forge.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(forge);
     }
 
     pub fn attach_peer_pool(&self, peer_pool: crate::PeerPoolHandle) {
@@ -436,9 +435,12 @@ impl BotHandle {
                 }
             }),
         });
-        if let Ok(mut guard) = self.service.peer_pool.lock() {
-            *guard = Some(peer_pool);
-        }
+        let mut guard = self
+            .service
+            .peer_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(peer_pool);
     }
 
     pub fn list_peer_instances(&self) -> VibexResult<Vec<vibex_core::PeerInstanceSummary>> {
@@ -2708,7 +2710,32 @@ struct ActiveBotTurnContext {
     productive_tool_calls: usize,
 }
 
+struct ActiveTurnCleanup<'a> {
+    map: &'a Mutex<HashMap<VibexSessionId, Vec<(u64, ActiveBotTurnContext)>>>,
+    notify: &'a Notify,
+    session_id: VibexSessionId,
+    turn_token: u64,
+}
+
+impl Drop for ActiveTurnCleanup<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(stack) = guard.get_mut(&self.session_id) {
+                if let Some(pos) = stack.iter().rposition(|(tok, _)| *tok == self.turn_token) {
+                    stack.remove(pos);
+                }
+                if stack.is_empty() {
+                    guard.remove(&self.session_id);
+                }
+            }
+        }
+        self.notify.notify_one();
+    }
+}
+
 const PEER_DISPATCH_DEDUP_WINDOW_MS: i64 = 120_000;
+const MAX_RECENT_PEER_DISPATCHES: usize = 1_024;
 const ROOM_HANDOFF_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -3432,11 +3459,14 @@ impl BotService {
     }
 
     fn forge_handle(&self) -> Option<crate::ForgeHandle> {
-        self.forge.lock().ok().and_then(|g| g.clone())
+        self.forge.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn peer_pool(&self) -> Option<crate::PeerPoolHandle> {
-        self.peer_pool.lock().ok().and_then(|g| g.clone())
+        self.peer_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn list_peer_instances(&self) -> VibexResult<Vec<vibex_core::PeerInstanceSummary>> {
@@ -4550,7 +4580,7 @@ impl BotService {
         });
         let snapshot = tracker.snapshot();
         {
-            let mut map = self.first_look.lock().expect("first_look lock poisoned");
+            let mut map = self.first_look.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(bot.id.clone(), tracker);
         }
 
@@ -4989,42 +5019,79 @@ impl BotService {
                 );
             }
             self.memory.remove_bot_lock(bot_id);
-            if let Ok(mut map) = self.first_look.lock() {
+            {
+                let mut map = self.first_look.lock().unwrap_or_else(|e| e.into_inner());
                 map.remove(bot_id);
             }
-            if let Ok(mut map) = self.pending_paused_wakes.lock() {
+            {
+                let mut map = self
+                    .pending_paused_wakes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 map.remove(bot_id);
             }
-            if let Ok(mut map) = self.deferred_busy_wakes.lock() {
+            {
+                let mut map = self
+                    .deferred_busy_wakes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 map.retain(|(bid, _), _| bid != bot_id);
             }
-            if let Ok(mut map) = self.bot_dispatch_gates.lock() {
+            {
+                let mut map = self
+                    .bot_dispatch_gates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 map.remove(bot_id);
             }
-            if let Ok(mut map) = self.session_dispatch_gates.lock() {
+            {
+                let mut map = self
+                    .session_dispatch_gates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 map.retain(|(bid, _), _| bid != bot_id);
             }
-            if let Ok(mut map) = self.last_turn_seen_ms.lock() {
+            {
+                let mut map = self
+                    .last_turn_seen_ms
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for sid in &linked_session_ids {
                     map.remove(sid);
                 }
             }
-            if let Ok(mut set) = self.explicit_forget_sessions.lock() {
+            {
+                let mut set = self
+                    .explicit_forget_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for sid in &linked_session_ids {
                     set.remove(sid);
                 }
             }
-            if let Ok(mut map) = self.stall_trackers.lock() {
+            {
+                let mut map = self
+                    .stall_trackers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for sid in &linked_session_ids {
                     map.remove(sid);
                 }
             }
-            if let Ok(mut map) = self.active_turn_contexts.lock() {
+            {
+                let mut map = self
+                    .active_turn_contexts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for sid in &linked_session_ids {
                     map.remove(sid);
                 }
             }
-            if let Ok(mut map) = self.recent_peer_dispatches.lock() {
+            {
+                let mut map = self
+                    .recent_peer_dispatches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 map.retain(|key, _| &key.from_bot_id != bot_id && &key.to_bot_id != bot_id);
             }
             self.emit(BotEvent::BotDeleted {
@@ -5296,8 +5363,10 @@ impl BotService {
     fn current_standby_memory_pressure(
         &self,
     ) -> vibex_agent_acp::memory_pressure::MemoryPressureLevel {
-        if let Ok(guard) = self.standby_pressure_override.lock()
-            && let Some(level) = *guard
+        if let Some(level) = *self
+            .standby_pressure_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
         {
             return level;
         }
@@ -5417,8 +5486,8 @@ impl BotService {
         if let Some(override_dir) = self
             .standby_home_dir_override
             .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
         {
             return Some(override_dir);
         }
@@ -5427,9 +5496,10 @@ impl BotService {
 
     #[cfg(test)]
     fn set_standby_home_dir_override(&self, dir: Option<PathBuf>) {
-        if let Ok(mut guard) = self.standby_home_dir_override.lock() {
-            *guard = dir;
-        }
+        *self
+            .standby_home_dir_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = dir;
     }
 
     fn lookup_session_native_id(&self, session_id: &VibexSessionId) -> Option<String> {
@@ -5488,11 +5558,13 @@ impl BotService {
             let _ = ledger.unregister(&native_id);
             return None;
         }
-        if let Ok(mut pool) = self.standby_pool.lock()
-            && let Some(entry) = pool.get_mut(bot_id)
-            && entry.session_id == *session_id
         {
-            entry.registered_native_session_id = Some(native_id.clone());
+            let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = pool.get_mut(bot_id)
+                && entry.session_id == *session_id
+            {
+                entry.registered_native_session_id = Some(native_id.clone());
+            }
         }
         Some(native_id)
     }
@@ -5680,13 +5752,15 @@ impl BotService {
         recorded_native_id: Option<&str>,
     ) {
         let mut fallback_agent_id: Option<String> = None;
-        if let Ok(mut pool) = self.standby_pool.lock()
-            && pool
+        {
+            let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool
                 .get(bot_id)
                 .is_some_and(|entry| entry.session_id == *session_id)
-            && let Some(removed) = pool.remove(bot_id)
-        {
-            fallback_agent_id = Some(removed.agent_id);
+                && let Some(removed) = pool.remove(bot_id)
+            {
+                fallback_agent_id = Some(removed.agent_id);
+            }
         }
         let (live_native_id, session_agent_id, removed_standby_link, still_claimed_visible) = {
             let Ok(conn) = self.open() else {
@@ -5900,10 +5974,11 @@ impl BotService {
             if entry.fingerprint == fingerprint
                 && self.is_standby_session_healthy(&entry.session_id)
             {
-                if let Ok(mut pool) = self.standby_pool.lock()
-                    && let Some(slot) = pool.get_mut(&bot.id)
                 {
-                    slot.last_touched_ms = now_ms;
+                    let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(slot) = pool.get_mut(&bot.id) {
+                        slot.last_touched_ms = now_ms;
+                    }
                 }
                 if entry.registered_native_session_id.is_none() {
                     let _ = self.register_standby_prepared_ledger(
@@ -6061,10 +6136,11 @@ impl BotService {
 
     async fn invalidate_standby_for_bot_locked(&self, bot_id: &BotId) {
         let mut victims: Vec<(VibexSessionId, Option<String>)> = Vec::new();
-        if let Ok(mut pool) = self.standby_pool.lock()
-            && let Some(entry) = pool.remove(bot_id)
         {
-            victims.push((entry.session_id, entry.registered_native_session_id));
+            let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = pool.remove(bot_id) {
+                victims.push((entry.session_id, entry.registered_native_session_id));
+            }
         }
         if let Ok(conn) = self.open()
             && let Ok(links) = BotSessionRepository::list_standby_for_bot(&conn, bot_id)
@@ -6095,7 +6171,8 @@ impl BotService {
 
     async fn evict_all_standby_locked(&self) {
         let mut victims: Vec<(BotId, VibexSessionId, Option<String>)> = Vec::new();
-        if let Ok(mut pool) = self.standby_pool.lock() {
+        {
+            let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
             for (bid, entry) in pool.drain() {
                 victims.push((bid, entry.session_id, entry.registered_native_session_id));
             }
@@ -6616,8 +6693,9 @@ impl BotService {
         let has_active_bot_turn = self
             .active_turn_contexts
             .lock()
-            .ok()
-            .is_some_and(|map| map.get(session_id).is_some_and(|stack| !stack.is_empty()));
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .is_some_and(|stack| !stack.is_empty());
         let has_in_flight_turn = self.manager.session_turn_in_flight(session_id);
         let has_pending_submission =
             MessageSubmissionRepository::has_non_terminal_for_session(conn, session_id)?;
@@ -6935,10 +7013,11 @@ impl BotService {
     }
 
     fn live_active_turn_authority(&self, session_id: &VibexSessionId) -> Option<BotInputAuthority> {
-        self.active_turn_contexts.lock().ok().and_then(|map| {
-            map.get(session_id)
-                .and_then(|stack| stack.last().map(|(_, ctx)| ctx.authority))
-        })
+        self.active_turn_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .and_then(|stack| stack.last().map(|(_, ctx)| ctx.authority))
     }
 
     fn format_owner_steer_provider_text(
@@ -7008,18 +7087,23 @@ impl BotService {
             .await?;
 
         if result.outcome == SteerMessageOutcome::Injected {
-            if let Ok(mut map) = self.active_turn_contexts.lock()
-                && let Some((_, ctx)) = map.get_mut(&session_id).and_then(|stack| stack.last_mut())
-                && ctx.authority == BotInputAuthority::Owner
-                && !raw_steer_text.trim().is_empty()
             {
-                match ctx.user_turn_text.as_mut() {
-                    Some(existing) if !existing.is_empty() => {
-                        existing.push_str("\n\n");
-                        existing.push_str(&raw_steer_text);
-                    }
-                    _ => {
-                        ctx.user_turn_text = Some(raw_steer_text);
+                let mut map = self
+                    .active_turn_contexts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((_, ctx)) = map.get_mut(&session_id).and_then(|stack| stack.last_mut())
+                    && ctx.authority == BotInputAuthority::Owner
+                    && !raw_steer_text.trim().is_empty()
+                {
+                    match ctx.user_turn_text.as_mut() {
+                        Some(existing) if !existing.is_empty() => {
+                            existing.push_str("\n\n");
+                            existing.push_str(&raw_steer_text);
+                        }
+                        _ => {
+                            ctx.user_turn_text = Some(raw_steer_text);
+                        }
                     }
                 }
             }
@@ -7261,7 +7345,7 @@ impl BotService {
             let mut map = self
                 .last_turn_seen_ms
                 .lock()
-                .expect("last_turn_seen_ms lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             map.insert(target_session_id.clone(), now).unwrap_or(0)
         };
         let memory_deltas = if last_seen > 0 {
@@ -7341,37 +7425,16 @@ impl BotService {
             let mut set = self
                 .explicit_forget_sessions
                 .lock()
-                .expect("explicit_forget_sessions lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             set.remove(&target_session_id);
         }
 
         let turn_token = self.next_turn_token.fetch_add(1, Ordering::Relaxed);
-        struct ActiveTurnCleanup<'a> {
-            map: &'a Mutex<HashMap<VibexSessionId, Vec<(u64, ActiveBotTurnContext)>>>,
-            notify: &'a Notify,
-            session_id: VibexSessionId,
-            turn_token: u64,
-        }
-        impl Drop for ActiveTurnCleanup<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut guard) = self.map.lock()
-                    && let Some(stack) = guard.get_mut(&self.session_id)
-                {
-                    if let Some(pos) = stack.iter().rposition(|(tok, _)| *tok == self.turn_token) {
-                        stack.remove(pos);
-                    }
-                    if stack.is_empty() {
-                        guard.remove(&self.session_id);
-                    }
-                }
-                self.notify.notify_one();
-            }
-        }
         {
             let mut contexts = self
                 .active_turn_contexts
                 .lock()
-                .expect("active_turn_contexts lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             contexts
                 .entry(target_session_id.clone())
                 .or_default()
@@ -7464,7 +7527,11 @@ impl BotService {
             }
         };
 
-        let turn_ctx_snapshot = self.active_turn_contexts.lock().ok().and_then(|mut map| {
+        let turn_ctx_snapshot = {
+            let mut map = self
+                .active_turn_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let removed = map.get_mut(&target_session_id).and_then(|stack| {
                 let pos = stack.iter().rposition(|(tok, _)| *tok == turn_token)?;
                 Some(stack.remove(pos).1)
@@ -7476,14 +7543,14 @@ impl BotService {
                 map.remove(&target_session_id);
             }
             removed
-        });
+        };
         self.turn_finished_notify.notify_one();
 
         let explicit_forget = {
             let mut set = self
                 .explicit_forget_sessions
                 .lock()
-                .expect("explicit_forget_sessions lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             set.remove(&target_session_id)
         };
         if let Ok(restored) =
@@ -7544,15 +7611,18 @@ impl BotService {
             if let Ok(conn) = self.open() {
                 let _ = BotRepository::mark_first_look_completed(&conn, &bot.id);
             }
-            if let Ok(mut map) = self.first_look.lock()
-                && let Some(tracker) = map.get_mut(&bot.id)
-            {
-                tracker.record_outcome(VerifiedCheckOutcome {
-                    key: "first_reply".to_string(),
-                    succeeded: true,
-                    detail: Some("Completed first orientation turn".to_string()),
-                });
-                let snapshot = tracker.snapshot();
+            let snapshot = {
+                let mut map = self.first_look.lock().unwrap_or_else(|e| e.into_inner());
+                map.get_mut(&bot.id).map(|tracker| {
+                    tracker.record_outcome(VerifiedCheckOutcome {
+                        key: "first_reply".to_string(),
+                        succeeded: true,
+                        detail: Some("Completed first orientation turn".to_string()),
+                    });
+                    tracker.snapshot()
+                })
+            };
+            if let Some(snapshot) = snapshot {
                 self.emit(BotEvent::FirstLookUpdated { snapshot });
             }
         }
@@ -7813,8 +7883,9 @@ impl BotService {
         } else {
             self.first_look
                 .lock()
-                .ok()
-                .and_then(|map| map.get(&bot.id).map(FirstLookTracker::snapshot))
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&bot.id)
+                .map(FirstLookTracker::snapshot)
         };
 
         let dismissed_offers = self
@@ -8258,10 +8329,11 @@ impl BotService {
         query: &str,
     ) -> VibexResult<Option<BotMemoryJournalEntry>> {
         let bot = self.get_bot(bot_id)?;
-        if let Some(sid) = session_id
-            && let Ok(mut set) = self.explicit_forget_sessions.lock()
-        {
-            set.insert(sid.clone());
+        if let Some(sid) = session_id {
+            self.explicit_forget_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(sid.clone());
         }
         let entry = self
             .memory
@@ -9896,10 +9968,12 @@ impl BotService {
     }
 
     fn is_bot_session_busy(&self, session_id: &VibexSessionId) -> bool {
-        if let Ok(contexts) = self.active_turn_contexts.lock()
-            && contexts
-                .get(session_id)
-                .is_some_and(|stack| !stack.is_empty())
+        if self
+            .active_turn_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .is_some_and(|stack| !stack.is_empty())
         {
             return true;
         }
@@ -9918,13 +9992,15 @@ impl BotService {
         parent_session_id: &VibexSessionId,
         wakes: impl IntoIterator<Item = QueuedWorkerWake>,
     ) {
-        if let Ok(mut map) = self.deferred_busy_wakes.lock() {
-            let entry = map
-                .entry((bot_id.clone(), parent_session_id.clone()))
-                .or_default();
-            for wake in wakes {
-                entry.insert(wake.delegation_id.clone(), wake);
-            }
+        let mut map = self
+            .deferred_busy_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry((bot_id.clone(), parent_session_id.clone()))
+            .or_default();
+        for wake in wakes {
+            entry.insert(wake.delegation_id.clone(), wake);
         }
     }
 
@@ -9932,9 +10008,10 @@ impl BotService {
         &self,
     ) -> Vec<((BotId, VibexSessionId), Vec<QueuedWorkerWake>)> {
         let bucket_keys: Vec<(BotId, VibexSessionId)> = {
-            let Ok(map) = self.deferred_busy_wakes.lock() else {
-                return Vec::new();
-            };
+            let map = self
+                .deferred_busy_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             map.keys().cloned().collect()
         };
         if bucket_keys.is_empty() {
@@ -9948,13 +10025,15 @@ impl BotService {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(ready_buckets.len());
-        if let Ok(mut map) = self.deferred_busy_wakes.lock() {
-            for key in ready_buckets {
-                if let Some(wakes) = map.remove(&key) {
-                    let list: Vec<QueuedWorkerWake> = wakes.into_values().collect();
-                    if !list.is_empty() {
-                        out.push((key, list));
-                    }
+        let mut map = self
+            .deferred_busy_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in ready_buckets {
+            if let Some(wakes) = map.remove(&key) {
+                let list: Vec<QueuedWorkerWake> = wakes.into_values().collect();
+                if !list.is_empty() {
+                    out.push((key, list));
                 }
             }
         }
@@ -10043,17 +10122,19 @@ impl BotService {
             return;
         }
         if bot.paused {
-            if let Ok(mut map) = self.pending_paused_wakes.lock() {
-                let entry = map.entry(bot_id.clone()).or_default();
-                for wake in wakes {
-                    if let Some(existing) = entry
-                        .iter_mut()
-                        .find(|existing| existing.delegation_id == wake.delegation_id)
-                    {
-                        *existing = wake;
-                    } else {
-                        entry.push(wake);
-                    }
+            let mut map = self
+                .pending_paused_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(bot_id.clone()).or_default();
+            for wake in wakes {
+                if let Some(existing) = entry
+                    .iter_mut()
+                    .find(|existing| existing.delegation_id == wake.delegation_id)
+                {
+                    *existing = wake;
+                } else {
+                    entry.push(wake);
                 }
             }
             return;
@@ -11361,10 +11442,14 @@ impl BotService {
         &self,
         session_id: &VibexSessionId,
     ) -> Option<(BotInputAuthority, Option<String>)> {
-        if let Ok(map) = self.active_turn_contexts.lock()
-            && let Some((_, ctx)) = map.get(session_id).and_then(|stack| stack.last())
         {
-            return Some((ctx.authority, ctx.user_turn_text.clone()));
+            let map = self
+                .active_turn_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((_, ctx)) = map.get(session_id).and_then(|stack| stack.last()) {
+                return Some((ctx.authority, ctx.user_turn_text.clone()));
+            }
         }
         let conn = self.open().ok()?;
         let msg = TimelineRepository::latest_user_message(&conn, session_id).ok()??;
@@ -11386,10 +11471,14 @@ impl BotService {
     }
 
     fn mark_noop_turn(&self, session_id: &VibexSessionId, reason: &str) -> VibexResult<()> {
-        if let Ok(mut map) = self.active_turn_contexts.lock()
-            && let Some((_, ctx)) = map.get_mut(session_id).and_then(|stack| stack.last_mut())
         {
-            ctx.noop_marked = true;
+            let mut map = self
+                .active_turn_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((_, ctx)) = map.get_mut(session_id).and_then(|stack| stack.last_mut()) {
+                ctx.noop_marked = true;
+            }
         }
         let mut conn = self.open()?;
         let bot_id =
@@ -11419,17 +11508,20 @@ impl BotService {
     }
 
     fn record_productive_tool_call(&self, session_id: &VibexSessionId) {
-        if let Ok(mut map) = self.active_turn_contexts.lock()
-            && let Some((_, ctx)) = map.get_mut(session_id).and_then(|stack| stack.last_mut())
-        {
+        let mut map = self
+            .active_turn_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, ctx)) = map.get_mut(session_id).and_then(|stack| stack.last_mut()) {
             ctx.productive_tool_calls = ctx.productive_tool_calls.saturating_add(1);
         }
     }
 
     fn reset_stall_tracker(&self, session_id: &VibexSessionId) {
-        if let Ok(mut trackers) = self.stall_trackers.lock() {
-            trackers.remove(session_id);
-        }
+        self.stall_trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
     }
 
     fn extract_session_btw_messages(
@@ -12566,6 +12658,18 @@ impl BotService {
         map.retain(|_, entry| {
             now_ms.saturating_sub(entry.dispatched_at_ms) < PEER_DISPATCH_DEDUP_WINDOW_MS
         });
+        if !map.contains_key(&key) {
+            while map.len() >= MAX_RECENT_PEER_DISPATCHES {
+                let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.dispatched_at_ms)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest_key);
+            }
+        }
         map.insert(
             key,
             RecentPeerDispatch {
@@ -13134,9 +13238,10 @@ impl BotService {
         if trace_id.trim().is_empty() && idempotency_key.trim().is_empty() {
             return;
         }
-        let Ok(mut map) = self.peer_collab_statuses.lock() else {
-            return;
-        };
+        let mut map = self
+            .peer_collab_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let now_ms = unix_timestamp_ms();
         map.insert(
             (
@@ -13218,9 +13323,10 @@ impl BotService {
         }
 
         // 2. Fall back to in-memory cache, strictly enforcing origin tenant ownership.
-        let Ok(map) = self.peer_collab_statuses.lock() else {
-            return vibex_core::PeerCollaborationStatusResponse::default();
-        };
+        let map = self
+            .peer_collab_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let origin_matches = |entry: &PeerCollaborationStatusEntry| -> bool {
             match (
                 verified_origin.as_deref(),
@@ -16241,7 +16347,7 @@ impl BotService {
             let rate_check = self
                 .peer_rate_limiter
                 .lock()
-                .expect("peer_rate_limiter lock poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .check_and_record(&origin_instance_id, &target_bot.id, now_ms);
             if let Err(limit_err) = rate_check {
                 self.record_peer_link_audit(
@@ -17498,7 +17604,7 @@ impl BotService {
             let mut trackers = self
                 .stall_trackers
                 .lock()
-                .expect("stall_trackers lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             trackers
                 .entry(session_id.clone())
                 .or_default()
@@ -17519,7 +17625,7 @@ impl BotService {
             let mut trackers = self
                 .stall_trackers
                 .lock()
-                .expect("stall_trackers lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             trackers
                 .entry(session_id.clone())
                 .or_default()
@@ -17875,15 +17981,18 @@ impl BotService {
                         defer_typing_indicator,
                     )
                     .await
-                    && let Ok(mut guard) = unreachable_clone.lock()
                 {
-                    guard.push(target_ref);
+                    unreachable_clone
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(target_ref);
                 }
             }
         });
         futures_util::future::join_all(dispatch_futures).await;
 
-        if let Ok(mut guard) = unreachable.lock() {
+        {
+            let mut guard = unreachable.lock().unwrap_or_else(|e| e.into_inner());
             outcome.unreachable_members = std::mem::take(&mut *guard);
         }
 
@@ -34534,5 +34643,415 @@ mod tests {
             .write_offers_for_slug(blocked_slug, &offers)
             .expect_err("blocked parent dir must fail offers write");
         assert_eq!(mkdir_off_err.code, "bot_offers_write_failed");
+    }
+
+    #[tokio::test]
+    async fn active_turn_cleanup_drop_and_bot_runtime_service_recover_from_poisoned_mutexes() {
+        // 1. Direct ActiveTurnCleanup::drop poison recovery: never strands a dead turn token.
+        let active_map: Mutex<HashMap<VibexSessionId, Vec<(u64, ActiveBotTurnContext)>>> =
+            Mutex::new(HashMap::new());
+        let notify = Notify::new();
+        let sid = VibexSessionId::new();
+        {
+            let mut guard = active_map.lock().unwrap();
+            guard.insert(
+                sid.clone(),
+                vec![
+                    (
+                        1,
+                        ActiveBotTurnContext {
+                            authority: BotInputAuthority::Owner,
+                            user_turn_text: Some("first".to_string()),
+                            noop_marked: false,
+                            productive_tool_calls: 0,
+                        },
+                    ),
+                    (
+                        2,
+                        ActiveBotTurnContext {
+                            authority: BotInputAuthority::Owner,
+                            user_turn_text: Some("second".to_string()),
+                            noop_marked: false,
+                            productive_tool_calls: 0,
+                        },
+                    ),
+                ],
+            );
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = active_map.lock().unwrap();
+            panic!("poison active_turn_contexts during unwind");
+        }));
+        assert!(active_map.is_poisoned());
+
+        {
+            let _cleanup1 = ActiveTurnCleanup {
+                map: &active_map,
+                notify: &notify,
+                session_id: sid.clone(),
+                turn_token: 1,
+            };
+        }
+        {
+            let guard = active_map.lock().unwrap_or_else(|e| e.into_inner());
+            let stack = guard.get(&sid).expect("token 2 should remain");
+            assert_eq!(stack.len(), 1);
+            assert_eq!(stack[0].0, 2);
+        }
+        {
+            let _cleanup2 = ActiveTurnCleanup {
+                map: &active_map,
+                notify: &notify,
+                session_id: sid.clone(),
+                turn_token: 2,
+            };
+        }
+        assert!(
+            active_map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .is_none(),
+            "dropping final ActiveTurnCleanup must remove empty session entry even when poisoned"
+        );
+
+        // 2. BotRuntimeService mutexes recover across creation, turn tracking, wakes, standby,
+        // peer collaboration, and delete_bot cleanup.
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+        let service = &bots.service;
+
+        let had_forge = service.forge_handle().is_some();
+        let had_peer_pool = service.peer_pool().is_some();
+        assert!(had_forge, "DesktopRuntime should attach a forge handle");
+
+        let poison_mutex = |f: &dyn Fn()| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        };
+        poison_mutex(&|| {
+            let _g = service.first_look.lock().unwrap();
+            panic!("poison first_look");
+        });
+        poison_mutex(&|| {
+            let _g = service.active_turn_contexts.lock().unwrap();
+            panic!("poison active_turn_contexts");
+        });
+        poison_mutex(&|| {
+            let _g = service.explicit_forget_sessions.lock().unwrap();
+            panic!("poison explicit_forget_sessions");
+        });
+        poison_mutex(&|| {
+            let _g = service.last_turn_seen_ms.lock().unwrap();
+            panic!("poison last_turn_seen_ms");
+        });
+        poison_mutex(&|| {
+            let _g = service.stall_trackers.lock().unwrap();
+            panic!("poison stall_trackers");
+        });
+        poison_mutex(&|| {
+            let _g = service.deferred_busy_wakes.lock().unwrap();
+            panic!("poison deferred_busy_wakes");
+        });
+        poison_mutex(&|| {
+            let _g = service.pending_paused_wakes.lock().unwrap();
+            panic!("poison pending_paused_wakes");
+        });
+        poison_mutex(&|| {
+            let _g = service.bot_dispatch_gates.lock().unwrap();
+            panic!("poison bot_dispatch_gates");
+        });
+        poison_mutex(&|| {
+            let _g = service.session_dispatch_gates.lock().unwrap();
+            panic!("poison session_dispatch_gates");
+        });
+        poison_mutex(&|| {
+            let _g = service.recent_peer_dispatches.lock().unwrap();
+            panic!("poison recent_peer_dispatches");
+        });
+        poison_mutex(&|| {
+            let _g = service.peer_collab_statuses.lock().unwrap();
+            panic!("poison peer_collab_statuses");
+        });
+        poison_mutex(&|| {
+            let _g = service.peer_rate_limiter.lock().unwrap();
+            panic!("poison peer_rate_limiter");
+        });
+        poison_mutex(&|| {
+            let _g = service.standby_pool.lock().unwrap();
+            panic!("poison standby_pool");
+        });
+        poison_mutex(&|| {
+            let _g = service.standby_pressure_override.lock().unwrap();
+            panic!("poison standby_pressure_override");
+        });
+        poison_mutex(&|| {
+            let _g = service.standby_home_dir_override.lock().unwrap();
+            panic!("poison standby_home_dir_override");
+        });
+        poison_mutex(&|| {
+            let _g = service.forge.lock().unwrap();
+            panic!("poison forge");
+        });
+        poison_mutex(&|| {
+            let _g = service.peer_pool.lock().unwrap();
+            panic!("poison peer_pool");
+        });
+
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Poison Recovery Bot".to_string(),
+                description: Some("Verifies poisoned mutex recovery".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: Some(BotAutonomyPreset::StandardEngineering),
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create_bot must recover from poisoned first_look mutex");
+        let status = service
+            .get_bot_status(&bot.id)
+            .expect("get_bot_status must recover from poisoned first_look mutex");
+        assert!(status.first_look.is_some());
+
+        let turn_sid = bot
+            .home_session_id
+            .clone()
+            .unwrap_or_else(VibexSessionId::new);
+        {
+            let mut map = service
+                .active_turn_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(
+                turn_sid.clone(),
+                vec![(
+                    42,
+                    ActiveBotTurnContext {
+                        authority: BotInputAuthority::Owner,
+                        user_turn_text: Some("hello".to_string()),
+                        noop_marked: false,
+                        productive_tool_calls: 0,
+                    },
+                )],
+            );
+        }
+        assert!(service.is_bot_session_busy(&turn_sid));
+        assert_eq!(
+            service.live_active_turn_authority(&turn_sid),
+            Some(BotInputAuthority::Owner)
+        );
+        assert_eq!(
+            service.active_turn_context(&turn_sid),
+            Some((BotInputAuthority::Owner, Some("hello".to_string())))
+        );
+        service.record_productive_tool_call(&turn_sid);
+        assert_eq!(
+            service
+                .active_turn_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&turn_sid)
+                .and_then(|s| s.last())
+                .map(|(_, c)| c.productive_tool_calls),
+            Some(1)
+        );
+
+        let wake = QueuedWorkerWake {
+            bot_id: bot.id.clone(),
+            parent_session_id: turn_sid.clone(),
+            delegation_id: AgentDelegationId::new(),
+            worker_title: "worker".to_string(),
+            worker_state: AgentSessionState::Idle,
+            evidence: "done".to_string(),
+        };
+        service.park_deferred_busy_wakes(&bot.id, &turn_sid, [wake]);
+        assert!(
+            service.take_ready_deferred_busy_wakes().is_empty(),
+            "busy session should keep deferred wakes parked"
+        );
+        service
+            .active_turn_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&turn_sid);
+        let ready = service.take_ready_deferred_busy_wakes();
+        assert_eq!(ready.len(), 1);
+
+        assert!(service.record_stall_continuation(&turn_sid, 0).is_none());
+        service.reset_stall_tracker(&turn_sid);
+        assert!(
+            !service
+                .stall_trackers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&turn_sid)
+        );
+
+        service.set_standby_home_dir_override(Some(home.path().to_path_buf()));
+        assert_eq!(service.standby_home_dir(), Some(home.path().to_path_buf()));
+        assert_eq!(
+            service.current_standby_memory_pressure(),
+            vibex_agent_acp::memory_pressure::MemoryPressureLevel::Plenty
+        );
+        assert_eq!(service.forge_handle().is_some(), had_forge);
+        assert_eq!(service.peer_pool().is_some(), had_peer_pool);
+
+        service.record_peer_collaboration_status(
+            Some("peer-origin"),
+            "trace-poison",
+            "idemp-poison",
+            vibex_core::BotRemoteDelegationStatus::Running,
+            Some("in progress".to_string()),
+            None,
+        );
+        let collab_status = service.get_peer_collaboration_status_for_sender(
+            "trace-poison",
+            "idemp-poison",
+            "peer-origin · remote",
+        );
+        assert!(collab_status.found);
+
+        // Populate state tied to the bot before delete_bot cleanup.
+        service
+            .explicit_forget_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(turn_sid.clone());
+        service
+            .last_turn_seen_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(turn_sid.clone(), 12345);
+        service
+            .pending_paused_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bot.id.clone(), Vec::new());
+        let dedup_key = PeerDispatchDedupKey {
+            origin_instance_id: None,
+            from_bot_id: bot.id.clone(),
+            to_bot_id: BotId::new(),
+            kind: BotPeerMessageKind::Status,
+            idempotency_key: Some("k1".to_string()),
+            normalized_title: "t".to_string(),
+            normalized_message: "m".to_string(),
+        };
+        service.record_recent_peer_dispatch(dedup_key.clone(), unix_timestamp_ms(), None, None);
+
+        assert!(
+            bots.delete_bot(&bot.id)
+                .await
+                .expect("delete_bot must succeed across poisoned mutexes")
+        );
+        assert!(
+            !service
+                .first_look
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&bot.id)
+        );
+        assert!(
+            !service
+                .pending_paused_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&bot.id)
+        );
+        assert!(
+            !service
+                .recent_peer_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&dedup_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_peer_dispatches_prunes_expired_and_caps_at_1024_evicting_oldest() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let service = &runtime.bots().service;
+        let from_bot = BotId::new();
+        let to_bot = BotId::new();
+        let base_ms: i64 = 1_000_000;
+
+        let make_key = |idx: usize| PeerDispatchDedupKey {
+            origin_instance_id: Some("peer-1".to_string()),
+            from_bot_id: from_bot.clone(),
+            to_bot_id: to_bot.clone(),
+            kind: BotPeerMessageKind::Status,
+            idempotency_key: Some(format!("idemp-{idx:05}")),
+            normalized_title: "title".to_string(),
+            normalized_message: format!("msg-{idx}"),
+        };
+
+        let total = MAX_RECENT_PEER_DISPATCHES + 32;
+        for idx in 0..total {
+            service.record_recent_peer_dispatch(make_key(idx), base_ms + idx as i64, None, None);
+            let len = service
+                .recent_peer_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            assert!(
+                len <= MAX_RECENT_PEER_DISPATCHES,
+                "recent_peer_dispatches exceeded cap: {len}"
+            );
+        }
+
+        let last_ms = base_ms + total as i64;
+        assert_eq!(
+            service
+                .recent_peer_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            MAX_RECENT_PEER_DISPATCHES
+        );
+        // Oldest 32 entries must have been evicted; newest must survive.
+        assert!(
+            service
+                .check_recent_peer_dispatch(&make_key(0), last_ms)
+                .is_none()
+        );
+        assert!(
+            service
+                .check_recent_peer_dispatch(&make_key(31), last_ms)
+                .is_none()
+        );
+        assert!(
+            service
+                .check_recent_peer_dispatch(&make_key(total - 1), last_ms)
+                .is_some()
+        );
+
+        // Advancing beyond the dedup window opportunistically prunes all expired entries.
+        assert!(
+            service
+                .check_recent_peer_dispatch(
+                    &make_key(total - 1),
+                    last_ms + PEER_DISPATCH_DEDUP_WINDOW_MS + 1,
+                )
+                .is_none()
+        );
+        assert!(
+            service
+                .recent_peer_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
     }
 }
