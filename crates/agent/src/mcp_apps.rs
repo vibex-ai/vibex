@@ -533,13 +533,63 @@ impl<T: McpAppTransport> McpAppClient<T> {
     }
 }
 
+struct StdioChildGuard {
+    child: Option<Child>,
+    #[cfg(unix)]
+    pgid: Option<u32>,
+}
+
+impl StdioChildGuard {
+    fn new(child: Child) -> Self {
+        #[cfg(unix)]
+        let pgid = child.id();
+        Self {
+            child: Some(child),
+            #[cfg(unix)]
+            pgid,
+        }
+    }
+
+    fn child_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
+    }
+}
+
+impl Drop for StdioChildGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self
+            .pgid
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 0)
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // SAFETY: POSIX `kill(-pgid, SIGKILL)` (SIGKILL == 9 across Unix targets)
+            // terminates the isolated process group created via `cmd.process_group(0)`.
+            unsafe {
+                let _ = kill(-pgid, 9);
+            }
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+        }
+    }
+}
+
 /// Line-delimited JSON-RPC transport over any async reader/writer pair (child
 /// process stdio or in-memory duplex streams for tests).
 pub struct StreamMcpTransport<R, W> {
     io: AsyncMutex<(BufReader<R>, W)>,
     next_id: AtomicU64,
     max_line_bytes: usize,
-    _child: Option<AsyncMutex<Child>>,
+    _child: Option<StdioChildGuard>,
 }
 
 impl<R, W> StreamMcpTransport<R, W>
@@ -578,12 +628,14 @@ impl StreamMcpTransport<tokio::process::ChildStdout, tokio::process::ChildStdin>
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         for (key, value) in env {
             cmd.env(key, value);
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let tokio_handle = tokio::runtime::Handle::try_current().ok();
-        let mut child =
+        let child =
             vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
@@ -596,23 +648,30 @@ impl StreamMcpTransport<tokio::process::ChildStdout, tokio::process::ChildStdin>
                     format!("failed to launch MCP stdio server `{command}`: {err}"),
                 )
             })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            VibexError::process(
-                "mcp_app_stdio_missing_stdout",
-                "MCP stdio child has no stdout",
-            )
-        })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            VibexError::process(
-                "mcp_app_stdio_missing_stdin",
-                "MCP stdio child has no stdin",
-            )
-        })?;
+        let mut child_guard = StdioChildGuard::new(child);
+        let stdout = child_guard
+            .child_mut()
+            .and_then(|child| child.stdout.take())
+            .ok_or_else(|| {
+                VibexError::process(
+                    "mcp_app_stdio_missing_stdout",
+                    "MCP stdio child has no stdout",
+                )
+            })?;
+        let stdin = child_guard
+            .child_mut()
+            .and_then(|child| child.stdin.take())
+            .ok_or_else(|| {
+                VibexError::process(
+                    "mcp_app_stdio_missing_stdin",
+                    "MCP stdio child has no stdin",
+                )
+            })?;
         Ok(Self {
             io: AsyncMutex::new((BufReader::new(stdout), stdin)),
             next_id: AtomicU64::new(1),
             max_line_bytes: MAX_MCP_APP_STDIO_LINE_BYTES,
-            _child: Some(AsyncMutex::new(child)),
+            _child: Some(child_guard),
         })
     }
 }
@@ -1204,5 +1263,90 @@ mod tests {
             .expect("transport recovers after oversized notification");
         assert_eq!(recovered["ok"], json!(true));
         assert_eq!(recovered["id"], json!(4));
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_exists(pid: i32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 only probes PID existence without sending a signal.
+        unsafe { kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_is_gone_or_zombie(pid: i32) -> bool {
+        if !unix_pid_exists(pid) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(after_comm) = stat.rsplit_once(')')
+            && after_comm.1.trim_start().starts_with('Z')
+        {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_stdio_transport_terminates_and_reaps_child_and_background_grandchild() {
+        let script = concat!(
+            "read _req\n",
+            "sleep 30 &\n",
+            "gc=$!\n",
+            "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"childPid\":%s,\"grandchildPid\":%s}}\\n' \"$$\" \"$gc\"\n",
+            "wait\n",
+        );
+        let transport = StreamMcpTransport::spawn_stdio(
+            "/bin/sh",
+            &["-c".to_string(), script.to_string()],
+            &[],
+        )
+        .expect("spawn stdio MCP script");
+
+        let reply = transport
+            .request("ping", json!({}))
+            .await
+            .expect("receive child and grandchild PIDs");
+        let child_pid = reply["childPid"]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .expect("childPid");
+        let grandchild_pid = reply["grandchildPid"]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .expect("grandchildPid");
+        assert!(child_pid > 0 && grandchild_pid > 0);
+        assert!(unix_pid_exists(child_pid), "child should be alive");
+        assert!(
+            unix_pid_exists(grandchild_pid),
+            "grandchild should be alive"
+        );
+
+        drop(transport);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut child_reaped = false;
+        let mut grandchild_gone = false;
+        while tokio::time::Instant::now() < deadline {
+            // A zombie child still answers `kill(pid, 0) == 0`; `!unix_pid_exists`
+            // confirms the spawned async `child.wait().await` reaped it.
+            child_reaped = !unix_pid_exists(child_pid);
+            grandchild_gone = unix_pid_is_gone_or_zombie(grandchild_pid);
+            if child_reaped && grandchild_gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            child_reaped,
+            "MCP stdio child {child_pid} was not terminated and reaped on drop"
+        );
+        assert!(
+            grandchild_gone,
+            "MCP stdio grandchild {grandchild_pid} survived transport drop"
+        );
     }
 }

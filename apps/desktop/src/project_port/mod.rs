@@ -525,9 +525,11 @@ impl ProjectPortDialog {
     }
 
     fn refresh_progress(&mut self) {
-        if let Ok(progress) = self.progress.lock() {
-            self.progress_view = progress.clone();
-        }
+        self.progress_view = self
+            .progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
     }
 
     /// Resumes an unfinished import from its journal: back to the preview

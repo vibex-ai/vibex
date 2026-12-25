@@ -862,9 +862,7 @@ async fn download_part(
             match written {
                 Ok(()) => {
                     let done = staging.part_progress(part)?.bytes_done;
-                    if let Ok(mut progress) = progress.lock() {
-                        progress.bytes_done = done_in_other_parts + done;
-                    }
+                    lock_progress(progress).bytes_done = done_in_other_parts + done;
                 }
                 Err(stop)
                     if stop.code() == "snapshot_chunk_corrupt" && chunk_retries < CHUNK_RETRIES =>
@@ -889,10 +887,14 @@ async fn download_part(
     }
 }
 
+fn lock_progress(progress: &Mutex<PortProgress>) -> std::sync::MutexGuard<'_, PortProgress> {
+    progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn set_phase(progress: &Mutex<PortProgress>, phase: PortPhase) {
-    if let Ok(mut progress) = progress.lock() {
-        progress.phase = Some(phase);
-    }
+    lock_progress(progress).phase = Some(phase);
 }
 
 /// Runs (or resumes) a confirmed port to completion. Returns
@@ -933,7 +935,8 @@ pub(crate) async fn run(
             .map(|entry| entry.size)
             .sum();
         check_free_space(&staging.snapshot_dir(), &primary, total - done, restored)?;
-        if let Ok(mut progress) = progress.lock() {
+        {
+            let mut progress = lock_progress(progress);
             progress.bytes_total = total;
             progress.bytes_done = done;
         }
@@ -1109,7 +1112,8 @@ async fn import_sessions(
         })
         .cloned()
         .collect();
-    if let Ok(mut progress) = progress.lock() {
+    {
+        let mut progress = lock_progress(progress);
         progress.sessions_total = all.len();
         progress.sessions_done = all.len() - pending.len();
     }
@@ -1169,9 +1173,7 @@ async fn import_sessions(
             Err(_) => journal.sessions_failed.extend(batch.iter().cloned()),
         }
         save_journal(staging, journal)?;
-        if let Ok(mut progress) = progress.lock() {
-            progress.sessions_done += batch.len();
-        }
+        lock_progress(progress).sessions_done += batch.len();
     }
     Ok(())
 }
@@ -1344,5 +1346,36 @@ mod journal_tests {
             vec![JOURNAL_FILE.to_string()],
             "failed journal write must remove its sibling temp file"
         );
+    }
+
+    #[test]
+    fn progress_mutex_recovers_after_poisoning() {
+        let progress = std::sync::Arc::new(Mutex::new(PortProgress::default()));
+        let poisoner = progress.clone();
+        let panic_result = std::thread::spawn(move || {
+            let mut guard = poisoner.lock().expect("lock before panic");
+            guard.bytes_done = 42;
+            panic!("simulated panic while updating progress");
+        })
+        .join();
+        assert!(panic_result.is_err());
+        assert!(progress.is_poisoned(), "mutex must be poisoned");
+
+        set_phase(&progress, PortPhase::Downloading);
+        {
+            let mut guard = lock_progress(&progress);
+            guard.bytes_total = 1024;
+            guard.bytes_done = 512;
+            guard.sessions_total = 4;
+            guard.sessions_done = 2;
+        }
+        set_phase(&progress, PortPhase::Completed);
+
+        let snapshot = lock_progress(&progress).clone();
+        assert_eq!(snapshot.phase, Some(PortPhase::Completed));
+        assert_eq!(snapshot.bytes_total, 1024);
+        assert_eq!(snapshot.bytes_done, 512);
+        assert_eq!(snapshot.sessions_total, 4);
+        assert_eq!(snapshot.sessions_done, 2);
     }
 }

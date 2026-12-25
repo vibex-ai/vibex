@@ -2,7 +2,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -621,35 +621,81 @@ fn reap_detached_child(mut child: std::process::Child) {
         });
 }
 
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn validate_installer_launch_path(path: &Path) -> AppUpdateResult<()> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.iter().any(u8::is_ascii_control) {
+        return Err(AppUpdateError::new(
+            "app_update_system_installer_launch_failed",
+            "the system installer path is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn configure_detached_stdio(command: &mut Command) {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_system_installer_command(path: &Path) -> AppUpdateResult<Command> {
+    validate_installer_launch_path(path)?;
+    let mut command = Command::new("open");
+    command.arg(path);
+    configure_detached_stdio(&mut command);
+    Ok(command)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_system_installer_command(path: &Path) -> AppUpdateResult<Command> {
+    validate_installer_launch_path(path)?;
+    // Invoke `rundll32.exe url.dll,FileProtocolHandler <path>` directly instead
+    // of `cmd /C start "" <path>` so shell metacharacters (`&`, `|`, `^`,
+    // `%VAR%`, spaces, parentheses) in installer paths are never interpreted by
+    // `cmd.exe`.
+    let mut command = Command::new("rundll32.exe");
+    command.arg("url.dll,FileProtocolHandler").arg(path);
+    configure_detached_stdio(&mut command);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
+    Ok(command)
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn build_unix_system_installer_command(path: &Path) -> AppUpdateResult<Command> {
+    validate_installer_launch_path(path)?;
+    let mut command = Command::new("xdg-open");
+    command.arg(path);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    sanitize_appimage_env_for_host_launcher(&mut command);
+    configure_detached_stdio(&mut command);
+    Ok(command)
+}
+
 fn launch_system_installer(path: &Path) -> AppUpdateResult<()> {
     #[cfg(target_os = "macos")]
-    let result = Command::new("open").arg(path).spawn();
+    let mut command = build_macos_system_installer_command(path)?;
     #[cfg(target_os = "windows")]
-    let result = {
-        use std::os::windows::process::CommandExt as _;
-
-        // `start` launches the installer in its own window; the intermediate
-        // cmd.exe only needs to run invisibly.
-        let mut command = Command::new("cmd");
-        command
-            .args(["/C", "start", ""])
-            .arg(path)
-            .creation_flags(0x0800_0000);
-        command.spawn()
-    };
+    let mut command = build_windows_system_installer_command(path)?;
     #[cfg(all(unix, not(target_os = "macos")))]
-    let result = {
-        let mut command = Command::new("xdg-open");
-        command.arg(path);
-        sanitize_appimage_env_for_host_launcher(&mut command);
-        command.spawn()
-    };
+    let mut command = build_unix_system_installer_command(path)?;
     #[cfg(not(any(unix, target_os = "windows")))]
-    let result: std::io::Result<std::process::Child> = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "unsupported platform",
-    ));
-    match result {
+    {
+        let _ = path;
+        return Err(AppUpdateError::new(
+            "app_update_system_installer_launch_failed",
+            "the system installer could not be opened",
+        ));
+    }
+    match command.spawn() {
         Ok(child) => {
             #[cfg(unix)]
             reap_detached_child(child);
@@ -1313,5 +1359,110 @@ mod tests {
             marker_tmp_entries(dir.path()).is_empty(),
             "bare relative write must leave no sibling .tmp. files"
         );
+    }
+
+    #[test]
+    fn windows_system_installer_command_uses_shell_free_rundll32_and_preserves_metacharacters() {
+        use std::ffi::OsStr;
+
+        let tricky = Path::new(r"C:\Users\Alice & Bob\%TEMP%\Vibex Setup (0.2.0) | ^installer.exe");
+        let command = build_windows_system_installer_command(tricky)
+            .expect("valid Windows installer path with shell metacharacters");
+        assert_eq!(command.get_program(), OsStr::new("rundll32.exe"));
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("url.dll,FileProtocolHandler"),
+                tricky.as_os_str(),
+            ]
+        );
+        assert_eq!(WINDOWS_CREATE_NO_WINDOW, 0x0800_0000);
+
+        let macos = build_macos_system_installer_command(Path::new("/tmp/Vibex (0.2.0).dmg"))
+            .expect("macOS installer command");
+        assert_eq!(macos.get_program(), OsStr::new("open"));
+        assert_eq!(
+            macos.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new("/tmp/Vibex (0.2.0).dmg")]
+        );
+
+        let unix = build_unix_system_installer_command(Path::new("/tmp/Vibex & Setup.deb"))
+            .expect("Unix installer command");
+        assert_eq!(unix.get_program(), OsStr::new("xdg-open"));
+        assert_eq!(
+            unix.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new("/tmp/Vibex & Setup.deb")]
+        );
+
+        let source = include_str!("install.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("install.rs test module boundary");
+        assert!(
+            !production.contains("Command::new(\"cmd\")"),
+            "Windows installer launcher must not invoke cmd.exe"
+        );
+    }
+
+    #[test]
+    fn system_installer_command_rejects_empty_and_control_char_paths() {
+        for bad in [
+            "",
+            "C:\\Users\\Alice\\setup.exe\nwhoami",
+            "C:\\Users\\Alice\\setup.exe\rwhoami",
+            "C:\\Users\\Alice\\setup\0.exe",
+            "/tmp/installer\x07.deb",
+        ] {
+            let path = Path::new(bad);
+            assert_eq!(
+                build_windows_system_installer_command(path)
+                    .expect_err("Windows builder must reject invalid path")
+                    .code,
+                "app_update_system_installer_launch_failed"
+            );
+            assert_eq!(
+                build_macos_system_installer_command(path)
+                    .expect_err("macOS builder must reject invalid path")
+                    .code,
+                "app_update_system_installer_launch_failed"
+            );
+            assert_eq!(
+                build_unix_system_installer_command(path)
+                    .expect_err("Unix builder must reject invalid path")
+                    .code,
+                "app_update_system_installer_launch_failed"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn detached_installer_stdio_configures_null_stdin_stdout_stderr() {
+        let dir = tempdir().expect("tempdir");
+        let report = dir.path().join("stdio-report.txt");
+        let mut command = Command::new("/bin/sh");
+        #[cfg(target_os = "linux")]
+        let script = format!(
+            "printf '%s|%s|%s|%s\\n' \"$(readlink /proc/$$/fd/0)\" \"$(readlink /proc/$$/fd/1)\" \"$(readlink /proc/$$/fd/2)\" \"$(cat)\" > \"{}\"",
+            report.display()
+        );
+        #[cfg(not(target_os = "linux"))]
+        let script = format!("printf '%s' \"$(cat)\" > \"{}\"", report.display());
+        command.args(["-c", &script]);
+        configure_detached_stdio(&mut command);
+
+        let status = command
+            .spawn()
+            .expect("spawn stdio probe")
+            .wait()
+            .expect("wait stdio probe");
+        assert!(status.success());
+        let recorded = fs::read_to_string(&report).expect("read stdio report");
+        #[cfg(target_os = "linux")]
+        assert_eq!(recorded.trim_end(), "/dev/null|/dev/null|/dev/null|");
+        #[cfg(not(target_os = "linux"))]
+        assert!(recorded.is_empty());
     }
 }

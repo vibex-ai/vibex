@@ -17,7 +17,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 use vibex_core::{AcpAdapterId, VibexError, VibexResult};
@@ -37,6 +37,10 @@ use crate::runtime::{PARENT_SESSION_ENV_KEYS, PROBE_ENV};
 const DEFAULT_INSTALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const DIAGNOSTIC_LIMIT_BYTES: usize = 2 * 1024;
+const MAX_INITIALIZE_RESPONSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+const BOUNDED_OUTPUT_STDOUT_LIMIT_BYTES: usize = 256 * 1024;
+const INSTALL_STDOUT_LIMIT_BYTES: usize = 1024 * 1024;
+const TRUNCATED_SUFFIX: &str = "...[truncated]";
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,23 +513,23 @@ async fn probe_initialize(
         command.env(key, value);
     }
     let mut child =
-        crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
+        crate::process_environment::spawn_acp_command_group(command).map_err(|error| {
             VibexError::process(
                 "acp_health_probe_spawn_failed",
                 "Managed ACP adapter health probe could not be started",
             )
             .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
         })?;
-    let Some(mut stdin) = child.stdin.take() else {
-        terminate_child(&mut child).await;
+    let Some(mut stdin) = child.inner().stdin.take() else {
+        terminate_group_child(&mut child).await;
         return Err(probe_stdio_unavailable());
     };
-    let Some(stdout) = child.stdout.take() else {
-        terminate_child(&mut child).await;
+    let Some(stdout) = child.inner().stdout.take() else {
+        terminate_group_child(&mut child).await;
         return Err(probe_stdio_unavailable());
     };
-    let Some(stderr) = child.stderr.take() else {
-        terminate_child(&mut child).await;
+    let Some(stderr) = child.inner().stderr.take() else {
+        terminate_group_child(&mut child).await;
         return Err(probe_stdio_unavailable());
     };
     let stderr_task = tokio::spawn(read_bounded_stream(stderr));
@@ -577,24 +581,92 @@ async fn probe_initialize(
     }
     .await;
 
-    terminate_child(&mut child).await;
+    terminate_group_child(&mut child).await;
     drop(stdin);
     let stderr = stderr_task.await.unwrap_or_default();
     read_result.map_err(|error| with_optional_stderr(error, &stderr))
 }
 
-async fn read_initialize_response<R>(stdout: R) -> VibexResult<InitializeProbeResult>
+async fn read_bounded_line<R>(reader: &mut R, max_bytes: usize) -> VibexResult<Option<String>>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    R: AsyncBufRead + Unpin,
 {
-    let mut lines = BufReader::new(stdout).lines();
-    while let Some(line) = lines.next_line().await.map_err(|error| {
-        VibexError::process(
-            "acp_health_probe_read_failed",
-            "Managed ACP adapter initialize response could not be read",
+    let mut raw = Vec::new();
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(VibexError::process(
+                    "acp_health_probe_read_failed",
+                    "Managed ACP adapter initialize response could not be read",
+                )
+                .with_diagnostic("error", bounded_diagnostic(&error.to_string())));
+            }
+        };
+        if available.is_empty() {
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (consumed, content_len, found_newline) =
+            match available.iter().position(|&byte| byte == b'\n') {
+                Some(pos) => (pos + 1, pos, true),
+                None => (available.len(), available.len(), false),
+            };
+        let mut content = &available[..content_len];
+        if found_newline {
+            if let Some(stripped) = content.strip_suffix(b"\r") {
+                content = stripped;
+            } else if content.is_empty() && raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+        }
+        if raw.len().saturating_add(content.len()) > max_bytes {
+            reader.consume(consumed);
+            return Err(VibexError::provider(
+                "acp_health_probe_response_invalid",
+                "Managed ACP adapter emitted an oversized initialize response line",
+            )
+            .with_diagnostic("maxLineBytes", max_bytes.to_string()));
+        }
+        let needed = raw.len() + content.len();
+        if needed > raw.capacity() {
+            let target_cap = needed.max(raw.capacity().saturating_mul(2)).min(max_bytes);
+            raw.reserve_exact(target_cap - raw.len());
+        }
+        raw.extend_from_slice(content);
+        reader.consume(consumed);
+        if found_newline {
+            break;
+        }
+    }
+    String::from_utf8(raw).map(Some).map_err(|error| {
+        VibexError::provider(
+            "acp_health_probe_response_invalid",
+            "Managed ACP adapter emitted non-UTF-8 initialize output",
         )
         .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
-    })? {
+    })
+}
+
+async fn read_initialize_response<R>(stdout: R) -> VibexResult<InitializeProbeResult>
+where
+    R: AsyncRead + Unpin,
+{
+    read_initialize_response_with_limit(stdout, MAX_INITIALIZE_RESPONSE_LINE_BYTES).await
+}
+
+async fn read_initialize_response_with_limit<R>(
+    stdout: R,
+    max_line_bytes: usize,
+) -> VibexResult<InitializeProbeResult>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(stdout);
+    while let Some(line) = read_bounded_line(&mut reader, max_line_bytes).await? {
         let message: Value = serde_json::from_str(&line).map_err(|error| {
             VibexError::provider(
                 "acp_health_probe_response_invalid",
@@ -665,6 +737,11 @@ async fn terminate_child(child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
+async fn terminate_group_child(child: &mut command_group::AsyncGroupChild) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 fn with_optional_stderr(error: VibexError, stderr: &str) -> VibexError {
     if stderr.trim().is_empty() {
         error
@@ -675,25 +752,50 @@ fn with_optional_stderr(error: VibexError, stderr: &str) -> VibexError {
 
 async fn read_bounded_stream<R>(reader: R) -> String
 where
-    R: tokio::io::AsyncRead + Unpin,
+    R: AsyncRead + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
-    let mut output = String::new();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if output.len() >= DIAGNOSTIC_LIMIT_BYTES {
-            break;
-        }
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(&line);
-        if output.len() > DIAGNOSTIC_LIMIT_BYTES {
-            output.truncate(DIAGNOSTIC_LIMIT_BYTES);
-            output.push_str("...[truncated]");
-            break;
+    read_bounded_stream_with_limit(reader, DIAGNOSTIC_LIMIT_BYTES).await
+}
+
+async fn read_bounded_stream_with_limit<R>(mut reader: R, limit_bytes: usize) -> String
+where
+    R: AsyncRead + Unpin,
+{
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(read) => {
+                if !truncated {
+                    let remaining = limit_bytes.saturating_sub(captured.len());
+                    if read <= remaining {
+                        captured.extend_from_slice(&chunk[..read]);
+                    } else {
+                        if remaining > 0 {
+                            captured.extend_from_slice(&chunk[..remaining]);
+                        }
+                        truncated = true;
+                    }
+                }
+                // Continue draining remaining bytes to EOF even after the
+                // capture cap is reached so writers never receive SIGPIPE/EPIPE.
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
-    bounded_diagnostic(&output)
+    let mut text = String::from_utf8_lossy(&captured).into_owned();
+    if text.len() > limit_bytes {
+        let boundary = text.floor_char_boundary(limit_bytes);
+        text.truncate(boundary);
+        truncated = true;
+    }
+    if truncated {
+        text.push_str(TRUNCATED_SUFFIX);
+    }
+    text
 }
 
 async fn run_bounded_output(
@@ -714,46 +816,71 @@ async fn run_bounded_output(
     for key in PARENT_SESSION_ENV_KEYS {
         command.env_remove(key);
     }
-    let child = crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
-        VibexError::process(
-            "acp_health_probe_command_failed",
-            "Managed ACP adapter health command could not be started",
-        )
-        .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
-    })?;
-    let output = timeout(command_timeout, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            VibexError::process(
-                "acp_health_probe_command_timeout",
-                "Managed ACP adapter health command timed out",
-            )
-        })?
-        .map_err(|error| {
+    let mut child =
+        crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
             VibexError::process(
                 "acp_health_probe_command_failed",
                 "Managed ACP adapter health command could not be started",
             )
             .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
         })?;
-    if !output.status.success() {
+    let Some(stdout) = child.stdout.take() else {
+        terminate_child(&mut child).await;
+        return Err(probe_stdio_unavailable());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        terminate_child(&mut child).await;
+        return Err(probe_stdio_unavailable());
+    };
+    let stdout_task = tokio::spawn(read_bounded_stream_with_limit(
+        stdout,
+        BOUNDED_OUTPUT_STDOUT_LIMIT_BYTES,
+    ));
+    let stderr_task = tokio::spawn(read_bounded_stream(stderr));
+    let status = match timeout(command_timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            terminate_child(&mut child).await;
+            let _ = stdout_task.await;
+            let stderr = stderr_task.await.unwrap_or_default();
+            return Err(with_optional_stderr(
+                VibexError::process(
+                    "acp_health_probe_command_failed",
+                    "Managed ACP adapter health command could not be started",
+                )
+                .with_diagnostic("error", bounded_diagnostic(&error.to_string())),
+                &stderr,
+            ));
+        }
+        Err(_) => {
+            terminate_child(&mut child).await;
+            let _ = stdout_task.await;
+            let stderr = stderr_task.await.unwrap_or_default();
+            return Err(with_optional_stderr(
+                VibexError::process(
+                    "acp_health_probe_command_timeout",
+                    "Managed ACP adapter health command timed out",
+                ),
+                &stderr,
+            ));
+        }
+    };
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+    if !status.success() {
         return Err(VibexError::process(
             "acp_health_probe_command_failed",
             "Managed ACP adapter health command failed",
         )
         .with_diagnostic(
             "exitCode",
-            output
-                .status
+            status
                 .code()
                 .map_or_else(|| "signal".to_string(), |code| code.to_string()),
         )
-        .with_diagnostic(
-            "stderr",
-            bounded_diagnostic(&String::from_utf8_lossy(&output.stderr)),
-        ));
+        .with_diagnostic("stderr", bounded_diagnostic(&stderr)));
     }
-    Ok(bounded_diagnostic(&String::from_utf8_lossy(&output.stdout)))
+    Ok(bounded_diagnostic(&stdout))
 }
 
 fn parse_version_output(output: &str) -> Option<Version> {
@@ -1197,12 +1324,18 @@ fn managed_storage_error(code: &str, message: &str, error: impl fmt::Display) ->
 }
 
 fn bounded_diagnostic(value: &str) -> String {
-    let mut value = value.to_string();
-    if value.len() > DIAGNOSTIC_LIMIT_BYTES {
-        value.truncate(DIAGNOSTIC_LIMIT_BYTES);
-        value.push_str("...[truncated]");
+    if let Some(prefix) = value.strip_suffix(TRUNCATED_SUFFIX)
+        && prefix.len() <= DIAGNOSTIC_LIMIT_BYTES
+    {
+        return value.to_string();
     }
-    value
+    if value.len() <= DIAGNOSTIC_LIMIT_BYTES {
+        return value.to_string();
+    }
+    let boundary = value.floor_char_boundary(DIAGNOSTIC_LIMIT_BYTES);
+    let mut truncated = value[..boundary].to_string();
+    truncated.push_str(TRUNCATED_SUFFIX);
+    truncated
 }
 
 struct StagingGuard {
@@ -1266,8 +1399,8 @@ impl NpmInstallExecutor for SystemNpmInstallExecutor {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         sanitize_inherited_appimage_environment(command.as_std_mut());
-        let child =
-            crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
+        let mut child =
+            crate::process_environment::spawn_acp_command_group(command).map_err(|error| {
                 VibexError::process(
                     "acp_managed_install_spawn_failed",
                     "Managed ACP adapter npm install could not be started",
@@ -1275,24 +1408,60 @@ impl NpmInstallExecutor for SystemNpmInstallExecutor {
                 .with_diagnostic("adapterId", descriptor.adapter_id.to_string())
                 .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
             })?;
-        let output = timeout(self.timeout, child.wait_with_output())
-            .await
-            .map_err(|_| {
-                VibexError::process(
-                    "acp_managed_install_timeout",
-                    "Managed ACP adapter npm install timed out",
-                )
-                .with_diagnostic("adapterId", descriptor.adapter_id.to_string())
-            })?
-            .map_err(|error| {
-                VibexError::process(
-                    "acp_managed_install_spawn_failed",
-                    "Managed ACP adapter npm install could not be started",
-                )
-                .with_diagnostic("adapterId", descriptor.adapter_id.to_string())
-                .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
-            })?;
-        if !output.status.success() {
+        let Some(stdout) = child.inner().stdout.take() else {
+            terminate_group_child(&mut child).await;
+            return Err(VibexError::process(
+                "acp_managed_install_spawn_failed",
+                "Managed ACP adapter npm install stdio is unavailable",
+            )
+            .with_diagnostic("adapterId", descriptor.adapter_id.to_string()));
+        };
+        let Some(stderr) = child.inner().stderr.take() else {
+            terminate_group_child(&mut child).await;
+            return Err(VibexError::process(
+                "acp_managed_install_spawn_failed",
+                "Managed ACP adapter npm install stdio is unavailable",
+            )
+            .with_diagnostic("adapterId", descriptor.adapter_id.to_string()));
+        };
+        let stdout_task = tokio::spawn(read_bounded_stream_with_limit(
+            stdout,
+            INSTALL_STDOUT_LIMIT_BYTES,
+        ));
+        let stderr_task = tokio::spawn(read_bounded_stream(stderr));
+        let status = match timeout(self.timeout, child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => {
+                terminate_group_child(&mut child).await;
+                let _ = stdout_task.await;
+                let stderr = stderr_task.await.unwrap_or_default();
+                return Err(with_optional_stderr(
+                    VibexError::process(
+                        "acp_managed_install_spawn_failed",
+                        "Managed ACP adapter npm install could not be started",
+                    )
+                    .with_diagnostic("adapterId", descriptor.adapter_id.to_string())
+                    .with_diagnostic("error", bounded_diagnostic(&error.to_string())),
+                    &stderr,
+                ));
+            }
+            Err(_) => {
+                terminate_group_child(&mut child).await;
+                let _ = stdout_task.await;
+                let stderr = stderr_task.await.unwrap_or_default();
+                return Err(with_optional_stderr(
+                    VibexError::process(
+                        "acp_managed_install_timeout",
+                        "Managed ACP adapter npm install timed out",
+                    )
+                    .with_diagnostic("adapterId", descriptor.adapter_id.to_string()),
+                    &stderr,
+                ));
+            }
+        };
+        let _ = stdout_task.await;
+        let stderr = stderr_task.await.unwrap_or_default();
+        if !status.success() {
             return Err(VibexError::process(
                 "acp_managed_install_failed",
                 "Managed ACP adapter npm install failed",
@@ -1300,15 +1469,11 @@ impl NpmInstallExecutor for SystemNpmInstallExecutor {
             .with_diagnostic("adapterId", descriptor.adapter_id.to_string())
             .with_diagnostic(
                 "exitCode",
-                output
-                    .status
+                status
                     .code()
                     .map_or_else(|| "signal".to_string(), |code| code.to_string()),
             )
-            .with_diagnostic(
-                "stderr",
-                bounded_diagnostic(&String::from_utf8_lossy(&output.stderr)),
-            ));
+            .with_diagnostic("stderr", bounded_diagnostic(&stderr)));
         }
         Ok(())
     }
@@ -1832,10 +1997,195 @@ rl.once('line', (line) => {{
             production
                 .matches("crate::process_environment::spawn_acp_tokio_command(")
                 .count(),
-            3,
-            "probe_initialize, run_bounded_output, and SystemNpmInstallExecutor::install must all use spawn_acp_tokio_command"
+            1,
+            "run_bounded_output must use spawn_acp_tokio_command"
         );
+        assert_eq!(
+            production
+                .matches("crate::process_environment::spawn_acp_command_group(")
+                .count(),
+            2,
+            "probe_initialize and SystemNpmInstallExecutor::install must use spawn_acp_command_group"
+        );
+        assert!(!production.contains("command.group()"));
         assert!(!production.contains("command.output()"));
         assert!(!production.contains("command.spawn()"));
+        assert!(!production.contains("wait_with_output()"));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_stream_caps_capture_and_drains_megabyte_stream_to_eof_without_epipe() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let total_bytes = 2 * 1024 * 1024;
+        let writer_task = tokio::spawn(async move {
+            let block = vec![b'x'; 16 * 1024];
+            let mut remaining = total_bytes;
+            while remaining > 0 {
+                let to_write = remaining.min(block.len());
+                writer.write_all(&block[..to_write]).await?;
+                remaining -= to_write;
+            }
+            writer.shutdown().await
+        });
+
+        let captured = read_bounded_stream(reader).await;
+        writer_task
+            .await
+            .expect("writer task join")
+            .expect("writer must finish without BrokenPipe/EPIPE");
+
+        let expected = format!("{}{TRUNCATED_SUFFIX}", "x".repeat(DIAGNOSTIC_LIMIT_BYTES));
+        assert_eq!(captured, expected);
+    }
+
+    #[tokio::test]
+    async fn read_initialize_response_rejects_oversized_newline_free_line_without_unbounded_allocation()
+     {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let writer_task = tokio::spawn(async move {
+            let block = vec![b'a'; 64 * 1024];
+            let mut written = 0usize;
+            while written <= MAX_INITIALIZE_RESPONSE_LINE_BYTES + 256 * 1024 {
+                if writer.write_all(&block).await.is_err() {
+                    break;
+                }
+                written += block.len();
+            }
+        });
+
+        let err = read_initialize_response(reader)
+            .await
+            .expect_err("oversized newline-free stdout must be rejected");
+        assert_eq!(err.code, "acp_health_probe_response_invalid");
+        let _ = writer_task.await;
+
+        // Also verify small custom limits reject exact limit + 1 and accept exact limit.
+        let oversized = vec![b'z'; 129];
+        let err = read_initialize_response_with_limit(&oversized[..], 128)
+            .await
+            .expect_err("line exceeding custom cap must fail");
+        assert_eq!(err.code, "acp_health_probe_response_invalid");
+
+        let valid_line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": { "name": "test-agent", "version": "1.0.0" },
+                "agentCapabilities": {}
+            }
+        }))
+        .unwrap();
+        let framed = format!("{valid_line}\r\n");
+        let ok = read_initialize_response_with_limit(framed.as_bytes(), valid_line.len())
+            .await
+            .expect("exact-limit CRLF line must succeed");
+        assert_eq!(ok.protocol_version.as_deref(), Some("1"));
+        assert_eq!(ok.agent_name.as_deref(), Some("test-agent"));
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_is_gone_or_zombie(pid: libc::pid_t) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(after_comm) = stat.rsplit_once(')')
+            && after_comm.1.trim_start().starts_with('Z')
+        {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_file(path: &Path) -> libc::pid_t {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(raw) = fs::read_to_string(path)
+                && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+                && pid > 0
+            {
+                return pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for grandchild PID file {}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn assert_pid_terminated(pid: libc::pid_t) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if unix_pid_is_gone_or_zombie(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("grandchild process {pid} survived timeout cleanup");
+    }
+
+    #[cfg(unix)]
+    fn write_hanging_grandchild_script(dir: &Path, name: &str, pid_file: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let script_path = dir.join(name);
+        let pid_file_str = pid_file.display();
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\ngc=$!\nprintf '%s\\n' \"$gc\" > \"{pid_file_str}.tmp\" && mv \"{pid_file_str}.tmp\" \"{pid_file_str}\"\nwait\n"
+        );
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        script_path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_initialize_cleans_up_grandchild_processes_on_timeout() {
+        let temp = TempDir::new().unwrap();
+        let pid_file = temp.path().join("probe-grandchild.pid");
+        let script = write_hanging_grandchild_script(temp.path(), "probe-hang.sh", &pid_file);
+        let managed_command = ManagedAdapterCommand {
+            program: script,
+            args: Vec::new(),
+            current_dir: temp.path().to_path_buf(),
+        };
+
+        let err = probe_initialize(&managed_command, &[], Duration::from_millis(500))
+            .await
+            .expect_err("hanging initialize probe must time out");
+        assert_eq!(err.code, "acp_health_probe_timeout");
+
+        let grandchild_pid = wait_for_pid_file(&pid_file).await;
+        assert_pid_terminated(grandchild_pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn system_npm_install_executor_cleans_up_grandchild_processes_on_timeout() {
+        let temp = TempDir::new().unwrap();
+        let pid_file = temp.path().join("install-grandchild.pid");
+        let script = write_hanging_grandchild_script(temp.path(), "npm-hang.sh", &pid_file);
+        let descriptor = descriptor(CLAUDE_AGENT_ID);
+        let executor = SystemNpmInstallExecutor {
+            npm_command: script,
+            timeout: Duration::from_millis(500),
+        };
+
+        let err = executor
+            .install(temp.path(), &descriptor)
+            .await
+            .expect_err("hanging npm install must time out");
+        assert_eq!(err.code, "acp_managed_install_timeout");
+
+        let grandchild_pid = wait_for_pid_file(&pid_file).await;
+        assert_pid_terminated(grandchild_pid).await;
     }
 }

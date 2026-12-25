@@ -1582,25 +1582,96 @@ fn ps_command_is_serve(command_line: &str) -> bool {
     false
 }
 
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+const PS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+const PS_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+const PS_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn run_bounded_probe_command(
+    mut command: std::process::Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Option<String> {
+    use std::io::{self, Read as _};
+    use std::process::Stdio;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let Ok(reader) = std::thread::Builder::new()
+        .name("vibex-ps-probe".to_string())
+        .spawn(move || {
+            let mut captured = Vec::new();
+            let mut limited = stdout.take(max_stdout_bytes as u64);
+            let _ = limited.read_to_end(&mut captured);
+            let mut remaining = limited.into_inner();
+            let _ = io::copy(&mut remaining, &mut io::sink());
+            captured
+        })
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(PS_PROBE_POLL_INTERVAL);
+                std::thread::sleep(sleep_for);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let status = status?;
+    if !status.success() {
+        let _ = reader.join();
+        return None;
+    }
+    let captured = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&captured).into_owned())
+}
+
 /// macOS has no `/proc`; `ps` is the portable way to read the command line
 /// back before signalling a pid.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn process_matches(pid: u32) -> bool {
-    use std::process::Command;
     if !process_is_alive(pid) {
         return false;
     }
-    let Ok(output) = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
+    let mut command = std::process::Command::new("ps");
+    command.args(["-p", &pid.to_string(), "-o", "command="]);
+    let Some(command_line) =
+        run_bounded_probe_command(command, PS_PROBE_TIMEOUT, PS_PROBE_MAX_STDOUT_BYTES)
     else {
         return false;
     };
-    if !output.status.success() {
-        return false;
-    }
-    let command = String::from_utf8_lossy(&output.stdout);
-    ps_command_is_serve(&command)
+    ps_command_is_serve(&command_line)
 }
 
 #[cfg(not(unix))]
@@ -2576,6 +2647,91 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "rename failure must clean up temporary sibling files: {leftovers:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_probe_command_captures_normal_output_and_feeds_ps_matcher() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf '/Applications/Vibex Desktop.app/Contents/MacOS/vibex-server serve\\n'",
+        ]);
+        let stdout =
+            run_bounded_probe_command(command, PS_PROBE_TIMEOUT, PS_PROBE_MAX_STDOUT_BYTES)
+                .expect("normal probe command must succeed");
+        assert!(ps_command_is_serve(&stdout));
+
+        let mut failing = std::process::Command::new("/bin/sh");
+        failing.args(["-c", "printf 'vibex-server serve\\n'; exit 1"]);
+        assert!(
+            run_bounded_probe_command(failing, PS_PROBE_TIMEOUT, PS_PROBE_MAX_STDOUT_BYTES)
+                .is_none(),
+            "non-zero exit must return None"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_probe_command_caps_and_drains_oversized_stdout_without_sigpipe() {
+        let temp = tempfile::tempdir().unwrap();
+        let sentinel = temp.path().join("completed");
+        let mut command = std::process::Command::new("/bin/sh");
+        // Write 256 KiB (> 64 KiB cap and larger than typical pipe buffers)
+        // before creating the sentinel file; if the reader closed early, the
+        // writer would fail with SIGPIPE before touching the sentinel.
+        command.args([
+            "-c",
+            &format!(
+                "dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'a' && printf ok > \"{}\"",
+                sentinel.display()
+            ),
+        ]);
+        let stdout =
+            run_bounded_probe_command(command, PS_PROBE_TIMEOUT, PS_PROBE_MAX_STDOUT_BYTES)
+                .expect("oversized stdout must be drained cleanly without blocking or SIGPIPE");
+        assert_eq!(stdout.len(), PS_PROBE_MAX_STDOUT_BYTES);
+        assert!(stdout.bytes().all(|byte| byte == b'a'));
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_probe_command_kills_and_reaps_hung_process_on_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("hung.pid");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            &format!(
+                "printf '%s\\n' \"$$\" > \"{}\"; exec sleep 30",
+                pid_file.display()
+            ),
+        ]);
+
+        let started = Instant::now();
+        let output = run_bounded_probe_command(
+            command,
+            Duration::from_millis(250),
+            PS_PROBE_MAX_STDOUT_BYTES,
+        );
+        let elapsed = started.elapsed();
+
+        assert!(output.is_none(), "hung probe command must time out to None");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung probe command should terminate promptly on timeout (took {elapsed:?})"
+        );
+
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .expect("hung child should have recorded its PID")
+            .trim()
+            .parse()
+            .expect("valid PID");
+        assert!(
+            !process_is_alive(pid),
+            "timed-out probe child {pid} must be killed and reaped"
         );
     }
 }
