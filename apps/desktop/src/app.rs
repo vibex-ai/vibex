@@ -1477,22 +1477,6 @@ const TIMELINE_PROCESS_UNIT_GAP: f32 = 12.0;
 const TIMELINE_TURN_FILE_CHANGES_CACHE_LIMIT: usize = 256;
 const TIMELINE_TURN_FILE_CHANGES_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const TURN_FILE_CHANGES_VISIBLE_COUNT: usize = 3;
-/// Maximum number of full inline file-diff cards kept active by default in a
-/// single turn before earlier file operations fold into lightweight one-line
-/// entries (click any folded line to open its diff, or unfold all cards from
-/// the turn's process fold bar).
-const TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT: usize = 6;
-
-fn timeline_turn_file_edits_fold_key(turn_id: &str) -> String {
-    format!("turn-file-edits-unfolded:{turn_id}")
-}
-
-fn turn_file_operation_row_count(turn: &TimelineConversationTurn) -> usize {
-    turn.process_rows
-        .iter()
-        .filter(|row| row.kind == TimelineRowKind::FileOperation)
-        .count()
-}
 const AGENT_TIMELINE_IDLE_POLL_THRESHOLD: u16 = 4;
 const AGENT_TIMELINE_IDLE_POLL_MAX_MS: u64 = 2_000;
 const AGENT_TURN_PREVIEW_EDGE_TRIGGER_WIDTH: f32 = 18.0;
@@ -56237,10 +56221,6 @@ impl VibexWorkbench {
                 .copied()
                 .unwrap_or(false))
         .hash(&mut hasher);
-        self.timeline_command_expansion
-            .get(&timeline_turn_file_edits_fold_key(&turn.id))
-            .copied()
-            .hash(&mut hasher);
         self.ui_state
             .session
             .reasoning_display_mode
@@ -56331,10 +56311,6 @@ impl VibexWorkbench {
                 .copied()
                 .unwrap_or(false))
         .hash(&mut hasher);
-        self.timeline_command_expansion
-            .get(&timeline_turn_file_edits_fold_key(&turn.id))
-            .copied()
-            .hash(&mut hasher);
         self.ui_state
             .session
             .reasoning_display_mode
@@ -56473,10 +56449,6 @@ impl VibexWorkbench {
             .hash(&mut hasher);
         self.timeline_file_changes_expansion
             .get(&turn.id)
-            .copied()
-            .hash(&mut hasher);
-        self.timeline_command_expansion
-            .get(&timeline_turn_file_edits_fold_key(&turn.id))
             .copied()
             .hash(&mut hasher);
         self.ui_state
@@ -104809,7 +104781,6 @@ impl VibexWorkbench {
             let conclusion_row = timeline_turn_conclusion_row(turn);
             if !has_ui_surface_rows {
                 if process_reveal > 0.0 && has_collapsible_process_rows {
-                    let fold_bar = self.render_turn_file_edits_fold_bar(turn, cx);
                     let rows = self.render_timeline_process_rows(turn, turn_index, window, cx);
                     response = response.child(timeline_disclosure_body(
                         format!("process-body:{}", turn.id),
@@ -104819,7 +104790,6 @@ impl VibexWorkbench {
                             .min_w_0()
                             .flex_none()
                             .gap_2()
-                            .when_some(fold_bar, |this, bar| this.child(bar))
                             .children(rows)
                             .into_any_element(),
                     ));
@@ -104846,9 +104816,6 @@ impl VibexWorkbench {
                     ));
                 }
             } else {
-                let mut fold_bar = (process_reveal > 0.0 && has_collapsible_process_rows)
-                    .then(|| self.render_turn_file_edits_fold_bar(turn, cx))
-                    .flatten();
                 let units = if process_reveal > 0.0 && has_collapsible_process_rows {
                     self.timeline_process_units(turn)
                 } else {
@@ -104877,7 +104844,6 @@ impl VibexWorkbench {
                                             .min_w_0()
                                             .flex_none()
                                             .gap_2()
-                                            .when_some(fold_bar.take(), |this, bar| this.child(bar))
                                             .children(rows)
                                             .into_any_element(),
                                     ));
@@ -106836,12 +106802,6 @@ impl VibexWorkbench {
             }
             TimelineRowKind::Command => {
                 self.render_process_activity_line(row, turn_live, window, cx)
-            }
-            TimelineRowKind::FileOperation
-                if !self.rendering_child_agent_timeline()
-                    && self.timeline_file_operation_row_is_folded(turn, row) =>
-            {
-                self.render_folded_file_operation_entry(row, None, turn_live, window, cx)
             }
             TimelineRowKind::FileOperation
                 if !self.rendering_child_agent_timeline()
@@ -110429,11 +110389,6 @@ impl VibexWorkbench {
             }
             let process_expanded = timeline_turn_process_expanded(turn, explicit_process_expansion);
             if process_expanded {
-                if !self.rendering_child_agent_timeline()
-                    && turn_file_operation_row_count(turn) > TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT
-                {
-                    height += 38.0;
-                }
                 height += self.estimated_timeline_process_rows_height(turn);
             }
             for ui_row in turn
@@ -112222,15 +112177,7 @@ impl VibexWorkbench {
                     .map(|(index, row)| {
                         #[cfg(test)]
                         self.timeline_group_rows_built.push(index);
-                        self.render_group_body_row(
-                            turn,
-                            row,
-                            index,
-                            rows.len(),
-                            turn_live,
-                            window,
-                            cx,
-                        )
+                        self.render_group_body_row(row, index, rows.len(), turn_live, window, cx)
                     })
                     .collect::<Vec<_>>();
                 v_flex()
@@ -112264,10 +112211,8 @@ impl VibexWorkbench {
     }
 
     /// One row of an expanded process group's body, as both bodies paint it.
-    #[allow(clippy::too_many_arguments)]
     fn render_group_body_row(
         &mut self,
-        turn: &TimelineConversationTurn,
         row: &TimelineRow,
         index: usize,
         row_count: usize,
@@ -112277,10 +112222,6 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let continues = Some(index + 1 < row_count);
         if row.kind == TimelineRowKind::FileOperation
-            && self.timeline_file_operation_row_is_folded(turn, row)
-        {
-            self.render_folded_file_operation_entry(row, continues, turn_live, window, cx)
-        } else if row.kind == TimelineRowKind::FileOperation
             && self.ui_state.session.enhanced_file_operation_display
         {
             self.render_file_operation_entry(row, continues, turn_live, window, cx)
@@ -112331,15 +112272,7 @@ impl VibexWorkbench {
                         };
                         #[cfg(test)]
                         this.timeline_group_rows_built.push(index);
-                        this.render_group_body_row(
-                            &turn,
-                            row,
-                            index,
-                            rows.len(),
-                            turn_live,
-                            window,
-                            cx,
-                        )
+                        this.render_group_body_row(row, index, rows.len(), turn_live, window, cx)
                     })
                 })
                 .unwrap_or_else(|_| Empty.into_any_element())
@@ -113428,216 +113361,6 @@ impl VibexWorkbench {
                 cx,
             )
         }
-    }
-
-    fn timeline_file_operation_row_is_folded(
-        &self,
-        turn: &TimelineConversationTurn,
-        row: &TimelineRow,
-    ) -> bool {
-        if row.kind != TimelineRowKind::FileOperation
-            || self.rendering_child_agent_timeline()
-            || row.pending_permission
-            || row.streaming
-        {
-            return false;
-        }
-        if self
-            .timeline_command_expansion
-            .get(&timeline_turn_file_edits_fold_key(&turn.id))
-            .copied()
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        if self
-            .timeline_command_expansion
-            .get(&row.id)
-            .copied()
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        if self
-            .session_search_highlight_for_rows(std::slice::from_ref(row))
-            .is_some()
-        {
-            return false;
-        }
-        let mut trailing_file_ops = 0usize;
-        for candidate in turn.process_rows.iter().rev() {
-            if candidate.kind != TimelineRowKind::FileOperation {
-                continue;
-            }
-            if candidate.id == row.id {
-                return trailing_file_ops >= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT;
-            }
-            trailing_file_ops += 1;
-            if trailing_file_ops >= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT
-                && candidate.first_sequence > row.first_sequence
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn render_turn_file_edits_fold_bar(
-        &self,
-        turn: &TimelineConversationTurn,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.rendering_child_agent_timeline() {
-            return None;
-        }
-        let total_file_ops = turn_file_operation_row_count(turn);
-        if total_file_ops <= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT {
-            return None;
-        }
-        let fold_key = timeline_turn_file_edits_fold_key(&turn.id);
-        let unfolded = self
-            .timeline_command_expansion
-            .get(&fold_key)
-            .copied()
-            .unwrap_or(false);
-        let folded_count = if unfolded {
-            0
-        } else {
-            turn.process_rows
-                .iter()
-                .filter(|row| self.timeline_file_operation_row_is_folded(turn, row))
-                .count()
-        };
-        if !unfolded && folded_count == 0 {
-            return None;
-        }
-        let summary_text = if unfolded {
-            locale::text_filled(
-                "Showing all {total} file diff cards in this turn",
-                "已展开本轮全部 {total} 张文件对比卡片",
-                "已展開本輪全部 {total} 張檔案對比卡片",
-                &[("total", total_file_ops.to_string())],
-            )
-        } else {
-            locale::text_filled(
-                "{folded} earlier file diffs folded ({total} file edits in this turn)",
-                "已折叠前 {folded} 处文件对比（本轮共 {total} 处文件修改）",
-                "已摺疊前 {folded} 處檔案對比（本輪共 {total} 處檔案修改）",
-                &[
-                    ("folded", folded_count.to_string()),
-                    ("total", total_file_ops.to_string()),
-                ],
-            )
-        };
-        let button_label = if unfolded {
-            locale::text("Fold earlier diffs", "折叠早期对比", "摺疊早期對比")
-        } else {
-            locale::text(
-                "Show all diff cards",
-                "展开全部对比卡片",
-                "展開全部對比卡片",
-            )
-        };
-        let turn_id = turn.id.clone();
-        Some(
-            h_flex()
-                .id(SharedString::from(format!(
-                    "turn-file-edits-fold-bar:{}",
-                    turn.id
-                )))
-                .debug_selector({
-                    let selector = format!("turn-file-edits-fold-bar:{}", turn.id);
-                    move || selector.clone()
-                })
-                .w_full()
-                .min_w_0()
-                .h(px(30.0))
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_2p5()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.65))
-                .bg(cx.theme().muted.opacity(0.38))
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(
-                            Icon::default()
-                                .path("icons/vibex/file-text.svg")
-                                .size(px(13.0))
-                                .flex_none()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(div().min_w_0().truncate().child(summary_text)),
-                )
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "toggle-turn-file-edits:{}",
-                        turn.id
-                    )))
-                    .xsmall()
-                    .ghost()
-                    .label(button_label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_timeline_disclosure(fold_key.clone(), Some(&turn_id), !unfolded);
-                        cx.notify();
-                    })),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_folded_file_operation_entry(
-        &mut self,
-        row: &TimelineRow,
-        continues: Option<bool>,
-        turn_live: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if self.timeline_disclosure_progress(&row.id, false, window, cx) > 0.0
-            || self.timeline_phone_frame(row).is_some()
-        {
-            return self.render_file_operation_entry(row, continues, turn_live, window, cx);
-        }
-        let activity = self.activity_projection_cached(row);
-        if self.timeline_viewed_image_path(row, &activity).is_some() {
-            return self.render_file_operation_entry(row, continues, turn_live, window, cx);
-        }
-        let toggle_id = row.id.clone();
-        let turn_id = row.turn_id.clone();
-        let header = timeline_activity::header(
-            format!("file-card-header:{}", row.id),
-            &activity,
-            timeline_activity::is_running(row, turn_live),
-            Some((false, 0.0)),
-            None,
-            None,
-            self.live_label_frame_gate.animating(),
-            cx,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), true);
-            cx.notify();
-        }))
-        .into_any_element();
-        timeline_activity::row(
-            &row.id,
-            activity.icon(),
-            activity.is_failed(),
-            continues,
-            header,
-            None,
-            cx,
-        )
     }
 
     /// Applies one goal-control action to the selected session's live Agent.
@@ -184809,7 +184532,7 @@ Intro paragraph.
     }
 
     #[gpui::test]
-    fn multi_file_edit_turn_folds_earlier_diff_cards_and_updates_turn_signatures(
+    fn multi_file_edit_turn_windows_tall_diff_cards_and_updates_turn_signatures_on_row_toggle(
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_component::init);
@@ -184825,7 +184548,6 @@ Intro paragraph.
             })
             .collect::<Vec<_>>();
         let (_items, turn) = completed_turn_with_file_operations(operations);
-        assert_eq!(turn_file_operation_row_count(&turn), 10);
 
         let (workbench, cx) = cx.add_window_view(|window, cx| {
             VibexWorkbench::with_initial_state(None, DesktopUiStateV1::default(), None, window, cx)
@@ -184839,24 +184561,16 @@ Intro paragraph.
         assert_eq!(file_rows.len(), 10);
 
         workbench.update(cx, |this, _| {
-            for row in &file_rows[..4] {
+            for row in &file_rows {
                 assert!(
-                    this.timeline_file_operation_row_is_folded(&turn, row),
-                    "earlier file edit {} should fold by default",
-                    row.id
-                );
-            }
-            for row in &file_rows[4..] {
-                assert!(
-                    !this.timeline_file_operation_row_is_folded(&turn, row),
-                    "latest 6 file edits ({}) should stay active",
+                    !this.timeline_group_row_expanded(row),
+                    "file edit {} should start collapsed as a single-line activity row",
                     row.id
                 );
             }
 
-            let shape_folded = this.timeline_turn_shape_key(&turn, Some(true));
-            let layout_folded = this.timeline_turn_layout_signature(&turn, Some(true));
-            let estimate_folded = this.timeline_turn_estimate_signature(&turn, Some(true));
+            let layout_collapsed = this.timeline_turn_layout_signature(&turn, Some(true));
+            let estimate_collapsed = this.timeline_turn_estimate_signature(&turn, Some(true));
             let height_exceeds_small_budget = {
                 let units = [
                     TimelineProcessUnit {
@@ -184883,27 +184597,16 @@ Intro paragraph.
                 "2 tall expanded diff cards (>720px) must activate TimelineProcessRun windowing"
             );
 
-            // Expanding a single folded row promotes only that row.
+            // Expanding an individual file diff row invalidates the turn layout and height signatures.
             this.set_timeline_disclosure(file_rows[0].id.clone(), Some(&turn.id), true);
-            assert!(!this.timeline_file_operation_row_is_folded(&turn, &file_rows[0]));
-            assert!(this.timeline_file_operation_row_is_folded(&turn, &file_rows[1]));
-
-            // Unfolding at the turn level unfolds all rows and invalidates turn signatures.
-            let fold_key = timeline_turn_file_edits_fold_key(&turn.id);
-            this.set_timeline_disclosure(fold_key, Some(&turn.id), true);
-            for row in &file_rows {
-                assert!(!this.timeline_file_operation_row_is_folded(&turn, row));
-            }
+            assert!(this.timeline_group_row_expanded(&file_rows[0]));
+            assert!(!this.timeline_group_row_expanded(&file_rows[1]));
             assert_ne!(
-                shape_folded,
-                this.timeline_turn_shape_key(&turn, Some(true))
-            );
-            assert_ne!(
-                layout_folded,
+                layout_collapsed,
                 this.timeline_turn_layout_signature(&turn, Some(true))
             );
             assert_ne!(
-                estimate_folded,
+                estimate_collapsed,
                 this.timeline_turn_estimate_signature(&turn, Some(true))
             );
         });
