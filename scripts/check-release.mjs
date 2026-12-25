@@ -307,6 +307,7 @@ function validatePackaging() {
   for (const required of [
     "gcc-aarch64-linux-gnu",
     "g++-aarch64-linux-gnu",
+    "/usr/aarch64-linux-gnu/bin/ld.lld",
     "libwebkit2gtk-4.1-dev:arm64",
     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"
   ]) {
@@ -781,6 +782,10 @@ function validatePackaging() {
     "the Linux rpm builder is missing"
   );
   assert(
+    source("scripts/build-rpm.mjs").includes('"_binary_payload w9.xzdio"'),
+    "the Linux rpm builder must xz-compress its binary payload"
+  );
+  assert(
     desktopReleaseScript.includes("const ARCHITECTURES = new Set([\"x86_64\", \"aarch64\"])"),
     "desktop release packager lost its cross-architecture set"
   );
@@ -823,6 +828,17 @@ function validatePackaging() {
     buildChannelScript.includes('"--target", target'),
     "channel build script must forward --target to cargo build"
   );
+  for (const required of [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "-fuse-ld=lld",
+    "-Wl,--icf=all"
+  ]) {
+    assert(
+      buildChannelScript.includes(required),
+      `channel build script is missing Linux lld/ICF wiring ${required}`
+    );
+  }
 }
 
 function validateUiStateSafety() {

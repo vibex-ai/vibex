@@ -18,11 +18,15 @@ if (targetIndex >= 0 && (!target || target.startsWith("--"))) {
 
 // Identical code folding deletes the duplicate monomorphised bodies that make
 // the GPUI binaries large, but only lld implements `--icf`; the GNU bfd linker
-// rustc reaches through `cc` rejects it. Scope both flags to the Linux x86_64
-// target through target rustflags so macOS and Windows links are untouched and
-// an outer RUSTFLAGS is never overwritten.
-const LINUX_X86_64_LINK_FLAGS =
+// rustc reaches through `cc` rejects it. Scope these flags to the Linux GNU
+// targets through target rustflags so macOS and Windows links are untouched
+// and an outer RUSTFLAGS is never overwritten.
+const LINUX_LLD_ICF_FLAGS =
   '["-C", "link-arg=-fuse-ld=lld", "-C", "link-arg=-Wl,--icf=all"]';
+const LINUX_ICF_TARGETS = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu"
+];
 
 // Both binaries the Packager configs declare must be built here: the desktop
 // GUI, and the standalone `vibex` character-grid client from `vibex-client`.
@@ -49,7 +53,10 @@ const nativeBuildResult = spawnSync(
     "--locked",
     ...(target ? ["--target", target] : []),
     ...(process.platform === "linux"
-      ? ["--config", `target.x86_64-unknown-linux-gnu.rustflags=${LINUX_X86_64_LINK_FLAGS}`]
+      ? LINUX_ICF_TARGETS.flatMap((linuxTarget) => [
+          "--config",
+          `target.${linuxTarget}.rustflags=${LINUX_LLD_ICF_FLAGS}`
+        ])
       : [])
   ],
   {

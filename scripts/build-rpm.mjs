@@ -285,7 +285,9 @@ export function buildRpmPackage({
       "--define",
       `vibex_files ${fileListPath}`,
       "--define",
-      "_binary_payload w9.gzdio"
+      // Match compress-deb.mjs's xz -9 payload so the RPM does not bloat back
+      // to gzip size after repacking the reviewed deb tree.
+      "_binary_payload w9.xzdio"
     ]);
     const built = findBuiltRpm(join(topdir, "RPMS"));
     const destination = join(outputDirectory, `${metadata.name}-${version}-1.${arch}.rpm`);

@@ -202,6 +202,7 @@ jobs:
           fi
           sudo apt-get install -y \
             clang \
+            lld \
             pkg-config \
             gcc-aarch64-linux-gnu \
             g++-aarch64-linux-gnu \
@@ -217,6 +218,9 @@ jobs:
             libxkbcommon-x11-dev:arm64 \
             libzstd-dev:arm64 \
             rpm
+          # GCC cross collect2 searches target-scoped paths for `-fuse-ld=lld`.
+          sudo ln -sf /usr/bin/ld.lld /usr/aarch64-linux-gnu/bin/ld.lld
+          sudo ln -sf /usr/bin/ld.lld /usr/bin/aarch64-linux-gnu-ld.lld
       - name: Configure Linux arm64 cross environment
         if: matrix.platform == 'linux' && matrix.arch == 'aarch64'
         shell: bash
