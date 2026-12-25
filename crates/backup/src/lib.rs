@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use vibex_db::{
 pub const BACKUP_MANIFEST_SCHEMA_VERSION: &str = "vibex_backup.v1";
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
 pub const DATABASE_ARTIFACT_PATH: &str = "data/vibex.db";
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,11 +136,18 @@ pub struct BackupRestoreSmokeResult {
 }
 
 pub fn classify_migration_compatibility(source_schema_version: i64) -> MigrationCompatibility {
-    if source_schema_version <= 0 {
+    classify_migration_compatibility_against(source_schema_version, CURRENT_SCHEMA_VERSION)
+}
+
+fn classify_migration_compatibility_against(
+    source_schema_version: i64,
+    expected_schema_version: i64,
+) -> MigrationCompatibility {
+    if source_schema_version <= 0 || expected_schema_version <= 0 {
         MigrationCompatibility::Invalid
-    } else if source_schema_version < CURRENT_SCHEMA_VERSION {
+    } else if source_schema_version < expected_schema_version {
         MigrationCompatibility::MigrationRequired
-    } else if source_schema_version == CURRENT_SCHEMA_VERSION {
+    } else if source_schema_version == expected_schema_version {
         MigrationCompatibility::Ready
     } else {
         MigrationCompatibility::UnsupportedNewerSchema
@@ -163,6 +172,9 @@ pub fn create_backup(request: BackupCreateRequest) -> VibexResult<BackupCreateRe
         ));
     }
 
+    let conn = open_source_database_for_backup(&request.source_db_path)?;
+    let source_schema_version = read_initialized_source_schema_version(&conn)?;
+
     fs::create_dir_all(&data_dir).map_err(|err| {
         VibexError::storage(
             "backup_directory_create_failed",
@@ -171,14 +183,7 @@ pub fn create_backup(request: BackupCreateRequest) -> VibexResult<BackupCreateRe
         .with_diagnostic("error", err.to_string())
     })?;
 
-    let mut conn = open_database(&request.source_db_path)?;
-    apply_migrations(&mut conn)?;
-    let source_schema_version = current_schema_version(&conn)?;
-    conn.execute_batch("PRAGMA wal_checkpoint(FULL);")
-        .map_err(storage_io_error(
-            "backup_wal_checkpoint_failed",
-            "failed to checkpoint database WAL before backup",
-        ))?;
+    checkpoint_source_wal_if_active(&conn)?;
     let vacuum_sql = format!(
         "VACUUM main INTO '{}';",
         escape_sqlite_string(&database_artifact_path.display().to_string())
@@ -189,7 +194,7 @@ pub fn create_backup(request: BackupCreateRequest) -> VibexResult<BackupCreateRe
     ))?;
     drop(conn);
 
-    let copied_schema_version = read_database_schema_version(&database_artifact_path, false)?;
+    let copied_schema_version = read_database_schema_version(&database_artifact_path)?;
     if copied_schema_version != source_schema_version {
         return Err(VibexError::storage(
             "backup_database_schema_mismatch",
@@ -253,7 +258,7 @@ pub fn inspect_backup(backup_dir: &Path) -> VibexResult<BackupInspection> {
         ));
     }
 
-    let database_schema_version = read_database_schema_version(&database_artifact_path, false)?;
+    let database_schema_version = read_database_schema_version(&database_artifact_path)?;
     if database_schema_version != manifest.source_database_schema_version {
         return Err(VibexError::validation(
             "backup_database_schema_mismatch",
@@ -423,18 +428,34 @@ fn validate_manifest(manifest: &BackupManifest) -> VibexResult<()> {
             "backup manifest schema version is unsupported",
         ));
     }
-    if manifest.expected_database_schema_version != CURRENT_SCHEMA_VERSION {
+    if manifest.expected_database_schema_version <= 0 {
         return Err(VibexError::validation(
-            "backup_manifest_expected_schema_mismatch",
-            "backup manifest expected schema version does not match this Vibex build",
+            "backup_manifest_expected_schema_invalid",
+            "backup manifest expected schema version must be positive",
+        )
+        .with_diagnostic(
+            "expectedSchemaVersion",
+            manifest.expected_database_schema_version.to_string(),
         ));
     }
-    let expected_compatibility =
-        classify_migration_compatibility(manifest.source_database_schema_version);
+    if manifest.source_database_schema_version <= 0 {
+        return Err(VibexError::validation(
+            "backup_manifest_source_schema_invalid",
+            "backup manifest source schema version must be positive",
+        )
+        .with_diagnostic(
+            "sourceSchemaVersion",
+            manifest.source_database_schema_version.to_string(),
+        ));
+    }
+    let expected_compatibility = classify_migration_compatibility_against(
+        manifest.source_database_schema_version,
+        manifest.expected_database_schema_version,
+    );
     if manifest.migration_compatibility != expected_compatibility {
         return Err(VibexError::validation(
             "backup_manifest_compatibility_mismatch",
-            "backup manifest migration compatibility does not match schema version",
+            "backup manifest migration compatibility does not match manifest schema versions",
         ));
     }
     if manifest.artifacts.is_empty() {
@@ -558,23 +579,79 @@ fn write_manifest(path: &Path, manifest: &BackupManifest) -> VibexResult<()> {
     })
 }
 
-fn read_database_schema_version(path: &Path, apply_pending: bool) -> VibexResult<i64> {
-    if !apply_pending {
-        let conn =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|err| {
-                VibexError::storage(
-                    "backup_database_open_read_only_failed",
-                    "failed to open backup database artifact read-only",
-                )
-                .with_diagnostic("error", err.to_string())
-            })?;
-        return current_schema_version(&conn);
+fn open_source_database_for_backup(path: &Path) -> VibexResult<Connection> {
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|err| {
+            VibexError::storage(
+                "backup_source_database_open_failed",
+                "failed to open backup source database",
+            )
+            .with_diagnostic("error", err.to_string())
+        })?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)
+        .map_err(storage_io_error(
+            "backup_source_database_open_failed",
+            "failed to configure SQLite busy timeout for backup",
+        ))?;
+    Ok(conn)
+}
+
+fn read_initialized_source_schema_version(conn: &Connection) -> VibexResult<i64> {
+    let has_schema_migrations: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage_io_error(
+            "backup_source_schema_probe_failed",
+            "failed to inspect backup source database schema",
+        ))?;
+    if has_schema_migrations == 0 {
+        return Err(VibexError::validation(
+            "backup_source_database_uninitialized",
+            "backup source database does not contain an initialized Vibex schema",
+        ));
     }
 
-    let mut conn = open_database(path)?;
-    if apply_pending {
-        apply_migrations(&mut conn)?;
+    let source_schema_version = current_schema_version(conn)?;
+    if source_schema_version <= 0 {
+        return Err(VibexError::validation(
+            "backup_source_database_uninitialized",
+            "backup source database schema version is invalid or uninitialized",
+        )
+        .with_diagnostic("sourceSchemaVersion", source_schema_version.to_string()));
     }
+
+    Ok(source_schema_version)
+}
+
+fn checkpoint_source_wal_if_active(conn: &Connection) -> VibexResult<()> {
+    let journal_mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(storage_io_error(
+            "backup_wal_checkpoint_failed",
+            "failed to inspect source database journal mode before backup",
+        ))?;
+    if journal_mode.eq_ignore_ascii_case("wal") {
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .map_err(storage_io_error(
+                "backup_wal_checkpoint_failed",
+                "failed to checkpoint database WAL before backup",
+            ))?;
+    }
+    Ok(())
+}
+
+fn read_database_schema_version(path: &Path) -> VibexResult<i64> {
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|err| {
+            VibexError::storage(
+                "backup_database_open_read_only_failed",
+                "failed to open backup database artifact read-only",
+            )
+            .with_diagnostic("error", err.to_string())
+        })?;
     current_schema_version(&conn)
 }
 
@@ -892,6 +969,274 @@ mod tests {
         assert_eq!(checkpoint_count, 1);
     }
 
+    #[test]
+    fn cross_version_older_build_backup_inspects_and_restores_with_migration() {
+        let root = test_root("cross-version-older-build");
+        let source = root.join("source.db");
+        let backup = root.join("backup");
+        let target = root.join("target.db");
+        let source_smoke = run_smoke(&source).unwrap();
+        let older_schema = rewind_schema_version_by_one(&source);
+
+        let created = create_backup(BackupCreateRequest {
+            source_db_path: source,
+            backup_dir: backup.clone(),
+        })
+        .unwrap();
+
+        // Simulate a manifest written by an older Vibex build whose
+        // CURRENT_SCHEMA_VERSION was `older_schema` and therefore recorded
+        // `Ready` at creation time.
+        let mut manifest = created.manifest;
+        manifest.source_database_schema_version = older_schema;
+        manifest.expected_database_schema_version = older_schema;
+        manifest.migration_compatibility = MigrationCompatibility::Ready;
+        write_manifest(&backup.join(MANIFEST_FILE_NAME), &manifest).unwrap();
+
+        let inspected = inspect_backup(&backup).unwrap();
+        assert_eq!(inspected.database_schema_version, older_schema);
+        assert_eq!(
+            inspected.manifest.expected_database_schema_version,
+            older_schema
+        );
+        assert_eq!(
+            inspected.manifest.migration_compatibility,
+            MigrationCompatibility::Ready
+        );
+        assert_eq!(
+            inspected.migration_compatibility,
+            MigrationCompatibility::MigrationRequired
+        );
+
+        let restored = restore_backup(BackupRestoreRequest {
+            backup_dir: backup,
+            target_db_path: target.clone(),
+        })
+        .unwrap();
+        assert_eq!(restored.source_schema_version, older_schema);
+        assert_eq!(restored.restored_schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            restored.migration_compatibility,
+            MigrationCompatibility::MigrationRequired
+        );
+        assert_eq!(restored.status, BackupRestoreStatus::RestoredMigrated);
+        assert_eq!(
+            read_foundation_marker(&target).unwrap(),
+            source_smoke.marker
+        );
+        assert_eq!(
+            read_database_schema_version(&target).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            read_database_schema_version(&created.database_artifact_path).unwrap(),
+            older_schema
+        );
+    }
+
+    #[test]
+    fn create_backup_preserves_older_source_schema_without_migrating_source_db() {
+        let root = test_root("preserve-source-schema");
+        let source = root.join("source.db");
+        let backup = root.join("backup");
+        let target = root.join("target.db");
+        run_smoke(&source).unwrap();
+        let older_schema = rewind_schema_version_by_one(&source);
+
+        // Write an update through an active WAL connection so we also verify
+        // WAL checkpointing + VACUUM INTO without running schema migrations.
+        let updated_marker = "pre-upgrade-wal-marker";
+        {
+            let conn = open_database(&source).unwrap();
+            conn.execute(
+                "UPDATE foundation_smoke SET marker = ?1 WHERE id = 1",
+                [updated_marker],
+            )
+            .unwrap();
+        }
+
+        let created = create_backup(BackupCreateRequest {
+            source_db_path: source.clone(),
+            backup_dir: backup.clone(),
+        })
+        .unwrap();
+
+        assert_eq!(
+            created.manifest.source_database_schema_version,
+            older_schema
+        );
+        assert_eq!(
+            created.manifest.expected_database_schema_version,
+            CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            created.manifest.migration_compatibility,
+            MigrationCompatibility::MigrationRequired
+        );
+        assert_eq!(
+            read_database_schema_version(&created.database_artifact_path).unwrap(),
+            older_schema
+        );
+
+        // Source DB must remain untouched at its original older schema version.
+        let source_conn =
+            Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(current_schema_version(&source_conn).unwrap(), older_schema);
+        let newer_migration_rows: i64 = source_conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version > ?1",
+                [older_schema],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(newer_migration_rows, 0);
+        drop(source_conn);
+
+        // The resulting backup should inspect as MigrationRequired and restore
+        // cleanly with automatic migration on the target DB only.
+        let inspected = inspect_backup(&backup).unwrap();
+        assert_eq!(inspected.database_schema_version, older_schema);
+        assert_eq!(
+            inspected.migration_compatibility,
+            MigrationCompatibility::MigrationRequired
+        );
+
+        let restored = restore_backup(BackupRestoreRequest {
+            backup_dir: backup,
+            target_db_path: target.clone(),
+        })
+        .unwrap();
+        assert_eq!(restored.source_schema_version, older_schema);
+        assert_eq!(restored.restored_schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(restored.status, BackupRestoreStatus::RestoredMigrated);
+        assert_eq!(read_foundation_marker(&target).unwrap(), updated_marker);
+
+        // Source DB is still untouched after restore.
+        let source_conn_after =
+            Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            current_schema_version(&source_conn_after).unwrap(),
+            older_schema
+        );
+    }
+
+    #[test]
+    fn restore_rejects_newer_build_backup_without_target_mutation() {
+        let root = test_root("newer-build-backup");
+        let created = seeded_backup(&root);
+        let artifact_path = created.database_artifact_path;
+        let newer_schema = CURRENT_SCHEMA_VERSION + 1;
+        insert_schema_version(&artifact_path, newer_schema);
+
+        // Simulate a backup created on a newer Vibex build where both source
+        // and expected schema versions were `newer_schema` (classified `Ready`
+        // by that newer build).
+        let mut manifest = created.manifest;
+        manifest.source_database_schema_version = newer_schema;
+        manifest.expected_database_schema_version = newer_schema;
+        manifest.migration_compatibility = MigrationCompatibility::Ready;
+        manifest.artifacts[0].size_bytes = file_size(&artifact_path).unwrap();
+        manifest.artifacts[0].sha256 = sha256_file(&artifact_path).unwrap();
+        write_manifest(&root.join("backup").join(MANIFEST_FILE_NAME), &manifest).unwrap();
+
+        let inspected = inspect_backup(&root.join("backup")).unwrap();
+        assert_eq!(inspected.database_schema_version, newer_schema);
+        assert_eq!(
+            inspected.migration_compatibility,
+            MigrationCompatibility::UnsupportedNewerSchema
+        );
+
+        let target = root.join("target.db");
+        let err = restore_backup(BackupRestoreRequest {
+            backup_dir: root.join("backup"),
+            target_db_path: target.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "backup_restore_newer_schema_unsupported");
+        assert!(!database_family_exists(&target));
+    }
+
+    #[test]
+    fn validate_manifest_checks_schema_bounds_and_self_consistency() {
+        let root = test_root("manifest-schema-validation");
+        let created = seeded_backup(&root);
+
+        let mut zero_expected = created.manifest.clone();
+        zero_expected.expected_database_schema_version = 0;
+        let err = validate_manifest(&zero_expected).unwrap_err();
+        assert_eq!(err.code, "backup_manifest_expected_schema_invalid");
+
+        let mut zero_source = created.manifest.clone();
+        zero_source.source_database_schema_version = 0;
+        let err = validate_manifest(&zero_source).unwrap_err();
+        assert_eq!(err.code, "backup_manifest_source_schema_invalid");
+
+        let mut inconsistent = created.manifest;
+        inconsistent.source_database_schema_version = CURRENT_SCHEMA_VERSION - 1;
+        inconsistent.expected_database_schema_version = CURRENT_SCHEMA_VERSION - 1;
+        inconsistent.migration_compatibility = MigrationCompatibility::MigrationRequired;
+        let err = validate_manifest(&inconsistent).unwrap_err();
+        assert_eq!(err.code, "backup_manifest_compatibility_mismatch");
+    }
+
+    #[test]
+    fn create_backup_rejects_uninitialized_source_database_without_mutation() {
+        let root = test_root("uninitialized-source");
+
+        // Case 1: SQLite database without a `schema_migrations` table.
+        let no_table_source = root.join("no-table.db");
+        {
+            let conn = DbConnection::open(&no_table_source).unwrap();
+            conn.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        let no_table_backup = root.join("backup-no-table");
+        let err = create_backup(BackupCreateRequest {
+            source_db_path: no_table_source.clone(),
+            backup_dir: no_table_backup.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "backup_source_database_uninitialized");
+        assert!(!no_table_backup.exists());
+        {
+            let conn =
+                Connection::open_with_flags(&no_table_source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            let table_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(table_count, 0);
+        }
+
+        // Case 2: SQLite database with an empty `schema_migrations` table (version 0).
+        let empty_table_source = root.join("empty-migrations.db");
+        {
+            let conn = DbConnection::open(&empty_table_source).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);",
+            )
+            .unwrap();
+        }
+        let empty_table_backup = root.join("backup-empty-migrations");
+        let err = create_backup(BackupCreateRequest {
+            source_db_path: empty_table_source.clone(),
+            backup_dir: empty_table_backup.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "backup_source_database_uninitialized");
+        assert!(!empty_table_backup.exists());
+        {
+            let conn =
+                Connection::open_with_flags(&empty_table_source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            assert_eq!(current_schema_version(&conn).unwrap(), 0);
+        }
+    }
+
     fn seed_usage_fact(source: &Path, root: &Path) -> (UsageExecutionId, u64) {
         let connection = open_database(source).unwrap();
         let workspace_root = root.join("usage-workspace");
@@ -1036,15 +1381,59 @@ mod tests {
         .unwrap();
     }
 
-    fn test_root(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "vibex-backup-test-{name}-{}-{nanos}-{}",
-            std::process::id(),
-            NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst)
-        ))
+    fn rewind_schema_version_by_one(path: &Path) -> i64 {
+        let older_version = CURRENT_SCHEMA_VERSION - 1;
+        let conn = DbConnection::open(path).unwrap();
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE version > ?1",
+            [older_version],
+        )
+        .unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), older_version);
+        older_version
+    }
+
+    struct TestRoot {
+        path: PathBuf,
+    }
+
+    impl TestRoot {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "vibex-backup-test-{name}-{}-{nanos}-{}",
+                std::process::id(),
+                NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl std::ops::Deref for TestRoot {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TestRoot {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_root(name: &str) -> TestRoot {
+        TestRoot::new(name)
     }
 }
