@@ -665,11 +665,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             .pointer_events(PointerEvents::None);
 
         let has_popover = header_popover.get() != HeaderPopover::None;
-        let has_modal = snap.create_mode != CreateComposerMode::None
-            || snap.pending_merge.is_some()
-            || snap.pending_fork_preview.is_some()
-            || snap.dispatch_workflow_open
-            || snap.create_release_draft_open;
+        let has_modal = has_active_modal(&snap);
 
         if !has_popover && !has_modal {
             return stack.into_element();
@@ -952,9 +948,35 @@ fn compact_toast_message(raw: &str, max_chars: usize) -> String {
     cut.trim_end().to_string()
 }
 
+fn has_active_modal(snap: &ForgeHubSnapshot) -> bool {
+    snap.create_mode != CreateComposerMode::None
+        || snap.pending_merge.is_some()
+        || snap.pending_fork_preview.is_some()
+        || snap.dispatch_workflow_open
+        || snap.create_release_draft_open
+        || snap.github_app_modal_open
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn has_active_modal_tracks_github_app_and_other_modals() {
+        let mut snap = ForgeHubSnapshot::default();
+        assert!(!has_active_modal(&snap));
+
+        snap.github_app_modal_open = true;
+        assert!(has_active_modal(&snap));
+
+        snap.github_app_modal_open = false;
+        snap.dispatch_workflow_open = true;
+        assert!(has_active_modal(&snap));
+
+        snap.dispatch_workflow_open = false;
+        snap.create_release_draft_open = true;
+        assert!(has_active_modal(&snap));
+    }
 
     #[test]
     fn clamp_list_pane_width_enforces_bounds_and_detail_minimum() {
