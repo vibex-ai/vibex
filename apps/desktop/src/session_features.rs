@@ -1514,8 +1514,16 @@ impl VibexWorkbench {
         let had_view = self.borrow_session_view_unweighed(session_id);
         let needs_runtime_fetch = !had_view || self.runtime_selection.is_none();
         if !had_view && self.timeline.session_id.as_ref() != Some(session_id) {
-            self.timeline.session_id = Some(session_id.clone());
+            // Queue the load before stamping `timeline.session_id` so
+            // `load_session_group_view` does not mistake this placeholder view
+            // for an already-loaded conversation and skip fetching history.
             self.agent_loading = true;
+            self.ensure_session_group_view_loaded(session_id, cx);
+            self.timeline.session_id = Some(session_id.clone());
+        } else if self.agent_loading
+            && self.timeline_load_updates.upgrade().is_none()
+            && !self.session_group_view_loads.contains(session_id.as_str())
+        {
             self.ensure_session_group_view_loaded(session_id, cx);
         }
         if self.timeline.session_id.is_none() {

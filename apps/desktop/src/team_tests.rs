@@ -7990,3 +7990,205 @@ fn a11y_panel_transitions_never_emit_duplicate_node_ids(cx: &mut TestAppContext)
         draw(cx);
     }
 }
+
+#[gpui::test]
+async fn cold_session_reentry_while_timeline_load_in_flight_does_not_cancel_load(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, receiver) = fixture(cx, 3);
+    let cold_id = session(1).id;
+    let retry_id = session(2).id;
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.select_session_with_history(cold_id.clone(), false, cx);
+        assert_eq!(workbench.selected_session_id.as_ref(), Some(&cold_id));
+        assert_eq!(workbench.view_session_id.as_ref(), Some(&cold_id));
+        assert_eq!(workbench.timeline.session_id, None);
+        assert!(workbench.agent_loading);
+        assert!(workbench.timeline_load_updates.upgrade().is_some());
+
+        let generation_before = workbench.session_generation;
+        // Re-entering `select_session_with_history` (e.g. from `load_agent_overview`)
+        // while a cold session's first timeline fetch is still in flight must not
+        // bump `session_generation` or cancel the in-flight task.
+        workbench.select_session_with_history(cold_id.clone(), false, cx);
+        assert_eq!(workbench.session_generation, generation_before);
+        assert!(workbench.agent_loading);
+        assert!(workbench.timeline_load_updates.upgrade().is_some());
+    });
+
+    let Observed::Timeline(fetched_id) = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cold session load should invoke fetch_timeline once")
+    else {
+        panic!("expected Observed::Timeline for cold session");
+    };
+    assert_eq!(fetched_id, cold_id);
+
+    cx.condition(&workbench, |workbench, _| {
+        !workbench.agent_loading && workbench.timeline.session_id.as_ref() == Some(&cold_id)
+    })
+    .await;
+    assert!(
+        receiver.try_recv().is_err(),
+        "re-entry during cold load must not trigger a duplicate timeline fetch"
+    );
+
+    // If no load is in flight for a cold session (e.g. a previous task was
+    // dropped before populating `timeline.session_id`), re-entering still starts
+    // a fresh load.
+    workbench.update(cx, |workbench, cx| {
+        workbench.select_session_with_history(retry_id.clone(), false, cx);
+        let generation_before = workbench.session_generation;
+        workbench.agent_load_task = None;
+        workbench.timeline_load_updates = Default::default();
+        workbench.select_session_with_history(retry_id.clone(), false, cx);
+        assert!(
+            workbench.session_generation > generation_before,
+            "cold session with no in-flight load must still be allowed to retry"
+        );
+    });
+    cx.condition(&workbench, |workbench, _| {
+        !workbench.agent_loading && workbench.timeline.session_id.as_ref() == Some(&retry_id)
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn cold_side_chat_and_group_pane_placeholder_views_still_trigger_timeline_load(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, receiver) = fixture(cx, 3);
+    let borrowed_placeholder_id = session(1).id;
+    let stored_placeholder_id = session(2).id;
+
+    workbench.update(cx, |workbench, cx| {
+        group(workbench, 3);
+        workbench
+            .ui_state
+            .sidebar
+            .organization
+            .group_mut("team")
+            .unwrap()
+            .apply_layout_preset(SessionGroupLayoutPreset::Columns, None, Some(3));
+        assert!(
+            workbench
+                .pinned_session_view_ids()
+                .contains(borrowed_placeholder_id.as_str())
+        );
+        assert!(
+            workbench
+                .pinned_session_view_ids()
+                .contains(stored_placeholder_id.as_str())
+        );
+
+        // Stored placeholder view: `timeline.session_id` already stamped while
+        // `agent_loading` is still true.
+        assert!(!workbench.borrow_session_view_unweighed(&stored_placeholder_id));
+        workbench.agent_loading = true;
+        workbench.timeline.session_id = Some(stored_placeholder_id.clone());
+        workbench.release_session_view_unweighed();
+        workbench.ensure_session_group_view_loaded(&stored_placeholder_id, cx);
+        assert!(
+            workbench
+                .session_group_view_loads
+                .contains(stored_placeholder_id.as_str()),
+            "stored placeholder view with agent_loading=true must still queue a timeline fetch"
+        );
+
+        // Borrowed placeholder view: same state on the currently borrowed view.
+        assert!(!workbench.borrow_session_view_unweighed(&borrowed_placeholder_id));
+        workbench.agent_loading = true;
+        workbench.timeline.session_id = Some(borrowed_placeholder_id.clone());
+        workbench.ensure_session_group_view_loaded(&borrowed_placeholder_id, cx);
+        assert!(
+            workbench
+                .session_group_view_loads
+                .contains(borrowed_placeholder_id.as_str()),
+            "borrowed placeholder view with agent_loading=true must still queue a timeline fetch"
+        );
+        workbench.release_session_view_unweighed();
+    });
+
+    let mut fetched = BTreeSet::new();
+    for _ in 0..2 {
+        let Observed::Timeline(id) = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("placeholder view should fetch its authoritative timeline")
+        else {
+            panic!("expected Observed::Timeline");
+        };
+        fetched.insert(id);
+    }
+    assert_eq!(
+        fetched,
+        BTreeSet::from([
+            borrowed_placeholder_id.clone(),
+            stored_placeholder_id.clone()
+        ])
+    );
+
+    cx.condition(&workbench, |workbench, _| {
+        !workbench
+            .session_group_view_loads
+            .contains(borrowed_placeholder_id.as_str())
+            && !workbench
+                .session_group_view_loads
+                .contains(stored_placeholder_id.as_str())
+    })
+    .await;
+
+    workbench.update(cx, |workbench, cx| {
+        for sid in [&borrowed_placeholder_id, &stored_placeholder_id] {
+            let had_view = workbench.borrow_session_view_unweighed(sid);
+            assert!(had_view);
+            assert!(!workbench.agent_loading);
+            assert_eq!(workbench.timeline.session_id.as_ref(), Some(sid));
+            workbench.ensure_session_group_view_loaded(sid, cx);
+            assert!(
+                !workbench.session_group_view_loads.contains(sid.as_str()),
+                "settled view must not refetch on subsequent frames"
+            );
+            workbench.release_session_view_unweighed();
+        }
+    });
+    assert!(receiver.try_recv().is_err());
+
+    // Source-order contract: both pane renderers must queue the load before
+    // stamping `self.timeline.session_id` on a fresh placeholder view.
+    let app_source = include_str!("app.rs");
+    let group_pane_body = app_source
+        .split_once("    fn render_session_group_pane_content(")
+        .and_then(|(_, tail)| tail.split_once("\n    fn session_group_pane_with_composer("))
+        .map(|(body, _)| body)
+        .expect("render_session_group_pane_content should remain inspectable");
+    let group_queue_pos = group_pane_body
+        .find("self.ensure_session_group_view_loaded(&pane_session_id, cx);")
+        .expect("group pane must queue timeline load");
+    let group_stamp_pos = group_pane_body
+        .find("self.timeline.session_id = Some(pane_session_id.clone());")
+        .expect("group pane must stamp placeholder timeline session_id");
+    assert!(
+        group_queue_pos < group_stamp_pos,
+        "render_session_group_pane_content must queue load before stamping timeline.session_id"
+    );
+
+    let side_chat_source = include_str!("session_features.rs");
+    let side_chat_body = side_chat_source
+        .split_once("    pub(super) fn render_side_chat_pane(")
+        .and_then(|(_, tail)| {
+            tail.split_once("\n    pub(super) fn ensure_selection_translation_overlay_view(")
+        })
+        .map(|(body, _)| body)
+        .expect("render_side_chat_pane should remain inspectable");
+    let side_queue_pos = side_chat_body
+        .find("self.ensure_session_group_view_loaded(session_id, cx);")
+        .expect("side chat pane must queue timeline load");
+    let side_stamp_pos = side_chat_body
+        .find("self.timeline.session_id = Some(session_id.clone());")
+        .expect("side chat pane must stamp placeholder timeline session_id");
+    assert!(
+        side_queue_pos < side_stamp_pos,
+        "render_side_chat_pane must queue load before stamping timeline.session_id"
+    );
+}

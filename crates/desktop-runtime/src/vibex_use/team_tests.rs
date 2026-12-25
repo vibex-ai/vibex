@@ -2934,3 +2934,113 @@ async fn vibex_send_message_delivery_modes_native_steering_fallback_and_idempote
         );
     }
 }
+
+#[tokio::test]
+async fn human_session_tree_excludes_hidden_bot_standby_topics() {
+    let fixture = Fixture::new();
+    let visible_project_session = fixture.session("Visible conversation");
+    let visible_bot_home = fixture.session("Visible Bot Home");
+    let hidden_standby_topic = fixture.session("Hidden Standby Topic");
+
+    {
+        let conn = fixture.service.open().unwrap();
+        let now = unix_timestamp_ms();
+        let bot_id = vibex_core::BotId::new();
+        let bot = vibex_core::BotRecord {
+            id: bot_id.clone(),
+            slug: "standby-tree-test".to_string(),
+            name: "Standby Tree Test".to_string(),
+            description: String::new(),
+            template_id: None,
+            avatar: vibex_core::BotAvatar::default(),
+            reply_style: vibex_core::BotReplyStyle::Concise,
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: false,
+            default_runtime: None,
+            autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: Default::default(),
+            execution_policy: Default::default(),
+            allowed_project_ids: vec![visible_project_session.project_id.clone()],
+            skill_project_ids: Vec::new(),
+            memory_config: Default::default(),
+            look_around: Default::default(),
+            accepted_offers: Vec::new(),
+            peer_link_preset: Default::default(),
+            home_workspace_id: visible_bot_home.workspace_id.clone(),
+            home_session_id: Some(visible_bot_home.id.clone()),
+            created_at_ms: now,
+            updated_at_ms: now,
+            archived_at_ms: None,
+        };
+        vibex_db::BotRepository::insert(&conn, &bot).unwrap();
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot_id.clone(),
+                session_id: visible_bot_home.id.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id,
+                session_id: hidden_standby_topic.id.clone(),
+                kind: vibex_core::BotSessionKind::StandbyTopic,
+                external_ref: Some("fp-standby".to_string()),
+                is_home: false,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+    }
+
+    for include_archived in [false, true] {
+        let page = fixture
+            .service
+            .human_session_tree(SessionTreeRequest {
+                include_archived,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let node_ids: std::collections::BTreeSet<_> = page
+            .nodes
+            .iter()
+            .filter_map(|node| node.session_ref.session_id())
+            .collect();
+        let registry_ids: std::collections::BTreeSet<_> = page
+            .registry
+            .iter()
+            .map(|session| session.id.clone())
+            .collect();
+        assert!(
+            !node_ids.contains(&hidden_standby_topic.id),
+            "hidden standby_topic must not appear as a session tree root (include_archived={include_archived})"
+        );
+        assert!(
+            !registry_ids.contains(&hidden_standby_topic.id),
+            "hidden standby_topic must not appear in session tree registry (include_archived={include_archived})"
+        );
+        assert!(node_ids.contains(&visible_project_session.id));
+        assert!(node_ids.contains(&visible_bot_home.id));
+    }
+
+    let conn = fixture.service.open().unwrap();
+    let root_ids: std::collections::BTreeSet<_> =
+        SessionRepository::list_root_sessions(&conn, false)
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+    assert!(!root_ids.contains(&hidden_standby_topic.id));
+    assert!(root_ids.contains(&visible_project_session.id));
+    assert!(root_ids.contains(&visible_bot_home.id));
+}

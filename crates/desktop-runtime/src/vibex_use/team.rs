@@ -436,6 +436,11 @@ impl VibexUseService {
             "SELECT s.session_id FROM agent_sessions s
              LEFT JOIN session_ownership_edges edge ON edge.child_session_id = s.session_id
              WHERE s.deleted_at_ms IS NULL AND (?3 OR s.archived_at_ms IS NULL)
+               AND NOT EXISTS (
+                   SELECT 1 FROM bot_sessions bs
+                   WHERE bs.session_id = s.session_id
+                     AND bs.kind = 'standby_topic'
+               )
                AND ((?1 IS NULL AND edge.parent_session_id IS NULL
                      AND NOT EXISTS (
                          SELECT 1 FROM session_side_chats sc

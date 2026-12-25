@@ -53212,10 +53212,14 @@ impl VibexWorkbench {
         {
             self.refresh_deferred_child_agent_timelines(cx);
         }
+        let timeline_load_in_flight = self.view_session_id.as_ref() == Some(&session_id)
+            && (self.timeline_load_updates.upgrade().is_some()
+                || self.session_group_view_loads.contains(session_id.as_str()));
         if self.selected_session_id.as_ref() == Some(&session_id)
-            && self.timeline.session_id.as_ref() == Some(&session_id)
-            && (!self.timeline.needs_authoritative_refetch
-                || self.timeline_load_updates.upgrade().is_some())
+            && ((self.timeline.session_id.as_ref() == Some(&session_id)
+                && ((!self.agent_loading && !self.timeline.needs_authoritative_refetch)
+                    || timeline_load_in_flight))
+                || (self.timeline.session_id.is_none() && timeline_load_in_flight))
         {
             return;
         }
@@ -53251,6 +53255,7 @@ impl VibexWorkbench {
         // conversation. A session that was never opened gets a fresh view here
         // and is loaded below.
         let had_view = self.borrow_session_view(&session_id);
+        let had_loaded_view = had_view && !self.agent_loading;
         if navigation_changed {
             // Release cached thumbnail GPU textures and full-resolution preview
             // assets for any parked session that is no longer visibly pinned on
@@ -53283,7 +53288,7 @@ impl VibexWorkbench {
         self.composer_terminal_drop_target = None;
         self.composer_terminal_surfaces.clear();
         self.active_composer_terminal_surface_id = None;
-        if had_view {
+        if had_loaded_view {
             self.agent_loading = false;
             self.refresh_borrowed_view_geometry();
         } else if !self.pending_optimistic_user_messages().is_empty() {
@@ -53299,7 +53304,7 @@ impl VibexWorkbench {
         // settled turn before the live turn and re-read from that turn's user
         // message so the view never collapses to a cold window and pages back
         // in.
-        let resume = self.timeline_resume_plan_for_session(&session_id, had_view);
+        let resume = self.timeline_resume_plan_for_session(&session_id, had_loaded_view);
         if navigation_changed {
             self.clear_suggestions();
         } else {
@@ -89563,9 +89568,18 @@ impl VibexWorkbench {
         let had_view = self.borrow_session_view_unweighed(&pane_session_id);
         if !had_view && self.timeline.session_id.as_ref() != Some(&pane_session_id) {
             // The view exists but its timeline was never loaded. Ask for it and
-            // show the loading surface until it lands.
-            self.timeline.session_id = Some(pane_session_id.clone());
+            // show the loading surface until it lands. Queue the fetch before
+            // stamping `timeline.session_id` so `load_session_group_view` does
+            // not treat the placeholder view as already loaded.
             self.agent_loading = true;
+            self.ensure_session_group_view_loaded(&pane_session_id, cx);
+            self.timeline.session_id = Some(pane_session_id.clone());
+        } else if self.agent_loading
+            && self.timeline_load_updates.upgrade().is_none()
+            && !self
+                .session_group_view_loads
+                .contains(pane_session_id.as_str())
+        {
             self.ensure_session_group_view_loaded(&pane_session_id, cx);
         }
         if self.timeline.session_id.is_none() {
@@ -89749,13 +89763,17 @@ impl VibexWorkbench {
         }
         let loaded = match self.view_session_id.as_ref() {
             Some(borrowed) if borrowed == session_id => {
-                self.timeline.session_id.is_some() && !self.timeline.needs_authoritative_refetch
+                self.timeline.session_id.is_some()
+                    && !self.agent_loading
+                    && !self.timeline.needs_authoritative_refetch
             }
             _ => self
                 .session_views
                 .get(session_id.as_str())
                 .is_some_and(|view| {
-                    view.timeline.session_id.is_some() && !view.timeline.needs_authoritative_refetch
+                    view.timeline.session_id.is_some()
+                        && !view.agent_loading
+                        && !view.timeline.needs_authoritative_refetch
                 }),
         };
         if loaded && !force {
