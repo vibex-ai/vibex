@@ -146,15 +146,19 @@ impl PluginConfigService {
     }
 
     fn github_web_base(&self) -> &str {
-        self.github_web_base_override
-            .as_deref()
-            .unwrap_or(DEFAULT_GITHUB_WEB_BASE)
+        #[cfg(test)]
+        if let Some(override_base) = self.github_web_base_override.as_deref() {
+            return override_base;
+        }
+        DEFAULT_GITHUB_WEB_BASE
     }
 
     fn github_api_base(&self) -> &str {
-        self.github_api_base_override
-            .as_deref()
-            .unwrap_or(DEFAULT_GITHUB_API_BASE)
+        #[cfg(test)]
+        if let Some(override_base) = self.github_api_base_override.as_deref() {
+            return override_base;
+        }
+        DEFAULT_GITHUB_API_BASE
     }
 
     fn publisher_account_path(&self) -> PathBuf {
@@ -162,17 +166,24 @@ impl PluginConfigService {
     }
 
     fn build_github_client(&self) -> VibexResult<Client> {
-        Client::builder()
+        let mut builder = Client::builder()
             .timeout(HTTP_TIMEOUT)
-            .user_agent(GITHUB_USER_AGENT)
-            .build()
-            .map_err(|err| {
-                VibexError::new(
-                    ErrorCategory::Remote,
-                    "plugin_publisher_http_client_failed",
-                    format!("failed to construct GitHub HTTP client: {err}"),
-                )
-            })
+            .user_agent(GITHUB_USER_AGENT);
+        #[cfg(not(test))]
+        {
+            builder = builder.https_only(true);
+        }
+        #[cfg(test)]
+        if self.github_api_base_override.is_none() && self.github_web_base_override.is_none() {
+            builder = builder.https_only(true);
+        }
+        builder.build().map_err(|err| {
+            VibexError::new(
+                ErrorCategory::Remote,
+                "plugin_publisher_http_client_failed",
+                format!("failed to construct GitHub HTTP client: {err}"),
+            )
+        })
     }
 
     fn read_publisher_token(&self) -> VibexResult<Option<String>> {
@@ -513,7 +524,7 @@ impl PluginConfigService {
         &self,
         req: PluginVisibilityRequest,
     ) -> VibexResult<PublishedPluginSummary> {
-        let account = self.get_publisher_account()?.ok_or_else(|| {
+        let publisher = self.get_publisher_account()?.ok_or_else(|| {
             VibexError::provider(
                 "plugin_publisher_auth_required",
                 "connect your GitHub account before changing visibility",
@@ -525,17 +536,18 @@ impl PluginConfigService {
                 "GitHub publisher token missing; sign in again",
             )
         })?;
+        let owner = validate_github_owner(&publisher.handle)?;
         let client = self.build_github_client()?;
         let repo_name = format!("vibex-plugin-{}", req.plugin_id.slug());
         let private = req.visibility == PluginVisibility::Private;
 
-        self.patch_github_repo_private(&client, &token, &account.handle, &repo_name, private)?;
+        self.patch_github_repo_private(&client, &token, owner, &repo_name, private)?;
         let topics: Vec<&str> = match req.visibility {
             PluginVisibility::Public => vec![PLUGIN_GITHUB_TOPIC],
             PluginVisibility::Private => vec![PLUGIN_GITHUB_PRIVATE_TOPIC],
             PluginVisibility::Unlisted => vec![],
         };
-        self.set_github_repo_topics(&client, &token, &account.handle, &repo_name, &topics)?;
+        self.set_github_repo_topics(&client, &token, owner, &repo_name, &topics)?;
 
         Ok(PublishedPluginSummary {
             plugin_id: req.plugin_id.clone(),
@@ -547,7 +559,7 @@ impl PluginConfigService {
             repository_url: format!(
                 "{}/{}/{}",
                 self.github_web_base().trim_end_matches('/'),
-                account.handle,
+                owner,
                 repo_name
             ),
             stars: 0,
@@ -560,7 +572,7 @@ impl PluginConfigService {
     /// Marks a published GitHub release tag as withdrawn (`draft: true` +
     /// withdrawal note) so clients and indexers stop offering it.
     pub fn withdraw_published_version(&self, req: PluginWithdrawVersionRequest) -> VibexResult<()> {
-        let account = self.get_publisher_account()?.ok_or_else(|| {
+        let publisher = self.get_publisher_account()?.ok_or_else(|| {
             VibexError::provider(
                 "plugin_publisher_auth_required",
                 "connect your GitHub account before withdrawing a release",
@@ -572,19 +584,34 @@ impl PluginConfigService {
                 "GitHub publisher token missing; sign in again",
             )
         })?;
+        let owner = validate_github_owner(&publisher.handle)?;
         let client = self.build_github_client()?;
         let repo_name = format!("vibex-plugin-{}", req.plugin_id.slug());
-        let tag = format!("v{}", req.version.trim().trim_start_matches('v'));
+        let tag = validate_github_release_tag(&format!(
+            "v{}",
+            req.version.trim().trim_start_matches('v')
+        ))?;
+        self.withdraw_github_release(&client, &token, owner, &repo_name, &tag)
+    }
+
+    fn withdraw_github_release(
+        &self,
+        client: &Client,
+        token: &str,
+        owner: &str,
+        repo_name: &str,
+        tag: &str,
+    ) -> VibexResult<()> {
         let get_url = format!(
             "{}/repos/{}/{}/releases/tags/{}",
             self.github_api_base().trim_end_matches('/'),
-            account.handle,
+            owner,
             repo_name,
             tag
         );
         let resp = client
             .get(&get_url)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .send()
             .map_err(|err| {
@@ -612,7 +639,7 @@ impl PluginConfigService {
         let patch_url = format!(
             "{}/repos/{}/{}/releases/{}",
             self.github_api_base().trim_end_matches('/'),
-            account.handle,
+            owner,
             repo_name,
             release.id
         );
@@ -622,7 +649,7 @@ impl PluginConfigService {
         );
         let patch = client
             .patch(&patch_url)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .json(&json!({ "draft": true, "body": next_body }))
             .send()
@@ -1230,6 +1257,45 @@ impl PluginConfigService {
     }
 }
 
+/// Validates a GitHub owner/organization handle before interpolating it into a
+/// GitHub API URL path segment.
+fn validate_github_owner(handle: &str) -> VibexResult<&str> {
+    let trimmed = handle.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 39
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !trimmed.starts_with('-')
+        && !trimmed.ends_with('-');
+    if !valid {
+        return Err(VibexError::validation(
+            "plugin_publisher_invalid_handle",
+            "GitHub publisher handle contains invalid URL path characters",
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validates a GitHub release tag name before interpolating it into a GitHub
+/// API URL path segment.
+fn validate_github_release_tag(tag: &str) -> VibexResult<String> {
+    let trimmed = tag.trim();
+    let valid = trimmed.len() >= 2
+        && trimmed.len() <= 128
+        && !trimmed.contains("..")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
+    if !valid {
+        return Err(VibexError::validation(
+            "plugin_withdraw_invalid_version",
+            "plugin release version contains invalid URL path characters",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Packs `directory` into a deterministic `.vbxpkg` ZIP archive (sorted paths,
 /// fixed mtime, zero symlinks, strict file/byte ceilings) and returns its bytes,
 /// SHA-256 hex digest, and relative file inventory.
@@ -1646,5 +1712,23 @@ mod tests {
         );
         assert!(log.iter().any(|r| r.contains("/pulls")));
         stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn github_owner_and_release_tag_validators_reject_path_injection() {
+        assert_eq!(validate_github_owner("octo-dev_1").unwrap(), "octo-dev_1");
+        assert!(validate_github_owner("").is_err());
+        assert!(validate_github_owner("../admin").is_err());
+        assert!(validate_github_owner("octo/dev").is_err());
+        assert!(validate_github_owner("octo?token=1").is_err());
+        assert!(validate_github_owner("-leading").is_err());
+
+        assert_eq!(
+            validate_github_release_tag("v1.2.3-rc.1+build").unwrap(),
+            "v1.2.3-rc.1+build"
+        );
+        assert!(validate_github_release_tag("v").is_err());
+        assert!(validate_github_release_tag("v1.0.0/../other").is_err());
+        assert!(validate_github_release_tag("v1.0.0?draft=false").is_err());
     }
 }

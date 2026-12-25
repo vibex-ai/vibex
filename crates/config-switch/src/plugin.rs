@@ -77,7 +77,9 @@ pub struct PluginConfigService {
     pub(crate) db_path: PathBuf,
     pub(crate) catalog_endpoints: Vec<String>,
     pub(crate) catalog_public_key_b64: String,
+    #[cfg(test)]
     pub(crate) github_web_base_override: Option<String>,
+    #[cfg(test)]
     pub(crate) github_api_base_override: Option<String>,
     #[cfg(test)]
     pub(crate) allow_insecure_local_test_urls: bool,
@@ -93,7 +95,9 @@ impl PluginConfigService {
                 .map(|url| (*url).to_owned())
                 .collect(),
             catalog_public_key_b64: OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64.to_owned(),
+            #[cfg(test)]
             github_web_base_override: None,
+            #[cfg(test)]
             github_api_base_override: None,
             #[cfg(test)]
             allow_insecure_local_test_urls: false,
