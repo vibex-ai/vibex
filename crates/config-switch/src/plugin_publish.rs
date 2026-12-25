@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -27,20 +27,27 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use vibex_core::{
     ErrorCategory, PLUGIN_GITHUB_PRIVATE_TOPIC, PLUGIN_GITHUB_TOPIC, PLUGIN_MAX_ARCHIVE_BYTES,
-    PLUGIN_MAX_FILES, PLUGIN_MAX_RELEASE_NOTES_CHARS, PLUGIN_MAX_SINGLE_FILE_BYTES,
-    PLUGIN_MAX_THEME_ARCHIVE_BYTES, PLUGIN_REGISTRY_REPO, PluginActionKind, PluginActionStatus,
-    PluginCategory, PluginId, PluginManifest, PluginPublishRequest, PluginPublishedDraft,
-    PluginPublisherAccount, PluginPublisherDeviceAuthChallenge,
-    PluginPublisherDeviceAuthPollRequest, PluginPublisherDeviceAuthState,
-    PluginPublisherDeviceAuthStatus, PluginVisibility, PluginVisibilityRequest,
-    PluginWithdrawVersionRequest, PublishedPluginSummary, PublishedPluginVersion,
-    PublishedPluginsResponse, RequestId, VibexError, VibexResult, unix_timestamp_ms,
+    PLUGIN_MAX_EXTRACTED_BYTES, PLUGIN_MAX_FILES, PLUGIN_MAX_RELEASE_NOTES_CHARS,
+    PLUGIN_MAX_SINGLE_FILE_BYTES, PLUGIN_MAX_THEME_ARCHIVE_BYTES, PLUGIN_MAX_THEME_EXTRACTED_BYTES,
+    PLUGIN_REGISTRY_REPO, PluginActionKind, PluginActionStatus, PluginCategory, PluginId,
+    PluginManifest, PluginPublishRequest, PluginPublishedDraft, PluginPublisherAccount,
+    PluginPublisherDeviceAuthChallenge, PluginPublisherDeviceAuthPollRequest,
+    PluginPublisherDeviceAuthState, PluginPublisherDeviceAuthStatus, PluginVisibility,
+    PluginVisibilityRequest, PluginWithdrawVersionRequest, PublishedPluginSummary,
+    PublishedPluginVersion, PublishedPluginsResponse, RequestId, VibexError, VibexResult,
+    unix_timestamp_ms,
 };
 use vibex_db::PluginRepository;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
-use crate::plugin::PluginConfigService;
+use crate::plugin::{
+    PluginConfigService, is_unix_nofollow_io_error,
+    read_regular_file_bytes_nofollow_nonblock_bounded,
+    read_regular_file_utf8_nofollow_nonblock_bounded,
+};
+#[cfg(unix)]
+use crate::plugin::{unix_o_nofollow_flag, unix_o_nonblock_flag};
 use crate::secrets::{
     delete_provider_secret, provider_secret_write_backend, resolve_provider_secret_reference,
     store_provider_secret,
@@ -58,7 +65,35 @@ const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const GITHUB_USER_AGENT: &str = "vibex-plugin-publisher/0.2";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_GITHUB_API_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_GITHUB_PUBLISHER_REDIRECT_HOPS: usize = 5;
+const MAX_PUBLISHER_ACCOUNT_BYTES: usize = 64 * 1024;
 const MAX_PENDING_DEVICE_FLOWS: usize = 64;
+
+fn github_publisher_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_GITHUB_PUBLISHER_REDIRECT_HOPS {
+            return attempt.error("too many GitHub publisher redirects");
+        }
+        let target = attempt.url();
+        if !matches!(target.scheme(), "http" | "https") {
+            return attempt.error("refused non-HTTP(S) GitHub publisher redirect");
+        }
+        let Some(origin) = attempt.previous().first() else {
+            return attempt.error("refused GitHub publisher redirect without origin");
+        };
+        let same_scheme = origin.scheme() == target.scheme();
+        let same_host = match (origin.host_str(), target.host_str()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        let same_port = origin.port_or_known_default() == target.port_or_known_default();
+        if same_scheme && same_host && same_port {
+            attempt.follow()
+        } else {
+            attempt.error("refused cross-origin GitHub publisher redirect")
+        }
+    })
+}
 
 fn read_bounded_github_json<T: serde::de::DeserializeOwned>(
     resp: reqwest::blocking::Response,
@@ -99,6 +134,7 @@ fn shared_github_https_client() -> VibexResult<&'static Client> {
             .pool_idle_timeout(Duration::from_secs(90))
             .user_agent(GITHUB_USER_AGENT)
             .https_only(true)
+            .redirect(github_publisher_redirect_policy())
             .build()
             .map_err(|err| format!("failed to construct GitHub HTTP client: {err}"))
     });
@@ -294,6 +330,7 @@ impl PluginConfigService {
                 .timeout(HTTP_TIMEOUT)
                 .connect_timeout(Duration::from_secs(5))
                 .user_agent(GITHUB_USER_AGENT)
+                .redirect(github_publisher_redirect_policy())
                 .build()
                 .map_err(|err| {
                     VibexError::new(
@@ -319,7 +356,9 @@ impl PluginConfigService {
     /// local non-secret profile and OS keychain token exist.
     pub fn get_publisher_account(&self) -> VibexResult<Option<PluginPublisherAccount>> {
         let path = self.publisher_account_path();
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) =
+            read_regular_file_utf8_nofollow_nonblock_bounded(&path, MAX_PUBLISHER_ACCOUNT_BYTES)
+        else {
             return Ok(None);
         };
         let Ok(stored) = serde_json::from_str::<StoredPublisherAccount>(&raw) else {
@@ -834,8 +873,11 @@ impl PluginConfigService {
         self.set_github_repo_topics(&client, token, &account.handle, &repo_name, &topics)?;
 
         // 3. Push `vibex-plugin.json` and optional `README.md` to repo contents.
-        let manifest_bytes = fs::read(source_dir.join("vibex-plugin.json"))
-            .map_err(|err| VibexError::storage("plugin_publish_read_failed", err.to_string()))?;
+        let manifest_bytes = read_regular_file_bytes_nofollow_nonblock_bounded(
+            &source_dir.join("vibex-plugin.json"),
+            PLUGIN_MAX_SINGLE_FILE_BYTES as usize,
+        )
+        .map_err(|err| VibexError::storage("plugin_publish_read_failed", err.to_string()))?;
         let branch = repo.default_branch.as_deref().unwrap_or("main");
         self.upsert_github_file(
             &client,
@@ -851,9 +893,10 @@ impl PluginConfigService {
             ),
         )?;
         let readme_path = source_dir.join("README.md");
-        if readme_path.is_file()
-            && let Ok(readme_bytes) = fs::read(&readme_path)
-        {
+        if let Ok(readme_bytes) = read_regular_file_bytes_nofollow_nonblock_bounded(
+            &readme_path,
+            PLUGIN_MAX_SINGLE_FILE_BYTES as usize,
+        ) {
             let _ = self.upsert_github_file(
                 &client,
                 token,
@@ -1540,15 +1583,27 @@ pub fn build_deterministic_vbxpkg(
     directory: &Path,
     manifest: &PluginManifest,
 ) -> VibexResult<DeterministicPluginArchive> {
-    let mut files = BTreeMap::new();
-    collect_publishable_files(directory, directory, &mut files, 0)?;
+    let is_theme =
+        manifest.category == PluginCategory::Theme || !manifest.contributes.themes.is_empty();
+    let (max_archive_bytes, max_uncompressed_bytes) = if is_theme {
+        (
+            PLUGIN_MAX_THEME_ARCHIVE_BYTES,
+            PLUGIN_MAX_THEME_EXTRACTED_BYTES,
+        )
+    } else {
+        (PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_MAX_EXTRACTED_BYTES)
+    };
 
-    let max_archive_bytes =
-        if manifest.category == PluginCategory::Theme || !manifest.contributes.themes.is_empty() {
-            PLUGIN_MAX_THEME_ARCHIVE_BYTES
-        } else {
-            PLUGIN_MAX_ARCHIVE_BYTES
-        };
+    let mut files = BTreeMap::new();
+    let mut total_uncompressed_bytes = 0u64;
+    collect_publishable_files(
+        directory,
+        directory,
+        &mut files,
+        &mut total_uncompressed_bytes,
+        max_uncompressed_bytes,
+        0,
+    )?;
 
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
@@ -1609,6 +1664,8 @@ fn collect_publishable_files(
     root: &Path,
     dir: &Path,
     out: &mut BTreeMap<String, Vec<u8>>,
+    total_uncompressed_bytes: &mut u64,
+    max_uncompressed_bytes: u64,
     depth: usize,
 ) -> VibexResult<()> {
     if depth > 12 {
@@ -1641,7 +1698,14 @@ fn collect_publishable_files(
             ));
         }
         if meta.is_dir() {
-            collect_publishable_files(root, &path, out, depth + 1)?;
+            collect_publishable_files(
+                root,
+                &path,
+                out,
+                total_uncompressed_bytes,
+                max_uncompressed_bytes,
+                depth + 1,
+            )?;
         } else if meta.is_file() {
             if out.len() >= PLUGIN_MAX_FILES {
                 return Err(VibexError::validation(
@@ -1657,14 +1721,107 @@ fn collect_publishable_files(
                     ),
                 ));
             }
+            if total_uncompressed_bytes.saturating_add(meta.len()) > max_uncompressed_bytes {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!(
+                        "uncompressed plugin files exceed safety ceiling ({max_uncompressed_bytes} bytes)"
+                    ),
+                ));
+            }
             let rel = path
                 .strip_prefix(root)
                 .map_err(|err| VibexError::storage("plugin_pack_read_failed", err.to_string()))?
                 .to_string_lossy()
                 .replace('\\', "/");
-            let bytes = fs::read(&path)
+
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let flags = unix_o_nofollow_flag() | unix_o_nonblock_flag();
+                if flags != 0 {
+                    options.custom_flags(flags);
+                }
+            }
+            let file = options.open(&path).map_err(|err| {
+                if is_unix_nofollow_io_error(&err) {
+                    VibexError::validation(
+                        "plugin_archive_unsafe",
+                        format!("plugin contains forbidden symbolic link `{name_str}`"),
+                    )
+                } else {
+                    VibexError::storage("plugin_pack_read_failed", err.to_string())
+                }
+            })?;
+            let opened_meta = file
+                .metadata()
                 .map_err(|err| VibexError::storage("plugin_pack_read_failed", err.to_string()))?;
+            if !opened_meta.file_type().is_file() {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("plugin contains forbidden non-regular file `{name_str}`"),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if (meta.dev(), meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+                    return Err(VibexError::validation(
+                        "plugin_archive_unsafe",
+                        format!("file `{name_str}` changed concurrently while packing"),
+                    ));
+                }
+            }
+            if opened_meta.len() > PLUGIN_MAX_SINGLE_FILE_BYTES {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!(
+                        "file `{name_str}` exceeds single-file ceiling ({PLUGIN_MAX_SINGLE_FILE_BYTES} bytes)"
+                    ),
+                ));
+            }
+            let remaining = max_uncompressed_bytes.saturating_sub(*total_uncompressed_bytes);
+            if opened_meta.len() > remaining {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!(
+                        "uncompressed plugin files exceed safety ceiling ({max_uncompressed_bytes} bytes)"
+                    ),
+                ));
+            }
+            let read_cap = PLUGIN_MAX_SINGLE_FILE_BYTES.min(remaining);
+            let initial_cap =
+                usize::try_from(opened_meta.len().min(read_cap).min(64 * 1024)).unwrap_or(0);
+            let mut bytes = Vec::with_capacity(initial_cap);
+            file.take(read_cap.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|err| VibexError::storage("plugin_pack_read_failed", err.to_string()))?;
+            let actual_len = bytes.len() as u64;
+            if actual_len > PLUGIN_MAX_SINGLE_FILE_BYTES {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!(
+                        "file `{name_str}` exceeds single-file ceiling ({PLUGIN_MAX_SINGLE_FILE_BYTES} bytes)"
+                    ),
+                ));
+            }
+            if total_uncompressed_bytes.saturating_add(actual_len) > max_uncompressed_bytes {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!(
+                        "uncompressed plugin files exceed safety ceiling ({max_uncompressed_bytes} bytes)"
+                    ),
+                ));
+            }
+            *total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(actual_len);
             out.insert(rel, bytes);
+        } else {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("plugin contains forbidden non-regular file `{name_str}`"),
+            ));
         }
     }
     Ok(())
@@ -1906,8 +2063,16 @@ mod tests {
         (base, recorded, stop)
     }
 
+    fn test_publisher_secret_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
     #[test]
     fn device_flow_deterministic_pack_publish_and_withdraw_work_end_to_end() {
+        let _secret_guard = test_publisher_secret_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = home_tmp_dir("vibex-publish-test-");
         let home = dir.path().join("home");
         let db_path = home.join("vibex.db");
@@ -2349,6 +2514,305 @@ mod tests {
                 flows.contains_key(&format!("dev_{i:03}")),
                 "newer entry dev_{i:03} should remain"
             );
+        }
+    }
+
+    #[test]
+    fn build_github_client_enforces_same_origin_and_hop_bounded_redirects() {
+        let dir = home_tmp_dir("vibex-publish-redir-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+
+        let foreign_listener = TcpListener::bind("127.0.0.1:0").expect("bind foreign");
+        foreign_listener.set_nonblocking(true).expect("nonblocking");
+        let foreign_addr = foreign_listener.local_addr().expect("foreign addr");
+        let foreign_hit = Arc::new(AtomicBool::new(false));
+        let foreign_hit_thread = foreign_hit.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_foreign = stop.clone();
+        let foreign_thread = std::thread::spawn(move || {
+            while !stop_foreign.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = foreign_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                foreign_hit_thread.store(true, Ordering::Relaxed);
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").expect("bind origin");
+        origin_listener.set_nonblocking(true).expect("nonblocking");
+        let origin_addr = origin_listener.local_addr().expect("origin addr");
+        let origin_base = format!("http://{origin_addr}");
+        let foreign_url = format!("http://{foreign_addr}/steal");
+        let stop_origin = stop.clone();
+        let origin_thread = std::thread::spawn(move || {
+            while !stop_origin.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = origin_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let resp = match path {
+                    "/same-origin" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{origin_addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    "/final" => {
+                        let body = r#"{"ok":true}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/cross-origin" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {foreign_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    "/scheme-change" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://{origin_addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    "/scheme-redirect" => {
+                        "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                    p if p.starts_with("/hop/") => {
+                        let step: usize = p.trim_start_matches("/hop/").parse().unwrap_or(0);
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: /hop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            step + 1
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned(),
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let service = PluginConfigService::new(&home, &db_path)
+            .with_test_github_bases(&origin_base, &origin_base);
+        let client = service.build_github_client().expect("build github client");
+
+        // Same-origin redirect is accepted.
+        let ok_resp = client
+            .get(format!("{origin_base}/same-origin"))
+            .send()
+            .expect("same-origin redirect should succeed");
+        assert!(ok_resp.status().is_success());
+        let parsed: Value = read_bounded_github_json(ok_resp, 1024).expect("parse ok");
+        assert_eq!(parsed["ok"], true);
+
+        // Cross-origin redirect is refused and never contacts foreign server.
+        let cross_err = client
+            .get(format!("{origin_base}/cross-origin"))
+            .bearer_auth("gho_secret_token")
+            .send()
+            .expect_err("cross-origin redirect must be refused");
+        assert!(
+            cross_err.is_redirect() || cross_err.to_string().contains("cross-origin"),
+            "unexpected cross-origin error: {cross_err}"
+        );
+        assert!(
+            !foreign_hit.load(Ordering::Relaxed),
+            "foreign host must never receive redirected request"
+        );
+
+        // Scheme-changing redirect (http -> https on same host:port) is refused.
+        let scheme_change_err = client
+            .get(format!("{origin_base}/scheme-change"))
+            .send()
+            .expect_err("scheme-changing redirect must be refused");
+        assert!(
+            scheme_change_err.is_redirect()
+                || scheme_change_err.to_string().contains("cross-origin"),
+            "unexpected scheme-change error: {scheme_change_err}"
+        );
+
+        // Non-HTTP(S) redirect scheme (file://) is never followed.
+        match client.get(format!("{origin_base}/scheme-redirect")).send() {
+            Err(_) => {}
+            Ok(resp) => {
+                assert!(
+                    resp.status().is_redirection(),
+                    "non-HTTP(S) redirect must not be followed, got {}",
+                    resp.status()
+                );
+                assert_eq!(resp.url().scheme(), "http");
+            }
+        }
+
+        // Redirect chain exceeding 5 hops is refused.
+        let hop_err = client
+            .get(format!("{origin_base}/hop/0"))
+            .send()
+            .expect_err("redirect chain > 5 hops must be refused");
+        assert!(
+            hop_err.is_redirect() || hop_err.to_string().contains("too many"),
+            "unexpected hop overflow error: {hop_err}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = origin_thread.join();
+        let _ = foreign_thread.join();
+    }
+
+    #[test]
+    fn get_publisher_account_rejects_symlinks_oversized_files_and_fifos() {
+        let _secret_guard = test_publisher_secret_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = home_tmp_dir("vibex-publish-acct-guard-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+
+        store_provider_secret(PLUGIN_PUBLISHER_SECRET_KEY, "gho_test_token")
+            .expect("store test token");
+
+        let service = PluginConfigService::new(&home, &db_path);
+        let account_path = service.publisher_account_path();
+        let valid_json = br#"{"account":{"provider":"github","handle":"octo","avatarUrl":null,"connectedAtMs":1}}"#;
+
+        // 1. Valid regular file works.
+        write_publisher_account_atomic(&account_path, valid_json).expect("write valid account");
+        assert_eq!(
+            service
+                .get_publisher_account()
+                .expect("read valid account")
+                .expect("account present")
+                .handle,
+            "octo"
+        );
+
+        // 2. Oversized file (> 64 KiB) is rejected.
+        let oversized = format!(
+            r#"{{"account":{{"provider":"github","handle":"octo","avatarUrl":"{}","connectedAtMs":1}}}}"#,
+            "a".repeat(MAX_PUBLISHER_ACCOUNT_BYTES + 128)
+        );
+        fs::write(&account_path, oversized.as_bytes()).expect("write oversized account");
+        assert!(
+            service
+                .get_publisher_account()
+                .expect("oversized should not error")
+                .is_none(),
+            "oversized publisher_account.json must be rejected"
+        );
+
+        // 3. Symlink to a valid JSON file is rejected.
+        #[cfg(unix)]
+        {
+            let target_json = dir.path().join("external_account.json");
+            fs::write(&target_json, valid_json).expect("write target");
+            let _ = fs::remove_file(&account_path);
+            std::os::unix::fs::symlink(&target_json, &account_path).expect("create symlink");
+            assert!(
+                service
+                    .get_publisher_account()
+                    .expect("symlink should not error")
+                    .is_none(),
+                "symlinked publisher_account.json must be rejected"
+            );
+
+            // 4. FIFO at publisher_account.json is rejected without blocking.
+            let _ = fs::remove_file(&account_path);
+            let status = std::process::Command::new("mkfifo")
+                .arg(&account_path)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            assert!(
+                service
+                    .get_publisher_account()
+                    .expect("fifo should not error")
+                    .is_none(),
+                "FIFO publisher_account.json must be rejected without blocking"
+            );
+            let _ = fs::remove_file(&account_path);
+        }
+
+        let _ = delete_provider_secret(PLUGIN_PUBLISHER_SECRET_KEY);
+    }
+
+    #[test]
+    fn build_deterministic_vbxpkg_rejects_fifos_oversized_files_and_cumulative_overflow() {
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "octodev.pack-guard",
+            "slug": "pack-guard",
+            "name": "Pack Guard",
+            "version": "1.0.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "octodev",
+            "license": "MIT",
+            "description": "Packer safety test",
+            "category": "native_ui",
+            "contributes": {},
+            "capabilities": {}
+        }))
+        .unwrap();
+
+        // 1. Oversized single file is rejected.
+        let dir_single = home_tmp_dir("vibex-pack-single-");
+        let plugin_single = dir_single.path().join("plugin");
+        fs::create_dir_all(&plugin_single).expect("dir");
+        fs::write(plugin_single.join("vibex-plugin.json"), "{}").expect("manifest");
+        let big = fs::File::create(plugin_single.join("huge.bin")).expect("create huge");
+        big.set_len(PLUGIN_MAX_SINGLE_FILE_BYTES + 1)
+            .expect("set_len huge");
+        let err = build_deterministic_vbxpkg(&plugin_single, &manifest)
+            .expect_err("oversized single file must fail");
+        assert_eq!(err.code, "plugin_archive_unsafe");
+
+        // 2. Cumulative uncompressed byte overflow (highly compressible zeros) is rejected before zipping.
+        let dir_cum = home_tmp_dir("vibex-pack-cum-");
+        let plugin_cum = dir_cum.path().join("plugin");
+        fs::create_dir_all(&plugin_cum).expect("dir");
+        fs::write(plugin_cum.join("vibex-plugin.json"), "{}").expect("manifest");
+        let files_needed = (PLUGIN_MAX_EXTRACTED_BYTES / PLUGIN_MAX_SINGLE_FILE_BYTES) + 1;
+        for idx in 0..files_needed {
+            let f = fs::File::create(plugin_cum.join(format!("chunk-{idx:02}.bin")))
+                .expect("create chunk");
+            f.set_len(PLUGIN_MAX_SINGLE_FILE_BYTES)
+                .expect("set_len chunk");
+        }
+        let err = build_deterministic_vbxpkg(&plugin_cum, &manifest)
+            .expect_err("cumulative uncompressed overflow must fail");
+        assert_eq!(err.code, "plugin_archive_unsafe");
+
+        // 3. FIFO special file is rejected on Unix without blocking.
+        #[cfg(unix)]
+        {
+            let dir_fifo = home_tmp_dir("vibex-pack-fifo-");
+            let plugin_fifo = dir_fifo.path().join("plugin");
+            fs::create_dir_all(&plugin_fifo).expect("dir");
+            fs::write(plugin_fifo.join("vibex-plugin.json"), "{}").expect("manifest");
+            let fifo = plugin_fifo.join("trap.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            let err = build_deterministic_vbxpkg(&plugin_fifo, &manifest)
+                .expect_err("FIFO inside plugin directory must fail");
+            assert_eq!(err.code, "plugin_archive_unsafe");
+            let _ = fs::remove_file(&fifo);
         }
     }
 }

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Cursor, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -63,9 +63,485 @@ pub const DEFAULT_PLUGIN_CATALOG_ENDPOINTS: &[&str] = &[
 
 const THEME_FILE_SCHEMA_VERSION: &str = "vibex-theme-file.v1";
 const MAX_README_BYTES: usize = 256 * 1024;
+const MAX_PLUGIN_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_PLUGIN_THEME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PLUGIN_SVG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PLUGIN_LAYER1_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_PLUGIN_TARGZ_DECOMPRESSED_BYTES: u64 =
+    PLUGIN_MAX_THEME_EXTRACTED_BYTES * 2 + 4 * 1024 * 1024;
+const MAX_PLUGIN_ARCHIVE_SCAN_ENTRIES: usize = PLUGIN_MAX_FILES * 4;
 const PLUGIN_LAST_USED_THROTTLE: Duration = Duration::from_secs(30 * 60);
 const PLUGIN_LAST_USED_CACHE_PRUNE_THRESHOLD: usize = 64;
 const PLUGIN_LAST_USED_CACHE_MAX_ENTRIES: usize = 512;
+
+#[cfg(unix)]
+pub(crate) const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+pub(crate) const fn unix_o_nonblock_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0x0800
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn is_unix_nofollow_io_error(err: &std::io::Error) -> bool {
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // ELOOP (40) on Linux/Android when O_NOFOLLOW hits a symlink.
+        code == 40
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        // EMLINK (31) / ELOOP (62) on FreeBSD.
+        matches!(code, 31 | 62)
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        // EFTYPE (79) / ELOOP (62) on NetBSD.
+        matches!(code, 79 | 62)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // ELOOP (62) on Darwin / OpenBSD / DragonFly.
+        code == 62
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = code;
+        false
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_unix_nofollow_io_error(_err: &std::io::Error) -> bool {
+    false
+}
+
+#[derive(Debug)]
+pub(crate) enum ConfinedFileReadError {
+    NotFound,
+    UnsafePath(String),
+    SymlinkOrSpecial(String),
+    TooLarge { max_bytes: usize },
+    InvalidUtf8(std::string::FromUtf8Error),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for ConfinedFileReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "file not found"),
+            Self::UnsafePath(msg) => write!(f, "{msg}"),
+            Self::SymlinkOrSpecial(msg) => write!(f, "{msg}"),
+            Self::TooLarge { max_bytes } => {
+                write!(f, "file exceeded {max_bytes}-byte safety ceiling")
+            }
+            Self::InvalidUtf8(err) => write!(f, "invalid UTF-8: {err}"),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// Opens a regular file in a single non-blocking symlink-rejecting `open()` call
+/// on Unix (`O_NOFOLLOW | O_NONBLOCK`) and verifies `fstat` reports a regular file.
+pub(crate) fn open_regular_file_single_open(
+    path: &Path,
+) -> Result<(fs::File, fs::Metadata), ConfinedFileReadError> {
+    #[cfg(not(unix))]
+    {
+        let lstat = fs::symlink_metadata(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ConfinedFileReadError::NotFound
+            } else {
+                ConfinedFileReadError::Io(err)
+            }
+        })?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+            return Err(ConfinedFileReadError::SymlinkOrSpecial(format!(
+                "path `{}` is not a regular file",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(unix)]
+    let pre_lstat = if unix_o_nofollow_flag() == 0 || unix_o_nonblock_flag() == 0 {
+        let lstat = fs::symlink_metadata(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ConfinedFileReadError::NotFound
+            } else {
+                ConfinedFileReadError::Io(err)
+            }
+        })?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+            return Err(ConfinedFileReadError::SymlinkOrSpecial(format!(
+                "path `{}` is not a regular file",
+                path.display()
+            )));
+        }
+        Some(lstat)
+    } else {
+        None
+    };
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = unix_o_nofollow_flag() | unix_o_nonblock_flag();
+        if flags != 0 {
+            options.custom_flags(flags);
+        }
+    }
+    let file = options.open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ConfinedFileReadError::NotFound
+        } else if is_unix_nofollow_io_error(&err) {
+            ConfinedFileReadError::SymlinkOrSpecial(format!(
+                "path `{}` must not be a symbolic link",
+                path.display()
+            ))
+        } else {
+            ConfinedFileReadError::Io(err)
+        }
+    })?;
+    let fstat = file.metadata().map_err(ConfinedFileReadError::Io)?;
+    if !fstat.file_type().is_file() {
+        return Err(ConfinedFileReadError::SymlinkOrSpecial(format!(
+            "path `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if let Some(lstat) = pre_lstat {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(ConfinedFileReadError::SymlinkOrSpecial(format!(
+                "path `{}` changed concurrently while opening",
+                path.display()
+            )));
+        }
+    }
+    Ok((file, fstat))
+}
+
+fn read_opened_file_bounded(
+    file: fs::File,
+    fstat: &fs::Metadata,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ConfinedFileReadError> {
+    if fstat.len() > max_bytes as u64 {
+        return Err(ConfinedFileReadError::TooLarge { max_bytes });
+    }
+    let initial_cap =
+        usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(ConfinedFileReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(ConfinedFileReadError::TooLarge { max_bytes });
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_regular_file_bytes_nofollow_nonblock_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ConfinedFileReadError> {
+    let (file, fstat) = open_regular_file_single_open(path)?;
+    read_opened_file_bounded(file, &fstat, max_bytes)
+}
+
+pub(crate) fn read_regular_file_utf8_nofollow_nonblock_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, ConfinedFileReadError> {
+    let bytes = read_regular_file_bytes_nofollow_nonblock_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(ConfinedFileReadError::InvalidUtf8)
+}
+
+fn verify_confined_regular_file_components(
+    root: &Path,
+    rel: &str,
+) -> Result<(PathBuf, fs::Metadata), ConfinedFileReadError> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains('\\')
+        || rel.chars().any(char::is_control)
+    {
+        return Err(ConfinedFileReadError::UnsafePath(format!(
+            "unsafe plugin relative path `{rel}`"
+        )));
+    }
+    let segments: Vec<&str> = rel.split('/').collect();
+    if segments.is_empty() {
+        return Err(ConfinedFileReadError::UnsafePath(
+            "empty plugin relative path".to_owned(),
+        ));
+    }
+    let mut cursor = root.to_path_buf();
+    let mut leaf_meta = None;
+    for (idx, segment) in segments.iter().enumerate() {
+        if segment.is_empty() || *segment == "." || *segment == ".." {
+            return Err(ConfinedFileReadError::UnsafePath(format!(
+                "unsafe path segment `{segment}` in `{rel}`"
+            )));
+        }
+        let comps: Vec<Component<'_>> = Path::new(segment).components().collect();
+        if !matches!(comps.as_slice(), [Component::Normal(_)]) {
+            return Err(ConfinedFileReadError::UnsafePath(format!(
+                "unsafe path segment `{segment}` in `{rel}`"
+            )));
+        }
+        cursor.push(segment);
+        let meta = fs::symlink_metadata(&cursor).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ConfinedFileReadError::NotFound
+            } else {
+                ConfinedFileReadError::Io(err)
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(ConfinedFileReadError::SymlinkOrSpecial(format!(
+                "path `{rel}` traverses forbidden symbolic link `{segment}`"
+            )));
+        }
+        let is_last = idx + 1 == segments.len();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return Err(ConfinedFileReadError::SymlinkOrSpecial(format!(
+                    "path `{rel}` is not a regular file"
+                )));
+            }
+            leaf_meta = Some(meta);
+        } else if !meta.file_type().is_dir() {
+            return Err(ConfinedFileReadError::SymlinkOrSpecial(format!(
+                "path component `{segment}` in `{rel}` is not a directory"
+            )));
+        }
+    }
+    let leaf_meta = leaf_meta.ok_or_else(|| {
+        ConfinedFileReadError::UnsafePath(format!("empty plugin relative path `{rel}`"))
+    })?;
+    Ok((cursor, leaf_meta))
+}
+
+fn open_confined_regular_file(
+    root: &Path,
+    rel: &str,
+) -> Result<(fs::File, fs::Metadata), ConfinedFileReadError> {
+    let (target_path, lstat) = verify_confined_regular_file_components(root, rel)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = unix_o_nofollow_flag() | unix_o_nonblock_flag();
+        if flags != 0 {
+            options.custom_flags(flags);
+        }
+    }
+    let file = options.open(&target_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ConfinedFileReadError::NotFound
+        } else if is_unix_nofollow_io_error(&err) {
+            ConfinedFileReadError::SymlinkOrSpecial(format!(
+                "path `{rel}` must not be a symbolic link"
+            ))
+        } else {
+            ConfinedFileReadError::Io(err)
+        }
+    })?;
+    let fstat = file.metadata().map_err(ConfinedFileReadError::Io)?;
+    if !fstat.file_type().is_file() {
+        return Err(ConfinedFileReadError::SymlinkOrSpecial(format!(
+            "opened file `{rel}` is not a regular file"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(ConfinedFileReadError::SymlinkOrSpecial(format!(
+                "file `{rel}` changed concurrently while opening"
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = lstat;
+    Ok((file, fstat))
+}
+
+fn read_confined_file_bytes(
+    root: &Path,
+    rel: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ConfinedFileReadError> {
+    let (file, fstat) = open_confined_regular_file(root, rel)?;
+    read_opened_file_bounded(file, &fstat, max_bytes)
+}
+
+fn read_confined_file_utf8(
+    root: &Path,
+    rel: &str,
+    max_bytes: usize,
+) -> Result<String, ConfinedFileReadError> {
+    let bytes = read_confined_file_bytes(root, rel, max_bytes)?;
+    String::from_utf8(bytes).map_err(ConfinedFileReadError::InvalidUtf8)
+}
+
+fn truncate_incomplete_trailing_utf8(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    if len == 0 {
+        return;
+    }
+    let mut start = len - 1;
+    let min_start = len.saturating_sub(4);
+    while start > min_start && (buf[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+    }
+    let first = buf[start];
+    let expected_len = if first < 0x80 {
+        1
+    } else if (0xC2..=0xDF).contains(&first) {
+        2
+    } else if (0xE0..=0xEF).contains(&first) {
+        3
+    } else if (0xF0..=0xF4).contains(&first) {
+        4
+    } else {
+        return;
+    };
+    if len - start < expected_len {
+        buf.truncate(start);
+    }
+}
 
 fn last_used_throttle_cache() -> &'static Mutex<HashMap<(PathBuf, String), Instant>> {
     static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), Instant>>> = OnceLock::new();
@@ -201,26 +677,59 @@ impl PluginConfigService {
                 format!("plugin directory `{}` does not exist", directory.display()),
             ));
         }
-        let manifest_path = directory.join("vibex-plugin.json");
-        if !manifest_path.is_file() {
-            return Ok(PluginCheckReport {
-                valid: false,
-                manifest: None,
-                file_count: 0,
-                total_bytes: 0,
-                findings: vec![PluginCheckFinding::error(
-                    "plugin_manifest_missing",
-                    Some("vibex-plugin.json"),
-                    "directory does not contain a vibex-plugin.json manifest",
-                )],
-            });
-        }
-        let manifest_raw = fs::read_to_string(&manifest_path).map_err(|err| {
-            VibexError::validation(
-                "plugin_manifest_unreadable",
-                format!("failed to read vibex-plugin.json: {err}"),
-            )
-        })?;
+        let manifest_raw = match read_confined_file_utf8(
+            directory,
+            "vibex-plugin.json",
+            MAX_PLUGIN_MANIFEST_BYTES,
+        ) {
+            Ok(raw) => raw,
+            Err(ConfinedFileReadError::NotFound) => {
+                return Ok(PluginCheckReport {
+                    valid: false,
+                    manifest: None,
+                    file_count: 0,
+                    total_bytes: 0,
+                    findings: vec![PluginCheckFinding::error(
+                        "plugin_manifest_missing",
+                        Some("vibex-plugin.json"),
+                        "directory does not contain a vibex-plugin.json manifest",
+                    )],
+                });
+            }
+            Err(ConfinedFileReadError::SymlinkOrSpecial(msg))
+            | Err(ConfinedFileReadError::UnsafePath(msg)) => {
+                return Ok(PluginCheckReport {
+                    valid: false,
+                    manifest: None,
+                    file_count: 0,
+                    total_bytes: 0,
+                    findings: vec![PluginCheckFinding::error(
+                        "plugin_archive_unsafe",
+                        Some("vibex-plugin.json"),
+                        msg,
+                    )],
+                });
+            }
+            Err(ConfinedFileReadError::TooLarge { max_bytes }) => {
+                return Ok(PluginCheckReport {
+                    valid: false,
+                    manifest: None,
+                    file_count: 0,
+                    total_bytes: 0,
+                    findings: vec![PluginCheckFinding::error(
+                        "plugin_archive_unsafe",
+                        Some("vibex-plugin.json"),
+                        format!("vibex-plugin.json exceeds maximum size ({max_bytes} bytes)"),
+                    )],
+                });
+            }
+            Err(err) => {
+                return Err(VibexError::validation(
+                    "plugin_manifest_unreadable",
+                    format!("failed to read vibex-plugin.json: {err}"),
+                ));
+            }
+        };
         let manifest: PluginManifest = match serde_json::from_str(&manifest_raw) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -374,17 +883,17 @@ impl PluginConfigService {
             if !is_safe_plugin_relative_path(rel) {
                 continue;
             }
-            let target = directory.join(rel);
-            match fs::symlink_metadata(&target) {
-                Ok(meta) if meta.file_type().is_symlink() => {
+            match verify_confined_regular_file_components(directory, rel) {
+                Ok(_) => {}
+                Err(ConfinedFileReadError::SymlinkOrSpecial(msg))
+                | Err(ConfinedFileReadError::UnsafePath(msg)) => {
                     findings.push(PluginCheckFinding::error(
                         "plugin_archive_unsafe",
                         Some(rel),
-                        format!("declared asset `{rel}` must not be a symbolic link"),
+                        msg,
                     ));
                 }
-                Ok(meta) if meta.is_file() => {}
-                _ => {
+                Err(_) => {
                     findings.push(PluginCheckFinding::error(
                         "plugin_asset_missing",
                         Some(field),
@@ -398,37 +907,129 @@ impl PluginConfigService {
         // and sanitize SVG assets referenced by Theme Pack v2 iconOverrides / decorations.
         for theme in &manifest.contributes.themes {
             if is_safe_plugin_relative_path(&theme.path) {
-                let theme_path = directory.join(&theme.path);
-                if let Ok(raw) = fs::read_to_string(&theme_path) {
-                    validate_plugin_theme_json(&raw, &theme.path, &mut findings);
+                match read_confined_file_utf8(directory, &theme.path, MAX_PLUGIN_THEME_BYTES) {
+                    Ok(raw) => validate_plugin_theme_json(&raw, &theme.path, &mut findings),
+                    Err(ConfinedFileReadError::NotFound) => {}
+                    Err(ConfinedFileReadError::TooLarge { max_bytes }) => {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_archive_unsafe",
+                            Some(theme.path.clone()),
+                            format!(
+                                "theme file `{}` exceeds maximum size ({max_bytes} bytes)",
+                                theme.path
+                            ),
+                        ));
+                    }
+                    Err(ConfinedFileReadError::SymlinkOrSpecial(msg))
+                    | Err(ConfinedFileReadError::UnsafePath(msg)) => {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_archive_unsafe",
+                            Some(theme.path.clone()),
+                            msg,
+                        ));
+                    }
+                    Err(ConfinedFileReadError::InvalidUtf8(err)) => {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_theme_invalid",
+                            Some(theme.path.clone()),
+                            format!("theme file `{}` is not valid UTF-8: {err}", theme.path),
+                        ));
+                    }
+                    Err(ConfinedFileReadError::Io(err)) => {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_theme_invalid",
+                            Some(theme.path.clone()),
+                            format!("failed to read theme file `{}`: {err}", theme.path),
+                        ));
+                    }
                 }
             }
             for (slot, rel) in &theme.icon_overrides {
-                if is_safe_plugin_relative_path(rel)
-                    && let Ok(bytes) = fs::read(directory.join(rel))
-                    && !is_safe_plugin_svg_bytes(&bytes)
-                {
-                    findings.push(PluginCheckFinding::error(
-                        "plugin_theme_invalid",
-                        Some(format!("contributes.themes.iconOverrides.{slot}")),
-                        format!("SVG icon `{rel}` failed static safety validation"),
-                    ));
+                if is_safe_plugin_relative_path(rel) {
+                    match read_confined_file_bytes(directory, rel, MAX_PLUGIN_SVG_BYTES) {
+                        Ok(bytes) => {
+                            if !is_safe_plugin_svg_bytes(&bytes) {
+                                findings.push(PluginCheckFinding::error(
+                                    "plugin_theme_invalid",
+                                    Some(format!("contributes.themes.iconOverrides.{slot}")),
+                                    format!("SVG icon `{rel}` failed static safety validation"),
+                                ));
+                            }
+                        }
+                        Err(ConfinedFileReadError::NotFound) => {}
+                        Err(ConfinedFileReadError::TooLarge { max_bytes }) => {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_archive_unsafe",
+                                Some(format!("contributes.themes.iconOverrides.{slot}")),
+                                format!(
+                                    "SVG icon `{rel}` exceeds maximum size ({max_bytes} bytes)"
+                                ),
+                            ));
+                        }
+                        Err(ConfinedFileReadError::SymlinkOrSpecial(msg))
+                        | Err(ConfinedFileReadError::UnsafePath(msg)) => {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_archive_unsafe",
+                                Some(format!("contributes.themes.iconOverrides.{slot}")),
+                                msg,
+                            ));
+                        }
+                        Err(ConfinedFileReadError::InvalidUtf8(_))
+                        | Err(ConfinedFileReadError::Io(_)) => {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_theme_invalid",
+                                Some(format!("contributes.themes.iconOverrides.{slot}")),
+                                format!("SVG icon `{rel}` could not be read safely"),
+                            ));
+                        }
+                    }
                 }
             }
             for deco in &theme.decorations {
                 if is_safe_plugin_relative_path(&deco.asset)
                     && deco.asset.to_ascii_lowercase().ends_with(".svg")
-                    && let Ok(bytes) = fs::read(directory.join(&deco.asset))
-                    && !is_safe_plugin_svg_bytes(&bytes)
                 {
-                    findings.push(PluginCheckFinding::error(
-                        "plugin_theme_invalid",
-                        Some("contributes.themes.decorations"),
-                        format!(
-                            "SVG decoration `{}` failed static safety validation",
-                            deco.asset
-                        ),
-                    ));
+                    match read_confined_file_bytes(directory, &deco.asset, MAX_PLUGIN_SVG_BYTES) {
+                        Ok(bytes) => {
+                            if !is_safe_plugin_svg_bytes(&bytes) {
+                                findings.push(PluginCheckFinding::error(
+                                    "plugin_theme_invalid",
+                                    Some("contributes.themes.decorations"),
+                                    format!(
+                                        "SVG decoration `{}` failed static safety validation",
+                                        deco.asset
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(ConfinedFileReadError::NotFound) => {}
+                        Err(ConfinedFileReadError::TooLarge { max_bytes }) => {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_archive_unsafe",
+                                Some("contributes.themes.decorations"),
+                                format!(
+                                    "SVG decoration `{}` exceeds maximum size ({max_bytes} bytes)",
+                                    deco.asset
+                                ),
+                            ));
+                        }
+                        Err(ConfinedFileReadError::SymlinkOrSpecial(msg))
+                        | Err(ConfinedFileReadError::UnsafePath(msg)) => {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_archive_unsafe",
+                                Some("contributes.themes.decorations"),
+                                msg,
+                            ));
+                        }
+                        Err(ConfinedFileReadError::InvalidUtf8(_))
+                        | Err(ConfinedFileReadError::Io(_)) => {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_theme_invalid",
+                                Some("contributes.themes.decorations"),
+                                format!("SVG decoration `{}` could not be read safely", deco.asset),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1178,8 +1779,11 @@ impl PluginConfigService {
                 if !is_safe_plugin_relative_path(&contribution.path) {
                     continue;
                 }
-                let path = active_dir.join(&contribution.path);
-                let Ok(theme_json) = fs::read_to_string(&path) else {
+                let Ok(theme_json) = read_confined_file_utf8(
+                    &active_dir,
+                    &contribution.path,
+                    MAX_PLUGIN_THEME_BYTES,
+                ) else {
                     continue;
                 };
                 results.push(EnabledPluginThemeSource {
@@ -1450,12 +2054,18 @@ impl PluginConfigService {
             ));
         }
 
-        let file_meta = fs::metadata(&canonical_entry).map_err(|err| {
+        let file_meta = fs::symlink_metadata(&canonical_entry).map_err(|err| {
             VibexError::storage(
                 "plugin_bundle_read_failed",
                 format!("failed to stat plugin UI bundle `{entry}`: {err}"),
             )
         })?;
+        if file_meta.file_type().is_symlink() {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("plugin UI bundle `{entry}` traverses a symbolic link"),
+            ));
+        }
         if !file_meta.is_file() {
             return Err(VibexError::validation(
                 "plugin_manifest_entry_path_invalid",
@@ -1471,11 +2081,65 @@ impl PluginConfigService {
             ));
         }
 
-        let bytes = fs::read(&canonical_entry).map_err(|err| {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let flags = unix_o_nofollow_flag() | unix_o_nonblock_flag();
+            if flags != 0 {
+                options.custom_flags(flags);
+            }
+        }
+        let file = options.open(&canonical_entry).map_err(|err| {
+            if is_unix_nofollow_io_error(&err) {
+                VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("plugin UI bundle `{entry}` traverses a symbolic link"),
+                )
+            } else {
+                VibexError::storage(
+                    "plugin_bundle_read_failed",
+                    format!("failed to open plugin UI bundle `{entry}`: {err}"),
+                )
+            }
+        })?;
+        let opened_meta = file.metadata().map_err(|err| {
             VibexError::storage(
                 "plugin_bundle_read_failed",
-                format!("failed to read plugin UI bundle `{entry}`: {err}"),
+                format!("failed to stat opened plugin UI bundle `{entry}`: {err}"),
             )
+        })?;
+        if !opened_meta.file_type().is_file() {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("plugin UI bundle `{entry}` is not a regular file"),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (file_meta.dev(), file_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("plugin UI bundle `{entry}` changed concurrently while opening"),
+                ));
+            }
+        }
+        let bytes = read_opened_file_bounded(
+            file,
+            &opened_meta,
+            PLUGIN_MAX_SINGLE_FILE_BYTES as usize,
+        )
+        .map_err(|err| match err {
+            ConfinedFileReadError::TooLarge { max_bytes } => VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("plugin UI bundle `{entry}` exceeds maximum file size ({max_bytes} bytes)"),
+            ),
+            other => VibexError::storage(
+                "plugin_bundle_read_failed",
+                format!("failed to read plugin UI bundle `{entry}`: {other}"),
+            ),
         })?;
         let sha256 = sha256_hex(&bytes);
         let _ = self.record_last_used_on_conn(&conn, &req.plugin_id, false);
@@ -2078,11 +2742,15 @@ pub(crate) fn sync_plugin_layer1_resources(
             continue;
         }
         let item_key = format!("plugin-skill:{}:{}", plugin.plugin_id.as_str(), rel_path);
-        let full_path = install_dir.map(|dir| dir.join(rel_path));
-        let body = full_path
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .unwrap_or_default();
+        let confined_body = install_dir.and_then(|dir| {
+            read_confined_file_utf8(dir, rel_path, MAX_PLUGIN_LAYER1_TEXT_BYTES).ok()
+        });
+        let full_path = if confined_body.is_some() {
+            install_dir.map(|dir| dir.join(rel_path))
+        } else {
+            None
+        };
+        let body = confined_body.unwrap_or_default();
         let preview = body.chars().take(1_024).collect::<String>();
         let display_name = derive_asset_display_name(rel_path, &plugin.display_name);
         let tags = vec![owner_tag.clone(), item_key.clone()];
@@ -2150,7 +2818,9 @@ pub(crate) fn sync_plugin_layer1_resources(
         }
         let item_key = format!("plugin-prompt:{}:{}", plugin.plugin_id.as_str(), rel_path);
         let body = install_dir
-            .and_then(|dir| fs::read_to_string(dir.join(rel_path)).ok())
+            .and_then(|dir| {
+                read_confined_file_utf8(dir, rel_path, MAX_PLUGIN_LAYER1_TEXT_BYTES).ok()
+            })
             .unwrap_or_default();
         let display_name = derive_asset_display_name(rel_path, &plugin.display_name);
         let tags = vec![owner_tag.clone(), item_key.clone()];
@@ -2226,17 +2896,37 @@ fn derive_asset_display_name(rel_path: &str, plugin_name: &str) -> String {
 }
 
 fn read_bounded_file_string(path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return None;
-    }
-    let mut file = fs::File::open(path).ok()?;
+    let (mut file, _fstat) = open_regular_file_single_open(path).ok()?;
     let mut buf = Vec::new();
     Read::by_ref(&mut file)
-        .take(MAX_README_BYTES as u64)
+        .take((MAX_README_BYTES as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    if buf.len() > MAX_README_BYTES {
+        buf.truncate(MAX_README_BYTES);
+        truncate_incomplete_trailing_utf8(&mut buf);
+    }
+    Some(match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
+}
+
+fn read_confined_bounded_file_string(root: &Path, rel: &str) -> Option<String> {
+    let (mut file, _fstat) = open_confined_regular_file(root, rel).ok()?;
+    let mut buf = Vec::new();
+    Read::by_ref(&mut file)
+        .take((MAX_README_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_README_BYTES {
+        buf.truncate(MAX_README_BYTES);
+        truncate_incomplete_trailing_utf8(&mut buf);
+    }
+    Some(match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
 }
 
 pub(crate) fn path_to_file_uri(path: &Path) -> Option<String> {
@@ -2349,11 +3039,7 @@ fn resolve_local_markdown_image(dir: &Path, rel: &str) -> Option<String> {
     if !is_safe_plugin_relative_path(rel) {
         return None;
     }
-    let path = dir.join(rel);
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return None;
-    }
+    let (path, _meta) = verify_confined_regular_file_components(dir, rel).ok()?;
     path_to_file_uri(&path)
 }
 
@@ -2377,7 +3063,7 @@ fn read_bounded_localized_readmes(
         if !is_safe_plugin_relative_path(rel) {
             continue;
         }
-        if let Some(raw) = read_bounded_file_string(&dir.join(rel)) {
+        if let Some(raw) = read_confined_bounded_file_string(dir, rel) {
             out.insert(
                 tag.clone(),
                 rewrite_markdown_relative_images(&raw, |img_rel| {
@@ -2448,16 +3134,51 @@ fn hash_directory_deterministic(root: &Path) -> VibexResult<String> {
     collect_relative_files(root, root, &mut files)?;
     files.sort();
     let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
     for rel in files {
         hasher.update(rel.as_bytes());
         hasher.update([0u8]);
-        let bytes = fs::read(root.join(&rel)).map_err(|err| {
-            VibexError::storage(
-                "plugin_hash_failed",
-                format!("failed to read `{rel}` while hashing plugin: {err}"),
-            )
-        })?;
-        hasher.update(bytes);
+        let (mut file, fstat) =
+            open_confined_regular_file(root, &rel).map_err(|err| match err {
+                ConfinedFileReadError::SymlinkOrSpecial(msg)
+                | ConfinedFileReadError::UnsafePath(msg) => {
+                    VibexError::validation("plugin_archive_unsafe", msg)
+                }
+                other => VibexError::storage(
+                    "plugin_hash_failed",
+                    format!("failed to open `{rel}` while hashing plugin: {other}"),
+                ),
+            })?;
+        if fstat.len() > PLUGIN_MAX_SINGLE_FILE_BYTES {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!(
+                    "file `{rel}` exceeds maximum single-file limit ({PLUGIN_MAX_SINGLE_FILE_BYTES} bytes)"
+                ),
+            ));
+        }
+        let mut bytes_read = 0u64;
+        loop {
+            let n = file.read(&mut buf).map_err(|err| {
+                VibexError::storage(
+                    "plugin_hash_failed",
+                    format!("failed to read `{rel}` while hashing plugin: {err}"),
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            bytes_read = bytes_read.saturating_add(n as u64);
+            if bytes_read > PLUGIN_MAX_SINGLE_FILE_BYTES {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!(
+                        "file `{rel}` exceeds maximum single-file limit ({PLUGIN_MAX_SINGLE_FILE_BYTES} bytes)"
+                    ),
+                ));
+            }
+            hasher.update(&buf[..n]);
+        }
         hasher.update([0u8]);
     }
     let digest = hasher.finalize();
@@ -2510,6 +3231,14 @@ fn collect_relative_files(root: &Path, current: &Path, out: &mut Vec<String>) ->
                 .strip_prefix(root)
                 .map_err(|err| VibexError::storage("plugin_hash_failed", err.to_string()))?;
             out.push(rel.to_string_lossy().replace('\\', "/"));
+        } else {
+            return Err(VibexError::validation(
+                "plugin_archive_unsafe",
+                format!(
+                    "non-regular file `{}` is not permitted inside a plugin",
+                    path.display()
+                ),
+            ));
         }
     }
     Ok(())
@@ -2591,6 +3320,12 @@ fn walk_and_validate_directory(
                     format!("package exceeds maximum extracted size ({max_total_bytes} bytes)"),
                 ));
             }
+        } else {
+            findings.push(PluginCheckFinding::error(
+                "plugin_archive_unsafe",
+                Some(rel),
+                "non-regular files are forbidden inside plugin packages",
+            ));
         }
     }
     Ok(())
@@ -2788,6 +3523,30 @@ fn extract_archive_safely(bytes: &[u8], dest_dir: &Path) -> VibexResult<()> {
     }
 }
 
+fn create_extracted_file_exclusive(out_path: &Path, entry_name: &str) -> VibexResult<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o644);
+        let nofollow = unix_o_nofollow_flag();
+        if nofollow != 0 {
+            options.custom_flags(nofollow);
+        }
+    }
+    options.open(out_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("archive contains duplicate or pre-existing entry `{entry_name}`"),
+            )
+        } else {
+            VibexError::storage("plugin_extract_failed", err.to_string())
+        }
+    })
+}
+
 fn extract_zip_safely(bytes: &[u8], dest_dir: &Path) -> VibexResult<()> {
     let cursor = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|err| {
@@ -2796,6 +3555,20 @@ fn extract_zip_safely(bytes: &[u8], dest_dir: &Path) -> VibexResult<()> {
             format!("failed to open ZIP plugin archive: {err}"),
         )
     })?;
+    if archive.has_duplicate_names() {
+        return Err(VibexError::validation(
+            "plugin_archive_unsafe",
+            "ZIP plugin archive contains duplicate entry names",
+        ));
+    }
+    if archive.len() > MAX_PLUGIN_ARCHIVE_SCAN_ENTRIES {
+        return Err(VibexError::validation(
+            "plugin_archive_unsafe",
+            format!(
+                "archive exceeds maximum scanned entry count ({MAX_PLUGIN_ARCHIVE_SCAN_ENTRIES})"
+            ),
+        ));
+    }
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
     for index in 0..archive.len() {
@@ -2841,8 +3614,7 @@ fn extract_zip_safely(bytes: &[u8], dest_dir: &Path) -> VibexResult<()> {
             fs::create_dir_all(parent)
                 .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
         }
-        let mut out_file = fs::File::create(&out_path)
-            .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
+        let mut out_file = create_extracted_file_exclusive(&out_path, &name)?;
         let written = copy_bounded(
             &mut entry,
             &mut out_file,
@@ -2856,70 +3628,117 @@ fn extract_zip_safely(bytes: &[u8], dest_dir: &Path) -> VibexResult<()> {
 }
 
 fn extract_targz_safely(bytes: &[u8], dest_dir: &Path) -> VibexResult<()> {
-    let decoder = GzDecoder::new(Cursor::new(bytes));
-    let mut archive = Archive::new(decoder);
-    let entries = archive.entries().map_err(|err| {
-        VibexError::validation(
-            "plugin_archive_unsafe",
-            format!("failed to read tar.gz plugin archive: {err}"),
-        )
-    })?;
+    extract_targz_safely_with_limits(
+        bytes,
+        dest_dir,
+        MAX_PLUGIN_TARGZ_DECOMPRESSED_BYTES,
+        MAX_PLUGIN_ARCHIVE_SCAN_ENTRIES,
+    )
+}
+
+fn extract_targz_safely_with_limits(
+    bytes: &[u8],
+    dest_dir: &Path,
+    max_decompressed_bytes: u64,
+    max_scan_entries: usize,
+) -> VibexResult<()> {
+    let limited_decoder =
+        GzDecoder::new(Cursor::new(bytes)).take(max_decompressed_bytes.saturating_add(1));
+    let mut archive = Archive::new(limited_decoder);
+    let mut scanned_entries = 0usize;
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
-    for entry in entries {
-        let mut entry = entry.map_err(|err| {
-            VibexError::validation("plugin_archive_unsafe", format!("corrupt tar entry: {err}"))
+    {
+        let entries = archive.entries().map_err(|err| {
+            VibexError::validation(
+                "plugin_archive_unsafe",
+                format!("failed to read tar.gz plugin archive: {err}"),
+            )
         })?;
-        let entry_type = entry.header().entry_type();
-        let raw_path = entry
-            .path()
-            .map_err(|err| VibexError::validation("plugin_archive_unsafe", err.to_string()))?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let normalized = raw_path.strip_prefix("./").unwrap_or(&raw_path).to_owned();
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
-            return Err(VibexError::validation(
-                "plugin_archive_unsafe",
-                format!("archive entry `{normalized}` is a link, which is forbidden"),
-            ));
+        for entry in entries {
+            scanned_entries += 1;
+            if scanned_entries > max_scan_entries {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("archive exceeds maximum scanned entry count ({max_scan_entries})"),
+                ));
+            }
+            let mut entry = entry.map_err(|err| {
+                VibexError::validation("plugin_archive_unsafe", format!("corrupt tar entry: {err}"))
+            })?;
+            let entry_type = entry.header().entry_type();
+            let raw_path = entry
+                .path()
+                .map_err(|err| VibexError::validation("plugin_archive_unsafe", err.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let normalized = raw_path.strip_prefix("./").unwrap_or(&raw_path).to_owned();
+            if entry_type.is_symlink() || entry_type.is_hard_link() {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("archive entry `{normalized}` is a link, which is forbidden"),
+                ));
+            }
+            if entry_type.is_dir() || normalized.is_empty() {
+                continue;
+            }
+            if !entry_type.is_file() {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("archive entry `{normalized}` uses an unsupported file type"),
+                ));
+            }
+            if !is_safe_plugin_relative_path(&normalized) {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("archive entry `{normalized}` has an unsafe path"),
+                ));
+            }
+            file_count += 1;
+            if file_count > PLUGIN_MAX_FILES {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("archive exceeds maximum file count ({PLUGIN_MAX_FILES})"),
+                ));
+            }
+            let out_path = dest_dir.join(&normalized);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
+            }
+            let mut out_file = create_extracted_file_exclusive(&out_path, &normalized)?;
+            let written = copy_bounded(
+                &mut entry,
+                &mut out_file,
+                PLUGIN_MAX_SINGLE_FILE_BYTES,
+                PLUGIN_MAX_THEME_EXTRACTED_BYTES.saturating_sub(total_bytes),
+                &normalized,
+            )?;
+            total_bytes = total_bytes.saturating_add(written);
         }
-        if entry_type.is_dir() || normalized.is_empty() {
-            continue;
-        }
-        if !entry_type.is_file() {
-            return Err(VibexError::validation(
-                "plugin_archive_unsafe",
-                format!("archive entry `{normalized}` uses an unsupported file type"),
-            ));
-        }
-        if !is_safe_plugin_relative_path(&normalized) {
-            return Err(VibexError::validation(
-                "plugin_archive_unsafe",
-                format!("archive entry `{normalized}` has an unsafe path"),
-            ));
-        }
-        file_count += 1;
-        if file_count > PLUGIN_MAX_FILES {
-            return Err(VibexError::validation(
-                "plugin_archive_unsafe",
-                format!("archive exceeds maximum file count ({PLUGIN_MAX_FILES})"),
-            ));
-        }
-        let out_path = dest_dir.join(&normalized);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
-        }
-        let mut out_file = fs::File::create(&out_path)
-            .map_err(|err| VibexError::storage("plugin_extract_failed", err.to_string()))?;
-        let written = copy_bounded(
-            &mut entry,
-            &mut out_file,
-            PLUGIN_MAX_SINGLE_FILE_BYTES,
-            PLUGIN_MAX_THEME_EXTRACTED_BYTES.saturating_sub(total_bytes),
-            &normalized,
-        )?;
-        total_bytes = total_bytes.saturating_add(written);
+    }
+    let mut limited_decoder = archive.into_inner();
+    if limited_decoder.limit() == 0 {
+        return Err(VibexError::validation(
+            "plugin_archive_unsafe",
+            format!(
+                "tar.gz plugin archive exceeded decompressed size ceiling ({max_decompressed_bytes} bytes)"
+            ),
+        ));
+    }
+    std::io::copy(&mut limited_decoder, &mut std::io::sink()).map_err(|err| {
+        VibexError::validation(
+            "plugin_archive_unsafe",
+            format!("failed reading trailing tar.gz stream: {err}"),
+        )
+    })?;
+    if limited_decoder.limit() == 0 {
+        return Err(VibexError::validation(
+            "plugin_archive_unsafe",
+            format!(
+                "tar.gz plugin archive exceeded decompressed size ceiling ({max_decompressed_bytes} bytes)"
+            ),
+        ));
     }
     Ok(())
 }
@@ -2995,7 +3814,8 @@ pub(crate) fn resolve_theme_preview_from_dir(
         if !is_safe_plugin_relative_path(&contribution.path) {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(dir.join(&contribution.path)) else {
+        let Ok(raw) = read_confined_file_utf8(dir, &contribution.path, MAX_PLUGIN_THEME_BYTES)
+        else {
             continue;
         };
         if !requested_slug.is_empty() && theme_json_contains_slug(&raw, requested_slug) {
@@ -3378,5 +4198,528 @@ mod ui_bundle_tests {
                 .expect("post-reinstall throttled touch"),
             "reinstalled plugin must immediately record fresh last_used usage"
         );
+    }
+
+    fn home_tmp_dir(prefix: &str) -> tempfile::TempDir {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(base)
+            .expect("tempdir")
+    }
+
+    fn build_valid_theme_json(slug: &str) -> String {
+        json!({
+            "schemaVersion": THEME_FILE_SCHEMA_VERSION,
+            "themes": [{
+                "slug": slug,
+                "name": "Test Theme",
+                "mode": "dark",
+                "colors": {
+                    "background": "#111827",
+                    "foreground": "#f9fafb",
+                    "primary": "#38bdf8",
+                    "primary_foreground": "#0f172a",
+                    "secondary": "#1f2937",
+                    "secondary_foreground": "#f3f4f6",
+                    "muted": "#374151",
+                    "muted_foreground": "#d1d5db",
+                    "accent": "#2563eb",
+                    "accent_foreground": "#ffffff",
+                    "border": "#4b5563",
+                    "card": "#1f2937",
+                    "card_foreground": "#f9fafb",
+                    "destructive": "#ef4444",
+                    "destructive_foreground": "#ffffff"
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn extract_targz_and_zip_reject_bombs_directory_floods_and_duplicate_entries() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        // 1. Trailing zero-padding gzip bomb after valid tar EOF blocks is rejected.
+        {
+            let mut tar_bytes = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut tar_bytes);
+                let data = b"hello";
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "README.md", &data[..])
+                    .expect("append file");
+                builder.finish().expect("finish tar");
+            }
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&tar_bytes).expect("write tar");
+            // Append 128 KiB of trailing zeros beyond tar EOF; test with 32 KiB stream cap.
+            encoder
+                .write_all(&vec![0u8; 128 * 1024])
+                .expect("write trailing zeros");
+            let gz_bytes = encoder.finish().expect("finish gz");
+
+            let out = home_tmp_dir("vibex-targz-bomb-");
+            let err = extract_targz_safely_with_limits(
+                &gz_bytes,
+                out.path(),
+                32 * 1024,
+                MAX_PLUGIN_ARCHIVE_SCAN_ENTRIES,
+            )
+            .expect_err("trailing zero-padding gzip bomb must fail");
+            assert_eq!(err.code, "plugin_archive_unsafe");
+        }
+
+        // 2. Directory-flood tar.gz exceeding MAX_PLUGIN_ARCHIVE_SCAN_ENTRIES is rejected.
+        {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            {
+                let mut builder = tar::Builder::new(&mut encoder);
+                for idx in 0..=MAX_PLUGIN_ARCHIVE_SCAN_ENTRIES {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_entry_type(tar::EntryType::Directory);
+                    header.set_size(0);
+                    header.set_mode(0o755);
+                    header.set_cksum();
+                    builder
+                        .append_data(&mut header, format!("d{idx:04}/"), std::io::empty())
+                        .expect("append dir");
+                }
+                builder.finish().expect("finish tar");
+            }
+            let gz_bytes = encoder.finish().expect("finish gz");
+            let out = home_tmp_dir("vibex-targz-dirflood-");
+            let err = extract_targz_safely(&gz_bytes, out.path())
+                .expect_err("directory-flood tar.gz must fail");
+            assert_eq!(err.code, "plugin_archive_unsafe");
+        }
+
+        // 3. Duplicate entries in tar.gz are rejected by create_new(true).
+        {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            {
+                let mut builder = tar::Builder::new(&mut encoder);
+                for payload in [b"first".as_slice(), b"second".as_slice()] {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(payload.len() as u64);
+                    header.set_mode(0o644);
+                    header.set_cksum();
+                    builder
+                        .append_data(&mut header, "dup.txt", payload)
+                        .expect("append dup");
+                }
+                builder.finish().expect("finish tar");
+            }
+            let gz_bytes = encoder.finish().expect("finish gz");
+            let out = home_tmp_dir("vibex-targz-dup-");
+            let err = extract_targz_safely(&gz_bytes, out.path())
+                .expect_err("duplicate tar.gz entry must fail");
+            assert_eq!(err.code, "plugin_archive_unsafe");
+        }
+
+        // 4. Duplicate entries in ZIP (plus pre-existing symlink) are rejected by create_new(true).
+        {
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default();
+                zip.start_file("a.txt", opts).expect("start 1");
+                zip.write_all(b"first").expect("write 1");
+                zip.start_file("b.txt", opts).expect("start 2");
+                zip.write_all(b"second").expect("write 2");
+                zip.finish().expect("finish zip");
+            }
+            // Rewrite the second entry's filename ("b.txt" -> "a.txt") in both local and central
+            // directory headers to construct a valid ZIP with duplicate filenames.
+            let mut zip_bytes = cursor.into_inner();
+            let mut patched = 0usize;
+            for i in 0..zip_bytes.len().saturating_sub(5) {
+                if &zip_bytes[i..i + 5] == b"b.txt" {
+                    zip_bytes[i..i + 5].copy_from_slice(b"a.txt");
+                    patched += 1;
+                }
+            }
+            assert_eq!(patched, 2, "expected local + central headers for b.txt");
+            let out = home_tmp_dir("vibex-zip-dup-");
+            let err = extract_zip_safely(&zip_bytes, out.path())
+                .expect_err("duplicate zip entry must fail");
+            assert_eq!(err.code, "plugin_archive_unsafe");
+
+            #[cfg(unix)]
+            {
+                let mut single_cursor = Cursor::new(Vec::new());
+                {
+                    let mut zip = zip::ZipWriter::new(&mut single_cursor);
+                    let opts = zip::write::SimpleFileOptions::default();
+                    zip.start_file("entry.txt", opts).expect("start");
+                    zip.write_all(b"overwrite").expect("write");
+                    zip.finish().expect("finish");
+                }
+                let out_sym = home_tmp_dir("vibex-zip-sym-");
+                let victim = out_sym.path().join("victim.txt");
+                fs::write(&victim, "untouched").expect("victim");
+                std::os::unix::fs::symlink(&victim, out_sym.path().join("entry.txt"))
+                    .expect("symlink");
+                let err = extract_zip_safely(&single_cursor.into_inner(), out_sym.path())
+                    .expect_err("pre-existing symlink at extract target must fail");
+                assert_eq!(err.code, "plugin_archive_unsafe");
+                assert_eq!(
+                    fs::read_to_string(&victim).expect("read victim"),
+                    "untouched"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn confined_readers_reject_symlinks_oversized_files_and_fifos() {
+        let dir = home_tmp_dir("vibex-plugin-confined-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+        let service = PluginConfigService::new(&home, &db_path);
+
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret.md"), "TOP_SECRET_HOST_CONTENT").expect("secret");
+        let outside_theme = build_valid_theme_json("stolen-theme");
+        fs::write(outside.join("stolen.json"), &outside_theme).expect("outside theme");
+        fs::write(
+            outside.join("icon.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .expect("outside svg");
+
+        // 1. sync_plugin_layer1_resources refuses symlinked skill/prompt files, symlinked subdirs,
+        //    oversized files (> 1 MiB), and FIFOs without blocking.
+        {
+            let plugin_dir = dir.path().join("layer1-plugin");
+            fs::create_dir_all(plugin_dir.join("skills")).expect("skills");
+            fs::create_dir_all(plugin_dir.join("prompts")).expect("prompts");
+            fs::write(plugin_dir.join("skills/ok.md"), "safe skill body").expect("ok skill");
+            let big = fs::File::create(plugin_dir.join("skills/big.md")).expect("create big skill");
+            big.set_len((MAX_PLUGIN_LAYER1_TEXT_BYTES + 1) as u64)
+                .expect("set_len big skill");
+
+            let mut skill_paths = vec!["skills/ok.md".to_owned(), "skills/big.md".to_owned()];
+            let mut prompt_paths = Vec::new();
+
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(
+                    outside.join("secret.md"),
+                    plugin_dir.join("skills/link.md"),
+                )
+                .expect("symlink skill file");
+                std::os::unix::fs::symlink(&outside, plugin_dir.join("prompts/escape"))
+                    .expect("symlink prompt subdir");
+                let fifo = plugin_dir.join("prompts/trap.md");
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .expect("mkfifo");
+                assert!(status.success());
+
+                skill_paths.push("skills/link.md".to_owned());
+                prompt_paths.push("prompts/escape/secret.md".to_owned());
+                prompt_paths.push("prompts/trap.md".to_owned());
+            }
+
+            let manifest: PluginManifest = serde_json::from_value(json!({
+                "schemaVersion": "vibex-plugin.v1",
+                "id": "local.layer1-guard",
+                "slug": "layer1-guard",
+                "name": "Layer1 Guard",
+                "version": "1.0.0",
+                "minVibexVersion": "0.2.0",
+                "publisher": "local",
+                "license": "MIT",
+                "description": "Layer1 confinement test",
+                "category": "productivity",
+                "contributes": {
+                    "skills": skill_paths,
+                    "prompts": prompt_paths
+                },
+                "capabilities": {}
+            }))
+            .expect("manifest");
+            let installed = InstalledPlugin {
+                plugin_id: manifest.id.clone(),
+                slug: manifest.slug.clone(),
+                display_name: manifest.name.clone(),
+                source_kind: PluginSourceKind::LocalDirectory,
+                trust_tier: PluginTrustTier::LocalDev,
+                category: manifest.category,
+                lifecycle_state: PluginLifecycleState::Enabled,
+                installed_version: manifest.version.clone(),
+                pinned_version: None,
+                auto_update_policy: PluginAutoUpdatePolicy::Manual,
+                expose_tools_to_agents: false,
+                idle_keep_forever: false,
+                source_uri: None,
+                created_by_session_id: None,
+                active_content_sha256: "0".repeat(64),
+                manifest,
+                last_used_at_ms: None,
+                last_error_code: None,
+                last_error_message: None,
+                installed_at_ms: 1,
+                updated_at_ms: 1,
+            };
+
+            let conn = service.open_migrated_db().expect("db");
+            sync_plugin_layer1_resources(&conn, &installed, Some(&plugin_dir))
+                .expect("sync layer1");
+
+            let skills = SkillRepository::list(&conn).expect("list skills");
+            let ok_skill = skills
+                .iter()
+                .find(|s| s.tags.iter().any(|t| t.ends_with(":skills/ok.md")))
+                .expect("ok skill synced");
+            assert_eq!(ok_skill.body.as_deref(), Some("safe skill body"));
+
+            let big_skill = skills
+                .iter()
+                .find(|s| s.tags.iter().any(|t| t.ends_with(":skills/big.md")))
+                .expect("big skill entry");
+            assert_eq!(
+                big_skill.body.as_deref(),
+                Some(""),
+                "oversized skill must not be ingested"
+            );
+
+            for s in &skills {
+                assert!(
+                    !s.body
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("TOP_SECRET_HOST_CONTENT"),
+                    "symlinked host file must never be ingested into SQLite skills"
+                );
+            }
+            for p in PromptRepository::list(&conn).expect("list prompts") {
+                assert!(
+                    !p.body.contains("TOP_SECRET_HOST_CONTENT"),
+                    "symlinked subdir file must never be ingested into SQLite prompts"
+                );
+            }
+        }
+
+        // 2. resolve_theme_preview_from_dir refuses symlinked theme files, symlinked subdirs,
+        //    oversized files (> 2 MiB), and FIFOs.
+        {
+            let theme_dir = dir.path().join("theme-preview-guard");
+            fs::create_dir_all(theme_dir.join("themes")).expect("themes");
+            let big =
+                fs::File::create(theme_dir.join("themes/big.json")).expect("create big theme");
+            big.set_len((MAX_PLUGIN_THEME_BYTES + 1) as u64)
+                .expect("set_len big theme");
+
+            let mut contributions = vec![PluginThemeContribution {
+                path: "themes/big.json".to_owned(),
+                wallpaper: None,
+                icon_overrides: BTreeMap::new(),
+                decorations: Vec::new(),
+                effects: None,
+            }];
+
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(
+                    outside.join("stolen.json"),
+                    theme_dir.join("themes/link.json"),
+                )
+                .expect("symlink theme file");
+                std::os::unix::fs::symlink(&outside, theme_dir.join("escape"))
+                    .expect("symlink theme subdir");
+                let fifo = theme_dir.join("themes/trap.json");
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .expect("mkfifo");
+                assert!(status.success());
+
+                for path in ["themes/link.json", "escape/stolen.json", "themes/trap.json"] {
+                    contributions.push(PluginThemeContribution {
+                        path: path.to_owned(),
+                        wallpaper: None,
+                        icon_overrides: BTreeMap::new(),
+                        decorations: Vec::new(),
+                        effects: None,
+                    });
+                }
+            }
+
+            let preview = resolve_theme_preview_from_dir(
+                &PluginId::parse("local.theme-guard").expect("plugin id"),
+                "theme-guard",
+                &contributions,
+                &theme_dir,
+                "stolen-theme",
+            )
+            .expect("resolve preview");
+            assert!(
+                preview.is_none(),
+                "symlinked, oversized, and FIFO themes must all be ignored"
+            );
+        }
+
+        // 3. check_local_plugin refuses oversized/symlinked manifest, oversized/symlinked
+        //    theme/SVG subdirs, and FIFOs without blocking.
+        {
+            let big_manifest_dir = dir.path().join("big-manifest");
+            fs::create_dir_all(&big_manifest_dir).expect("dir");
+            let big = fs::File::create(big_manifest_dir.join("vibex-plugin.json"))
+                .expect("create big manifest");
+            big.set_len((MAX_PLUGIN_MANIFEST_BYTES + 1) as u64)
+                .expect("set_len big manifest");
+            let report = service
+                .check_local_plugin(&big_manifest_dir)
+                .expect("check oversized manifest");
+            assert!(!report.valid);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "plugin_archive_unsafe"),
+                "oversized manifest must produce plugin_archive_unsafe finding"
+            );
+
+            // hash_directory_deterministic rejects oversized regular files (> PLUGIN_MAX_SINGLE_FILE_BYTES).
+            let oversized_hash_dir = dir.path().join("hash-oversized");
+            fs::create_dir_all(&oversized_hash_dir).expect("dir");
+            let big_file = fs::File::create(oversized_hash_dir.join("huge.bin")).expect("huge");
+            big_file
+                .set_len(PLUGIN_MAX_SINGLE_FILE_BYTES + 1)
+                .expect("set_len huge");
+            let err = hash_directory_deterministic(&oversized_hash_dir)
+                .expect_err("hash_directory_deterministic must reject oversized file");
+            assert_eq!(err.code, "plugin_archive_unsafe");
+        }
+
+        #[cfg(unix)]
+        {
+            // 3a. Symlinked vibex-plugin.json
+            let sym_manifest_dir = dir.path().join("sym-manifest");
+            fs::create_dir_all(&sym_manifest_dir).expect("dir");
+            fs::write(outside.join("manifest.json"), "{}").expect("outside manifest");
+            std::os::unix::fs::symlink(
+                outside.join("manifest.json"),
+                sym_manifest_dir.join("vibex-plugin.json"),
+            )
+            .expect("symlink manifest");
+            let report = service
+                .check_local_plugin(&sym_manifest_dir)
+                .expect("check symlink manifest");
+            assert!(!report.valid);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "plugin_archive_unsafe"),
+                "symlinked manifest must produce plugin_archive_unsafe finding"
+            );
+
+            // 3b. Symlinked theme/SVG directory & FIFO inside plugin directory
+            let bad_theme_dir = dir.path().join("bad-theme-plugin");
+            fs::create_dir_all(&bad_theme_dir).expect("dir");
+            std::os::unix::fs::symlink(&outside, bad_theme_dir.join("linked")).expect("symlink");
+            let fifo = bad_theme_dir.join("pipe.svg");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            let manifest = json!({
+                "schemaVersion": "vibex-plugin.v1",
+                "id": "local.bad-theme",
+                "slug": "bad-theme",
+                "name": "Bad Theme",
+                "version": "1.0.0",
+                "minVibexVersion": "0.2.0",
+                "publisher": "local",
+                "license": "MIT",
+                "description": "Bad theme test",
+                "category": "theme",
+                "contributes": {
+                    "themes": [{
+                        "path": "linked/stolen.json",
+                        "iconOverrides": {
+                            "send": "pipe.svg"
+                        }
+                    }]
+                },
+                "capabilities": {}
+            });
+            fs::write(
+                bad_theme_dir.join("vibex-plugin.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .expect("write manifest");
+            let report = service
+                .check_local_plugin(&bad_theme_dir)
+                .expect("check bad theme");
+            assert!(!report.valid);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "plugin_archive_unsafe"),
+                "symlinked subdir and FIFO must be flagged plugin_archive_unsafe"
+            );
+
+            // 3c. hash_directory_deterministic rejects FIFOs directly without blocking.
+            let fifo_only_dir = dir.path().join("hash-fifo-only");
+            fs::create_dir_all(&fifo_only_dir).expect("dir");
+            fs::write(fifo_only_dir.join("ok.txt"), "hello").expect("ok");
+            let fifo_only = fifo_only_dir.join("trap.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_only)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            let err = hash_directory_deterministic(&fifo_only_dir)
+                .expect_err("hash_directory_deterministic must reject FIFO");
+            assert_eq!(err.code, "plugin_archive_unsafe");
+        }
+
+        // 4. read_bounded_file_string truncates cleanly on UTF-8 boundary and rejects FIFOs/symlinks.
+        {
+            let readme_path = dir.path().join("README.md");
+            // Fill up to MAX_README_BYTES - 1 ASCII bytes, then append a 3-byte UTF-8 char '中'.
+            let mut content = vec![b'a'; MAX_README_BYTES - 1];
+            content.extend_from_slice("中end".as_bytes());
+            fs::write(&readme_path, &content).expect("write readme");
+            let loaded = read_bounded_file_string(&readme_path).expect("read bounded readme");
+            assert_eq!(loaded.len(), MAX_README_BYTES - 1);
+            assert!(
+                !loaded.contains('\u{FFFD}'),
+                "UTF-8 boundary truncation must not emit replacement char"
+            );
+
+            #[cfg(unix)]
+            {
+                let sym = dir.path().join("README.link.md");
+                std::os::unix::fs::symlink(&readme_path, &sym).expect("symlink readme");
+                assert!(read_bounded_file_string(&sym).is_none());
+
+                let fifo = dir.path().join("README.fifo.md");
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .expect("mkfifo");
+                assert!(status.success());
+                assert!(read_bounded_file_string(&fifo).is_none());
+            }
+        }
     }
 }

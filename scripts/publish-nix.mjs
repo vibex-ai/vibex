@@ -42,6 +42,7 @@ const REPOSITORY = "vibex-ai/vibex";
 const DEFAULT_BRANCH = "main";
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024;
 // The bot identity that authors the bump and also has to be available to a
 // rebase, which runs `git commit` internally without the env the commit below
 // passes.
@@ -172,45 +173,110 @@ function releaseAsset(version, arch) {
   return `vibex-${version}-linux-${arch}-deb.deb`;
 }
 
+function toBufferChunk(chunk) {
+  if (Buffer.isBuffer(chunk)) return chunk;
+  if (typeof chunk === "string") return Buffer.from(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  return Buffer.from(chunk);
+}
+
+async function assertNoHttpsDowngrade(requestUrl, response) {
+  const reqUrl = String(requestUrl);
+  const resUrl = typeof response?.url === "string" ? response.url : "";
+  if (
+    reqUrl.toLowerCase().startsWith("https://") &&
+    resUrl &&
+    !resUrl.toLowerCase().startsWith("https://")
+  ) {
+    await response.body?.cancel?.().catch(() => {});
+    fail(`${requestUrl} redirected to non-HTTPS URL: ${resUrl}`);
+  }
+}
+
 export async function sha256Url(
   url,
-  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, fetchImpl = fetch } = {}
+  {
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    fetchImpl = fetch,
+    maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES
+  } = {}
 ) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    fail(`invalid maxBytes ceiling: ${maxBytes}`);
+  }
   const response = await fetchImpl(url, {
     redirect: "follow",
     signal: AbortSignal.timeout(timeoutMs)
   });
+  await assertNoHttpsDowngrade(url, response);
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
+    await response.body?.cancel?.().catch(() => {});
     fail(`cannot download ${url}: ${response.status} ${response.statusText}`);
   }
-  const contentLengthHeader = response.headers?.get("content-length");
-  const contentEncoding = response.headers?.get("content-encoding")?.trim().toLowerCase() ?? "";
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  const contentEncoding = response.headers?.get?.("content-encoding")?.trim().toLowerCase() ?? "";
   let expectedBytes = null;
   if (contentLengthHeader !== null && contentLengthHeader !== undefined && contentLengthHeader !== "") {
     const trimmed = contentLengthHeader.trim();
     if (!/^\d+$/u.test(trimmed)) {
-      await response.body?.cancel().catch(() => {});
+      await response.body?.cancel?.().catch(() => {});
       fail(`${url} sent an invalid Content-Length header: ${contentLengthHeader}`);
     }
     expectedBytes = Number.parseInt(trimmed, 10);
     if (!Number.isSafeInteger(expectedBytes)) {
-      await response.body?.cancel().catch(() => {});
+      await response.body?.cancel?.().catch(() => {});
       fail(`${url} sent an out-of-range Content-Length header: ${contentLengthHeader}`);
+    }
+    if (expectedBytes > maxBytes) {
+      await response.body?.cancel?.().catch(() => {});
+      fail(`${url} Content-Length ${expectedBytes} exceeds maximum allowed ${maxBytes} bytes`);
     }
   }
 
   const hash = createHash("sha256");
   let bytes = 0;
   if (response.body) {
-    for await (const chunk of response.body) {
-      const data = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-      bytes += data.byteLength;
-      hash.update(data);
+    if (typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const data = toBufferChunk(value);
+          bytes += data.byteLength;
+          if (bytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            fail(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+          }
+          hash.update(data);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      let exceeded = false;
+      for await (const chunk of response.body) {
+        const data = toBufferChunk(chunk);
+        bytes += data.byteLength;
+        if (bytes > maxBytes) {
+          exceeded = true;
+          break;
+        }
+        hash.update(data);
+      }
+      if (exceeded) {
+        await response.body.cancel?.().catch(() => {});
+        fail(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+      }
     }
   } else {
     const buffer = Buffer.from(await response.arrayBuffer());
     bytes = buffer.byteLength;
+    if (bytes > maxBytes) {
+      fail(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+    }
     hash.update(buffer);
   }
 
@@ -437,6 +503,95 @@ async function runSelfTest() {
     });
     assert.equal(decoded.sha256, expectedSri);
     assert.equal(decoded.bytes, fullPayload.byteLength);
+
+    // Verify maxBytes Content-Length pre-check rejects and cancels response.body.
+    let clCancelled = false;
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/too-large.deb", {
+          timeoutMs: 5_000,
+          maxBytes: 16,
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream({
+                cancel() {
+                  clCancelled = true;
+                }
+              }),
+              { status: 200, headers: { "content-length": "32" } }
+            )
+        }),
+      /Content-Length 32 exceeds maximum allowed 16 bytes/u
+    );
+    assert.equal(clCancelled, true, "oversized Content-Length must cancel response.body");
+
+    // Verify chunked streaming overflow rejects and cancels response.body immediately.
+    let streamCancelled = false;
+    let pullCount = 0;
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/stream-overflow.deb", {
+          timeoutMs: 5_000,
+          maxBytes: 12,
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream({
+                pull(controller) {
+                  pullCount += 1;
+                  controller.enqueue(new Uint8Array(8).fill(0x61));
+                },
+                cancel() {
+                  streamCancelled = true;
+                }
+              }),
+              { status: 200 }
+            )
+        }),
+      /exceeded maximum allowed 12 bytes/u
+    );
+    assert.equal(streamCancelled, true, "streaming overflow must cancel response.body");
+    assert.ok(pullCount <= 3, `expected early stream cancellation, got ${pullCount} pulls`);
+
+    // Verify fallback !response.body enforces maxBytes.
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/fallback-overflow.deb", {
+          timeoutMs: 5_000,
+          maxBytes: 4,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            headers: new Headers(),
+            body: null,
+            arrayBuffer: async () => fullPayload
+          })
+        }),
+      /exceeded maximum allowed 4 bytes/u
+    );
+
+    // Verify HTTPS -> HTTP redirect downgrade rejection cancels response.body.
+    let downgradeCancelled = false;
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/asset.deb", {
+          timeoutMs: 5_000,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            url: "http://example.invalid/asset.deb",
+            headers: new Headers(),
+            body: new ReadableStream({
+              cancel() {
+                downgradeCancelled = true;
+              }
+            })
+          })
+        }),
+      /non-HTTPS URL/u
+    );
+    assert.equal(downgradeCancelled, true, "HTTPS downgrade must cancel response.body");
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolveClose) => server.close(resolveClose));

@@ -24,6 +24,7 @@ const PRESETS_PATH = join(ROOT, "crates/core/src/provider_presets.rs");
 const ASSET_PATH = join(ROOT, "crates/model-catalog/assets/models-dev-bundled.json");
 const CATALOGUE_URL = "https://models.dev/api.json";
 const FETCH_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_CATALOGUE_BYTES = 32 * 1024 * 1024;
 
 // The fields the editor reads. Everything else in an upstream entry — prices,
 // descriptions, knowledge cutoffs — is deliberately dropped, both to keep the
@@ -127,6 +128,120 @@ export function writeFileAtomic(targetPath, content) {
   }
 }
 
+function toBufferChunk(chunk) {
+  if (Buffer.isBuffer(chunk)) return chunk;
+  if (typeof chunk === "string") return Buffer.from(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  return Buffer.from(chunk);
+}
+
+export async function fetchCatalogueJson(
+  url = CATALOGUE_URL,
+  { fetchImpl = fetch, timeoutMs = FETCH_TIMEOUT_MS, maxBytes = DEFAULT_MAX_CATALOGUE_BYTES } = {},
+) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    throw new Error(`invalid maxBytes ceiling: ${maxBytes}`);
+  }
+  const response = await fetchImpl(url, {
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const reqUrl = String(url);
+  const resUrl = typeof response?.url === "string" ? response.url : "";
+  if (
+    reqUrl.toLowerCase().startsWith("https://") &&
+    resUrl &&
+    !resUrl.toLowerCase().startsWith("https://")
+  ) {
+    await response.body?.cancel?.().catch(() => {});
+    throw new Error(`${url} redirected to non-HTTPS URL: ${resUrl}`);
+  }
+  if (!response.ok) {
+    await response.body?.cancel?.().catch(() => {});
+    throw new Error(`models.dev answered ${response.status}; not rewriting the asset`);
+  }
+
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  if (
+    contentLengthHeader !== null &&
+    contentLengthHeader !== undefined &&
+    contentLengthHeader !== ""
+  ) {
+    const trimmed = contentLengthHeader.trim();
+    if (!/^\d+$/u.test(trimmed)) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(`${url} sent an invalid Content-Length header: ${contentLengthHeader}`);
+    }
+    const expectedBytes = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(expectedBytes)) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(`${url} sent an out-of-range Content-Length header: ${contentLengthHeader}`);
+    }
+    if (expectedBytes > maxBytes) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(
+        `${url} Content-Length ${expectedBytes} exceeds maximum allowed ${maxBytes} bytes`,
+      );
+    }
+  }
+
+  if (response.body) {
+    const chunks = [];
+    let bytes = 0;
+    if (typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const data = toBufferChunk(value);
+          bytes += data.byteLength;
+          if (bytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+          }
+          chunks.push(data);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      let exceeded = false;
+      for await (const chunk of response.body) {
+        const data = toBufferChunk(chunk);
+        bytes += data.byteLength;
+        if (bytes > maxBytes) {
+          exceeded = true;
+          break;
+        }
+        chunks.push(data);
+      }
+      if (exceeded) {
+        await response.body.cancel?.().catch(() => {});
+        throw new Error(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+      }
+    }
+    return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
+  }
+
+  if (typeof response.arrayBuffer === "function") {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.byteLength > maxBytes) {
+      throw new Error(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+    }
+    return JSON.parse(buffer.toString("utf8"));
+  }
+  if (typeof response.text === "function") {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+    }
+    return JSON.parse(text);
+  }
+  return response.json();
+}
+
 async function main() {
   const check = process.argv.includes("--check");
   const wanted = presetCatalogIds();
@@ -134,13 +249,12 @@ async function main() {
     fail("the preset table names no catalogue entry; the asset has no owner");
   }
 
-  const response = await fetch(CATALOGUE_URL, {
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    fail(`models.dev answered ${response.status}; not rewriting the asset`);
+  let live;
+  try {
+    live = await fetchCatalogueJson();
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
   }
-  const live = await response.json();
   const { trimmed, missing } = trimCatalogue(live, wanted);
   if (missing.length > 0) {
     // A preset that names an entry the catalogue has dropped would silently

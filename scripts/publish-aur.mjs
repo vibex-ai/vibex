@@ -43,6 +43,8 @@ const NIGHTLY_REPOSITORY = "vibex-ai/vibex-nightly";
 const LICENSE_REPOSITORY = "vibex-ai/vibex";
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024;
+const DEFAULT_MAX_AUR_RPC_BYTES = 4 * 1024 * 1024;
 
 function fail(message) {
   throw new Error(message);
@@ -201,45 +203,115 @@ function releaseAsset(version, arch) {
   return `vibex-${version}-linux-${arch}-deb.deb`;
 }
 
+function toBufferChunk(chunk) {
+  if (Buffer.isBuffer(chunk)) return chunk;
+  if (typeof chunk === "string") return Buffer.from(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  return Buffer.from(chunk);
+}
+
+async function assertNoHttpsDowngrade(requestUrl, response) {
+  const reqUrl = String(requestUrl);
+  const resUrl = typeof response?.url === "string" ? response.url : "";
+  if (
+    reqUrl.toLowerCase().startsWith("https://") &&
+    resUrl &&
+    !resUrl.toLowerCase().startsWith("https://")
+  ) {
+    await response.body?.cancel?.().catch(() => {});
+    fail(`${requestUrl} redirected to non-HTTPS URL: ${resUrl}`);
+  }
+}
+
+async function parseContentLength(url, response, maxBytes) {
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  if (contentLengthHeader === null || contentLengthHeader === undefined || contentLengthHeader === "") {
+    return null;
+  }
+  const trimmed = contentLengthHeader.trim();
+  if (!/^\d+$/u.test(trimmed)) {
+    await response.body?.cancel?.().catch(() => {});
+    fail(`${url} sent an invalid Content-Length header: ${contentLengthHeader}`);
+  }
+  const expectedBytes = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(expectedBytes)) {
+    await response.body?.cancel?.().catch(() => {});
+    fail(`${url} sent an out-of-range Content-Length header: ${contentLengthHeader}`);
+  }
+  if (expectedBytes > maxBytes) {
+    await response.body?.cancel?.().catch(() => {});
+    fail(`${url} Content-Length ${expectedBytes} exceeds maximum allowed ${maxBytes} bytes`);
+  }
+  return expectedBytes;
+}
+
 export async function sha256Url(
   url,
-  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, fetchImpl = fetch } = {}
+  {
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    fetchImpl = fetch,
+    maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES
+  } = {}
 ) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    fail(`invalid maxBytes ceiling: ${maxBytes}`);
+  }
   const response = await fetchImpl(url, {
     redirect: "follow",
     signal: AbortSignal.timeout(timeoutMs)
   });
+  await assertNoHttpsDowngrade(url, response);
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
+    await response.body?.cancel?.().catch(() => {});
     fail(`cannot download ${url}: ${response.status} ${response.statusText}`);
   }
-  const contentLengthHeader = response.headers?.get("content-length");
-  const contentEncoding = response.headers?.get("content-encoding")?.trim().toLowerCase() ?? "";
-  let expectedBytes = null;
-  if (contentLengthHeader !== null && contentLengthHeader !== undefined && contentLengthHeader !== "") {
-    const trimmed = contentLengthHeader.trim();
-    if (!/^\d+$/u.test(trimmed)) {
-      await response.body?.cancel().catch(() => {});
-      fail(`${url} sent an invalid Content-Length header: ${contentLengthHeader}`);
-    }
-    expectedBytes = Number.parseInt(trimmed, 10);
-    if (!Number.isSafeInteger(expectedBytes)) {
-      await response.body?.cancel().catch(() => {});
-      fail(`${url} sent an out-of-range Content-Length header: ${contentLengthHeader}`);
-    }
-  }
+  const contentEncoding = response.headers?.get?.("content-encoding")?.trim().toLowerCase() ?? "";
+  const expectedBytes = await parseContentLength(url, response, maxBytes);
 
   const hash = createHash("sha256");
   let bytes = 0;
   if (response.body) {
-    for await (const chunk of response.body) {
-      const data = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-      bytes += data.byteLength;
-      hash.update(data);
+    if (typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const data = toBufferChunk(value);
+          bytes += data.byteLength;
+          if (bytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            fail(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+          }
+          hash.update(data);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      let exceeded = false;
+      for await (const chunk of response.body) {
+        const data = toBufferChunk(chunk);
+        bytes += data.byteLength;
+        if (bytes > maxBytes) {
+          exceeded = true;
+          break;
+        }
+        hash.update(data);
+      }
+      if (exceeded) {
+        await response.body.cancel?.().catch(() => {});
+        fail(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+      }
     }
   } else {
     const buffer = Buffer.from(await response.arrayBuffer());
     bytes = buffer.byteLength;
+    if (bytes > maxBytes) {
+      fail(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+    }
     hash.update(buffer);
   }
 
@@ -254,18 +326,82 @@ export async function sha256Url(
   return { sha256: hash.digest("hex"), bytes };
 }
 
-async function currentAurVersion(
+export async function currentAurVersion(
   packageName,
-  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, fetchImpl = fetch } = {}
+  {
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    fetchImpl = fetch,
+    maxBytes = DEFAULT_MAX_AUR_RPC_BYTES
+  } = {}
 ) {
-  const response = await fetchImpl(`${AUR_RPC}?arg[]=${encodeURIComponent(packageName)}`, {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    fail(`invalid maxBytes ceiling: ${maxBytes}`);
+  }
+  const url = `${AUR_RPC}?arg[]=${encodeURIComponent(packageName)}`;
+  const response = await fetchImpl(url, {
     signal: AbortSignal.timeout(timeoutMs)
   });
+  await assertNoHttpsDowngrade(url, response);
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
+    await response.body?.cancel?.().catch(() => {});
     fail(`AUR RPC answered ${response.status}`);
   }
-  const payload = await response.json();
+  await parseContentLength(url, response, maxBytes);
+
+  let payload;
+  if (response.body) {
+    const chunks = [];
+    let bytes = 0;
+    if (typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const data = toBufferChunk(value);
+          bytes += data.byteLength;
+          if (bytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            fail(`AUR RPC response exceeded maximum allowed ${maxBytes} bytes`);
+          }
+          chunks.push(data);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      let exceeded = false;
+      for await (const chunk of response.body) {
+        const data = toBufferChunk(chunk);
+        bytes += data.byteLength;
+        if (bytes > maxBytes) {
+          exceeded = true;
+          break;
+        }
+        chunks.push(data);
+      }
+      if (exceeded) {
+        await response.body.cancel?.().catch(() => {});
+        fail(`AUR RPC response exceeded maximum allowed ${maxBytes} bytes`);
+      }
+    }
+    payload = JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
+  } else if (typeof response.arrayBuffer === "function") {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.byteLength > maxBytes) {
+      fail(`AUR RPC response exceeded maximum allowed ${maxBytes} bytes`);
+    }
+    payload = JSON.parse(buffer.toString("utf8"));
+  } else if (typeof response.text === "function") {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      fail(`AUR RPC response exceeded maximum allowed ${maxBytes} bytes`);
+    }
+    payload = JSON.parse(text);
+  } else {
+    payload = await response.json();
+  }
+
   const result = payload?.results?.[0];
   return result?.Version ?? null;
 }
@@ -431,6 +567,174 @@ async function runSelfTest() {
     });
     assert.equal(decoded.sha256, expectedSha);
     assert.equal(decoded.bytes, fullPayload.byteLength);
+
+    // Verify maxBytes Content-Length pre-check rejects and cancels response.body.
+    let clCancelled = false;
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/too-large.deb", {
+          timeoutMs: 5_000,
+          maxBytes: 16,
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream({
+                cancel() {
+                  clCancelled = true;
+                }
+              }),
+              { status: 200, headers: { "content-length": "32" } }
+            )
+        }),
+      /Content-Length 32 exceeds maximum allowed 16 bytes/u
+    );
+    assert.equal(clCancelled, true, "oversized Content-Length must cancel response.body");
+
+    // Verify chunked streaming overflow rejects and cancels response.body immediately.
+    let streamCancelled = false;
+    let pullCount = 0;
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/stream-overflow.deb", {
+          timeoutMs: 5_000,
+          maxBytes: 12,
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream({
+                pull(controller) {
+                  pullCount += 1;
+                  controller.enqueue(new Uint8Array(8).fill(0x61));
+                },
+                cancel() {
+                  streamCancelled = true;
+                }
+              }),
+              { status: 200 }
+            )
+        }),
+      /exceeded maximum allowed 12 bytes/u
+    );
+    assert.equal(streamCancelled, true, "streaming overflow must cancel response.body");
+    assert.ok(pullCount <= 3, `expected early stream cancellation, got ${pullCount} pulls`);
+
+    // Verify fallback !response.body enforces maxBytes.
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/fallback-overflow.deb", {
+          timeoutMs: 5_000,
+          maxBytes: 4,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            headers: new Headers(),
+            body: null,
+            arrayBuffer: async () => fullPayload
+          })
+        }),
+      /exceeded maximum allowed 4 bytes/u
+    );
+
+    // Verify HTTPS -> HTTP redirect downgrade rejection cancels response.body.
+    let downgradeCancelled = false;
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/asset.deb", {
+          timeoutMs: 5_000,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            url: "http://example.invalid/asset.deb",
+            headers: new Headers(),
+            body: new ReadableStream({
+              cancel() {
+                downgradeCancelled = true;
+              }
+            })
+          })
+        }),
+      /non-HTTPS URL/u
+    );
+    assert.equal(downgradeCancelled, true, "HTTPS downgrade must cancel response.body");
+
+    // Verify currentAurVersion streams bounded JSON, enforces maxBytes, and rejects HTTPS downgrade.
+    const aurVer = await currentAurVersion("vibex-bin", {
+      timeoutMs: 5_000,
+      maxBytes: 1024,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ results: [{ Version: "0.2.0-1" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        })
+    });
+    assert.equal(aurVer, "0.2.0-1");
+
+    let aurClCancelled = false;
+    await assert.rejects(
+      () =>
+        currentAurVersion("vibex-bin", {
+          timeoutMs: 5_000,
+          maxBytes: 16,
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream({
+                cancel() {
+                  aurClCancelled = true;
+                }
+              }),
+              { status: 200, headers: { "content-length": "64" } }
+            )
+        }),
+      /exceeds maximum allowed 16 bytes/u
+    );
+    assert.equal(aurClCancelled, true);
+
+    let aurStreamCancelled = false;
+    await assert.rejects(
+      () =>
+        currentAurVersion("vibex-bin", {
+          timeoutMs: 5_000,
+          maxBytes: 16,
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode('{"results":[{"Version":"'));
+                  controller.enqueue(new TextEncoder().encode('0.2.0-1"}]}'));
+                  controller.close();
+                },
+                cancel() {
+                  aurStreamCancelled = true;
+                }
+              }),
+              { status: 200 }
+            )
+        }),
+      /exceeded maximum allowed 16 bytes/u
+    );
+    assert.equal(aurStreamCancelled, true);
+
+    let aurDowngradeCancelled = false;
+    await assert.rejects(
+      () =>
+        currentAurVersion("vibex-bin", {
+          timeoutMs: 5_000,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            url: "http://aur.archlinux.org/rpc/v5/info",
+            headers: new Headers(),
+            body: new ReadableStream({
+              cancel() {
+                aurDowngradeCancelled = true;
+              }
+            })
+          })
+        }),
+      /non-HTTPS URL/u
+    );
+    assert.equal(aurDowngradeCancelled, true);
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolveClose) => server.close(resolveClose));
