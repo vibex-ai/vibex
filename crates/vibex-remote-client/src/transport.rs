@@ -5,6 +5,8 @@ use std::pin::Pin;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::Arc;
 use std::sync::Mutex;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_family = "wasm"))]
 use std::task::{Context as TaskContext, Poll};
@@ -92,6 +94,28 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_REMOTE_JSON_KIND: RelayFrameKind = RelayFrameKind::Command;
 const RELAY_CAPABILITY_WS_PING_V1: &str = "ws_ping_v1";
 
+#[cfg(not(target_family = "wasm"))]
+const MAX_PINNED_HTTP_CLIENT_CACHE: usize = 8;
+
+#[cfg(target_os = "android")]
+static ANDROID_REMOTE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+#[cfg(target_os = "android")]
+static ANDROID_DIRECT_REMOTE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+static REMOTE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+static DIRECT_REMOTE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+#[cfg(not(target_family = "wasm"))]
+type PinnedHttpClientCache = Mutex<VecDeque<(Vec<u8>, reqwest::Client)>>;
+
+#[cfg(not(target_family = "wasm"))]
+static PINNED_REMOTE_HTTP_CLIENT_CACHE: OnceLock<PinnedHttpClientCache> = OnceLock::new();
+
+#[cfg(all(test, not(target_family = "wasm")))]
+static PINNED_HTTP_CLIENT_BUILD_COUNT: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(target_os = "android")]
 pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
     android_remote_http_client(false)
@@ -99,6 +123,14 @@ pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
 
 #[cfg(target_os = "android")]
 fn android_remote_http_client(no_proxy: bool) -> BackendResult<reqwest::Client> {
+    let cache = if no_proxy {
+        &ANDROID_DIRECT_REMOTE_HTTP_CLIENT
+    } else {
+        &ANDROID_REMOTE_HTTP_CLIENT
+    };
+    if let Some(client) = cache.get() {
+        return Ok(client.clone());
+    }
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
         .map(|certificate| {
@@ -121,17 +153,21 @@ fn android_remote_http_client(no_proxy: bool) -> BackendResult<reqwest::Client> 
     if no_proxy {
         builder = builder.no_proxy();
     }
-    builder.build().map_err(|_| {
+    let client = builder.build().map_err(|_| {
         BackendError::failed(
             "remote_http_client_build_failed",
             "remote HTTP TLS client could not be initialized",
         )
-    })
+    })?;
+    Ok(cache.get_or_init(|| client).clone())
 }
 
 #[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
 pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
-    reqwest::Client::builder()
+    if let Some(client) = REMOTE_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .build()
         .map_err(|_| {
@@ -139,7 +175,8 @@ pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
                 "remote_http_client_build_failed",
                 "remote HTTP client could not be initialized",
             )
-        })
+        })?;
+    Ok(REMOTE_HTTP_CLIENT.get_or_init(|| client).clone())
 }
 
 #[cfg(target_family = "wasm")]
@@ -158,7 +195,10 @@ fn remote_http_client_for_url(url: &Url) -> BackendResult<reqwest::Client> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        reqwest::Client::builder()
+        if let Some(client) = DIRECT_REMOTE_HTTP_CLIENT.get() {
+            return Ok(client.clone());
+        }
+        let client = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -168,7 +208,8 @@ fn remote_http_client_for_url(url: &Url) -> BackendResult<reqwest::Client> {
                     "remote_http_client_build_failed",
                     "direct remote HTTP client could not be initialized",
                 )
-            })
+            })?;
+        Ok(DIRECT_REMOTE_HTTP_CLIENT.get_or_init(|| client).clone())
     }
 }
 
@@ -190,13 +231,27 @@ fn remote_http_client_for_config(config: &RemoteClientConfig) -> BackendResult<r
 /// link flow, where the certificate travels on the operator's own screen.
 #[cfg(not(target_family = "wasm"))]
 fn pinned_remote_http_client(certificate_der: &[u8]) -> BackendResult<reqwest::Client> {
+    let cache = PINNED_REMOTE_HTTP_CLIENT_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    {
+        let mut entries = cache.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(pos) = entries
+            .iter()
+            .position(|(der, _)| der.as_slice() == certificate_der)
+            && let Some(entry) = entries.remove(pos)
+        {
+            let client = entry.1.clone();
+            entries.push_back(entry);
+            return Ok(client);
+        }
+    }
+
     let certificate = reqwest::Certificate::from_der(certificate_der).map_err(|_| {
         BackendError::failed(
             "remote_tls_certificate_invalid",
             "pinned local network TLS certificate is invalid",
         )
     })?;
-    reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .tls_backend_rustls()
         .tls_certs_only([certificate])
         .tls_danger_accept_invalid_hostnames(true)
@@ -209,7 +264,25 @@ fn pinned_remote_http_client(certificate_der: &[u8]) -> BackendResult<reqwest::C
                 "remote_http_client_build_failed",
                 "pinned local network HTTP client could not be initialized",
             )
-        })
+        })?;
+    #[cfg(test)]
+    PINNED_HTTP_CLIENT_BUILD_COUNT.fetch_add(1, Ordering::Relaxed);
+
+    let mut entries = cache.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(pos) = entries
+        .iter()
+        .position(|(der, _)| der.as_slice() == certificate_der)
+        && let Some(entry) = entries.remove(pos)
+    {
+        let existing = entry.1.clone();
+        entries.push_back(entry);
+        return Ok(existing);
+    }
+    while entries.len() >= MAX_PINNED_HTTP_CLIENT_CACHE {
+        entries.pop_front();
+    }
+    entries.push_back((certificate_der.to_vec(), client.clone()));
+    Ok(client)
 }
 
 #[cfg(target_family = "wasm")]
@@ -10778,5 +10851,185 @@ mod tests {
         assert_eq!(transport.state().state, RemoteConnectionState::Offline);
 
         server.abort();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn remote_http_clients_reuse_shared_pools_and_cache_pinned_certs() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_keep_alive_server() -> (
+            std::net::SocketAddr,
+            Arc<AtomicUsize>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_task = Arc::clone(&accepts);
+            let handle = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    accepts_task.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(pos) =
+                                        buf.windows(4).position(|window| window == b"\r\n\r\n")
+                                    {
+                                        buf.drain(..pos + 4);
+                                        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                                        if stream.write_all(response).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (addr, accepts, handle)
+        }
+
+        // Direct (no_proxy) pool reuses a single keep-alive TCP connection across calls.
+        let (direct_addr, direct_accepts, direct_server) = spawn_keep_alive_server().await;
+        let direct_url = Url::parse(&format!("http://{direct_addr}/ping")).unwrap();
+        let direct_client_a = remote_http_client_for_url(&direct_url).unwrap();
+        let body_a = direct_client_a
+            .get(direct_url.clone())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body_a, "ok");
+
+        let direct_client_b = remote_http_client_for_url(&direct_url).unwrap();
+        let body_b = direct_client_b
+            .get(direct_url.clone())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body_b, "ok");
+        assert_eq!(
+            direct_accepts.load(Ordering::SeqCst),
+            1,
+            "direct remote HTTP client must reuse pooled keep-alive connections across calls"
+        );
+        #[cfg(not(target_os = "android"))]
+        assert!(DIRECT_REMOTE_HTTP_CLIENT.get().is_some());
+        direct_server.abort();
+
+        // Default pool caches a single client and reuses keep-alive connections when not proxied.
+        let default_client_a = remote_http_client().unwrap();
+        let default_client_b =
+            remote_http_client_for_url(&Url::parse("https://relay.example.com").unwrap()).unwrap();
+        #[cfg(not(target_os = "android"))]
+        assert!(REMOTE_HTTP_CLIENT.get().is_some());
+        let has_http_proxy = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+        if !has_http_proxy {
+            let (default_addr, default_accepts, default_server) = spawn_keep_alive_server().await;
+            let url = format!("http://{default_addr}/ping");
+            assert_eq!(
+                default_client_a
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap(),
+                "ok"
+            );
+            assert_eq!(
+                default_client_b
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap(),
+                "ok"
+            );
+            assert_eq!(
+                default_accepts.load(Ordering::SeqCst),
+                1,
+                "default remote HTTP client must reuse pooled keep-alive connections across calls"
+            );
+            default_server.abort();
+        }
+
+        // Pinned TLS client rejects invalid DER without caching it, caches hits by DER bytes,
+        // and bounds cache size.
+        let invalid_err = pinned_remote_http_client(b"invalid-der").unwrap_err();
+        assert!(
+            matches!(
+                invalid_err.code.as_str(),
+                "remote_tls_certificate_invalid" | "remote_http_client_build_failed"
+            ),
+            "unexpected invalid DER error code: {}",
+            invalid_err.code
+        );
+        assert!(
+            !PINNED_REMOTE_HTTP_CLIENT_CACHE
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(der, _)| der.as_slice() == b"invalid-der"),
+            "failed pinned client build must not populate cache"
+        );
+
+        let cert0 = webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref();
+        let cert1 = webpki_root_certs::TLS_SERVER_ROOT_CERTS[1].as_ref();
+        let _ = pinned_remote_http_client(cert0).unwrap();
+        let builds_after_cert0 = PINNED_HTTP_CLIENT_BUILD_COUNT.load(Ordering::SeqCst);
+        let _ = pinned_remote_http_client(cert0).unwrap();
+        assert_eq!(
+            PINNED_HTTP_CLIENT_BUILD_COUNT.load(Ordering::SeqCst),
+            builds_after_cert0,
+            "repeat pinned_remote_http_client call for the same DER must hit cache"
+        );
+
+        let _ = pinned_remote_http_client(cert1).unwrap();
+        let builds_after_cert1 = PINNED_HTTP_CLIENT_BUILD_COUNT.load(Ordering::SeqCst);
+        let _ = pinned_remote_http_client(cert1).unwrap();
+        assert_eq!(
+            PINNED_HTTP_CLIENT_BUILD_COUNT.load(Ordering::SeqCst),
+            builds_after_cert1,
+            "repeat pinned_remote_http_client call for a second DER must hit cache"
+        );
+
+        for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .take(MAX_PINNED_HTTP_CLIENT_CACHE + 3)
+        {
+            let _ = pinned_remote_http_client(cert.as_ref()).unwrap();
+        }
+        let cached_len = PINNED_REMOTE_HTTP_CLIENT_CACHE
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len();
+        assert!(
+            cached_len <= MAX_PINNED_HTTP_CLIENT_CACHE,
+            "pinned client cache must remain bounded, got {cached_len}"
+        );
     }
 }

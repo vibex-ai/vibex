@@ -95,6 +95,30 @@ pub(super) struct LiveTurn {
     edits: u32,
 }
 
+/// RAII guard that unconditionally clears `LiveTurn::worker_running` when the
+/// live-delivery worker task exits, aborts, panics, or drops before upgrading
+/// its weak service handle.
+struct LiveWorkerRunningGuard(Arc<Mutex<LiveTurn>>);
+
+impl LiveWorkerRunningGuard {
+    fn try_arm(state: &Arc<Mutex<LiveTurn>>) -> Option<Self> {
+        let mut turn = state.lock().unwrap_or_else(|err| err.into_inner());
+        if turn.worker_running {
+            return None;
+        }
+        turn.worker_running = true;
+        drop(turn);
+        Some(Self(Arc::clone(state)))
+    }
+}
+
+impl Drop for LiveWorkerRunningGuard {
+    fn drop(&mut self) {
+        let mut turn = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        turn.worker_running = false;
+    }
+}
+
 impl LiveTurn {
     fn new(locale: ImLocale, now_ms: i64) -> Self {
         Self {
@@ -303,17 +327,14 @@ impl ImChannelService {
         binding: &ImBindingRecord,
         state: &Arc<Mutex<LiveTurn>>,
     ) {
-        {
-            let mut turn = state.lock().expect("live turn lock");
-            if turn.worker_running {
-                return;
-            }
-            turn.worker_running = true;
-        }
+        let Some(guard) = LiveWorkerRunningGuard::try_arm(state) else {
+            return;
+        };
         let service = Arc::downgrade(self);
         let binding = binding.clone();
         let state = Arc::clone(state);
         tokio::spawn(async move {
+            let _guard = guard;
             let Some(service) = service.upgrade() else {
                 return;
             };
@@ -356,8 +377,8 @@ impl ImChannelService {
             }
             let running = state
                 .lock()
-                .map(|turn| turn.worker_running)
-                .unwrap_or(false);
+                .unwrap_or_else(|err| err.into_inner())
+                .worker_running;
             if !running {
                 return;
             }
@@ -434,9 +455,6 @@ impl ImChannelService {
                 self.draw_live(binding, state, draw).await;
             }
             tokio::time::sleep(std::time::Duration::from_millis(LIVE_POLL_MS)).await;
-        }
-        if let Ok(mut turn) = state.lock() {
-            turn.worker_running = false;
         }
     }
 
@@ -794,5 +812,173 @@ mod tests {
         let shown = render::live_text(&text);
         assert!(shown.chars().count() <= 3_800);
         assert!(!shown.contains('▍'));
+    }
+
+    struct DummyLiveAgent;
+
+    #[async_trait::async_trait]
+    impl ImAgentPort for DummyLiveAgent {
+        fn subscribe_timeline(&self) -> tokio::sync::broadcast::Receiver<TimelineLiveEvent> {
+            tokio::sync::broadcast::channel(1).1
+        }
+
+        fn subscribe_session_updates(&self) -> tokio::sync::broadcast::Receiver<AgentSession> {
+            tokio::sync::broadcast::channel(1).1
+        }
+
+        fn subscribe_notifications(
+            &self,
+        ) -> tokio::sync::broadcast::Receiver<AgentNotificationIntent> {
+            tokio::sync::broadcast::channel(1).1
+        }
+
+        async fn get_session(&self, _session_id: &VibexSessionId) -> VibexResult<AgentSession> {
+            Err(VibexError::process("dummy", "unused"))
+        }
+
+        async fn list_sessions(&self, _include_archived: bool) -> VibexResult<Vec<AgentSession>> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_timeline(
+            &self,
+            _request: FetchTimelineRequest,
+        ) -> VibexResult<vibex_core::TimelinePage> {
+            Err(VibexError::process("dummy", "unused"))
+        }
+
+        async fn runtime_selection(
+            &self,
+            _session_id: &VibexSessionId,
+        ) -> VibexResult<vibex_core::AgentSessionRuntimeSelectionState> {
+            Err(VibexError::process("dummy", "unused"))
+        }
+
+        async fn create_session(
+            &self,
+            _request: CreateAgentSessionRequest,
+        ) -> VibexResult<AgentSession> {
+            Err(VibexError::process("dummy", "unused"))
+        }
+
+        async fn send_message(
+            &self,
+            _request: SendAgentMessageRequest,
+        ) -> VibexResult<Vec<vibex_core::TimelineItem>> {
+            Err(VibexError::process("dummy", "unused"))
+        }
+
+        async fn interrupt(&self, _session_id: &VibexSessionId) -> VibexResult<()> {
+            Ok(())
+        }
+
+        async fn resolve_permission(
+            &self,
+            _request: ResolvePermissionRequest,
+        ) -> VibexResult<vibex_core::TimelineItem> {
+            Err(VibexError::process("dummy", "unused"))
+        }
+
+        async fn resolve_elicitation(
+            &self,
+            _request: vibex_core::ResolveElicitationRequest,
+        ) -> VibexResult<vibex_core::TimelineItem> {
+            Err(VibexError::process("dummy", "unused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn live_worker_guard_resets_worker_running_on_panic_and_abort() {
+        // Panic while holding the mutex (poisoning it) still clears worker_running.
+        let state = Arc::new(Mutex::new(LiveTurn::new(ImLocale::En, 0)));
+        let guard = LiveWorkerRunningGuard::try_arm(&state).expect("first arm succeeds");
+        assert!(LiveWorkerRunningGuard::try_arm(&state).is_none());
+        assert!(state.lock().unwrap().worker_running);
+
+        let panic_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            let _lock = panic_state.lock().unwrap();
+            panic!("simulated live turn panic while holding lock");
+        });
+        assert!(handle.await.is_err());
+        assert!(state.is_poisoned());
+        assert!(
+            !state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .worker_running,
+            "worker_running must be reset to false even after panic poisons the mutex"
+        );
+
+        // Task cancellation / abort also clears worker_running.
+        let abort_state = Arc::new(Mutex::new(LiveTurn::new(ImLocale::En, 0)));
+        let guard = LiveWorkerRunningGuard::try_arm(&abort_state).expect("arm succeeds");
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(abort_state.lock().unwrap().worker_running);
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            !abort_state.lock().unwrap().worker_running,
+            "worker_running must be reset to false when task is aborted"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_live_worker_resets_worker_running_when_service_drops_before_poll() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = vibex_db::open_database(&db_path).expect("open db");
+        vibex_db::apply_migrations(&mut conn).expect("migrate");
+        let service = Arc::new(
+            ImChannelService::new(ImChannelServiceConfig {
+                db_path,
+                home_dir: dir.path().to_path_buf(),
+                agent: Arc::new(DummyLiveAgent),
+                telegram_api_base: None,
+                lark_api_base: None,
+                locale: None,
+            })
+            .expect("service"),
+        );
+        let binding = ImBindingRecord {
+            binding_id: ImBindingId::new(),
+            channel_id: ImChannelId::new(),
+            external_chat_id: "-100123".to_string(),
+            thread_key: "main".to_string(),
+            thread_kind: None,
+            session_id: VibexSessionId::new(),
+            target_bot_id: None,
+            created_by_principal_id: None,
+            status: ImBindingStatus::Active,
+            last_delivered_sequence: 0,
+            title: None,
+            title_sync_enabled: false,
+            provider_payload_json: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let state = Arc::new(Mutex::new(LiveTurn::new(ImLocale::En, 0)));
+
+        // Arm and spawn the worker, then drop the only strong `ImChannelService`
+        // before yielding so `Weak::upgrade()` returns `None` on first poll.
+        service.ensure_live_worker(&binding, &state);
+        assert!(state.lock().unwrap().worker_running);
+        drop(service);
+
+        for _ in 0..20 {
+            if !state.lock().unwrap().worker_running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            !state.lock().unwrap().worker_running,
+            "worker_running must reset to false when Weak::upgrade() returns None"
+        );
     }
 }

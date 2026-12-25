@@ -885,7 +885,7 @@ impl TelegramAdapter {
         let username = self.bot_username.read().await.clone();
         username
             .as_deref()
-            .is_some_and(|username| text.starts_with(&format!("@{username}")))
+            .is_some_and(|username| contains_telegram_mention(text, username))
     }
 
     fn set_state(&self, state: ImChannelState, error_code: Option<String>, retry_after_ms: u64) {
@@ -914,6 +914,36 @@ impl TelegramAdapter {
             status.last_inbound_at_ms = Some(unix_timestamp_ms());
         }
     }
+}
+
+fn is_telegram_username_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn contains_telegram_mention(text: &str, bot_username: &str) -> bool {
+    let username = bot_username.trim().trim_start_matches('@');
+    if username.is_empty() {
+        return false;
+    }
+    for (at_idx, _) in text.match_indices('@') {
+        let prev_char = text[..at_idx].chars().next_back();
+        if prev_char.is_some_and(is_telegram_username_char) {
+            continue;
+        }
+        let after_at = &text[at_idx + 1..];
+        let Some(candidate) = after_at.get(..username.len()) else {
+            continue;
+        };
+        if !candidate.eq_ignore_ascii_case(username) {
+            continue;
+        }
+        let next_char = after_at[username.len()..].chars().next();
+        if next_char.is_some_and(is_telegram_username_char) {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn sender_name(from: &Value) -> String {
@@ -1518,5 +1548,70 @@ mod tests {
         assert_eq!(*captured_uri.lock().unwrap(), None);
 
         server.abort();
+    }
+
+    #[test]
+    fn contains_telegram_mention_matches_case_insensitively_on_token_boundaries() {
+        assert!(contains_telegram_mention("@mybot", "mybot"));
+        assert!(contains_telegram_mention("@MyBot", "@mybot"));
+        assert!(contains_telegram_mention("@MYBOT hello", "mybot"));
+        assert!(contains_telegram_mention("hello @mybot!", "mybot"));
+        assert!(contains_telegram_mention(
+            "hey @MyBot: check this?",
+            "mybot"
+        ));
+        assert!(contains_telegram_mention("(@mybot)", "mybot"));
+        assert!(contains_telegram_mention("你好@MyBot，帮我看看", "mybot"));
+        assert!(contains_telegram_mention(
+            "email@mybot.com ping @MyBot please",
+            "mybot"
+        ));
+
+        assert!(!contains_telegram_mention("hello world", "mybot"));
+        assert!(!contains_telegram_mention("@mybot_other hello", "mybot"));
+        assert!(!contains_telegram_mention("@mybot2 hello", "mybot"));
+        assert!(!contains_telegram_mention("@mybotextra", "mybot"));
+        assert!(!contains_telegram_mention("email@mybot.com", "mybot"));
+        assert!(!contains_telegram_mention("user_1@mybot.org", "mybot"));
+        assert!(!contains_telegram_mention("prefix_@mybot", "mybot"));
+        assert!(!contains_telegram_mention("hello @你好世界", "mybot"));
+        assert!(!contains_telegram_mention("@mybot", ""));
+        assert!(!contains_telegram_mention("@mybot", "@"));
+    }
+
+    #[tokio::test]
+    async fn is_group_trigger_uses_case_insensitive_boundary_mention_matching() {
+        let adapter = adapter();
+        *adapter.bot_username.write().await = Some("MyBot".to_string());
+
+        assert!(adapter.is_group_trigger("@MyBot").await);
+        assert!(adapter.is_group_trigger("@mybot hello").await);
+        assert!(adapter.is_group_trigger("  @MYBOT, status?").await);
+        assert!(adapter.is_group_trigger("hello @mybot!").await);
+        assert!(
+            adapter
+                .is_group_trigger("hey @MyBot can you check this?")
+                .await
+        );
+        assert!(adapter.is_group_trigger("/status").await);
+        assert!(adapter.is_group_trigger("/status@mybot").await);
+
+        assert!(!adapter.is_group_trigger("hello everyone").await);
+        assert!(!adapter.is_group_trigger("@mybot_other hello").await);
+        assert!(!adapter.is_group_trigger("@mybotextra").await);
+        assert!(!adapter.is_group_trigger("email@mybot.com").await);
+        assert!(!adapter.is_group_trigger("   ").await);
+
+        let no_mention_adapter = TelegramAdapter::new(
+            ImChannelId::new(),
+            "123:test".to_string(),
+            "-100123".to_string(),
+            false,
+            Some("http://127.0.0.1:1".to_string()),
+            Arc::new(Mutex::new(ImChannelStatus::default())),
+        )
+        .expect("adapter");
+        assert!(no_mention_adapter.is_group_trigger("plain message").await);
+        assert!(!no_mention_adapter.is_group_trigger("   ").await);
     }
 }

@@ -16,6 +16,7 @@ use vibex_core::{
 
 const DEFAULT_MAX_READ_BYTES: u64 = 1024 * 1024;
 const MAX_SEARCH_RESULTS: usize = 200;
+const MAX_SEARCH_DEPTH: usize = 64;
 const MAX_SEARCH_SNIPPET_CHARS: usize = 240;
 const MAX_TREE_ENTRIES: usize = 2000;
 pub const MAX_NATIVE_TREE_ENTRIES: usize = 100_000;
@@ -38,6 +39,44 @@ static TEMP_FILE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 struct FileMutationGuard {
     paths: Vec<PathBuf>,
+}
+
+/// RAII scope guard keeping `nested_ignores` push/pop balanced across early
+/// returns and error exits during recursive directory search.
+struct NestedIgnoreScope<'a> {
+    ignores: &'a mut Vec<Gitignore>,
+    pushed: bool,
+}
+
+impl<'a> NestedIgnoreScope<'a> {
+    fn enter(ignores: &'a mut Vec<Gitignore>, dir: &Path, load_gitignore: bool) -> Self {
+        let pushed = if load_gitignore {
+            let candidate = dir.join(".gitignore");
+            if candidate.is_file() {
+                let mut builder = GitignoreBuilder::new(dir);
+                let _ = builder.add(&candidate);
+                if let Ok(gi) = builder.build() {
+                    ignores.push(gi);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        Self { ignores, pushed }
+    }
+}
+
+impl Drop for NestedIgnoreScope<'_> {
+    fn drop(&mut self) {
+        if self.pushed {
+            self.ignores.pop();
+        }
+    }
 }
 
 struct FileSearchMatcher {
@@ -802,6 +841,7 @@ impl WorkspaceFileService {
             request.include_ignored,
             match_rel_path,
             limit,
+            0,
             &mut nested_ignores,
             &mut results,
         )?;
@@ -887,45 +927,45 @@ impl WorkspaceFileService {
         include_ignored: bool,
         match_rel_path: bool,
         limit: usize,
+        depth: usize,
         nested_ignores: &mut Vec<Gitignore>,
         results: &mut Vec<FileSearchResult>,
     ) -> VibexResult<()> {
-        if results.len() >= limit {
+        if depth >= MAX_SEARCH_DEPTH || results.len() >= limit {
             return Ok(());
         }
-        let pushed_nested = if !include_ignored && dir != self.root {
-            let candidate = dir.join(".gitignore");
-            if candidate.is_file() {
-                let mut builder = GitignoreBuilder::new(dir);
-                let _ = builder.add(&candidate);
-                if let Ok(gi) = builder.build() {
-                    nested_ignores.push(gi);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
+        let ignore_scope =
+            NestedIgnoreScope::enter(nested_ignores, dir, !include_ignored && dir != self.root);
+        let read_dir = match fs::read_dir(dir) {
+            Ok(read_dir) => read_dir,
+            Err(err)
+                if dir != self.root
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                    ) =>
+            {
+                return Ok(());
             }
-        } else {
-            false
+            Err(_) if depth > 0 => {
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "file_search_read_failed",
+                    "failed to read directory during search",
+                )
+                .with_diagnostic("path", dir.display().to_string())
+                .with_diagnostic("error", err.to_string()));
+            }
         };
-        let read_dir = fs::read_dir(dir).map_err(|err| {
-            VibexError::storage(
-                "file_search_read_failed",
-                "failed to read directory during search",
-            )
-            .with_diagnostic("path", dir.display().to_string())
-            .with_diagnostic("error", err.to_string())
-        })?;
         for entry in read_dir {
             if results.len() >= limit {
                 break;
             }
-            let entry = entry.map_err(|err| {
-                VibexError::storage("file_search_entry_failed", "failed to read search entry")
-                    .with_diagnostic("error", err.to_string())
-            })?;
+            let Ok(entry) = entry else {
+                continue;
+            };
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
             if name == ".git" {
@@ -939,7 +979,9 @@ impl WorkspaceFileService {
                 continue;
             };
             let is_dir = kind == FileEntryKind::Directory;
-            if !include_ignored && self.is_path_ignored_with_nested(&path, is_dir, nested_ignores) {
+            if !include_ignored
+                && self.is_path_ignored_with_nested(&path, is_dir, ignore_scope.ignores)
+            {
                 continue;
             }
             let rel_path = self.relative_path(&path)?.unwrap_or_default();
@@ -988,7 +1030,8 @@ impl WorkspaceFileService {
                     include_ignored,
                     match_rel_path,
                     limit,
-                    nested_ignores,
+                    depth + 1,
+                    ignore_scope.ignores,
                     results,
                 )?;
             // Never follow symlinks (or inspect special files) for content
@@ -1001,9 +1044,6 @@ impl WorkspaceFileService {
             {
                 self.search_file_content(&path, matcher, limit, results)?;
             }
-        }
-        if pushed_nested {
-            nested_ignores.pop();
         }
         Ok(())
     }
@@ -2378,6 +2418,151 @@ mod tests {
 
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "notes.txt");
+        cleanup(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_skips_unreadable_subdirectories_and_balances_nested_ignores() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = temp_root("search-unreadable-subdir");
+        let locked_dir = root.join("a_locked");
+        let exec_only_dir = root.join("b_exec_only");
+        let sibling_dir = root.join("c_sibling");
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::create_dir_all(&exec_only_dir).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+
+        fs::write(locked_dir.join("hidden.txt"), "search needle\n").unwrap();
+        // Execute-only dir allows stat/read of `.gitignore` while `read_dir` fails
+        // with PermissionDenied, proving `nested_ignores` pops on early return.
+        fs::write(exec_only_dir.join(".gitignore"), "*.txt\n").unwrap();
+        fs::write(exec_only_dir.join("ignored.txt"), "search needle\n").unwrap();
+        fs::write(sibling_dir.join("visible.txt"), "search needle\n").unwrap();
+        let locked_file = sibling_dir.join("unreadable.txt");
+        fs::write(&locked_file, "search needle\n").unwrap();
+
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&exec_only_dir, fs::Permissions::from_mode(0o111)).unwrap();
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct RestorePermissions(Vec<(PathBuf, u32)>, PathBuf);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                for (path, mode) in &self.0 {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+                }
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let _restore = RestorePermissions(
+            vec![
+                (locked_dir.clone(), 0o755),
+                (exec_only_dir.clone(), 0o755),
+                (locked_file.clone(), 0o644),
+            ],
+            root.clone(),
+        );
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+
+        let name_hits = service
+            .search(&search_req(
+                workspace_id.clone(),
+                "visible",
+                false,
+                Some(10),
+            ))
+            .unwrap();
+        assert_eq!(name_hits.len(), 1);
+        assert_eq!(name_hits[0].path, "c_sibling/visible.txt");
+
+        let content_hits = service
+            .search(&search_req(workspace_id.clone(), "needle", true, Some(10)))
+            .unwrap();
+        assert_eq!(content_hits.len(), 1);
+        assert_eq!(content_hits[0].path, "c_sibling/visible.txt");
+
+        // Direct `search_dir` on unreadable/missing subdirectories keeps `nested_ignores` balanced.
+        let matcher =
+            FileSearchMatcher::new(&search_req(workspace_id, "needle", true, Some(10))).unwrap();
+        let mut nested_ignores = Vec::new();
+        let mut results = Vec::new();
+        service
+            .search_dir(
+                &exec_only_dir,
+                &matcher,
+                true,
+                false,
+                false,
+                10,
+                1,
+                &mut nested_ignores,
+                &mut results,
+            )
+            .unwrap();
+        assert!(
+            nested_ignores.is_empty(),
+            "nested_ignores must be balanced after unreadable subdir early return"
+        );
+
+        let missing_dir = root.join("disappeared_subdir");
+        service
+            .search_dir(
+                &missing_dir,
+                &matcher,
+                true,
+                false,
+                false,
+                10,
+                1,
+                &mut nested_ignores,
+                &mut results,
+            )
+            .unwrap();
+        assert!(nested_ignores.is_empty());
+    }
+
+    #[test]
+    fn search_enforces_max_recursion_depth() {
+        let root = temp_root("search-max-depth");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut current = root.clone();
+        let mut shallow_dir = root.clone();
+        for level in 0..(MAX_SEARCH_DEPTH + 4) {
+            current = current.join(format!("d{level}"));
+            fs::create_dir(&current).unwrap();
+            if level == 4 {
+                shallow_dir = current.clone();
+            }
+        }
+        fs::write(shallow_dir.join("shallow_needle.txt"), "depth needle\n").unwrap();
+        fs::write(current.join("deep_needle.txt"), "depth needle\n").unwrap();
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+
+        let name_hits = service
+            .search(&search_req(workspace_id.clone(), "needle", false, Some(20)))
+            .unwrap();
+        assert!(
+            name_hits.iter().any(|hit| hit.name == "shallow_needle.txt"),
+            "shallow file within MAX_SEARCH_DEPTH must be found"
+        );
+        assert!(
+            name_hits.iter().all(|hit| hit.name != "deep_needle.txt"),
+            "file beyond MAX_SEARCH_DEPTH must not be traversed"
+        );
+
+        let content_hits = service
+            .search(&search_req(workspace_id, "depth needle", true, Some(20)))
+            .unwrap();
+        assert_eq!(content_hits.len(), 1);
+        assert_eq!(content_hits[0].name, "shallow_needle.txt");
+
         cleanup(root);
     }
 
