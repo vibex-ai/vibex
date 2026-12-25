@@ -5,9 +5,10 @@
 //! demand from the host secret store (OS Keychain or headless host secret file)
 //! only when verifying an App or minting/refreshing a 1-hour `ghs_` token.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use aws_lc_rs::rand::SystemRandom;
@@ -17,6 +18,7 @@ use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_P
 use chrono::DateTime;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use vibex_core::{ForgeRepoRef, unix_timestamp_ms};
 
@@ -27,6 +29,12 @@ use crate::redaction::redact_text;
 const JWT_IAT_BACKDATE_SECS: i64 = 60;
 /// GitHub App JWT lifetime (9 minutes; GitHub enforces a 10-minute maximum).
 const JWT_EXPIRY_SECS: i64 = 9 * 60;
+/// Minimum remaining validity required to reuse a cached signed App JWT (2 minutes).
+const JWT_CACHE_MIN_REMAINING_SECS: i64 = 120;
+/// Maximum number of `(app_id, pem_sha256)` entries kept in the App JWT cache.
+const JWT_CACHE_MAX_ENTRIES: usize = 16;
+/// Maximum HTTP response body buffered from GitHub App REST endpoints (1 MiB).
+const MAX_GITHUB_APP_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Proactively refresh cached 1-hour installation tokens with 5 minutes remaining.
 const TOKEN_REFRESH_MARGIN_MS: i64 = 5 * 60 * 1_000;
 /// Fallback TTL when GitHub omits `expires_at` (55 minutes).
@@ -179,11 +187,164 @@ pub fn sign_github_app_jwt(app_id: u64, pem: &str, now_secs: i64) -> ForgeResult
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
+type JwtCacheKey = (u64, [u8; 32]);
+
+#[derive(Clone)]
+struct CachedSignedJwt {
+    jwt: String,
+    issued_at_secs: i64,
+    expires_at_secs: i64,
+}
+
+struct SignedJwtCache {
+    capacity: usize,
+    entries: HashMap<JwtCacheKey, CachedSignedJwt>,
+    order: VecDeque<JwtCacheKey>,
+}
+
+impl SignedJwtCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: HashMap::with_capacity(capacity),
+            order: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    fn is_valid(entry: &CachedSignedJwt, now_secs: i64) -> bool {
+        now_secs >= entry.issued_at_secs
+            && now_secs.saturating_add(JWT_CACHE_MIN_REMAINING_SECS) <= entry.expires_at_secs
+    }
+
+    fn touch(&mut self, key: &JwtCacheKey) {
+        if self.order.back() == Some(key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == key)
+            && let Some(moved) = self.order.remove(pos)
+        {
+            self.order.push_back(moved);
+        }
+    }
+
+    fn get_valid(&mut self, key: &JwtCacheKey, now_secs: i64) -> Option<String> {
+        let valid = self
+            .entries
+            .get(key)
+            .map(|entry| Self::is_valid(entry, now_secs))?;
+        if valid {
+            let jwt = self.entries.get(key).map(|entry| entry.jwt.clone())?;
+            self.touch(key);
+            Some(jwt)
+        } else {
+            self.entries.remove(key);
+            if let Some(pos) = self.order.iter().position(|existing| existing == key) {
+                self.order.remove(pos);
+            }
+            None
+        }
+    }
+
+    fn insert(&mut self, key: JwtCacheKey, entry: CachedSignedJwt, now_secs: i64) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key, entry);
+            self.touch(&key);
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            // Reclaim expired entries first before evicting the least recently used entry.
+            self.entries
+                .retain(|_, cached| Self::is_valid(cached, now_secs));
+            self.order.retain(|k| self.entries.contains_key(k));
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, entry);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn pem_sha256(pem: &str) -> [u8; 32] {
+    let digest = Sha256::digest(pem.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Percent-encodes a single URL path segment using RFC 3986 unreserved bytes
+/// (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) and encodes dot-segments `.`/`..`
+/// so user-supplied values cannot traverse paths or inject query/fragments.
+fn encode_url_path_segment(segment: &str) -> String {
+    if segment == "." {
+        return "%2E".to_string();
+    }
+    if segment == ".." {
+        return "%2E%2E".to_string();
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+async fn read_bounded_response_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> ForgeResult<String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(ForgeError::Io(format!(
+            "GitHub App HTTP response exceeded maximum size of {max_bytes} bytes (Content-Length: {len})"
+        )));
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        ForgeError::Io(redact_text(&format!(
+            "failed to read GitHub App HTTP response body: {e}"
+        )))
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ForgeError::Io(format!(
+                "GitHub App HTTP response exceeded maximum size of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// REST client for GitHub App verification, installation discovery, and token minting.
 #[derive(Clone)]
 pub struct GitHubAppClient {
     http: reqwest::Client,
     base_url_override: Option<String>,
+    jwt_cache: Arc<StdMutex<SignedJwtCache>>,
 }
 
 impl Default for GitHubAppClient {
@@ -201,6 +362,7 @@ impl GitHubAppClient {
         Self {
             http,
             base_url_override: None,
+            jwt_cache: Arc::new(StdMutex::new(SignedJwtCache::new(JWT_CACHE_MAX_ENTRIES))),
         }
     }
 
@@ -208,6 +370,25 @@ impl GitHubAppClient {
         let mut client = Self::new();
         client.base_url_override = Some(base_url.into().trim_end_matches('/').to_string());
         client
+    }
+
+    fn cached_app_jwt(&self, app_id: u64, pem: &str, now_secs: i64) -> ForgeResult<String> {
+        let key = (app_id, pem_sha256(pem));
+        if let Ok(mut guard) = self.jwt_cache.lock()
+            && let Some(jwt) = guard.get_valid(&key, now_secs)
+        {
+            return Ok(jwt);
+        }
+        let jwt = sign_github_app_jwt(app_id, pem, now_secs)?;
+        let entry = CachedSignedJwt {
+            jwt: jwt.clone(),
+            issued_at_secs: now_secs - JWT_IAT_BACKDATE_SECS,
+            expires_at_secs: now_secs + JWT_EXPIRY_SECS,
+        };
+        if let Ok(mut guard) = self.jwt_cache.lock() {
+            guard.insert(key, entry, now_secs);
+        }
+        Ok(jwt)
     }
 
     fn api_base(&self, host: &str) -> String {
@@ -244,7 +425,7 @@ impl GitHubAppClient {
         pem: &str,
     ) -> ForgeResult<GitHubAppMetadata> {
         let now_secs = unix_timestamp_ms() / 1_000;
-        let jwt = sign_github_app_jwt(app_id, pem, now_secs)?;
+        let jwt = self.cached_app_jwt(app_id, pem, now_secs)?;
         let url = format!("{}/app", self.api_base(host));
         let headers = Self::build_headers(Some(&jwt))?;
 
@@ -258,7 +439,6 @@ impl GitHubAppClient {
                 ForgeError::Io(redact_text(&format!("GitHub App GET /app failed: {e}")))
             })?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
 
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(ForgeError::NotAuthenticated {
@@ -267,6 +447,7 @@ impl GitHubAppClient {
                     .to_string(),
             });
         }
+        let body = read_bounded_response_text(resp, MAX_GITHUB_APP_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(ForgeError::CommandFailed {
                 exit_code: Some(i32::from(status.as_u16())),
@@ -281,14 +462,17 @@ impl GitHubAppClient {
     /// Calls `GET /users/{slug}%5Bbot%5D` to look up the bot's numeric user ID
     /// (used for `noreply` git commit emails in Phase 2). Best-effort.
     pub async fn fetch_bot_user_id(&self, host: &str, bot_login: &str) -> Option<u64> {
-        let encoded = bot_login.trim().replace('[', "%5B").replace(']', "%5D");
+        let encoded = encode_url_path_segment(bot_login.trim());
         let url = format!("{}/users/{encoded}", self.api_base(host));
         let headers = Self::build_headers(None).ok()?;
         let resp = self.http.get(&url).headers(headers).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        let json: Value = resp.json().await.ok()?;
+        let body = read_bounded_response_text(resp, MAX_GITHUB_APP_RESPONSE_BYTES)
+            .await
+            .ok()?;
+        let json: Value = serde_json::from_str(&body).ok()?;
         json["id"].as_u64()
     }
 
@@ -303,12 +487,12 @@ impl GitHubAppClient {
         repo_name: &str,
     ) -> ForgeResult<GitHubAppInstallationInfo> {
         let now_secs = unix_timestamp_ms() / 1_000;
-        let jwt = sign_github_app_jwt(app_id, pem, now_secs)?;
+        let jwt = self.cached_app_jwt(app_id, pem, now_secs)?;
+        let encoded_owner = encode_url_path_segment(owner.trim());
+        let encoded_repo = encode_url_path_segment(repo_name.trim());
         let url = format!(
-            "{}/repos/{}/{}/installation",
+            "{}/repos/{encoded_owner}/{encoded_repo}/installation",
             self.api_base(host),
-            owner.trim(),
-            repo_name.trim()
         );
         let headers = Self::build_headers(Some(&jwt))?;
 
@@ -324,7 +508,6 @@ impl GitHubAppClient {
                 )))
             })?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
 
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(ForgeError::CommandFailed {
@@ -342,6 +525,7 @@ impl GitHubAppClient {
                     .to_string(),
             });
         }
+        let body = read_bounded_response_text(resp, MAX_GITHUB_APP_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(ForgeError::CommandFailed {
                 exit_code: Some(i32::from(status.as_u16())),
@@ -364,7 +548,7 @@ impl GitHubAppClient {
         repo_name: Option<&str>,
     ) -> ForgeResult<MintedInstallationToken> {
         let now_secs = unix_timestamp_ms() / 1_000;
-        let jwt = sign_github_app_jwt(app_id, pem, now_secs)?;
+        let jwt = self.cached_app_jwt(app_id, pem, now_secs)?;
         let url = format!(
             "{}/app/installations/{installation_id}/access_tokens",
             self.api_base(host)
@@ -388,7 +572,6 @@ impl GitHubAppClient {
                 )))
             })?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
 
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(ForgeError::NotAuthenticated {
@@ -397,6 +580,7 @@ impl GitHubAppClient {
                     .to_string(),
             });
         }
+        let body = read_bounded_response_text(resp, MAX_GITHUB_APP_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(ForgeError::CommandFailed {
                 exit_code: Some(i32::from(status.as_u16())),
@@ -1102,5 +1286,282 @@ mod tests {
             Some("https://cnb.cool/vibex-ai/vibex.git")
         );
         assert!(extract_remote_url_from_git_config(cfg, "upstream").is_none());
+    }
+
+    #[test]
+    fn path_segment_encoder_escapes_delimiters_and_special_chars() {
+        assert_eq!(encode_url_path_segment("vibex-ai"), "vibex-ai");
+        assert_eq!(encode_url_path_segment("my_repo.rs~1"), "my_repo.rs~1");
+        assert_eq!(
+            encode_url_path_segment("vibex-ai[bot]"),
+            "vibex-ai%5Bbot%5D"
+        );
+        assert_eq!(
+            encode_url_path_segment("org/name?a=1#frag%20 space"),
+            "org%2Fname%3Fa%3D1%23frag%2520%20space"
+        );
+        assert_eq!(encode_url_path_segment("."), "%2E");
+        assert_eq!(encode_url_path_segment(".."), "%2E%2E");
+        assert_eq!(encode_url_path_segment("a\rb\n\0"), "a%0Db%0A%00");
+        assert_eq!(encode_url_path_segment("中文"), "%E4%B8%AD%E6%96%87");
+    }
+
+    fn spawn_single_response_server(
+        raw_response: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = stream.write_all(&raw_response);
+            let _ = stream.flush();
+            String::from_utf8_lossy(&req_buf).into_owned()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn github_app_client_encodes_path_segments_and_preserves_404_label() {
+        let Some(pem) = generate_test_rsa_pem() else {
+            return;
+        };
+
+        // 1. find_repo_installation encodes owner & repo in URL while keeping readable 404 text.
+        let not_found_resp =
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec();
+        let (base_url, handle) = spawn_single_response_server(not_found_resp);
+        let client = GitHubAppClient::with_base_url(base_url);
+        let err = client
+            .find_repo_installation(
+                "github.com",
+                42,
+                &pem,
+                "org/bad?x=1#frag",
+                "repo name%2F[1]",
+            )
+            .await
+            .expect_err("expected 404 error");
+        let raw_request = handle.join().expect("server thread");
+        let first_line = raw_request.lines().next().unwrap_or("");
+        assert_eq!(
+            first_line,
+            "GET /repos/org%2Fbad%3Fx%3D1%23frag/repo%20name%252F%5B1%5D/installation HTTP/1.1"
+        );
+        assert!(
+            err.to_string().contains("org/bad?x=1#frag/repo name%2F[1]"),
+            "human-facing 404 message should keep readable owner/repo, got: {err}"
+        );
+
+        // 2. fetch_bot_user_id encodes slashes, queries, fragments, spaces, and brackets.
+        let ok_user_resp =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"id\":321}"
+                .to_vec();
+        let (base_url, handle) = spawn_single_response_server(ok_user_resp);
+        let client = GitHubAppClient::with_base_url(base_url);
+        let user_id = client
+            .fetch_bot_user_id("github.com", "my bot[bot]/x?y#z")
+            .await;
+        assert_eq!(user_id, Some(321));
+        let raw_request = handle.join().expect("server thread");
+        let first_line = raw_request.lines().next().unwrap_or("");
+        assert_eq!(
+            first_line,
+            "GET /users/my%20bot%5Bbot%5D%2Fx%3Fy%23z HTTP/1.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_app_client_rejects_oversized_responses() {
+        let Some(pem) = generate_test_rsa_pem() else {
+            return;
+        };
+
+        // 1. Oversized Content-Length rejected immediately before buffering body.
+        let oversized_len = MAX_GITHUB_APP_RESPONSE_BYTES + 1;
+        let header_only = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let (base_url, handle) = spawn_single_response_server(header_only);
+        let client = GitHubAppClient::with_base_url(base_url);
+        let err = client
+            .fetch_app_info("github.com", 42, &pem)
+            .await
+            .expect_err("oversized Content-Length must fail");
+        let _ = handle.join();
+        assert!(
+            err.to_string().contains("exceeded maximum size"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Oversized chunked response (no Content-Length) rejected while streaming chunks.
+        let chunk_size = 64 * 1024;
+        let mut chunked_resp =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        let chunk_header = format!("{chunk_size:x}\r\n");
+        let chunk_body = vec![b'a'; chunk_size];
+        // 17 * 64 KiB = 1 MiB + 64 KiB > MAX_GITHUB_APP_RESPONSE_BYTES
+        for _ in 0..17 {
+            chunked_resp.extend_from_slice(chunk_header.as_bytes());
+            chunked_resp.extend_from_slice(&chunk_body);
+            chunked_resp.extend_from_slice(b"\r\n");
+        }
+        chunked_resp.extend_from_slice(b"0\r\n\r\n");
+
+        let (base_url, handle) = spawn_single_response_server(chunked_resp);
+        let client = GitHubAppClient::with_base_url(base_url);
+        let err = client
+            .fetch_app_info("github.com", 42, &pem)
+            .await
+            .expect_err("oversized chunked body must fail");
+        let _ = handle.join();
+        assert!(
+            err.to_string().contains("exceeded maximum size"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_app_jwt_cache_reuses_valid_tokens_respects_expiry_rotation_and_bound() {
+        // 1. Direct cache unit checks (unconditional, independent of openssl).
+        let mut cache = SignedJwtCache::new(JWT_CACHE_MAX_ENTRIES);
+        let t0 = 1_766_640_000_i64;
+        for id in 0..(JWT_CACHE_MAX_ENTRIES as u64 + 4) {
+            cache.insert(
+                (id, [id as u8; 32]),
+                CachedSignedJwt {
+                    jwt: format!("jwt-{id}"),
+                    issued_at_secs: t0 - JWT_IAT_BACKDATE_SECS,
+                    expires_at_secs: t0 + JWT_EXPIRY_SECS,
+                },
+                t0,
+            );
+        }
+        assert_eq!(cache.len(), JWT_CACHE_MAX_ENTRIES);
+
+        let Some(pem1) = generate_test_rsa_pem() else {
+            return;
+        };
+        let Some(pem2) = generate_test_rsa_pem() else {
+            return;
+        };
+
+        let client = GitHubAppClient::new();
+        let jwt1 = client.cached_app_jwt(101, &pem1, t0).unwrap();
+        // Still >= 120s remaining -> exact cache hit.
+        assert_eq!(
+            client
+                .cached_app_jwt(
+                    101,
+                    &pem1,
+                    t0 + JWT_EXPIRY_SECS - JWT_CACHE_MIN_REMAINING_SECS
+                )
+                .unwrap(),
+            jwt1
+        );
+        // 119s remaining (< 120s) -> must re-sign fresh JWT.
+        let jwt_refreshed = client
+            .cached_app_jwt(
+                101,
+                &pem1,
+                t0 + JWT_EXPIRY_SECS - JWT_CACHE_MIN_REMAINING_SECS + 1,
+            )
+            .unwrap();
+        assert_ne!(jwt_refreshed, jwt1);
+        // Rotated PEM for the same app_id -> distinct cache key, fresh JWT.
+        let jwt_rotated = client.cached_app_jwt(101, &pem2, t0 + 10).unwrap();
+        assert_ne!(jwt_rotated, jwt1);
+        assert_ne!(jwt_rotated, jwt_refreshed);
+        // Different app_id with same PEM -> distinct cache key.
+        let jwt_other_app = client.cached_app_jwt(202, &pem1, t0 + 10).unwrap();
+        assert_ne!(jwt_other_app, jwt1);
+
+        // Back-to-back fetch_app_info -> find_repo_installation -> mint_installation_token reuse JWT.
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server_handle = std::thread::spawn(move || {
+            let responses = [
+                r#"{"id":101,"slug":"vibex-ai","name":"Vibex AI"}"#,
+                r#"{"id":555,"permissions":{"contents":"write"}}"#,
+                r#"{"token":"ghs_test_token","expires_at":"2026-12-25T17:00:00Z"}"#,
+            ];
+            let mut auth_headers = Vec::new();
+            for body in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let auth = req_str
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                auth_headers.push(auth);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            auth_headers
+        });
+
+        let http_client = GitHubAppClient::with_base_url(format!("http://{addr}"));
+        let meta = http_client
+            .fetch_app_info("github.com", 101, &pem1)
+            .await
+            .expect("fetch_app_info");
+        assert_eq!(meta.slug, "vibex-ai");
+        let inst = http_client
+            .find_repo_installation("github.com", 101, &pem1, "vibex-ai", "vibex")
+            .await
+            .expect("find_repo_installation");
+        assert_eq!(inst.installation_id, 555);
+        let token = http_client
+            .mint_installation_token(
+                "github.com",
+                101,
+                &pem1,
+                inst.installation_id,
+                Some("vibex"),
+            )
+            .await
+            .expect("mint_installation_token");
+        assert_eq!(token.token, "ghs_test_token");
+
+        let auth_headers = server_handle.join().expect("server thread");
+        assert_eq!(auth_headers.len(), 3);
+        assert!(auth_headers[0].starts_with("Bearer "));
+        assert_eq!(auth_headers[0], auth_headers[1]);
+        assert_eq!(auth_headers[1], auth_headers[2]);
     }
 }

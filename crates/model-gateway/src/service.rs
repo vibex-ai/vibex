@@ -1776,7 +1776,8 @@ impl ModelGatewayService {
                 .await
                 .map_err(|error| error.to_string())?;
             let status = response.status();
-            let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+            let bytes =
+                read_bounded_response_bytes(response, MAX_CLASSIFIER_RESPONSE_BYTES).await?;
             Ok::<_, String>((status, bytes))
         })
         .await;
@@ -2719,7 +2720,8 @@ impl ModelGatewayService {
                     ));
                 }
                 let status = response.status().as_u16();
-                let body = response.text().await.unwrap_or_default();
+                let body =
+                    read_truncated_response_text(response, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
                 // A shape refusal only means "wrong protocol" when the protocol
                 // is still a guess. Once the endpoint's protocol is settled —
                 // declared, remembered, or simply the one the client spoke on a
@@ -4339,6 +4341,99 @@ fn truncate(value: &str) -> String {
     truncated
 }
 
+/// Maximum response body buffered from the turn classifier endpoint (256 KiB).
+const MAX_CLASSIFIER_RESPONSE_BYTES: usize = 256 * 1024;
+/// Maximum upstream error response body buffered for diagnostics (256 KiB).
+const MAX_UPSTREAM_ERROR_BODY_BYTES: usize = 256 * 1024;
+
+async fn read_bounded_response_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "response body exceeded {max_bytes} byte limit (Content-Length: {len})"
+        ));
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeded {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    if len == 0 {
+        return bytes;
+    }
+    let mut i = len;
+    let mut continuations = 0usize;
+    while i > 0 && continuations < 3 && (bytes[i - 1] & 0xC0) == 0x80 {
+        i -= 1;
+        continuations += 1;
+    }
+    if i == 0 {
+        return bytes;
+    }
+    let lead = bytes[i - 1];
+    let expected_len = if (lead & 0xE0) == 0xC0 {
+        2
+    } else if (lead & 0xF0) == 0xE0 {
+        3
+    } else if (lead & 0xF8) == 0xF0 {
+        4
+    } else {
+        return bytes;
+    };
+    let actual_len = len - (i - 1);
+    if actual_len < expected_len {
+        &bytes[..i - 1]
+    } else {
+        bytes
+    }
+}
+
+async fn read_truncated_response_text(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut truncated = false;
+    while buf.len() < max_bytes {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - buf.len();
+                if chunk.len() > remaining {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    let slice = if truncated || buf.len() >= max_bytes {
+        trim_incomplete_utf8_tail(&buf)
+    } else {
+        &buf
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
 fn transport_message(error: &reqwest::Error) -> String {
     // The transport error is the only description of what failed, including
     // the URL the gateway actually called. Report it verbatim, bounded.
@@ -5585,5 +5680,112 @@ mod inflight_tests {
         service.note_first_token(&request_id, 1);
         service.note_first_token(&request_id, 2);
         assert_eq!(*seen.lock().unwrap(), 1);
+    }
+
+    async fn serve_one_raw_http_response(raw: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 2048];
+                let _ = socket.read(&mut req).await;
+                let _ = socket.write_all(&raw).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn classifier_response_reader_enforces_size_limit() {
+        let client = reqwest::Client::new();
+
+        // 1. Small response passes cleanly.
+        let ok_body = br#"{"intent":"code","effort":"low"}"#;
+        let ok_raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            ok_body.len()
+        );
+        let mut raw = ok_raw.into_bytes();
+        raw.extend_from_slice(ok_body);
+        let url = serve_one_raw_http_response(raw).await;
+        let resp = client.get(&url).send().await.expect("send small");
+        let bytes = read_bounded_response_bytes(resp, MAX_CLASSIFIER_RESPONSE_BYTES)
+            .await
+            .expect("small classifier reply");
+        assert_eq!(bytes, ok_body);
+
+        // 2. Oversized Content-Length rejected cleanly.
+        let oversized_len = MAX_CLASSIFIER_RESPONSE_BYTES + 1;
+        let cl_raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let url = serve_one_raw_http_response(cl_raw).await;
+        let resp = client.get(&url).send().await.expect("send oversized cl");
+        let err = read_bounded_response_bytes(resp, MAX_CLASSIFIER_RESPONSE_BYTES)
+            .await
+            .expect_err("oversized Content-Length must fail");
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+
+        // 3. Oversized chunked response rejected while streaming chunks.
+        let chunk_size = 64 * 1024;
+        let mut chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        let hdr = format!("{chunk_size:x}\r\n");
+        let payload = vec![b'x'; chunk_size];
+        // 5 * 64 KiB = 320 KiB > 256 KiB cap
+        for _ in 0..5 {
+            chunked.extend_from_slice(hdr.as_bytes());
+            chunked.extend_from_slice(&payload);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let url = serve_one_raw_http_response(chunked).await;
+        let resp = client.get(&url).send().await.expect("send chunked");
+        let err = read_bounded_response_bytes(resp, MAX_CLASSIFIER_RESPONSE_BYTES)
+            .await
+            .expect_err("oversized chunked classifier reply must fail");
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn upstream_error_reader_truncates_oversized_body_on_utf8_boundary() {
+        let client = reqwest::Client::new();
+
+        // Prefix + repeated 3-byte UTF-8 character '中' so truncation at 256 KiB
+        // lands mid-character (prefix length 17 + 3*N = 256*1024 + 1).
+        let prefix = "ERR_PREFIX:";
+        let mut body_bytes = prefix.as_bytes().to_vec();
+        // Ensure we exceed MAX_UPSTREAM_ERROR_BODY_BYTES by ~64 KiB and land mid-char at the cap.
+        while body_bytes.len() < MAX_UPSTREAM_ERROR_BODY_BYTES + 64 * 1024 {
+            body_bytes.extend_from_slice("中".as_bytes());
+        }
+        assert_ne!(
+            (MAX_UPSTREAM_ERROR_BODY_BYTES - prefix.len()) % 3,
+            0,
+            "cap should split a 3-byte UTF-8 sequence"
+        );
+
+        let mut raw = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_bytes.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&body_bytes);
+
+        let url = serve_one_raw_http_response(raw).await;
+        let resp = client.get(&url).send().await.expect("send error");
+        let text = read_truncated_response_text(resp, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
+        assert!(text.len() <= MAX_UPSTREAM_ERROR_BODY_BYTES);
+        assert!(text.len() >= MAX_UPSTREAM_ERROR_BODY_BYTES - 3);
+        assert!(text.starts_with(prefix));
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "truncation must align on UTF-8 char boundary without replacement chars"
+        );
     }
 }

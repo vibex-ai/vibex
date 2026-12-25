@@ -8,7 +8,7 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::Read as _,
     ops::Range,
     rc::Rc,
@@ -1725,17 +1725,70 @@ fn opaque_composer_chip_color(base_bg: Hsla, accent: Hsla, tint: f32) -> Hsla {
     with_alpha(mix_hsla(base, accent, tint), 1.0)
 }
 
-type ImageDimensionCache = HashMap<String, Option<(u32, u32)>>;
+struct ImageDimensionCache {
+    capacity: usize,
+    entries: HashMap<String, Option<(u32, u32)>>,
+    order: VecDeque<String>,
+}
 
-fn cached_local_image_dimensions(path: &str) -> Option<(u32, u32)> {
-    static CACHE: OnceLock<Mutex<ImageDimensionCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(&cached) = guard.get(path)
-    {
-        return cached;
+impl ImageDimensionCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: HashMap::with_capacity(capacity),
+            order: VecDeque::with_capacity(capacity),
+        }
     }
-    let dims = std::fs::File::open(path).ok().and_then(|file| {
+
+    fn touch(&mut self, path: &str) {
+        if self.order.back().map(String::as_str) == Some(path) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|entry| entry == path)
+            && let Some(key) = self.order.remove(pos)
+        {
+            self.order.push_back(key);
+        }
+    }
+
+    fn get(&mut self, path: &str) -> Option<Option<(u32, u32)>> {
+        let dims = *self.entries.get(path)?;
+        self.touch(path);
+        Some(dims)
+    }
+
+    fn insert(&mut self, path: String, dims: Option<(u32, u32)>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.entries.contains_key(&path) {
+            self.entries.insert(path.clone(), dims);
+            self.touch(&path);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(path.clone());
+        self.entries.insert(path, dims);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, path: &str) -> bool {
+        self.entries.contains_key(path)
+    }
+}
+
+fn read_local_image_dimensions(path: &str) -> Option<(u32, u32)> {
+    std::fs::File::open(path).ok().and_then(|file| {
         let mut buf = Vec::with_capacity(4096);
         let _ = file.take(65_536).read_to_end(&mut buf);
         nsh_core::picker::image_size(&buf).and_then(|sz| {
@@ -1743,11 +1796,19 @@ fn cached_local_image_dimensions(path: &str) -> Option<(u32, u32)> {
             let h = sz.height.0.max(0) as u32;
             (w > 0 && h > 0).then_some((w, h))
         })
-    });
+    })
+}
+
+fn cached_local_image_dimensions(path: &str) -> Option<(u32, u32)> {
+    static CACHE: OnceLock<Mutex<ImageDimensionCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(ImageDimensionCache::new(IMAGE_DIM_CACHE_LIMIT)));
+    if let Ok(mut guard) = cache.lock()
+        && let Some(cached) = guard.get(path)
+    {
+        return cached;
+    }
+    let dims = read_local_image_dimensions(path);
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= IMAGE_DIM_CACHE_LIMIT {
-            guard.clear();
-        }
         guard.insert(path.to_string(), dims);
     }
     dims
@@ -3542,6 +3603,78 @@ mod tests {
             tree.scroll_targets.iter().any(|&y| y <= 0.5),
             "wrapping to row 0 must scroll back to top, got {:?}",
             tree.scroll_targets
+        );
+    }
+
+    #[test]
+    fn image_dimension_cache_evicts_least_recently_used_incrementally() {
+        let mut cache = ImageDimensionCache::new(IMAGE_DIM_CACHE_LIMIT);
+        for i in 0..IMAGE_DIM_CACHE_LIMIT {
+            cache.insert(format!("/img/{i}.png"), Some((100 + i as u32, 80)));
+        }
+        assert_eq!(cache.len(), IMAGE_DIM_CACHE_LIMIT);
+
+        // Refresh entry 0 so entry 1 becomes the least recently used entry.
+        assert_eq!(cache.get("/img/0.png"), Some(Some((100, 80))));
+
+        // Inserting the (IMAGE_DIM_CACHE_LIMIT + 1)-th entry evicts only entry 1.
+        cache.insert(
+            format!("/img/{IMAGE_DIM_CACHE_LIMIT}.png"),
+            Some((999, 777)),
+        );
+        assert_eq!(cache.len(), IMAGE_DIM_CACHE_LIMIT);
+        assert!(
+            cache.contains_key("/img/0.png"),
+            "hot entry 0 must survive overflow eviction"
+        );
+        assert!(
+            !cache.contains_key("/img/1.png"),
+            "least recently used entry 1 must be evicted"
+        );
+        assert!(cache.contains_key("/img/2.png"));
+        assert!(cache.contains_key(&format!("/img/{IMAGE_DIM_CACHE_LIMIT}.png")));
+
+        // Updating an existing key refreshes recency without evicting another entry.
+        cache.insert("/img/2.png".to_string(), Some((320, 240)));
+        assert_eq!(cache.len(), IMAGE_DIM_CACHE_LIMIT);
+        assert_eq!(cache.order.len(), IMAGE_DIM_CACHE_LIMIT);
+        assert_eq!(cache.get("/img/2.png"), Some(Some((320, 240))));
+
+        // End-to-end check on `cached_local_image_dimensions` across IMAGE_DIM_CACHE_LIMIT + 1 lookups.
+        const TINY_PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let hot_path = std::env::temp_dir().join(format!(
+            "vibex-bot-ui-lru-hot-{}-{unique}.png",
+            std::process::id()
+        ));
+        std::fs::write(&hot_path, TINY_PNG_1X1).expect("write tiny png");
+        let hot_str = hot_path.to_string_lossy().into_owned();
+        assert_eq!(cached_local_image_dimensions(&hot_str), Some((1, 1)));
+
+        for i in 0..(IMAGE_DIM_CACHE_LIMIT - 1) {
+            let missing = format!("/nonexistent/vibex-lru-{unique}/{i}.png");
+            assert_eq!(cached_local_image_dimensions(&missing), None);
+        }
+        // Touch hot_str again so it is most-recently-used right before exceeding the cap.
+        assert_eq!(cached_local_image_dimensions(&hot_str), Some((1, 1)));
+        let overflow_missing = format!("/nonexistent/vibex-lru-{unique}/overflow.png");
+        assert_eq!(cached_local_image_dimensions(&overflow_missing), None);
+
+        // Delete the file from disk: a cache hit proves LRU retained it instead of full-wiping.
+        let _ = std::fs::remove_file(&hot_path);
+        assert_eq!(
+            cached_local_image_dimensions(&hot_str),
+            Some((1, 1)),
+            "hot cached image dimensions must remain cached after exceeding IMAGE_DIM_CACHE_LIMIT"
         );
     }
 }

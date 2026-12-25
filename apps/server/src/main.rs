@@ -1442,17 +1442,61 @@ fn process_matches(pid: u32) -> bool {
 
 /// A bare `vibex-server` starts `serve` by default; every other subcommand is
 /// a client, a sidecar, or a one-shot command that must never be signalled.
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn command_is_serve(arguments: &[&[u8]]) -> bool {
-    let Some(executable) = arguments.first() else {
+    let Some(&executable) = arguments.first() else {
         return false;
     };
-    if !executable.ends_with(b"vibex-server") {
+    if executable != b"vibex-server" && !executable.ends_with(b"/vibex-server") {
         return false;
     }
     arguments
         .get(1)
         .is_none_or(|command| *command == b"serve".as_slice())
+}
+
+/// Parses unquoted `ps -o command=` output without splitting space-containing
+/// executable paths such as `/Applications/Vibex Desktop.app/Contents/MacOS/vibex-server`.
+#[cfg_attr(any(target_os = "linux", not(unix)), allow(dead_code))]
+fn ps_command_is_serve(command_line: &str) -> bool {
+    const BINARY: &str = "vibex-server";
+    let trimmed = command_line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let mut search_from = 0;
+    while let Some(rel_idx) = trimmed[search_from..].find(BINARY) {
+        let start = search_from + rel_idx;
+        let end = start + BINARY.len();
+        search_from = end;
+
+        let valid_start = start == 0 || trimmed.as_bytes()[start - 1] == b'/';
+        if !valid_start {
+            continue;
+        }
+        let rest = &trimmed[end..];
+        let valid_end =
+            rest.is_empty() || rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace);
+        if !valid_end {
+            continue;
+        }
+        if start > 0 {
+            let prefix = &trimmed[..start];
+            let has_separate_abs_arg = prefix
+                .as_bytes()
+                .windows(2)
+                .any(|window| window[0].is_ascii_whitespace() && window[1] == b'/');
+            if has_separate_abs_arg {
+                return false;
+            }
+        }
+        return rest
+            .split_ascii_whitespace()
+            .next()
+            .is_none_or(|argument| argument == "serve");
+    }
+    false
 }
 
 /// macOS has no `/proc`; `ps` is the portable way to read the command line
@@ -1473,14 +1517,7 @@ fn process_matches(pid: u32) -> bool {
         return false;
     }
     let command = String::from_utf8_lossy(&output.stdout);
-    let mut arguments = command.split_whitespace();
-    let Some(executable) = arguments.next() else {
-        return false;
-    };
-    if !executable.ends_with("vibex-server") {
-        return false;
-    }
-    arguments.next().is_none_or(|argument| argument == "serve")
+    ps_command_is_serve(&command)
 }
 
 #[cfg(not(unix))]
@@ -2146,7 +2183,6 @@ mod tests {
         assert!(value.get("ownerKind").is_none());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_bare_server_process_counts_as_serve() {
         assert!(command_is_serve(&[b"vibex-server".as_slice()]));
@@ -2154,6 +2190,9 @@ mod tests {
             b"/opt/vibex-server".as_slice(),
             b"serve".as_slice(),
             b"--no-pairing".as_slice()
+        ]));
+        assert!(command_is_serve(&[
+            b"/Applications/Vibex Desktop.app/Contents/MacOS/vibex-server".as_slice()
         ]));
         assert!(!command_is_serve(&[
             b"/opt/vibex-server".as_slice(),
@@ -2163,6 +2202,48 @@ mod tests {
             b"/opt/vibex-server".as_slice(),
             b"--help".as_slice()
         ]));
+        assert!(!command_is_serve(&[
+            b"/usr/bin/not-vibex-server".as_slice(),
+            b"serve".as_slice()
+        ]));
+        assert!(!command_is_serve(&[b"not-vibex-server".as_slice()]));
+        assert!(!command_is_serve(&[
+            b"/opt/vibex-server-helper".as_slice(),
+            b"serve".as_slice()
+        ]));
+    }
+
+    #[test]
+    fn ps_command_is_serve_handles_macos_paths_with_spaces_and_boundaries() {
+        assert!(ps_command_is_serve("vibex-server"));
+        assert!(ps_command_is_serve("vibex-server serve --no-pairing"));
+        assert!(ps_command_is_serve(
+            "/Applications/Vibex Desktop.app/Contents/MacOS/vibex-server"
+        ));
+        assert!(ps_command_is_serve(
+            "/Applications/Vibex Desktop.app/Contents/MacOS/vibex-server serve"
+        ));
+        assert!(ps_command_is_serve(
+            "  /Applications/Vibex Desktop.app/Contents/MacOS/vibex-server serve --no-pairing\n"
+        ));
+        assert!(ps_command_is_serve(
+            "/opt/vibex-server/bin/vibex-server serve"
+        ));
+        assert!(!ps_command_is_serve(
+            "/Users/Jane Doe/bin/vibex-server status"
+        ));
+        assert!(!ps_command_is_serve(
+            "/usr/local/bin/not-vibex-server serve"
+        ));
+        assert!(!ps_command_is_serve("not-vibex-server serve"));
+        assert!(!ps_command_is_serve(
+            "/Applications/Vibex Desktop.app/Contents/MacOS/vibex-server-helper serve"
+        ));
+        assert!(!ps_command_is_serve("cat /opt/vibex-server"));
+        assert!(!ps_command_is_serve("/bin/sh -c /opt/vibex-server serve"));
+        assert!(!ps_command_is_serve(
+            "/opt/vibex-server --config /etc/vibex-server"
+        ));
     }
 
     #[test]

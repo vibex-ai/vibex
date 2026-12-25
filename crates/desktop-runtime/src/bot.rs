@@ -11634,9 +11634,17 @@ impl BotService {
             .await?;
 
         let paths = self.home_fs.paths_for_slug(&bot.slug);
-        let _ = std::fs::create_dir_all(&paths.memory_topics_dir);
+        std::fs::create_dir_all(&paths.memory_topics_dir).map_err(|err| {
+            VibexError::storage(
+                "bot_bundle_memory_dir_failed",
+                format!(
+                    "failed to create bot memory topics directory {}: {err}",
+                    paths.memory_topics_dir.display()
+                ),
+            )
+        })?;
         if let Some(global_memory) = imported.global_memory {
-            let _ = std::fs::write(&paths.memory_md_path, global_memory.as_bytes());
+            atomic_write_bot_file(&paths.memory_md_path, global_memory.as_bytes())?;
         }
         for (topic_name, content) in imported.topic_memories {
             let safe_name = topic_name.trim_end_matches(".md");
@@ -11647,7 +11655,7 @@ impl BotService {
                 && !is_reserved_memory_topic(safe_name)
             {
                 let target = paths.topic_memory_path(safe_name);
-                let _ = std::fs::write(target, content.as_bytes());
+                atomic_write_bot_file(&target, content.as_bytes())?;
             }
         }
         Ok(bot)
@@ -20693,6 +20701,43 @@ fn apply_inherited_direct_topic_runtime_defaults(
     }
 
     target
+}
+
+fn atomic_write_bot_file(path: &std::path::Path, bytes: &[u8]) -> VibexResult<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or_else(|| {
+        VibexError::storage(
+            "bot_bundle_memory_write_failed",
+            format!("missing parent directory for {}", path.display()),
+        )
+    })?;
+    std::fs::create_dir_all(parent).map_err(|err| {
+        VibexError::storage(
+            "bot_bundle_memory_write_failed",
+            format!("failed to create directory {}: {err}", parent.display()),
+        )
+    })?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}.{seq}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id(),
+    ));
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(VibexError::storage(
+            "bot_bundle_memory_write_failed",
+            format!("failed to write temp file {}: {err}", tmp.display()),
+        ));
+    }
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        VibexError::storage(
+            "bot_bundle_memory_write_failed",
+            format!("failed to replace {} atomically: {err}", path.display()),
+        )
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -34068,5 +34113,49 @@ mod tests {
                 "timeline fallback must keep InfoOnly strict for policy_id `{policy_id}`"
             );
         }
+    }
+
+    #[test]
+    fn atomic_write_bot_file_writes_atomically_and_propagates_io_errors() {
+        let tmp = test_tempdir();
+        let target = tmp.path().join("memory").join("topics").join("ci.md");
+
+        atomic_write_bot_file(&target, b"# CI\nFirst version\n").expect("initial atomic write");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read initial"),
+            "# CI\nFirst version\n"
+        );
+
+        atomic_write_bot_file(&target, b"# CI\nSecond version\n").expect("replace atomically");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read replaced"),
+            "# CI\nSecond version\n"
+        );
+
+        // No temporary staging files left behind in the parent directory.
+        let parent_entries: Vec<String> = std::fs::read_dir(target.parent().unwrap())
+            .expect("read parent")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(parent_entries, vec!["ci.md".to_string()]);
+
+        // Attempting to overwrite an existing directory propagates a storage error and cleans up tmp.
+        let blocking_dir = tmp.path().join("memory").join("MEMORY.md");
+        std::fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        std::fs::write(blocking_dir.join("sentinel"), b"keep").expect("populate blocking dir");
+        let err = atomic_write_bot_file(&blocking_dir, b"# Memory\n")
+            .expect_err("must propagate rename IO error");
+        assert_eq!(err.code, "bot_bundle_memory_write_failed");
+        let stray_tmps: Vec<String> = std::fs::read_dir(blocking_dir.parent().unwrap())
+            .expect("read memory dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            stray_tmps.is_empty(),
+            "failed atomic write must clean up temp files, found: {stray_tmps:?}"
+        );
     }
 }

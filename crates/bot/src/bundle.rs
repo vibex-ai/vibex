@@ -225,10 +225,7 @@ pub fn import_bot_bundle_bytes(archive_bytes: &[u8]) -> VibexResult<ImportedBotB
             )
         })?;
         let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() {
-            continue;
-        }
-        if !entry_type.is_file() {
+        if !entry_type.is_dir() && !entry_type.is_file() {
             return Err(VibexError::validation(
                 "bot_bundle_unsupported_entry_type",
                 "bot bundle may only contain regular files",
@@ -240,11 +237,23 @@ pub fn import_bot_bundle_bytes(archive_bytes: &[u8]) -> VibexResult<ImportedBotB
                 format!("invalid entry path: {err}"),
             )
         })?;
-        let rel = path.to_string_lossy().replace('\\', "/");
+        let mut rel = path.to_string_lossy().replace('\\', "/");
         if rel.starts_with('/') || rel.contains('\0') || rel.split('/').any(|seg| seg == "..") {
             return Err(VibexError::validation(
                 "bot_bundle_path_traversal",
                 format!("unsafe archive path `{rel}` rejected"),
+            ));
+        }
+        while let Some(stripped) = rel.strip_prefix("./") {
+            rel = stripped.to_string();
+        }
+        if entry_type.is_dir() {
+            continue;
+        }
+        if rel.is_empty() || rel == "." || rel.ends_with('/') {
+            return Err(VibexError::validation(
+                "bot_bundle_invalid_path",
+                format!("invalid archive path `{}`", path.display()),
             ));
         }
 
@@ -488,5 +497,118 @@ mod tests {
         });
         let err = import_bot_bundle_from_base64(&huge_b64).expect_err("reject oversized entry");
         assert_eq!(err.code, "bot_bundle_entry_too_large");
+    }
+
+    fn append_raw_entry<W: std::io::Write>(
+        builder: &mut tar::Builder<W>,
+        raw_path: &str,
+        entry_type: tar::EntryType,
+        bytes: &[u8],
+    ) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_size(bytes.len() as u64);
+        header.set_mode(if entry_type.is_dir() { 0o700 } else { 0o600 });
+        let name_field = &mut header.as_gnu_mut().expect("gnu header").name;
+        let path_bytes = raw_path.as_bytes();
+        assert!(path_bytes.len() < name_field.len());
+        name_field[..path_bytes.len()].copy_from_slice(path_bytes);
+        name_field[path_bytes.len()..].fill(0);
+        header.set_cksum();
+        builder
+            .append(&header, Cursor::new(bytes))
+            .expect("append raw tar entry");
+    }
+
+    #[test]
+    fn bundle_import_accepts_dot_slash_prefixed_tar_entries_and_rejects_empty_file_paths() {
+        let soul = "# Soul\nCheck CI before merging.\n";
+        let manifest = BotBundleManifest {
+            format_version: BOT_BUNDLE_FORMAT_VERSION,
+            exported_at_ms: 1_750_000_000_000,
+            name: "Dot Slash Bot".to_string(),
+            slug: "dot-slash-bot".to_string(),
+            description: "Packaged with tar -czf bundle.vibexbot .".to_string(),
+            template_id: Some(BotTemplateId::EngineeringPartner),
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::Concise,
+            autonomy_preset: BotAutonomyPreset::StandardEngineering,
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            includes_memory: true,
+            soul_sha256: sha256_hex(soul.as_bytes()),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+
+        let dot_slash_b64 = build_custom_archive(|tar| {
+            append_raw_entry(tar, ".", tar::EntryType::Directory, b"");
+            append_raw_entry(tar, "./", tar::EntryType::Directory, b"");
+            append_raw_entry(tar, "./memory/", tar::EntryType::Directory, b"");
+            append_raw_entry(tar, "./memory/topics/", tar::EntryType::Directory, b"");
+            append_raw_entry(
+                tar,
+                "./manifest.json",
+                tar::EntryType::Regular,
+                &manifest_bytes,
+            );
+            append_raw_entry(tar, "./SOUL.md", tar::EntryType::Regular, soul.as_bytes());
+            append_raw_entry(
+                tar,
+                "./memory/MEMORY.md",
+                tar::EntryType::Regular,
+                b"# Memory\n- Always run tests\n",
+            );
+            append_raw_entry(
+                tar,
+                "./memory/topics/ci.md",
+                tar::EntryType::Regular,
+                b"# CI\n- Cargo check passes\n",
+            );
+            append_raw_entry(
+                tar,
+                "././memory/topics/ops.md",
+                tar::EntryType::Regular,
+                b"# Ops\n- Roll forward\n",
+            );
+        });
+
+        let imported = import_bot_bundle_from_base64(&dot_slash_b64)
+            .expect("dot-slash tar entries must import cleanly");
+        assert_eq!(imported.manifest.name, "Dot Slash Bot");
+        assert_eq!(imported.soul, soul);
+        assert_eq!(
+            imported.global_memory.as_deref(),
+            Some("# Memory\n- Always run tests\n")
+        );
+        assert_eq!(
+            imported.topic_memories.get("ci").map(String::as_str),
+            Some("# CI\n- Cargo check passes\n")
+        );
+        assert_eq!(
+            imported.topic_memories.get("ops").map(String::as_str),
+            Some("# Ops\n- Roll forward\n")
+        );
+
+        // Regular file with empty normalized path (`./` or `.`) must be rejected.
+        let empty_file_b64 = build_custom_archive(|tar| {
+            append_raw_entry(tar, "./", tar::EntryType::Regular, b"bogus");
+        });
+        let err =
+            import_bot_bundle_from_base64(&empty_file_b64).expect_err("reject empty file path");
+        assert_eq!(err.code, "bot_bundle_invalid_path");
+
+        let dot_file_b64 = build_custom_archive(|tar| {
+            append_raw_entry(tar, ".", tar::EntryType::Regular, b"bogus");
+        });
+        let err = import_bot_bundle_from_base64(&dot_file_b64).expect_err("reject dot file path");
+        assert_eq!(err.code, "bot_bundle_invalid_path");
+
+        // `./../escape.md` must still be rejected as path traversal.
+        let traversal_b64 = build_custom_archive(|tar| {
+            append_raw_entry(tar, "./../escape.md", tar::EntryType::Regular, b"nope");
+        });
+        let err =
+            import_bot_bundle_from_base64(&traversal_b64).expect_err("reject dot-slash traversal");
+        assert_eq!(err.code, "bot_bundle_path_traversal");
     }
 }
