@@ -387,19 +387,21 @@ pub fn get_or_build_volume(spec: &BotSilhouetteSpec, depth: f32) -> Arc<AvatarVo
         depth_bits: clamped_depth.to_bits(),
     };
 
-    if let Ok(mut guard) = volume_cache().lock()
-        && let Some(hit) = guard.get(&key)
     {
-        return hit;
+        let mut guard = volume_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hit) = guard.get(&key) {
+            return hit;
+        }
     }
 
     let built = Arc::new(build_volume(spec, clamped_depth));
 
-    if let Ok(mut guard) = volume_cache().lock() {
-        return guard.insert(key, built);
-    }
-
-    built
+    let mut guard = volume_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key, built)
 }
 
 struct RawPart {
@@ -1484,6 +1486,26 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&cold_v1, &cold_rebuilt),
             "least-recently-used AvatarVolume must be evicted once capacity is exceeded"
+        );
+    }
+
+    #[test]
+    fn get_or_build_volume_recovers_from_poisoned_cache_mutex() {
+        let _ = std::thread::spawn(|| {
+            let _guard = volume_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic!("poison avatar volume cache");
+        })
+        .join();
+        assert!(volume_cache().is_poisoned());
+
+        let spec = test_silhouette("test-volume-poison-recovery");
+        let first = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+        let second = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "get_or_build_volume must recover from a poisoned cache mutex and reuse cached Arc"
         );
     }
 }

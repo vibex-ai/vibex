@@ -150,16 +150,17 @@ impl OperatorService {
     }
 
     pub fn set_bound_endpoint(&self, endpoint: Option<String>) {
-        if let Ok(mut guard) = self.endpoint_state.write() {
-            *guard = endpoint;
-        }
+        *self
+            .endpoint_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = endpoint;
     }
 
     pub fn bound_endpoint(&self) -> Option<String> {
         self.endpoint_state
             .read()
-            .ok()
-            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<OperatorEvent> {
@@ -5321,6 +5322,10 @@ async fn inline_page_attachments(page: &mut TimelinePage) {
     }
 }
 
+/// Upper ceiling on raw encoded bytes accepted for a `data:` URI payload so
+/// malformed or hostile URIs cannot consume unbounded CPU or memory.
+const MAX_DATA_URI_ENCODED_BYTES: usize = 64 * 1024 * 1024;
+
 async fn read_attachment_bytes(
     uri: &str,
     mime_type_hint: Option<&str>,
@@ -5344,29 +5349,10 @@ async fn read_attachment_bytes(
             .skip(1)
             .any(|token| token.trim().eq_ignore_ascii_case("base64"));
 
-        let decoded = if is_base64 {
-            let compact: String = data_part
-                .chars()
-                .filter(|ch| !ch.is_ascii_whitespace())
-                .collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(compact.as_bytes())
-                .map_err(|err| {
-                    VibexError::validation(
-                        "operator_attachment_data_uri_invalid",
-                        format!("invalid base64 payload in attachment data URI: {err}"),
-                    )
-                })?
+        let (bytes, total_size, truncated) = if is_base64 {
+            decode_base64_bounded(data_part, max_bytes)?
         } else {
-            percent_decode_bytes(data_part)
-        };
-
-        let total_size = decoded.len() as u64;
-        let truncated = decoded.len() > max_bytes;
-        let bytes = if truncated {
-            decoded[..max_bytes].to_vec()
-        } else {
-            decoded
+            percent_decode_bytes_bounded(data_part, max_bytes)?
         };
         let mime_type = data_mime
             .or_else(|| mime_type_hint.map(str::trim).filter(|s| !s.is_empty()))
@@ -5376,11 +5362,27 @@ async fn read_attachment_bytes(
     }
 
     let path = resolve_local_attachment_path(trimmed)?;
-    let metadata = tokio::fs::metadata(&path).await.map_err(|err| {
-        VibexError::validation(
-            "operator_attachment_file_missing",
+    let file = tokio::fs::File::open(&path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound || !path.exists() {
+            VibexError::validation(
+                "operator_attachment_file_missing",
+                format!(
+                    "attachment file `{}` could not be read: {err}",
+                    path.display()
+                ),
+            )
+        } else {
+            VibexError::storage(
+                "operator_attachment_read_failed",
+                format!("failed to open attachment file `{}`: {err}", path.display()),
+            )
+        }
+    })?;
+    let metadata = file.metadata().await.map_err(|err| {
+        VibexError::storage(
+            "operator_attachment_read_failed",
             format!(
-                "attachment file `{}` could not be read: {err}",
+                "failed to inspect attachment file `{}`: {err}",
                 path.display()
             ),
         )
@@ -5394,15 +5396,10 @@ async fn read_attachment_bytes(
             ),
         ));
     }
-    let total_size = metadata.len();
-    let file = tokio::fs::File::open(&path).await.map_err(|err| {
-        VibexError::storage(
-            "operator_attachment_read_failed",
-            format!("failed to open attachment file `{}`: {err}", path.display()),
-        )
-    })?;
-    let mut bytes = Vec::with_capacity((total_size as usize).min(max_bytes));
-    file.take(max_bytes as u64)
+    let reported_size = metadata.len();
+    let read_cap = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::with_capacity((reported_size as usize).min(max_bytes));
+    file.take(read_cap)
         .read_to_end(&mut bytes)
         .await
         .map_err(|err| {
@@ -5411,7 +5408,15 @@ async fn read_attachment_bytes(
                 format!("failed to read attachment file `{}`: {err}", path.display()),
             )
         })?;
-    let truncated = total_size > bytes.len() as u64;
+    let (truncated, total_size) = if bytes.len() > max_bytes {
+        bytes.truncate(max_bytes);
+        (
+            true,
+            reported_size.max((max_bytes as u64).saturating_add(1)),
+        )
+    } else {
+        (false, bytes.len() as u64)
+    };
     let mime_type = mime_type_hint
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -5419,6 +5424,96 @@ async fn read_attachment_bytes(
         .unwrap_or("application/octet-stream")
         .to_string();
     Ok((bytes, total_size, truncated, mime_type))
+}
+
+fn decode_base64_bounded(input: &str, max_bytes: usize) -> VibexResult<(Vec<u8>, u64, bool)> {
+    if input.len() > MAX_DATA_URI_ENCODED_BYTES {
+        return Err(VibexError::validation(
+            "operator_attachment_data_uri_invalid",
+            format!(
+                "attachment data URI payload exceeds maximum encoded size of {MAX_DATA_URI_ENCODED_BYTES} bytes"
+            ),
+        ));
+    }
+    let initial_cap = ((input.len() / 4).saturating_mul(3)).min(max_bytes);
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut total_size: u64 = 0;
+    let mut truncated = false;
+
+    let mut chunk_in = [0u8; 4096];
+    let mut chunk_len = 0usize;
+    let mut chunk_out = [0u8; 4096];
+    let mut saw_padding = false;
+
+    let flush_chunk = |in_buf: &[u8],
+                       out_buf: &mut [u8],
+                       out: &mut Vec<u8>,
+                       total_size: &mut u64,
+                       truncated: &mut bool,
+                       saw_padding: &mut bool|
+     -> VibexResult<()> {
+        if in_buf.is_empty() {
+            return Ok(());
+        }
+        let written = base64::engine::general_purpose::STANDARD
+            .decode_slice(in_buf, out_buf)
+            .map_err(|err| {
+                VibexError::validation(
+                    "operator_attachment_data_uri_invalid",
+                    format!("invalid base64 payload in attachment data URI: {err}"),
+                )
+            })?;
+        if in_buf.last() == Some(&b'=') {
+            *saw_padding = true;
+        }
+        *total_size = total_size.saturating_add(written as u64);
+        if out.len() < max_bytes {
+            let remaining = max_bytes - out.len();
+            let take = remaining.min(written);
+            out.extend_from_slice(&out_buf[..take]);
+            if written > take {
+                *truncated = true;
+            }
+        } else if written > 0 {
+            *truncated = true;
+        }
+        Ok(())
+    };
+
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if saw_padding {
+            return Err(VibexError::validation(
+                "operator_attachment_data_uri_invalid",
+                "invalid base64 payload in attachment data URI: trailing data after padding",
+            ));
+        }
+        chunk_in[chunk_len] = byte;
+        chunk_len += 1;
+        if chunk_len == chunk_in.len() {
+            flush_chunk(
+                &chunk_in[..chunk_len],
+                &mut chunk_out,
+                &mut out,
+                &mut total_size,
+                &mut truncated,
+                &mut saw_padding,
+            )?;
+            chunk_len = 0;
+        }
+    }
+    flush_chunk(
+        &chunk_in[..chunk_len],
+        &mut chunk_out,
+        &mut out,
+        &mut total_size,
+        &mut truncated,
+        &mut saw_padding,
+    )?;
+
+    Ok((out, total_size, truncated))
 }
 
 fn resolve_local_attachment_path(uri: &str) -> VibexResult<PathBuf> {
@@ -5454,23 +5549,43 @@ fn resolve_local_attachment_path(uri: &str) -> VibexResult<PathBuf> {
     Ok(path)
 }
 
-fn percent_decode_bytes(input: &str) -> Vec<u8> {
+fn percent_decode_bytes_bounded(
+    input: &str,
+    max_bytes: usize,
+) -> VibexResult<(Vec<u8>, u64, bool)> {
+    if input.len() > MAX_DATA_URI_ENCODED_BYTES {
+        return Err(VibexError::validation(
+            "operator_attachment_data_uri_invalid",
+            format!(
+                "attachment data URI payload exceeds maximum encoded size of {MAX_DATA_URI_ENCODED_BYTES} bytes"
+            ),
+        ));
+    }
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
+    let mut total_size: u64 = 0;
+    let mut truncated = false;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
+        let decoded = if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
         {
-            out.push((hi << 4) | lo);
             i += 3;
-            continue;
+            (hi << 4) | lo
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+        total_size = total_size.saturating_add(1);
+        if out.len() < max_bytes {
+            out.push(decoded);
+        } else {
+            truncated = true;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    out
+    Ok((out, total_size, truncated))
 }
 
 const fn hex_nibble(byte: u8) -> Option<u8> {
@@ -5607,4 +5722,137 @@ fn find_scheduled_message(
     build_session_scheduled_messages(snapshot, session_id)
         .into_iter()
         .find(|item| item.message_id == message_id)
+}
+
+#[cfg(test)]
+mod attachment_and_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_state_recovers_from_poisoned_rwlock() {
+        let (dir, service) = crate::tests::sample_test_service("endpoint_poison");
+        service.set_bound_endpoint(Some("http://127.0.0.1:9999".to_string()));
+        let svc_poison = Arc::clone(&service);
+        let _ = std::thread::spawn(move || {
+            let _guard = svc_poison.endpoint_state.write().unwrap();
+            panic!("poison endpoint_state");
+        })
+        .join();
+        assert!(service.endpoint_state.is_poisoned());
+
+        assert_eq!(
+            service.bound_endpoint().as_deref(),
+            Some("http://127.0.0.1:9999")
+        );
+        service.set_bound_endpoint(Some("http://127.0.0.1:8888".to_string()));
+        assert_eq!(
+            service.bound_endpoint().as_deref(),
+            Some("http://127.0.0.1:8888")
+        );
+        service.set_bound_endpoint(None);
+        assert_eq!(service.bound_endpoint(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_attachment_bytes_handles_truncation_non_regular_files_and_streaming_data_uris() {
+        let root = std::env::temp_dir().join(format!(
+            "vibex-operator-att-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Local file truncation verified via take(max_bytes + 1).
+        let sample = root.join("payload.txt");
+        let content = b"0123456789abcdef0123456789abcdef";
+        std::fs::write(&sample, content).unwrap();
+        let (bytes, total, truncated, mime) =
+            read_attachment_bytes(sample.to_str().unwrap(), None, 10)
+                .await
+                .expect("read truncated file");
+        assert_eq!(bytes, b"0123456789");
+        assert_eq!(total, content.len() as u64);
+        assert!(truncated);
+        assert_eq!(mime, "text/plain");
+
+        // Exact fit is not truncated.
+        let (full_bytes, full_total, full_truncated, _) =
+            read_attachment_bytes(sample.to_str().unwrap(), None, content.len())
+                .await
+                .expect("read exact file");
+        assert_eq!(full_bytes, content);
+        assert_eq!(full_total, content.len() as u64);
+        assert!(!full_truncated);
+
+        // 2. Zero-reported pseudo-file (e.g., /proc/version on Linux) accurately detects truncation.
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/proc/version").exists() {
+            let (proc_bytes, proc_total, proc_truncated, _) =
+                read_attachment_bytes("/proc/version", Some("text/plain"), 8)
+                    .await
+                    .expect("read /proc/version");
+            assert_eq!(proc_bytes.len(), 8);
+            assert!(
+                proc_truncated,
+                "pseudo-file with metadata.len()==0 must still report truncated=true"
+            );
+            assert!(proc_total >= 9);
+        }
+
+        // 3. Non-regular files (directories and devices) are rejected on the open handle.
+        let dir_err = read_attachment_bytes(root.to_str().unwrap(), None, 64)
+            .await
+            .expect_err("directory must be rejected");
+        assert_eq!(dir_err.code, "operator_attachment_not_file");
+
+        #[cfg(unix)]
+        {
+            let dev_err = read_attachment_bytes("/dev/null", None, 64)
+                .await
+                .expect_err("character device must be rejected");
+            assert_eq!(dev_err.code, "operator_attachment_not_file");
+        }
+
+        // 4. Missing file maps to operator_attachment_file_missing.
+        let missing = root.join("does-not-exist.bin");
+        let missing_err = read_attachment_bytes(missing.to_str().unwrap(), None, 64)
+            .await
+            .expect_err("missing file must fail");
+        assert_eq!(missing_err.code, "operator_attachment_file_missing");
+
+        // 5. Multi-chunk base64 data: URI with whitespace decodes boundedly with exact total_size.
+        let raw_payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw_payload);
+        let spaced = format!("{}\n  {}", &encoded[..5000], &encoded[5000..]);
+        let data_uri = format!("data:application/octet-stream;base64,{spaced}");
+        let (b64_bytes, b64_total, b64_truncated, b64_mime) =
+            read_attachment_bytes(&data_uri, None, 128)
+                .await
+                .expect("read bounded base64 data URI");
+        assert_eq!(b64_bytes, &raw_payload[..128]);
+        assert_eq!(b64_total, raw_payload.len() as u64);
+        assert!(b64_truncated);
+        assert_eq!(b64_mime, "application/octet-stream");
+
+        // Trailing data after base64 padding is rejected.
+        let bad_b64 = "data:text/plain;base64,YQ==AAAA";
+        let bad_err = read_attachment_bytes(bad_b64, None, 64)
+            .await
+            .expect_err("trailing bytes after padding must fail");
+        assert_eq!(bad_err.code, "operator_attachment_data_uri_invalid");
+
+        // 6. Percent-encoded data: URI respects max_bytes without full allocation.
+        let pct_uri = "data:text/plain,Hello%20World%21%20Extra";
+        let (pct_bytes, pct_total, pct_truncated, pct_mime) =
+            read_attachment_bytes(pct_uri, None, 5)
+                .await
+                .expect("read bounded percent data URI");
+        assert_eq!(pct_bytes, b"Hello");
+        assert_eq!(pct_total, 18);
+        assert!(pct_truncated);
+        assert_eq!(pct_mime, "text/plain");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

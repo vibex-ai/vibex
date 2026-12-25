@@ -74,15 +74,44 @@ impl JsonRpcResponse {
     }
 }
 
-/// Tracks Streamable HTTP `Mcp-Session-Id` bindings to authenticated principals.
+/// Maximum number of concurrent Streamable HTTP MCP sessions tracked in memory.
+pub const MAX_MCP_SESSIONS: usize = 1024;
+
+#[derive(Debug)]
+struct McpSessionEntry {
+    principal_id: OperatorPrincipalId,
+    last_used_seq: u64,
+}
+
 #[derive(Debug, Default)]
+struct McpSessionRegistryState {
+    next_seq: u64,
+    entries: HashMap<String, McpSessionEntry>,
+}
+
+/// Tracks Streamable HTTP `Mcp-Session-Id` bindings to authenticated principals.
+#[derive(Debug)]
 pub struct McpSessionRegistry {
-    sessions: Mutex<HashMap<String, OperatorPrincipalId>>,
+    capacity: usize,
+    sessions: Mutex<McpSessionRegistryState>,
+}
+
+impl Default for McpSessionRegistry {
+    fn default() -> Self {
+        Self::with_capacity(MAX_MCP_SESSIONS)
+    }
 }
 
 impl McpSessionRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            sessions: Mutex::new(McpSessionRegistryState::default()),
+        }
     }
 
     pub fn create_session(&self, principal_id: OperatorPrincipalId) -> String {
@@ -91,16 +120,46 @@ impl McpSessionRegistry {
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(session_id.clone(), principal_id);
+        while guard.entries.len() >= self.capacity {
+            let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            guard.entries.remove(&oldest_key);
+        }
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        let seq = guard.next_seq;
+        guard.entries.insert(
+            session_id.clone(),
+            McpSessionEntry {
+                principal_id,
+                last_used_seq: seq,
+            },
+        );
         session_id
     }
 
     pub fn verify_session(&self, mcp_session_id: &str, principal_id: &OperatorPrincipalId) -> bool {
-        let guard = self
+        let mut guard = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(mcp_session_id) == Some(principal_id)
+        let matches = guard
+            .entries
+            .get(mcp_session_id)
+            .is_some_and(|entry| &entry.principal_id == principal_id);
+        if matches {
+            guard.next_seq = guard.next_seq.wrapping_add(1);
+            let seq = guard.next_seq;
+            if let Some(entry) = guard.entries.get_mut(mcp_session_id) {
+                entry.last_used_seq = seq;
+            }
+        }
+        matches
     }
 
     pub fn remove_session(&self, mcp_session_id: &str) -> bool {
@@ -108,7 +167,7 @@ impl McpSessionRegistry {
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(mcp_session_id).is_some()
+        guard.entries.remove(mcp_session_id).is_some()
     }
 
     pub fn revoke_principal_sessions(&self, principal_id: &OperatorPrincipalId) {
@@ -116,7 +175,9 @@ impl McpSessionRegistry {
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.retain(|_, owner| owner != principal_id);
+        guard
+            .entries
+            .retain(|_, entry| &entry.principal_id != principal_id);
     }
 }
 
@@ -1722,5 +1783,30 @@ mod tests {
         );
 
         live_server.abort();
+    }
+
+    #[test]
+    fn mcp_session_registry_enforces_lru_capacity_and_preserves_active_sessions() {
+        assert_eq!(MAX_MCP_SESSIONS, 1024);
+        let registry = McpSessionRegistry::with_capacity(3);
+        let principal_a = OperatorPrincipalId::new();
+        let principal_b = OperatorPrincipalId::new();
+
+        let s1 = registry.create_session(principal_a.clone());
+        let s2 = registry.create_session(principal_a.clone());
+        let s3 = registry.create_session(principal_a.clone());
+
+        // Touch s1 with its owner so s2 becomes the least-recently-used entry.
+        assert!(registry.verify_session(&s1, &principal_a));
+        // A mismatched principal must not refresh s2's recency.
+        assert!(!registry.verify_session(&s2, &principal_b));
+
+        // Creating a 4th session evicts LRU s2 while keeping active s1, s3, and new s4.
+        let s4 = registry.create_session(principal_b.clone());
+        assert!(!registry.verify_session(&s2, &principal_a));
+        assert!(registry.verify_session(&s1, &principal_a));
+        assert!(registry.verify_session(&s3, &principal_a));
+        assert!(registry.verify_session(&s4, &principal_b));
+        assert_eq!(registry.sessions.lock().unwrap().entries.len(), 3);
     }
 }

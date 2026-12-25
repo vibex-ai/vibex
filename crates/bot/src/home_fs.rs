@@ -142,11 +142,14 @@ impl BotHomeFs {
         }
         self.sync_soul_mirror(&paths, soul)?;
         self.write_managed_agents_md(&paths, bot_name)?;
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&paths.memory_md_path)
+        let mut memory_options = fs::OpenOptions::new();
+        memory_options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            memory_options.mode(0o600);
+        }
+        match memory_options.open(&paths.memory_md_path) {
             Ok(mut file) => {
                 file.write_all(b"# Memory\n")
                     .and_then(|()| file.sync_all())
@@ -324,7 +327,22 @@ pub(crate) fn sanitize_filename_component(input: &str) -> String {
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> VibexResult<()> {
-    atomic_write_with_mode(path, bytes, false)
+    atomic_write_with_mode(path, bytes, true)
+}
+
+fn reject_symlink_target(path: &Path) -> VibexResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(VibexError::storage(
+            "bot_atomic_write_symlink_rejected",
+            format!("refusing to write through symlink {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(VibexError::storage(
+            "bot_atomic_write_failed",
+            format!("failed to inspect target {}: {err}", path.display()),
+        )),
+    }
 }
 
 pub(crate) fn atomic_write_with_mode(
@@ -335,12 +353,30 @@ pub(crate) fn atomic_write_with_mode(
     let parent = path.parent().ok_or_else(|| {
         VibexError::storage("bot_atomic_write_failed", "missing parent directory")
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        if owner_only {
+            builder.mode(0o700);
+        }
+        builder.create(parent).map_err(|err| {
+            VibexError::storage(
+                "bot_atomic_write_failed",
+                format!("failed to create directory {}: {err}", parent.display()),
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(parent).map_err(|err| {
         VibexError::storage(
             "bot_atomic_write_failed",
             format!("failed to create directory {}: {err}", parent.display()),
         )
     })?;
+    reject_symlink_target(path)?;
+
     let tmp = parent.join(format!(
         ".{}.tmp.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
@@ -362,6 +398,21 @@ pub(crate) fn atomic_write_with_mode(
             format!("failed to create temp file {}: {err}", tmp.display()),
         )
     })?;
+    #[cfg(unix)]
+    if owner_only {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(VibexError::storage(
+                "bot_atomic_write_failed",
+                format!(
+                    "failed to set 0600 permissions on temp file {}: {err}",
+                    tmp.display()
+                ),
+            ));
+        }
+    }
     if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&tmp);
@@ -371,6 +422,10 @@ pub(crate) fn atomic_write_with_mode(
         ));
     }
     drop(file);
+    if let Err(err) = reject_symlink_target(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     fs::rename(&tmp, path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         VibexError::storage(
@@ -577,6 +632,34 @@ mod tests {
             fs::read_to_string(&cold_paths.memory_md_path).unwrap(),
             "# Memory\n"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_enforces_owner_only_mode_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root =
+            std::env::temp_dir().join(format!("vibex-bot-atomic-sec-{}", uuid::Uuid::new_v4()));
+        let nested_dir = root.join("private-dir");
+        let file_path = nested_dir.join("MEMORY.md");
+        atomic_write(&file_path, b"# Secret\n").expect("atomic write should succeed");
+
+        let dir_mode = fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "newly created parent dir must be 0700");
+        let file_mode = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "atomic_write file must be 0600");
+
+        let outside = root.join("outside.txt");
+        fs::write(&outside, "untouched").unwrap();
+        let link_path = nested_dir.join("linked.md");
+        symlink(&outside, &link_path).unwrap();
+
+        let err = atomic_write(&link_path, b"overwrite").expect_err("symlink target must fail");
+        assert_eq!(err.code, "bot_atomic_write_symlink_rejected");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
 
         let _ = fs::remove_dir_all(&root);
     }

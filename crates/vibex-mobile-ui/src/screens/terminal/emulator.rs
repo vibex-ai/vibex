@@ -5,6 +5,7 @@
 //! truecolor / 256-color SGR, alternate screen buffers, DSR/OSC queries, and
 //! reflow on resize behave identically to a full desktop terminal.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::{
@@ -22,6 +23,10 @@ use alacritty_terminal::{
 /// Default scrollback history kept above the active viewport.
 pub const DEFAULT_SCROLLBACK: usize = 2000;
 
+/// Maximum pending emulator events buffered between drains so undrained escape
+/// sequences cannot grow memory without bound.
+pub const MAX_PENDING_EMULATOR_EVENTS: usize = 1024;
+
 /// Events emitted by the emulator while advancing raw PTY bytes.
 pub enum EmulatorEvent {
     Title(String),
@@ -33,7 +38,7 @@ pub enum EmulatorEvent {
 
 #[derive(Clone, Default)]
 struct Proxy {
-    events: Arc<Mutex<Vec<EmulatorEvent>>>,
+    events: Arc<Mutex<VecDeque<EmulatorEvent>>>,
 }
 
 impl EventListener for Proxy {
@@ -46,9 +51,14 @@ impl EventListener for Proxy {
             Event::Bell => EmulatorEvent::Bell,
             _ => return,
         };
-        if let Ok(mut queue) = self.events.lock() {
-            queue.push(mapped);
+        let mut queue = self
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if queue.len() >= MAX_PENDING_EMULATOR_EVENTS {
+            queue.pop_front();
         }
+        queue.push_back(mapped);
     }
 }
 
@@ -354,11 +364,12 @@ impl Emulator {
     }
 
     fn drain_events(&self) -> Vec<EmulatorEvent> {
-        self.proxy
+        let mut queue = self
+            .proxy
             .events
             .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.drain(..).collect()
     }
 }
 
@@ -473,6 +484,46 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, EmulatorEvent::PtyWrite(s) if s == "\x1b[1;4R")),
             "DSR should report 1-based row/col cursor position"
+        );
+    }
+
+    #[test]
+    fn proxy_bounds_pending_events_and_recovers_from_poisoned_mutex() {
+        let mut emu = Emulator::new(40, 10, 100);
+
+        // Emit more than MAX_PENDING_EMULATOR_EVENTS in one write batch and verify
+        // only the newest MAX_PENDING_EMULATOR_EVENTS survive.
+        let total = MAX_PENDING_EMULATOR_EVENTS + 32;
+        let mut burst = Vec::new();
+        for idx in 0..total {
+            burst.extend_from_slice(format!("\x1b]0;title-{idx}\x07").as_bytes());
+        }
+        let events = emu.write(&burst);
+        assert_eq!(events.len(), MAX_PENDING_EMULATOR_EVENTS);
+        assert!(
+            matches!(events.first(), Some(EmulatorEvent::Title(title)) if title == "title-32"),
+            "oldest excess events must be evicted first"
+        );
+        assert!(
+            matches!(events.last(), Some(EmulatorEvent::Title(title)) if title == &format!("title-{}", total - 1)),
+            "newest event must be retained"
+        );
+
+        // Poison the Proxy::events mutex and confirm both send_event and drain_events recover.
+        let events_mutex = Arc::clone(&emu.proxy.events);
+        let _ = std::thread::spawn(move || {
+            let _guard = events_mutex.lock().unwrap();
+            panic!("poison emulator proxy events");
+        })
+        .join();
+        assert!(emu.proxy.events.is_poisoned());
+
+        let recovered = emu.write(b"\x1b]0;after-poison\x07");
+        assert!(
+            recovered
+                .iter()
+                .any(|e| matches!(e, EmulatorEvent::Title(t) if t == "after-poison")),
+            "emulator must recover from poisoned Proxy::events mutex"
         );
     }
 }

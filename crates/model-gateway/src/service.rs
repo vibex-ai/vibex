@@ -642,8 +642,8 @@ impl ModelGatewayService {
     pub fn runtime_state(&self) -> ModelGatewayRuntimeState {
         self.runtime
             .read()
-            .map(|state| state.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// The base URL an Agent should point at, when the service is running.
@@ -865,24 +865,32 @@ impl ModelGatewayService {
     }
 
     pub(crate) fn cached_snapshot(&self) -> GatewayResult<GatewaySnapshot> {
-        if let Ok(guard) = self.snapshot.read()
-            && let Some((snapshot, read_at)) = guard.as_ref()
-            && read_at.elapsed() < self.limits.refresh_interval
         {
-            return Ok(snapshot.clone());
+            let guard = self
+                .snapshot
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((snapshot, read_at)) = guard.as_ref()
+                && read_at.elapsed() < self.limits.refresh_interval
+            {
+                return Ok(snapshot.clone());
+            }
         }
         let snapshot = self.read_snapshot()?;
-        if let Ok(mut guard) = self.snapshot.write() {
-            *guard = Some((snapshot.clone(), std::time::Instant::now()));
-        }
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((snapshot.clone(), std::time::Instant::now()));
         Ok(snapshot)
     }
 
     /// Invalidates the cached snapshot after a settings mutation.
     pub fn invalidate_snapshot(&self) {
-        if let Ok(mut guard) = self.snapshot.write() {
-            *guard = None;
-        }
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// Applies a settings change to the running listener.
@@ -919,7 +927,11 @@ impl ModelGatewayService {
     /// Stops the listener but leaves the service usable, so it can be started
     /// again without rebuilding it.
     async fn stop_listener(&self) {
-        let handle = self.listener.lock().ok().and_then(|mut guard| guard.take());
+        let handle = self
+            .listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Some(handle) = handle {
             handle.task.abort();
             let _ = handle.task.await;
@@ -946,9 +958,10 @@ impl ModelGatewayService {
     }
 
     async fn start_inner(self: &Arc<Self>) -> GatewayResult<ModelGatewayRuntimeState> {
-        if let Ok(mut shutting_down) = self.shutting_down.write() {
-            *shutting_down = false;
-        }
+        *self
+            .shutting_down
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
         let settings = self.settings()?;
         if !settings.policy.enabled {
             let state = ModelGatewayRuntimeState {
@@ -997,9 +1010,10 @@ impl ModelGatewayService {
                 );
             }
         });
-        if let Ok(mut guard) = self.listener.lock() {
-            *guard = Some(ListenerHandle { task, port });
-        }
+        *self
+            .listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ListenerHandle { task, port });
         let state = ModelGatewayRuntimeState::running(port, snapshot.groups.len());
         self.publish(state.clone());
         self.prune_ledgers();
@@ -1038,9 +1052,10 @@ impl ModelGatewayService {
     /// The runtime owns the event bus, so the gateway is handed a way to send
     /// rather than a bus of its own: one listener, one place events originate.
     pub fn set_event_sink(&self, sink: GatewayEventSink) {
-        if let Ok(mut guard) = self.events.write() {
-            *guard = Some(sink);
-        }
+        *self
+            .events
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
     }
 
     /// The requests being served right now.
@@ -1050,14 +1065,18 @@ impl ModelGatewayService {
     pub fn inflight_requests(&self) -> Vec<vibex_core::GatewayInflight> {
         self.inflight
             .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Records that a request started, or moved to another member.
     pub(crate) fn note_inflight(&self, inflight: vibex_core::GatewayInflight) {
         let request_id = inflight.request_id.clone();
-        if let Ok(mut guard) = self.inflight.write() {
+        {
+            let mut guard = self
+                .inflight
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.retain(|existing| existing.request_id != request_id);
             guard.push(inflight.clone());
             // Keep the newest `MAX_INFLIGHT`; a graph that cannot draw them all
@@ -1072,9 +1091,10 @@ impl ModelGatewayService {
     /// Records the first token of a request, which ends its deadline.
     pub(crate) fn note_first_token(&self, request_id: &RequestId, at_ms: i64) {
         let updated = {
-            let Ok(mut guard) = self.inflight.write() else {
-                return;
-            };
+            let mut guard = self
+                .inflight
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(entry) = guard
                 .iter_mut()
                 .find(|entry| &entry.request_id == request_id)
@@ -1101,9 +1121,10 @@ impl ModelGatewayService {
         request_id: &RequestId,
         outcome: vibex_core::GatewayRequestOutcome,
     ) {
-        if let Ok(mut guard) = self.inflight.write() {
-            guard.retain(|entry| &entry.request_id != request_id);
-        }
+        self.inflight
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|entry| &entry.request_id != request_id);
         self.publish_event(vibex_core::GatewayEvent::Ended {
             request_id: request_id.clone(),
             outcome,
@@ -1111,7 +1132,11 @@ impl ModelGatewayService {
     }
 
     fn publish_event(&self, event: vibex_core::GatewayEvent) {
-        let sink = self.events.read().ok().and_then(|guard| guard.clone());
+        let sink = self
+            .events
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         if let Some(sink) = sink {
             sink(event);
         }
@@ -1131,24 +1156,25 @@ impl ModelGatewayService {
         &self,
         prompt: vibex_core::GatewayFailoverPrompt,
     ) -> Option<vibex_core::GatewayFailoverAnswer> {
+        let prompt_id = prompt.id.as_str().to_string();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        if let Ok(mut asks) = self.failover_asks.lock() {
-            asks.insert(prompt.id.as_str().to_string(), sender);
-        } else {
-            return None;
-        }
+        self.failover_asks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(prompt_id.clone(), sender);
+        let mut guard = FailoverAskGuard {
+            service: self,
+            prompt_id,
+            armed: true,
+        };
         // Registered before the event is published: a client that answers the
         // instant it draws the prompt must find the sender already waiting.
         if self
             .events
             .read()
-            .ok()
-            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_none()
         {
-            if let Ok(mut asks) = self.failover_asks.lock() {
-                asks.remove(prompt.id.as_str());
-            }
             return None;
         }
         self.publish_event(vibex_core::GatewayEvent::FailoverAsked(prompt.clone()));
@@ -1156,16 +1182,15 @@ impl ModelGatewayService {
             u64::try_from(prompt.remaining_ms(vibex_core::unix_timestamp_ms())).unwrap_or(0),
         );
         let answer = match tokio::time::timeout(window, receiver).await {
-            Ok(Ok(answer)) => answer,
+            Ok(Ok(answer)) => {
+                guard.armed = false;
+                answer
+            }
             // The window closed, or the sender was dropped because the client
             // went away. Both mean nobody overrode the default.
-            Ok(Err(_)) | Err(_) => {
-                if let Ok(mut asks) = self.failover_asks.lock() {
-                    asks.remove(prompt.id.as_str());
-                }
-                vibex_core::GatewayFailoverAnswer::Switch
-            }
+            Ok(Err(_)) | Err(_) => vibex_core::GatewayFailoverAnswer::Switch,
         };
+        drop(guard);
         self.publish_event(vibex_core::GatewayEvent::FailoverSettled {
             prompt_id: prompt.id.clone(),
             answer,
@@ -1186,8 +1211,8 @@ impl ModelGatewayService {
         let sender = self
             .failover_asks
             .lock()
-            .ok()
-            .and_then(|mut asks| asks.remove(prompt_id.as_str()));
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(prompt_id.as_str());
         match sender {
             Some(sender) => sender.send(answer).is_ok(),
             None => false,
@@ -1203,12 +1228,9 @@ impl ModelGatewayService {
     pub fn group_is_degraded(&self, group_id: &str) -> bool {
         self.breakers
             .lock()
-            .map(|breakers| {
-                breakers
-                    .get(group_id)
-                    .is_some_and(RouteBreaker::is_degraded)
-            })
-            .unwrap_or(false)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(group_id)
+            .is_some_and(RouteBreaker::is_degraded)
     }
 
     /// Decides whether this request may consult an upstream, and claims the
@@ -1223,11 +1245,10 @@ impl ModelGatewayService {
     /// Returns `true` when this request claimed a probe slot and must release
     /// it with [`Self::finish_attempt`], including on every error path.
     pub(crate) fn begin_attempt(&self, group_id: &str) -> GatewayResult<bool> {
-        let Ok(mut breakers) = self.breakers.lock() else {
-            return Err(GatewayError::Internal(
-                "the gateway breaker state is poisoned".to_string(),
-            ));
-        };
+        let mut breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let breaker = breakers.entry(group_id.to_string()).or_default();
         if !breaker.is_degraded() {
             return Ok(false);
@@ -1244,9 +1265,11 @@ impl ModelGatewayService {
         if !probe {
             return;
         }
-        if let Ok(mut breakers) = self.breakers.lock()
-            && let Some(breaker) = breakers.get_mut(group_id)
-        {
+        let mut breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(breaker) = breakers.get_mut(group_id) {
             breaker.probe_in_flight = false;
         }
     }
@@ -1259,9 +1282,10 @@ impl ModelGatewayService {
     /// Records one upstream success for a group, clearing its failure count
     /// and its degraded state.
     pub fn note_success(&self, group_id: &str) {
-        let Ok(mut breakers) = self.breakers.lock() else {
-            return;
-        };
+        let mut breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let breaker = breakers.entry(group_id.to_string()).or_default();
         breaker.consecutive_failures = 0;
         breaker.last_failure_at_ms = 0;
@@ -1288,9 +1312,10 @@ impl ModelGatewayService {
     /// consulted.
     pub fn note_failure(&self, group_id: &str) {
         let now = vibex_core::unix_timestamp_ms();
-        let Ok(mut breakers) = self.breakers.lock() else {
-            return;
-        };
+        let mut breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let breaker = breakers.entry(group_id.to_string()).or_default();
         // A failure older than the memory window starts a fresh count rather
         // than adding to a tally from an unrelated outage.
@@ -1341,25 +1366,28 @@ impl ModelGatewayService {
     }
 
     pub fn publish(&self, mut state: ModelGatewayRuntimeState) {
-        if let Ok(mut guard) = self.runtime.write() {
-            // A state transition that does not carry a start time keeps the one
-            // the listener already had: a degraded gateway is still the same
-            // uptime, and reporting "up since now" on every transition would
-            // make the number meaningless.
-            if state.started_at_ms.is_none() && state.status.is_listening() {
-                state.started_at_ms = guard
-                    .started_at_ms
-                    .or_else(|| Some(vibex_core::unix_timestamp_ms()));
-            }
-            *guard = state;
+        let mut guard = self
+            .runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A state transition that does not carry a start time keeps the one
+        // the listener already had: a degraded gateway is still the same
+        // uptime, and reporting "up since now" on every transition would
+        // make the number meaningless.
+        if state.started_at_ms.is_none() && state.status.is_listening() {
+            state.started_at_ms = guard
+                .started_at_ms
+                .or_else(|| Some(vibex_core::unix_timestamp_ms()));
         }
+        *guard = state;
     }
 
     /// Stops the listener. Idempotent.
     pub async fn shutdown(&self) {
-        if let Ok(mut shutting_down) = self.shutting_down.write() {
-            *shutting_down = true;
-        }
+        *self
+            .shutting_down
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
         self.stop_listener().await;
         let mut state = self.runtime_state();
         state.status = ModelGatewayStatus::Unavailable;
@@ -1943,24 +1971,24 @@ impl ModelGatewayService {
         &self,
         snapshot: &GatewaySnapshot,
     ) -> Vec<(ModelProviderProfileId, crate::route::MemberObservation)> {
-        let inflight = self
-            .inflight
-            .read()
-            .map(|entries| {
-                let mut counts = BTreeMap::<ModelProviderProfileId, u32>::new();
-                for entry in entries.iter() {
-                    *counts
-                        .entry(entry.model_provider_profile_id.clone())
-                        .or_insert(0) += 1;
-                }
-                counts
-            })
-            .unwrap_or_default();
+        let inflight = {
+            let entries = self
+                .inflight
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut counts = BTreeMap::<ModelProviderProfileId, u32>::new();
+            for entry in entries.iter() {
+                *counts
+                    .entry(entry.model_provider_profile_id.clone())
+                    .or_insert(0) += 1;
+            }
+            counts
+        };
         let latencies = self
             .recent_latency
             .lock()
-            .map(|entries| entries.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         snapshot
             .upstreams
             .iter()
@@ -1995,12 +2023,14 @@ impl ModelGatewayService {
         if latency_ms <= 0 {
             return;
         }
-        if let Ok(mut entries) = self.recent_latency.lock() {
-            let window = entries.entry(profile.clone()).or_default();
-            window.push_back(latency_ms);
-            while window.len() > 32 {
-                window.pop_front();
-            }
+        let mut entries = self
+            .recent_latency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let window = entries.entry(profile.clone()).or_default();
+        window.push_back(latency_ms);
+        while window.len() > 32 {
+            window.pop_front();
         }
     }
 
@@ -2251,10 +2281,14 @@ impl ModelGatewayService {
         endpoint_id: &str,
     ) -> GatewayResult<Option<WireProtocol>> {
         let key = (profile.clone(), endpoint_id.to_string());
-        if let Ok(cache) = self.lessons.read()
-            && let Some(protocol) = cache.get(&key)
+        if let Some(protocol) = self
+            .lessons
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .copied()
         {
-            return Ok(Some(*protocol));
+            return Ok(Some(protocol));
         }
         let stored = GatewayEndpointProtocolRepository::get(connection, profile, endpoint_id)
             .map_err(GatewayError::from)?;
@@ -2264,9 +2298,10 @@ impl ModelGatewayService {
         else {
             return Ok(None);
         };
-        if let Ok(mut cache) = self.lessons.write() {
-            cache.insert(key, protocol);
-        }
+        self.lessons
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, protocol);
         Ok(Some(protocol))
     }
 
@@ -2281,9 +2316,10 @@ impl ModelGatewayService {
         endpoint_id: &str,
         protocol: WireProtocol,
     ) {
-        if let Ok(mut cache) = self.lessons.write() {
-            cache.insert((profile.clone(), endpoint_id.to_string()), protocol);
-        }
+        self.lessons
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((profile.clone(), endpoint_id.to_string()), protocol);
         let Ok(connection) = self.connection() else {
             return;
         };
@@ -2303,7 +2339,11 @@ impl ModelGatewayService {
         &self,
         prepared: &PreparedCall,
     ) -> GatewayResult<(UpstreamAttempt, KeyReference)> {
-        if self.shutting_down.read().map(|flag| *flag).unwrap_or(false) {
+        if *self
+            .shutting_down
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
             self.finish_attempt(
                 prepared.group_id.as_deref().unwrap_or_default(),
                 prepared.probe,
@@ -3252,6 +3292,73 @@ impl Drop for ProbeGuard<'_> {
         if self.armed {
             self.service.finish_attempt(&self.group, true);
         }
+    }
+}
+
+/// Removes a pending failover prompt from [`ModelGatewayService::failover_asks`]
+/// if [`ModelGatewayService::ask_failover`] exits early or is cancelled.
+struct FailoverAskGuard<'a> {
+    service: &'a ModelGatewayService,
+    prompt_id: String,
+    armed: bool,
+}
+
+impl Drop for FailoverAskGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.service
+                .failover_asks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.prompt_id);
+        }
+    }
+}
+
+/// Releases a prepared call's probe slot and in-flight table entry when the
+/// request handler future is dropped before [`ModelGatewayService::record`]
+/// (or a spawned streaming `forward` task) takes over cleanup.
+pub(crate) struct PreparedCallGuard {
+    service: Arc<ModelGatewayService>,
+    group_id: Option<String>,
+    probe: bool,
+    request_id: RequestId,
+    armed: bool,
+}
+
+impl PreparedCallGuard {
+    pub(crate) fn new(service: Arc<ModelGatewayService>, prepared: &PreparedCall) -> Self {
+        Self {
+            service,
+            group_id: prepared.group_id.clone(),
+            probe: prepared.probe,
+            request_id: prepared.request_id.clone(),
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(crate) fn rearm(&mut self, prepared: &PreparedCall) {
+        self.group_id = prepared.group_id.clone();
+        self.probe = prepared.probe;
+        self.request_id = prepared.request_id.clone();
+        self.armed = true;
+    }
+}
+
+impl Drop for PreparedCallGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(group_id) = self.group_id.as_deref() {
+            self.service.finish_attempt(group_id, self.probe);
+        }
+        self.service
+            .note_finished(&self.request_id, GatewayRequestOutcome::Failed);
     }
 }
 
@@ -4579,6 +4686,29 @@ fn transport_message(error: &reqwest::Error) -> String {
     truncate(&error.to_string())
 }
 
+/// Releases a streaming task's probe slot and in-flight entry if `forward`
+/// exits early (client closed the SSE receiver) or the spawned task is aborted.
+struct ForwardCleanupGuard<'a> {
+    service: &'a ModelGatewayService,
+    group_id: Option<&'a str>,
+    probe: bool,
+    request_id: &'a RequestId,
+    armed: bool,
+}
+
+impl Drop for ForwardCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(group_id) = self.group_id {
+            self.service.finish_attempt(group_id, self.probe);
+        }
+        self.service
+            .note_finished(self.request_id, GatewayRequestOutcome::Failed);
+    }
+}
+
 /// Streams one response to the client, recording what it carried.
 ///
 /// `adopt_pin` stores the Key this request used so the next turn of the same
@@ -4590,6 +4720,13 @@ pub(crate) async fn forward(
     key: &KeyReference,
     sender: mpsc::Sender<Result<bytes::Bytes, GatewayError>>,
 ) {
+    let mut cleanup = ForwardCleanupGuard {
+        service: &service,
+        group_id: prepared.group_id.as_deref(),
+        probe: prepared.probe,
+        request_id: &prepared.request_id,
+        armed: true,
+    };
     let tool_names = prepared.tool_names.clone();
     let UpstreamAttempt {
         body,
@@ -4811,6 +4948,7 @@ pub(crate) async fn forward(
         let _ = sender.send(Ok(bytes::Bytes::from(frame))).await;
     }
 
+    cleanup.armed = false;
     service.record(
         &prepared,
         &RequestOutcome {
@@ -4961,7 +5099,37 @@ pub(crate) async fn gather(
     // knows the name it declared, so the rewritten form is translated back
     // before the reply is rendered in the client's protocol.
     tool_names.restore_response(&mut response);
-    let rendered = render_response(prepared.inbound, &response)?;
+    let rendered = match render_response(prepared.inbound, &response) {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            service.record(
+                prepared,
+                &RequestOutcome {
+                    kind: GatewayRequestOutcome::Failed,
+                    profile_id: Some(profile_id.clone()),
+                    target: Some(target),
+                    skipped_cooling: prepared
+                        .member(&profile_id)
+                        .map(|member| member.skipped_cooling)
+                        .unwrap_or(0),
+                    skipped_over_limit: prepared
+                        .member(&profile_id)
+                        .map(|member| member.skipped_over_limit)
+                        .unwrap_or(0),
+                    credential: Some(key.id.clone()),
+                    status: Some(error.status()),
+                    usage,
+                    latency_ms: Some(started.elapsed().as_millis() as i64),
+                    served: (!response.model.is_empty()).then(|| response.model.clone()),
+                    failed_attempts,
+                    skipped_members,
+                    error_code: Some(error.code().to_string()),
+                    error_message: Some(vibex_core::gateway_diagnostic_text(&error.message())),
+                },
+            );
+            return Err(error);
+        }
+    };
     if let Some(conversation) = prepared.conversation.as_deref() {
         service.pin_conversation(conversation, &profile_id, &key.id);
     }
@@ -6136,5 +6304,203 @@ mod inflight_tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.stats(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn dropping_ask_failover_mid_wait_removes_pending_entry() {
+        let service = service();
+        let (asked_tx, asked_rx) = tokio::sync::oneshot::channel();
+        let asked_tx = StdMutex::new(Some(asked_tx));
+        service.set_event_sink(Arc::new(move |event| {
+            if matches!(event, vibex_core::GatewayEvent::FailoverAsked(_))
+                && let Some(tx) = asked_tx.lock().unwrap().take()
+            {
+                let _ = tx.send(());
+            }
+        }));
+
+        let now = vibex_core::unix_timestamp_ms();
+        let prompt = vibex_core::GatewayFailoverPrompt {
+            id: RequestId::new(),
+            model_route_id: "group-cancel".to_string(),
+            route_name: "Primary".to_string(),
+            model: "route/group-cancel".to_string(),
+            from_profile_id: ModelProviderProfileId::new(),
+            from_name: "A".to_string(),
+            to_profile_id: ModelProviderProfileId::new(),
+            to_name: "B".to_string(),
+            expires_at_ms: now + 30_000,
+            asked_at_ms: now,
+        };
+        let prompt_id = prompt.id.clone();
+
+        let service_task = Arc::clone(&service);
+        let task = tokio::spawn(async move { service_task.ask_failover(prompt).await });
+
+        asked_rx.await.expect("failover prompt must be published");
+        assert!(
+            service
+                .failover_asks
+                .lock()
+                .unwrap()
+                .contains_key(prompt_id.as_str()),
+            "prompt must be registered while awaiting answer"
+        );
+
+        task.abort();
+        let _ = task.await;
+        assert!(
+            !service
+                .failover_asks
+                .lock()
+                .unwrap()
+                .contains_key(prompt_id.as_str()),
+            "dropping ask_failover mid-wait must remove prompt from failover_asks"
+        );
+        assert!(
+            !service.answer_failover(&prompt_id, vibex_core::GatewayFailoverAnswer::Switch),
+            "cancelled prompt must not remain answerable"
+        );
+    }
+
+    fn test_prepared_call(group_id: &str, probe: bool, stream: bool) -> PreparedCall {
+        PreparedCall {
+            inbound: WireProtocol::ChatCompletions,
+            requested_model: format!("route/{group_id}"),
+            members: Vec::new(),
+            agent_id: Some("codex".to_string()),
+            conversation: None,
+            session: None,
+            stream,
+            user_agent: None,
+            group_id: Some(group_id.to_string()),
+            probe,
+            request_id: RequestId::new(),
+            route_name: "Test Route".to_string(),
+            failover: vibex_core::GatewayFailover::Auto,
+            patience_ms: None,
+            route_decision: vibex_core::GatewayRouteDecisionTrace::default(),
+            retries: 0,
+            pinned: false,
+            tool_names: ToolNameMap::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_prepared_call_guard_and_aborted_forward_release_probe_and_inflight() {
+        let service = service();
+        let group_id = "group-probe-cancel";
+        for _ in 0..ModelGatewayService::DEGRADE_AFTER_FAILURES {
+            service.note_failure(group_id);
+        }
+        assert!(service.group_is_degraded(group_id));
+
+        // 1. PreparedCallGuard dropped mid-flight releases probe_in_flight and inflight.
+        assert!(service.begin_attempt(group_id).unwrap());
+        assert!(
+            service.begin_attempt(group_id).is_err(),
+            "second caller must be refused while probe is held"
+        );
+        let prepared = test_prepared_call(group_id, true, false);
+        service.note_inflight(inflight(&prepared.request_id, 1));
+        assert_eq!(service.inflight_requests().len(), 1);
+
+        let guard = PreparedCallGuard::new(Arc::clone(&service), &prepared);
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+
+        assert!(
+            service.inflight_requests().is_empty(),
+            "dropping PreparedCallGuard must clear inflight"
+        );
+        assert!(
+            service.begin_attempt(group_id).unwrap(),
+            "dropping PreparedCallGuard must release degraded group's probe slot"
+        );
+
+        // 2. Aborting a streaming forward() task also releases probe_in_flight and inflight.
+        let stream_prepared = test_prepared_call(group_id, true, true);
+        service.note_inflight(inflight(&stream_prepared.request_id, 1));
+        let (tx, _rx) = mpsc::channel(4);
+        let attempt = UpstreamAttempt {
+            body: futures_util::stream::pending().boxed(),
+            prefetched: Vec::new(),
+            target: WireProtocol::ChatCompletions,
+            passthrough: true,
+            profile_id: ModelProviderProfileId::new(),
+            failed_attempts: Vec::new(),
+            skipped_members: Vec::new(),
+        };
+        let key = KeyReference {
+            id: RequestId::new(),
+        };
+        let service_for_forward = Arc::clone(&service);
+        let forward_task = tokio::spawn(async move {
+            forward(service_for_forward, stream_prepared, attempt, &key, tx).await;
+        });
+        tokio::task::yield_now().await;
+        forward_task.abort();
+        let _ = forward_task.await;
+
+        assert!(
+            service.inflight_requests().is_empty(),
+            "aborting forward must clear inflight"
+        );
+        assert!(
+            service.begin_attempt(group_id).unwrap(),
+            "aborting forward must release degraded group's probe slot"
+        );
+        service.finish_attempt(group_id, true);
+    }
+
+    #[test]
+    fn service_recovers_from_poisoned_locks() {
+        let service = service();
+        let svc = Arc::clone(&service);
+        let _ = std::thread::spawn(move || {
+            let _b = svc.breakers.lock().unwrap();
+            let _i = svc.inflight.write().unwrap();
+            let _f = svc.failover_asks.lock().unwrap();
+            let _l = svc.recent_latency.lock().unwrap();
+            let _ls = svc.lessons.write().unwrap();
+            let _sn = svc.snapshot.write().unwrap();
+            let _rt = svc.runtime.write().unwrap();
+            let _sd = svc.shutting_down.write().unwrap();
+            let _ev = svc.events.write().unwrap();
+            let _li = svc.listener.lock().unwrap();
+            panic!("poison all service locks");
+        })
+        .join();
+
+        assert!(service.breakers.is_poisoned());
+        assert!(service.inflight.is_poisoned());
+        assert!(service.failover_asks.is_poisoned());
+        assert!(service.recent_latency.is_poisoned());
+        assert!(service.lessons.is_poisoned());
+        assert!(service.snapshot.is_poisoned());
+        assert!(service.runtime.is_poisoned());
+        assert!(service.shutting_down.is_poisoned());
+        assert!(service.events.is_poisoned());
+        assert!(service.listener.is_poisoned());
+
+        service.note_failure("poison-group");
+        assert!(service.begin_attempt("poison-group").is_ok());
+        service.finish_attempt("poison-group", true);
+        let req_id = RequestId::new();
+        service.note_inflight(inflight(&req_id, 1));
+        assert_eq!(service.inflight_requests().len(), 1);
+        service.note_finished(&req_id, GatewayRequestOutcome::Ok);
+        assert!(service.inflight_requests().is_empty());
+        service.note_latency(&ModelProviderProfileId::new(), 42);
+        service.invalidate_snapshot();
+        assert!(
+            !service.answer_failover(&RequestId::new(), vibex_core::GatewayFailoverAnswer::Switch)
+        );
+        let _ = service.runtime_state();
     }
 }

@@ -26,6 +26,8 @@ const RPM_WINDOW: Duration = Duration::from_secs(60);
 /// A little slack, because a request scheduled at the edge of a window arrives
 /// at the vendor marginally later.
 const RPM_SLACK: Duration = Duration::from_secs(1);
+/// Opportunistically prune idle rolling-minute windows once this many keys accumulate.
+const IDLE_MINUTE_PRUNE_THRESHOLD: usize = 64;
 
 /// One account's in-flight budget and waiting requests.
 #[derive(Debug, Default)]
@@ -63,9 +65,45 @@ pub struct Permit {
 #[derive(Clone, Debug)]
 struct LimiterHandle(std::sync::Arc<Limiter>);
 
+/// Removes a queued waiter's ticket if its `acquire` future is dropped or times
+/// out before receiving a slot, preventing FIFO head-of-line deadlocks.
+struct QueueTicketGuard<'a> {
+    limiter: &'a Limiter,
+    who: &'a str,
+    ticket: u64,
+    armed: bool,
+}
+
+impl Drop for QueueTicketGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut lanes = self.limiter.lock_lanes();
+        if let Some(lane) = lanes.get_mut(self.who) {
+            lane.queue.retain(|queued| *queued != self.ticket);
+            if lane.busy == 0 && lane.queue.is_empty() {
+                lanes.remove(self.who);
+            }
+        }
+    }
+}
+
 impl Limiter {
     pub fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self::default())
+    }
+
+    fn lock_lanes(&self) -> std::sync::MutexGuard<'_, HashMap<String, Lane>> {
+        self.lanes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_minutes(&self) -> std::sync::MutexGuard<'_, HashMap<String, MinuteWindow>> {
+        self.minutes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Reserves a slot for `who`, waiting up to `wait` when the lane is full.
@@ -93,9 +131,7 @@ impl Limiter {
         let deadline = now + wait;
         {
             let ticket = {
-                let mut lanes = self.lanes.lock().map_err(|_| {
-                    GatewayError::Internal("the gateway lane state is poisoned".to_string())
-                })?;
+                let mut lanes = self.lock_lanes();
                 let lane = lanes.entry(who.to_string()).or_default();
                 lane.limit = limit;
                 if lane.busy < limit && lane.queue.is_empty() {
@@ -123,15 +159,20 @@ impl Limiter {
                 ticket
             };
 
+            let mut guard = QueueTicketGuard {
+                limiter: self.as_ref(),
+                who,
+                ticket,
+                armed: true,
+            };
+
             // Wait to be granted, or give up at the deadline. The tiny poll
             // keeps this free of a per-lane condition variable while remaining
             // correct: a released permit is observed within one tick.
             let poll = Duration::from_millis(2);
             loop {
                 let granted = {
-                    let mut lanes = self.lanes.lock().map_err(|_| {
-                        GatewayError::Internal("the gateway lane state is poisoned".to_string())
-                    })?;
+                    let mut lanes = self.lock_lanes();
                     let lane = lanes.entry(who.to_string()).or_default();
                     if lane.queue.front() == Some(&ticket) && lane.busy < lane.limit {
                         lane.queue.pop_front();
@@ -142,6 +183,7 @@ impl Limiter {
                     }
                 };
                 if granted {
+                    guard.armed = false;
                     return Ok(Permit {
                         limiter: LimiterHandle(std::sync::Arc::clone(self)),
                         who: who.to_string(),
@@ -149,12 +191,6 @@ impl Limiter {
                     });
                 }
                 if Instant::now() >= deadline {
-                    let mut lanes = self.lanes.lock().map_err(|_| {
-                        GatewayError::Internal("the gateway lane state is poisoned".to_string())
-                    })?;
-                    if let Some(lane) = lanes.get_mut(who) {
-                        lane.queue.retain(|queued| *queued != ticket);
-                    }
                     return Err(GatewayError::Upstream {
                         status: 429,
                         message: format!(
@@ -184,12 +220,15 @@ impl Limiter {
         let deadline = Instant::now() + wait;
         loop {
             let at = {
-                let mut minutes = self.minutes.lock().map_err(|_| {
-                    GatewayError::Internal("the gateway rate state is poisoned".to_string())
-                })?;
-                let window = minutes.entry(who.to_string()).or_default();
                 let now = Instant::now();
                 let horizon = now.checked_sub(RPM_WINDOW + RPM_SLACK).unwrap_or(now);
+                let mut minutes = self.lock_minutes();
+                if minutes.len() >= IDLE_MINUTE_PRUNE_THRESHOLD {
+                    minutes.retain(|_, window| {
+                        window.starts.back().is_some_and(|last| *last > horizon)
+                    });
+                }
+                let window = minutes.entry(who.to_string()).or_default();
                 while window.starts.front().is_some_and(|start| *start <= horizon) {
                     window.starts.pop_front();
                 }
@@ -214,7 +253,7 @@ impl Limiter {
                     status: 429,
                     message: format!(
                         "this account's {limit}-request minute is full; retry in {}s",
-                        at.duration_since(Instant::now()).as_secs() + 1
+                        at.saturating_duration_since(Instant::now()).as_secs() + 1
                     ),
                 });
             }
@@ -223,9 +262,8 @@ impl Limiter {
     }
 
     fn release(&self, who: &str) {
-        if let Ok(mut lanes) = self.lanes.lock()
-            && let Some(lane) = lanes.get_mut(who)
-        {
+        let mut lanes = self.lock_lanes();
+        if let Some(lane) = lanes.get_mut(who) {
             lane.busy = lane.busy.saturating_sub(1);
             if lane.busy == 0 && lane.queue.is_empty() {
                 lanes.remove(who);
@@ -235,19 +273,17 @@ impl Limiter {
 
     /// How many requests are in flight for `who`, for tests and diagnostics.
     pub fn in_flight(&self, who: &str) -> u32 {
-        self.lanes
-            .lock()
-            .ok()
-            .and_then(|lanes| lanes.get(who).map(|lane| lane.busy))
+        self.lock_lanes()
+            .get(who)
+            .map(|lane| lane.busy)
             .unwrap_or(0)
     }
 
     /// How many requests are waiting for `who`.
     pub fn queued(&self, who: &str) -> usize {
-        self.lanes
-            .lock()
-            .ok()
-            .and_then(|lanes| lanes.get(who).map(|lane| lane.queue.len()))
+        self.lock_lanes()
+            .get(who)
+            .map(|lane| lane.queue.len())
             .unwrap_or(0)
     }
 }
@@ -424,5 +460,147 @@ mod tests {
         assert_eq!(limiter.in_flight("key-a"), 1);
         assert_eq!(limiter.in_flight("key-b"), 1);
         drop(second);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_waiter_unblocks_the_next_caller() {
+        let limiter = Limiter::new();
+        let active = limiter
+            .acquire("key", Some(1), None, wait(), Instant::now())
+            .await
+            .unwrap();
+
+        let limiter_first = Arc::clone(&limiter);
+        let first_waiter = tokio::spawn(async move {
+            limiter_first
+                .acquire("key", Some(1), None, wait(), Instant::now())
+                .await
+        });
+        while limiter.queued("key") < 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        let limiter_second = Arc::clone(&limiter);
+        let second_waiter = tokio::spawn(async move {
+            limiter_second
+                .acquire("key", Some(1), None, wait(), Instant::now())
+                .await
+        });
+        while limiter.queued("key") < 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // Cancel the head-of-queue waiter while it is sleeping.
+        first_waiter.abort();
+        let _ = first_waiter.await;
+        assert_eq!(limiter.queued("key"), 1);
+
+        // Once the active slot is released, the second waiter must immediately
+        // acquire it rather than deadlocking behind the cancelled ticket.
+        drop(active);
+        let granted = tokio::time::timeout(Duration::from_millis(250), second_waiter)
+            .await
+            .expect("second waiter must not deadlock behind cancelled head")
+            .expect("second waiter task must not panic")
+            .expect("second waiter must receive the released slot");
+        assert_eq!(limiter.in_flight("key"), 1);
+        assert_eq!(limiter.queued("key"), 0);
+        drop(granted);
+        assert_eq!(limiter.in_flight("key"), 0);
+        assert!(limiter.lock_lanes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reserve_minute_handles_zero_wait_and_prunes_expired_idle_windows() {
+        let limiter = Limiter::new();
+        let now = Instant::now();
+        let expired = now.checked_sub(RPM_WINDOW + RPM_SLACK).unwrap_or(now);
+        {
+            let mut minutes = limiter.lock_minutes();
+            for idx in 0..IDLE_MINUTE_PRUNE_THRESHOLD {
+                let mut window = MinuteWindow::default();
+                window.starts.push_back(expired);
+                minutes.insert(format!("stale-{idx}"), window);
+            }
+            let mut active = MinuteWindow::default();
+            active.starts.push_back(now);
+            minutes.insert("active".to_string(), active);
+        }
+
+        // Trigger opportunistic pruning on a fresh key with zero wait.
+        limiter
+            .reserve_minute("fresh", Some(1), Duration::ZERO)
+            .await
+            .unwrap();
+        {
+            let minutes = limiter.lock_minutes();
+            assert!(
+                minutes.contains_key("active"),
+                "active window must be preserved"
+            );
+            assert!(
+                minutes.contains_key("fresh"),
+                "newly reserved window must be present"
+            );
+            assert_eq!(
+                minutes.len(),
+                2,
+                "expired idle windows must be pruned once threshold is reached"
+            );
+        }
+
+        // With Duration::ZERO wait on a full window (including right near the
+        // window boundary), reserve_minute must return 429 without panicking.
+        let err = limiter
+            .reserve_minute("fresh", Some(1), Duration::ZERO)
+            .await
+            .expect_err("full window with zero wait must fail with 429");
+        assert_eq!(err.status(), 429);
+
+        if let Some(near_boundary) =
+            Instant::now().checked_sub(RPM_WINDOW + RPM_SLACK - Duration::from_millis(2))
+        {
+            {
+                let mut minutes = limiter.lock_minutes();
+                let mut window = MinuteWindow::default();
+                window.starts.push_back(near_boundary);
+                minutes.insert("boundary".to_string(), window);
+            }
+            let _ = limiter
+                .reserve_minute("boundary", Some(1), Duration::ZERO)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn limiter_recovers_from_poisoned_mutexes() {
+        let limiter = Limiter::new();
+        let poisoned_lanes = Arc::clone(&limiter);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_lanes.lanes.lock().unwrap();
+            panic!("poison lanes");
+        })
+        .join();
+        let poisoned_minutes = Arc::clone(&limiter);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_minutes.minutes.lock().unwrap();
+            panic!("poison minutes");
+        })
+        .join();
+        assert!(limiter.lanes.is_poisoned());
+        assert!(limiter.minutes.is_poisoned());
+
+        let permit = limiter
+            .acquire("key", Some(1), None, wait(), Instant::now())
+            .await
+            .expect("acquire must recover poisoned lanes mutex");
+        assert_eq!(limiter.in_flight("key"), 1);
+        drop(permit);
+        assert_eq!(limiter.in_flight("key"), 0);
+
+        limiter
+            .reserve_minute("key", Some(2), Duration::ZERO)
+            .await
+            .expect("reserve_minute must recover poisoned minutes mutex");
     }
 }

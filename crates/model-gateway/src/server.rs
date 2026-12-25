@@ -282,6 +282,7 @@ async fn serve(
             return service.error_response(protocol, &error);
         }
     };
+    let mut guard = crate::service::PreparedCallGuard::new(Arc::clone(&service), &prepared);
     // Patience is a route's willingness to wait out a transient failure after
     // every member refused and before a byte reached the client. The loop
     // re-prepares, which is what refreshes Key cooldowns and member rotation;
@@ -293,6 +294,9 @@ async fn serve(
         .map(|millis| std::time::Instant::now() + std::time::Duration::from_millis(millis));
     let mut retries = 0u32;
     let mut attempt_result = service.open_attempt(&prepared).await;
+    if attempt_result.is_err() {
+        guard.disarm();
+    }
     while let Err(error) = &attempt_result {
         let Some(deadline) = patience_deadline else {
             break;
@@ -312,7 +316,11 @@ async fn serve(
         match service.prepare(protocol, &headers, &body).await {
             Ok(fresh) => {
                 prepared = fresh;
+                guard.rearm(&prepared);
                 attempt_result = service.open_attempt(&prepared).await;
+                if attempt_result.is_err() {
+                    guard.disarm();
+                }
             }
             Err(error) => {
                 // The re-read can fail for a recoverable reason too: every Key
@@ -341,7 +349,9 @@ async fn serve(
     };
 
     if !prepared.stream {
-        return match crate::service::gather(&service, &prepared, attempt, &key).await {
+        let result = crate::service::gather(&service, &prepared, attempt, &key).await;
+        guard.disarm();
+        return match result {
             Ok(value) => json_response(StatusCode::OK, &value),
             Err(error) => service.error_response(protocol, &error),
         };
@@ -350,6 +360,7 @@ async fn serve(
     let (sender, receiver) = mpsc::channel::<Result<bytes::Bytes, GatewayError>>(16);
     let service_for_forward = Arc::clone(&service);
     let prepared_for_forward = prepared.clone();
+    guard.disarm();
     tokio::spawn(async move {
         crate::service::forward(
             service_for_forward,
@@ -523,5 +534,63 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("vibex-claude")
         );
+    }
+
+    #[test]
+    fn prepared_call_guard_rearm_and_disarm_track_probe_lifecycle() {
+        let service = ModelGatewayService::new(
+            std::env::temp_dir().join(format!(
+                "vibex-server-guard-{}.db",
+                vibex_core::RequestId::new().as_str()
+            )),
+            vibex_config_switch::ProviderConfigService::new(std::env::temp_dir().join(format!(
+                "vibex-server-guard-cfg-{}.db",
+                vibex_core::RequestId::new().as_str()
+            ))),
+            crate::service::GatewayLimits::default(),
+        );
+        let group_id = "group-server-guard";
+        for _ in 0..ModelGatewayService::DEGRADE_AFTER_FAILURES {
+            service.note_failure(group_id);
+        }
+        assert!(service.begin_attempt(group_id).unwrap());
+
+        let first = crate::service::PreparedCall {
+            inbound: WireProtocol::ChatCompletions,
+            requested_model: format!("route/{group_id}"),
+            members: Vec::new(),
+            agent_id: None,
+            conversation: None,
+            session: None,
+            stream: false,
+            user_agent: None,
+            group_id: Some(group_id.to_string()),
+            probe: true,
+            request_id: vibex_core::RequestId::new(),
+            route_name: "Guard Route".to_string(),
+            failover: vibex_core::GatewayFailover::Auto,
+            patience_ms: None,
+            route_decision: vibex_core::GatewayRouteDecisionTrace::default(),
+            retries: 0,
+            pinned: false,
+            tool_names: Default::default(),
+        };
+        let mut guard = crate::service::PreparedCallGuard::new(Arc::clone(&service), &first);
+        // Disarming simulates open_attempt returning Err after already calling record().
+        guard.disarm();
+        // Rearming simulates a patience retry acquiring a fresh probe slot.
+        let second = crate::service::PreparedCall {
+            request_id: vibex_core::RequestId::new(),
+            ..first.clone()
+        };
+        guard.rearm(&second);
+        drop(guard);
+
+        // Probe slot must now be released so the next request can probe.
+        assert!(
+            service.begin_attempt(group_id).unwrap(),
+            "dropping rearmed PreparedCallGuard must release probe slot"
+        );
+        service.finish_attempt(group_id, true);
     }
 }

@@ -210,9 +210,11 @@ impl TerminalManager {
     }
 
     fn advance_output_tap_generation(&self, terminal_id: &TerminalId, generation: u64) {
-        if let Ok(mut taps) = self.output_taps.lock()
-            && let Some(entry) = taps.get_mut(terminal_id)
-        {
+        let mut taps = self
+            .output_taps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = taps.get_mut(terminal_id) {
             entry.generation = Some(generation);
         }
     }
@@ -223,8 +225,11 @@ impl TerminalManager {
         expected_generation: u64,
         previous_generation: u64,
     ) {
-        if let Ok(mut taps) = self.output_taps.lock()
-            && let Some(entry) = taps.get_mut(terminal_id)
+        let mut taps = self
+            .output_taps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = taps.get_mut(terminal_id)
             && entry.generation == Some(expected_generation)
         {
             entry.generation = Some(previous_generation);
@@ -232,11 +237,13 @@ impl TerminalManager {
     }
 
     fn clear_output_tap_for_generation(&self, terminal_id: &TerminalId, expected_generation: u64) {
-        if let Ok(mut taps) = self.output_taps.lock()
-            && taps.get(terminal_id).is_some_and(|entry| {
-                entry.generation == Some(expected_generation) || entry.generation.is_none()
-            })
-        {
+        let mut taps = self
+            .output_taps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if taps.get(terminal_id).is_some_and(|entry| {
+            entry.generation == Some(expected_generation) || entry.generation.is_none()
+        }) {
             taps.remove(terminal_id);
         }
     }
@@ -251,9 +258,10 @@ impl TerminalManager {
     /// builds terminals before the browser service they report to, and the
     /// reader threads already running pick the observer up from the shared slot.
     pub fn set_output_observer(&self, observer: TerminalOutputObserver) {
-        if let Ok(mut slot) = self.output_observer.lock() {
-            *slot = Some(observer);
-        }
+        *self
+            .output_observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
     }
 
     /// Registers a byte tap for one terminal.
@@ -264,17 +272,20 @@ impl TerminalManager {
         let generation = self
             .sessions
             .lock()
-            .ok()
-            .and_then(|sessions| sessions.get(terminal_id).map(|entry| entry.generation));
-        if let Ok(mut taps) = self.output_taps.lock() {
-            taps.insert(terminal_id.clone(), OutputTapEntry { tap, generation });
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(terminal_id)
+            .map(|entry| entry.generation);
+        self.output_taps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(terminal_id.clone(), OutputTapEntry { tap, generation });
     }
 
     pub fn clear_output_tap(&self, terminal_id: &TerminalId) {
-        if let Ok(mut taps) = self.output_taps.lock() {
-            taps.remove(terminal_id);
-        }
+        self.output_taps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(terminal_id);
     }
 
     pub fn list(&self, workspace_id: &WorkspaceId) -> VibexResult<Vec<TerminalSession>> {
@@ -739,12 +750,10 @@ impl TerminalManager {
         let handle = self.runtime_handle(terminal_id)?;
         let mut runtime = lock_runtime(&handle)?;
         refresh_exit_status(&mut runtime)?;
-        let buffer = runtime.buffer.lock().map_err(|_| {
-            VibexError::process(
-                "terminal_buffer_poisoned",
-                "terminal output buffer lock failed",
-            )
-        })?;
+        let buffer = runtime
+            .buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(TerminalSnapshot {
             session: runtime.session.clone(),
             chunks: buffer.chunks.iter().cloned().collect(),
@@ -773,12 +782,10 @@ impl TerminalManager {
         let handle = self.runtime_handle(terminal_id)?;
         let mut runtime = lock_runtime(&handle)?;
         refresh_exit_status(&mut runtime)?;
-        let buffer = runtime.buffer.lock().map_err(|_| {
-            VibexError::process(
-                "terminal_buffer_poisoned",
-                "terminal output buffer lock failed",
-            )
-        })?;
+        let buffer = runtime
+            .buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let raw = buffer.raw.as_ref().ok_or_else(|| {
             VibexError::capability(
                 "terminal_raw_observation_disabled",
@@ -810,9 +817,9 @@ impl TerminalManager {
         }
         let writer = Arc::clone(&runtime.writer);
         drop(runtime);
-        let mut writer = writer.lock().map_err(|_| {
-            VibexError::process("terminal_writer_poisoned", "terminal writer lock failed")
-        })?;
+        let mut writer = writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         writer.write_all(data).map_err(|err| {
             VibexError::process("terminal_write_failed", "failed to write to terminal")
                 .with_diagnostic("error", err.to_string())
@@ -1146,7 +1153,11 @@ impl TerminalManager {
             }
             stopped_ids.push(terminal_id);
         }
-        if let Ok(mut taps) = self.output_taps.lock() {
+        {
+            let mut taps = self
+                .output_taps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for terminal_id in stopped_ids {
                 taps.remove(&terminal_id);
             }
@@ -1161,9 +1172,10 @@ impl TerminalManager {
     fn lock_sessions(
         &self,
     ) -> VibexResult<std::sync::MutexGuard<'_, HashMap<TerminalId, RegisteredTerminal>>> {
-        self.sessions.lock().map_err(|_| {
-            VibexError::process("terminal_manager_poisoned", "terminal manager lock failed")
-        })
+        Ok(self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
     fn runtime_handle(&self, terminal_id: &TerminalId) -> VibexResult<TerminalRuntimeHandle> {
@@ -1179,9 +1191,9 @@ impl TerminalManager {
 fn lock_runtime(
     handle: &TerminalRuntimeHandle,
 ) -> VibexResult<std::sync::MutexGuard<'_, TerminalRuntime>> {
-    handle.lock().map_err(|_| {
-        VibexError::process("terminal_runtime_poisoned", "terminal runtime lock failed")
-    })
+    Ok(handle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
 
 fn raw_chunks_from(
@@ -1230,30 +1242,32 @@ fn spawn_reader_thread(
                     push_raw_output(&buffer, &bytes[..count]);
                     let observer = output_observer
                         .lock()
-                        .ok()
-                        .and_then(|slot| slot.as_ref().map(Arc::clone));
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_ref()
+                        .map(Arc::clone);
                     if let Some(observer) = observer {
                         observer(&terminal_id, &workspace_id, &bytes[..count]);
                     }
                     // A tap must only enqueue: this is the PTY reader thread.
-                    let tap = output_taps.lock().ok().and_then(|taps| {
-                        taps.get(&terminal_id)
-                            .filter(|entry| {
-                                entry.generation.is_none_or(|tap_gen| tap_gen == generation)
-                            })
-                            .map(|entry| Arc::clone(&entry.tap))
-                    });
+                    let tap = output_taps
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&terminal_id)
+                        .filter(|entry| {
+                            entry.generation.is_none_or(|tap_gen| tap_gen == generation)
+                        })
+                        .map(|entry| Arc::clone(&entry.tap));
                     if let Some(tap) = tap {
                         tap(&terminal_id, &bytes[..count]);
                     }
                     let Some(writer) = writer.upgrade() else {
                         break;
                     };
-                    let output = match writer.lock() {
-                        Ok(mut writer) => {
-                            compatibility_responder.filter(&bytes[..count], writer.as_mut())
-                        }
-                        Err(_) => break,
+                    let output = {
+                        let mut writer = writer
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        compatibility_responder.filter(&bytes[..count], writer.as_mut())
                     };
                     push_output_chunk(&terminal_id, &buffer, output);
                 }
@@ -1261,10 +1275,12 @@ fn spawn_reader_thread(
             }
         }
         push_output_chunk(&terminal_id, &buffer, compatibility_responder.flush());
-        if let Ok(mut taps) = output_taps.lock()
-            && taps
-                .get(&terminal_id)
-                .is_some_and(|entry| entry.generation == Some(generation))
+        let mut taps = output_taps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if taps
+            .get(&terminal_id)
+            .is_some_and(|entry| entry.generation == Some(generation))
         {
             taps.remove(&terminal_id);
         }
@@ -1292,9 +1308,9 @@ fn push_raw_output(buffer: &Arc<Mutex<TerminalBuffer>>, output: &[u8]) {
     if output.is_empty() {
         return;
     }
-    let Ok(mut buffer) = buffer.lock() else {
-        return;
-    };
+    let mut buffer = buffer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(raw) = buffer.raw.as_mut() else {
         return;
     };
@@ -1328,18 +1344,19 @@ fn push_output_chunk(
     }
 
     let data = String::from_utf8_lossy(&output).to_string();
-    if let Ok(mut buffer) = buffer.lock() {
-        let sequence = buffer.next_sequence;
-        buffer.next_sequence += 1;
-        buffer.chunks.push_back(TerminalOutputChunk {
-            terminal_id: terminal_id.clone(),
-            sequence,
-            data,
-            timestamp_ms: unix_timestamp_ms(),
-        });
-        while buffer.chunks.len() > buffer.capacity {
-            buffer.chunks.pop_front();
-        }
+    let mut buffer = buffer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let sequence = buffer.next_sequence;
+    buffer.next_sequence += 1;
+    buffer.chunks.push_back(TerminalOutputChunk {
+        terminal_id: terminal_id.clone(),
+        sequence,
+        data,
+        timestamp_ms: unix_timestamp_ms(),
+    });
+    while buffer.chunks.len() > buffer.capacity {
+        buffer.chunks.pop_front();
     }
 }
 
@@ -3051,5 +3068,114 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn terminal_manager_and_reader_recover_from_poisoned_mutexes() {
+        let manager = TerminalManager::with_raw_observation_capacity(64, 64 * 1024);
+        let sessions = Arc::clone(&manager.sessions);
+        let _ = thread::spawn(move || {
+            let _guard = sessions.lock().unwrap();
+            panic!("poison sessions");
+        })
+        .join();
+        let observer = Arc::clone(&manager.output_observer);
+        let _ = thread::spawn(move || {
+            let _guard = observer.lock().unwrap();
+            panic!("poison observer");
+        })
+        .join();
+        let taps = Arc::clone(&manager.output_taps);
+        let _ = thread::spawn(move || {
+            let _guard = taps.lock().unwrap();
+            panic!("poison taps");
+        })
+        .join();
+
+        assert!(manager.sessions.is_poisoned());
+        assert!(manager.output_observer.is_poisoned());
+        assert!(manager.output_taps.is_poisoned());
+
+        let workspace_id = WorkspaceId::new();
+        assert!(manager.list(&workspace_id).unwrap().is_empty());
+        assert_eq!(manager.active_count(), 0);
+
+        let terminal_id = TerminalId::new();
+        let seen_obs = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let seen_obs_cb = Arc::clone(&seen_obs);
+        manager.set_output_observer(Arc::new(move |_, _, bytes| {
+            seen_obs_cb.lock().unwrap().extend_from_slice(bytes);
+        }));
+
+        let seen_tap = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let seen_tap_cb = Arc::clone(&seen_tap);
+        manager.set_output_tap(
+            &terminal_id,
+            Arc::new(move |_, bytes| {
+                seen_tap_cb.lock().unwrap().extend_from_slice(bytes);
+            }),
+        );
+
+        let buffer = Arc::new(Mutex::new(TerminalBuffer {
+            chunks: VecDeque::new(),
+            next_sequence: 1,
+            capacity: 8,
+            raw: Some(RawTerminalBuffer {
+                chunks: VecDeque::new(),
+                next_sequence: 1,
+                retained_bytes: 0,
+                capacity_bytes: 1024,
+                dropped_chunks: 0,
+            }),
+        }));
+        let buf_poison = Arc::clone(&buffer);
+        let _ = thread::spawn(move || {
+            let _guard = buf_poison.lock().unwrap();
+            panic!("poison buffer");
+        })
+        .join();
+        assert!(buffer.is_poisoned());
+
+        let writer: Arc<Mutex<PtyWriter>> = Arc::new(Mutex::new(Box::new(std::io::sink())));
+        let writer_poison = Arc::clone(&writer);
+        let _ = thread::spawn(move || {
+            let _guard = writer_poison.lock().unwrap();
+            panic!("poison writer");
+        })
+        .join();
+        assert!(writer.is_poisoned());
+
+        spawn_reader_thread(
+            terminal_id.clone(),
+            workspace_id,
+            1,
+            Box::new(std::io::Cursor::new(b"recovered-output\n".to_vec())),
+            Arc::downgrade(&writer),
+            Arc::clone(&buffer),
+            Arc::clone(&manager.output_observer),
+            Arc::clone(&manager.output_taps),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let got = buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .chunks
+                .iter()
+                .map(|c| c.data.as_str())
+                .collect::<String>();
+            if got.contains("recovered-output") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reader thread must recover from poisoned locks and deliver output"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(seen_obs.lock().unwrap().as_slice(), b"recovered-output\n");
+        assert_eq!(seen_tap.lock().unwrap().as_slice(), b"recovered-output\n");
+        manager.clear_output_tap(&terminal_id);
     }
 }
