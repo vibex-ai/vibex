@@ -2101,7 +2101,8 @@ impl Keymap {
             .iter()
             .map(|(intent, chord)| (intent.id().to_string(), chord.display()))
             .collect::<BTreeMap<_, _>>();
-        std::fs::write(path, toml_lite::render(&overrides))
+        let rendered = toml_lite::render(&overrides);
+        crate::user_home::write_private_atomic(path, rendered.as_bytes())
             .map_err(|error| format!("{}: {error}", path.display()))
     }
 

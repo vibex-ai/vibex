@@ -3543,21 +3543,15 @@ impl App {
     /// Persist the arrangement. A failure is silent: losing a pin is not worth
     /// interrupting the reader, and the next change tries again.
     pub fn save_sidebar_arrangement(&self) {
-        let Some(path) = self.sidebar_path.clone() else {
+        let Some(path) = self.sidebar_path.as_deref() else {
             return;
         };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            return;
-        }
         let arrangement = SidebarArrangement {
             sidebar: self.projection.sidebar.clone(),
             collapsed_child_ids: self.children.collapsed_ids(),
         };
         if let Ok(body) = serde_json::to_string_pretty(&arrangement) {
-            let _ = std::fs::write(path, body);
+            let _ = crate::user_home::write_private_atomic(path, body.as_bytes());
         }
     }
 

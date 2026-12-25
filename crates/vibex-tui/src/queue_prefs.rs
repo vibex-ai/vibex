@@ -139,14 +139,8 @@ impl HeldQueue {
         let Some(path) = path else {
             return;
         };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            return;
-        }
         if let Ok(body) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, body);
+            let _ = crate::user_home::write_private_atomic(path, body.as_bytes());
         }
     }
 

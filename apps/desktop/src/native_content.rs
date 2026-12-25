@@ -1,6 +1,9 @@
 use std::{
-    fs,
+    ffi::OsString,
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use gpui::{
@@ -194,13 +197,87 @@ pub fn native_content_contract_report() -> NativeContentContractReport {
     }
 }
 
-pub fn write_native_content_contract(path: PathBuf) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+static NATIVE_CONTENT_REPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn write_json_report_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "JSON report path must include a file name",
+        ));
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = NATIVE_CONTENT_REPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for JSON report",
+        ));
+    };
+
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = rename_report_replacing(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+fn rename_report_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub fn write_native_content_contract(path: PathBuf) -> std::io::Result<()> {
     let report = native_content_contract_report();
     let bytes = serde_json::to_vec_pretty(&report).map_err(std::io::Error::other)?;
-    fs::write(path, bytes)
+    write_json_report_atomic(&path, &bytes)
 }
 
 pub fn native_content_switch_contract_report() -> NativeContentSwitchContractReport {
@@ -364,12 +441,9 @@ pub fn native_content_switch_contract_report() -> NativeContentSwitchContractRep
 }
 
 pub fn write_native_content_switch_contract(path: PathBuf) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let report = native_content_switch_contract_report();
     let bytes = serde_json::to_vec_pretty(&report).map_err(std::io::Error::other)?;
-    fs::write(path, bytes)
+    write_json_report_atomic(&path, &bytes)
 }
 
 fn ready_lifecycle(
@@ -392,11 +466,8 @@ fn ready_lifecycle(
 }
 
 fn write_native_content_run(path: &Path, report: &NativeContentRunReport) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let bytes = serde_json::to_vec_pretty(report).map_err(std::io::Error::other)?;
-    fs::write(path, bytes)
+    write_json_report_atomic(path, &bytes)
 }
 
 fn write_native_content_progress(
@@ -405,9 +476,6 @@ fn write_native_content_progress(
     command_submitted: bool,
     command_marker_observed: bool,
 ) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let bytes = serde_json::to_vec_pretty(&serde_json::json!({
         "schemaVersion": "native-content-progress.v1",
         "ready": ready,
@@ -415,7 +483,7 @@ fn write_native_content_progress(
         "commandMarkerObserved": command_marker_observed,
     }))
     .map_err(std::io::Error::other)?;
-    fs::write(path, bytes)
+    write_json_report_atomic(path, &bytes)
 }
 
 pub struct NativeContentWorkbench {
@@ -710,5 +778,90 @@ mod tests {
         let json = serde_json::to_string(&native_content_switch_contract_report()).unwrap();
         assert!(!json.contains("terminal_id"));
         assert!(!json.contains("document_path"));
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn write_json_report_atomic_handles_nested_paths_overwrites_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir
+            .path()
+            .join("nested")
+            .join("reports")
+            .join("report.json");
+
+        write_json_report_atomic(&target, br#"{"step":1}"#).expect("initial nested report write");
+        assert_eq!(fs::read(&target).unwrap(), br#"{"step":1}"#);
+        assert!(tmp_entries(target.parent().unwrap()).is_empty());
+
+        write_json_report_atomic(&target, br#"{"step":2}"#).expect("atomic overwrite");
+        assert_eq!(fs::read(&target).unwrap(), br#"{"step":2}"#);
+        assert!(tmp_entries(target.parent().unwrap()).is_empty());
+
+        let blocking_dir = dir.path().join("blocked.json");
+        fs::create_dir(&blocking_dir).expect("create blocking directory");
+        assert!(
+            write_json_report_atomic(&blocking_dir, br#"{"step":3}"#).is_err(),
+            "rename over an existing directory must fail"
+        );
+        assert!(
+            tmp_entries(dir.path()).is_empty(),
+            "failed write_json_report_atomic must clean up sibling temp files"
+        );
+
+        let invalid = write_json_report_atomic(Path::new(""), br#"{}"#)
+            .expect_err("empty report path must be rejected");
+        assert_eq!(invalid.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by native_content tests"]
+    fn write_json_report_atomic_bare_relative_helper() {
+        if std::env::var_os("VIBEX_NATIVE_CONTENT_BARE_RELATIVE").is_none() {
+            return;
+        }
+        let path = Path::new("contract.json");
+        assert_eq!(path.parent(), Some(Path::new("")));
+        write_json_report_atomic(path, br#"{"status":"passed"}"#)
+            .expect("bare relative filename must succeed");
+    }
+
+    #[test]
+    fn write_json_report_atomic_supports_bare_relative_filename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "native_content::tests::write_json_report_atomic_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_NATIVE_CONTENT_BARE_RELATIVE", "1")
+            .output()
+            .expect("run bare relative report helper");
+        assert!(
+            output.status.success(),
+            "bare relative report helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(dir.path().join("contract.json")).unwrap(),
+            br#"{"status":"passed"}"#
+        );
+        assert!(
+            tmp_entries(dir.path()).is_empty(),
+            "bare relative write_json_report_atomic must leave zero .tmp. files behind"
+        );
     }
 }

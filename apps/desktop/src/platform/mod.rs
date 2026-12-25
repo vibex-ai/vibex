@@ -183,6 +183,89 @@ fn storage_bucket(relative_path: &str) -> StorageBucket {
     }
 }
 
+static LAUNCH_AT_LOGIN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_launch_at_login_file_atomic(target: &Path, contents: &str) -> io::Result<()> {
+    use std::ffi::OsString;
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
+    let Some(file_name) = target.file_name().filter(|name| !name.is_empty()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launch-at-login path must include a file name",
+        ));
+    };
+    if let Some(parent) = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = LAUNCH_AT_LOGIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = target.with_file_name(tmp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for launch-at-login entry",
+        ));
+    };
+
+    let write_result = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = rename_launch_at_login_replacing(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+fn rename_launch_at_login_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub fn set_launch_at_login(enabled: bool, application_id: &str) -> VibexResult<()> {
     let target = launch_at_login_path(application_id)?;
     if !enabled {
@@ -205,7 +288,10 @@ pub fn set_launch_at_login(enabled: bool, application_id: &str) -> VibexResult<(
         )
         .with_diagnostic("errorKind", format!("{:?}", error.kind()))
     })?;
-    if let Some(parent) = target.parent() {
+    if let Some(parent) = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent).map_err(|error| {
             VibexError::storage(
                 "desktop_launch_at_login_directory_failed",
@@ -214,11 +300,14 @@ pub fn set_launch_at_login(enabled: bool, application_id: &str) -> VibexResult<(
             .with_diagnostic("errorKind", format!("{:?}", error.kind()))
         })?;
     }
-    fs::write(
-        &target,
-        launch_at_login_contents(&executable, application_id),
-    )
-    .map_err(|error| {
+    let contents = String::from_utf8(launch_at_login_contents(&executable, application_id))
+        .map_err(|_| {
+            VibexError::storage(
+                "desktop_launch_at_login_write_failed",
+                "failed to enable launch at login",
+            )
+        })?;
+    write_launch_at_login_file_atomic(&target, &contents).map_err(|error| {
         VibexError::storage(
             "desktop_launch_at_login_write_failed",
             "failed to enable launch at login",
@@ -1330,6 +1419,95 @@ mod tests {
             windows_batch_escape(r"C:\\Apps\\Vibex %preview%\\vibex.exe"),
             r"C:\\Apps\\Vibex %%preview%%\\vibex.exe"
         );
+    }
+
+    fn launch_at_login_tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn write_launch_at_login_file_atomic_creates_overwrites_and_cleans_up_on_rename_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir
+            .path()
+            .join("autostart")
+            .join("dev.vibex.preview.desktop");
+
+        write_launch_at_login_file_atomic(&target, "[Desktop Entry]\nName=Vibex\n")
+            .expect("initial atomic launch-at-login write");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "[Desktop Entry]\nName=Vibex\n"
+        );
+        assert!(launch_at_login_tmp_entries(target.parent().unwrap()).is_empty());
+
+        write_launch_at_login_file_atomic(&target, "[Desktop Entry]\nName=Vibex Updated\n")
+            .expect("atomic launch-at-login overwrite");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "[Desktop Entry]\nName=Vibex Updated\n"
+        );
+        assert!(launch_at_login_tmp_entries(target.parent().unwrap()).is_empty());
+
+        let blocking_dir = dir.path().join("blocked.desktop");
+        fs::create_dir(&blocking_dir).expect("create blocking directory");
+        assert!(
+            write_launch_at_login_file_atomic(&blocking_dir, "[Desktop Entry]\n").is_err(),
+            "rename over an existing directory must fail"
+        );
+        assert!(
+            launch_at_login_tmp_entries(dir.path()).is_empty(),
+            "failed write_launch_at_login_file_atomic must clean up sibling .tmp. files"
+        );
+
+        let invalid = write_launch_at_login_file_atomic(Path::new(""), "[Desktop Entry]\n")
+            .expect_err("empty launch-at-login path must be rejected");
+        assert_eq!(invalid.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by platform tests"]
+    fn write_launch_at_login_bare_relative_helper() {
+        if env::var_os("VIBEX_PLATFORM_LAUNCH_AT_LOGIN_BARE_RELATIVE").is_none() {
+            return;
+        }
+        let path = Path::new("dev.vibex.preview.desktop");
+        assert_eq!(path.parent(), Some(Path::new("")));
+        write_launch_at_login_file_atomic(path, "[Desktop Entry]\nName=Vibex\n")
+            .expect("bare relative filename must succeed");
+    }
+
+    #[test]
+    fn write_launch_at_login_file_atomic_supports_bare_relative_filename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = Command::new(env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "platform::tests::write_launch_at_login_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_PLATFORM_LAUNCH_AT_LOGIN_BARE_RELATIVE", "1")
+            .output()
+            .expect("run launch-at-login bare relative helper");
+        assert!(
+            output.status.success(),
+            "launch-at-login bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("dev.vibex.preview.desktop")).unwrap(),
+            "[Desktop Entry]\nName=Vibex\n"
+        );
+        assert!(launch_at_login_tmp_entries(dir.path()).is_empty());
     }
 
     #[test]

@@ -264,7 +264,11 @@ fn run() {
         });
         let serialized = serde_json::to_string_pretty(&report)
             .expect("terminal feasibility report should serialize");
-        std::fs::write(output, format!("{serialized}\n")).unwrap_or_else(|error| {
+        native_content::write_json_report_atomic(
+            std::path::Path::new(output),
+            format!("{serialized}\n").as_bytes(),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("failed to write terminal feasibility report: {error}");
             std::process::exit(1);
         });
@@ -280,7 +284,11 @@ fn run() {
             });
         let serialized =
             serde_json::to_string_pretty(&report).expect("PDF feasibility report should serialize");
-        std::fs::write(output, format!("{serialized}\n")).unwrap_or_else(|error| {
+        native_content::write_json_report_atomic(
+            std::path::Path::new(output),
+            format!("{serialized}\n").as_bytes(),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("failed to write PDF feasibility report: {error}");
             std::process::exit(1);
         });
@@ -337,7 +345,11 @@ fn run() {
             });
         let serialized = serde_json::to_string_pretty(&report)
             .expect("PDF worker supervisor report should serialize");
-        std::fs::write(output, format!("{serialized}\n")).unwrap_or_else(|error| {
+        native_content::write_json_report_atomic(
+            std::path::Path::new(output),
+            format!("{serialized}\n").as_bytes(),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("failed to write PDF worker supervisor report: {error}");
             std::process::exit(1);
         });
@@ -352,7 +364,11 @@ fn run() {
         });
         let serialized =
             serde_json::to_string_pretty(&report).expect("PDF worker soak report should serialize");
-        std::fs::write(output, format!("{serialized}\n")).unwrap_or_else(|error| {
+        native_content::write_json_report_atomic(
+            std::path::Path::new(output),
+            format!("{serialized}\n").as_bytes(),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("failed to write PDF worker soak report: {error}");
             std::process::exit(1);
         });
@@ -390,7 +406,11 @@ fn run() {
         });
         let serialized =
             serde_json::to_string_pretty(&report).expect("PDF controller report should serialize");
-        std::fs::write(output, format!("{serialized}\n")).unwrap_or_else(|error| {
+        native_content::write_json_report_atomic(
+            std::path::Path::new(output),
+            format!("{serialized}\n").as_bytes(),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("failed to write PDF controller report: {error}");
             std::process::exit(1);
         });
