@@ -113,6 +113,86 @@ use crate::{pairing::error_text, runtime_prefs::RuntimePreferences, sidebar};
 /// Fallback item count when a timeline read is not bounded by a turn window.
 const TIMELINE_LIMIT: u32 = 200;
 
+/// Error returned by [`read_bounded_regular_file`].
+#[derive(Debug)]
+pub(crate) enum BoundedReadError {
+    TooLarge,
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for BoundedReadError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Reads a regular file up to `max_bytes`, rejecting symlinks, non-regular
+/// files, and concurrent path swaps (TOCTOU) using `std`-only metadata checks.
+pub(crate) fn read_bounded_regular_file(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read as _;
+
+    let lstat = std::fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(BoundedReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read symlink or non-regular file",
+        )));
+    }
+    let file = std::fs::File::open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.is_file() {
+        return Err(BoundedReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read non-regular file",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(BoundedReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            )));
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(BoundedReadError::TooLarge);
+    }
+    let capacity = (fstat.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut buf = Vec::with_capacity(capacity);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(buf)
+}
+
+/// Reads a regular UTF-8 text file up to `max_bytes` without following symlinks.
+pub(crate) fn read_bounded_regular_file_to_string(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<String, BoundedReadError> {
+    let bytes = read_bounded_regular_file(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|error| {
+        BoundedReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })
+}
+
+/// Removes a staged file only if `lstat` confirms it is a regular non-symlink
+/// file, ensuring a planted symlink is never touched or followed.
+fn remove_regular_staged_file(path: &std::path::Path) {
+    if std::fs::symlink_metadata(path)
+        .is_ok_and(|lstat| !lstat.file_type().is_symlink() && lstat.file_type().is_file())
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// How many whole turns one mobile timeline page asks for.
 ///
 /// Matches desktop's turn-windowed reads so a running or tool-heavy turn does
@@ -5863,24 +5943,21 @@ impl SessionService {
         let mut too_large: Option<String> = None;
         let mut read_error: Option<String> = None;
         for item in items.into_iter().take(crate::host::MAX_SHARED_ATTACHMENTS) {
-            let meta = std::fs::metadata(&item.path);
-            let bytes = match meta {
-                Ok(m) if m.len() as usize > crate::host::MAX_SHARED_ATTACHMENT_BYTES => {
+            let item_path = std::path::Path::new(&item.path);
+            let bytes = match read_bounded_regular_file(
+                item_path,
+                crate::host::MAX_SHARED_ATTACHMENT_BYTES,
+            ) {
+                Ok(bytes) => {
+                    remove_regular_staged_file(item_path);
+                    bytes
+                }
+                Err(BoundedReadError::TooLarge) => {
                     too_large = Some(item.label.clone());
-                    let _ = std::fs::remove_file(&item.path);
+                    remove_regular_staged_file(item_path);
                     continue;
                 }
-                Ok(_) => match std::fs::read(&item.path) {
-                    Ok(bytes) => {
-                        let _ = std::fs::remove_file(&item.path);
-                        bytes
-                    }
-                    Err(error) => {
-                        read_error = Some(format!("{}: {error}", item.label));
-                        continue;
-                    }
-                },
-                Err(error) => {
+                Err(BoundedReadError::Io(error)) => {
                     read_error = Some(format!("{}: {error}", item.label));
                     continue;
                 }
@@ -10651,9 +10728,29 @@ impl SessionService {
 
     /// Reads the photo the host wrote and turns it into an attachment.
     pub fn attach_camera_photo(&self, path: String) {
-        let bytes = match std::fs::read(&path) {
+        let label = path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("photo.jpg")
+            .to_owned();
+        let bytes = match read_bounded_regular_file(
+            std::path::Path::new(&path),
+            crate::host::MAX_SHARED_ATTACHMENT_BYTES,
+        ) {
             Ok(bytes) => bytes,
-            Err(error) => {
+            Err(BoundedReadError::TooLarge) => {
+                self.fail_text(&format!(
+                    "{label}: {}",
+                    copy::text(
+                        "too large to attach",
+                        "文件太大，无法附加",
+                        "檔案太大，無法附加",
+                    )
+                ));
+                return;
+            }
+            Err(BoundedReadError::Io(error)) => {
                 self.fail_text(&format!(
                     "{}: {error}",
                     copy::text("reading the photo failed", "读取照片失败", "讀取照片失敗")
@@ -10663,7 +10760,6 @@ impl SessionService {
         };
         let seq = self.attachment_seq.get().wrapping_add(1);
         self.attachment_seq.set(seq);
-        let label = path.rsplit('/').next().unwrap_or("photo.jpg").to_owned();
         let mime_type = "image/jpeg".to_owned();
         let uri = format!(
             "data:{mime_type};base64,{}",
@@ -31582,5 +31678,186 @@ mod background_send_reconciliation_tests {
         assert!(cache.len() <= super::MAX_HYDRATED_USER_ATTACHMENT_ITEMS);
         assert!(!cache.contains_key(&("sess-evict".to_owned(), 100)));
         assert!(cache.contains_key(&("sess-evict".to_owned(), 144)));
+    }
+
+    #[test]
+    fn read_bounded_regular_file_enforces_size_and_rejects_symlinks_and_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact = dir.path().join("exact.bin");
+        std::fs::write(&exact, b"0123456789abcdef").unwrap();
+        assert_eq!(
+            super::read_bounded_regular_file(&exact, 16).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(matches!(
+            super::read_bounded_regular_file(&exact, 15),
+            Err(super::BoundedReadError::TooLarge)
+        ));
+
+        // Directories are non-regular and must fail with Io.
+        assert!(matches!(
+            super::read_bounded_regular_file(dir.path(), 64),
+            Err(super::BoundedReadError::Io(_))
+        ));
+
+        // Invalid UTF-8 is rejected by the string wrapper.
+        let invalid_utf8 = dir.path().join("bad.bin");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe]).unwrap();
+        assert!(matches!(
+            super::read_bounded_regular_file_to_string(&invalid_utf8, 64),
+            Err(super::BoundedReadError::Io(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link.bin");
+            symlink(&exact, &link).unwrap();
+            assert!(matches!(
+                super::read_bounded_regular_file(&link, 64),
+                Err(super::BoundedReadError::Io(_))
+            ));
+        }
+    }
+
+    #[component]
+    fn SafeAttachmentsGuardView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let (service, _, _) = build_service_with_session(Arc::new(backend));
+
+        let outcome: Result<(), String> = (|| {
+            let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+
+            // 1. receive_shared_attachments accepts regular file and removes staged copy.
+            let valid_shared = dir.path().join("note.txt");
+            std::fs::write(&valid_shared, b"hello shared").map_err(|e| e.to_string())?;
+            service.receive_shared_attachments(vec![crate::host::SharedAttachment {
+                path: valid_shared.to_string_lossy().into_owned(),
+                label: "note.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+            }]);
+            if service.attachments.get_untracked().len() != 1 {
+                return Err("valid shared attachment was not added".to_owned());
+            }
+            if valid_shared.exists() {
+                return Err("valid staged shared file was not removed".to_owned());
+            }
+
+            // 2. receive_shared_attachments rejects oversized file (> MAX_SHARED_ATTACHMENT_BYTES).
+            let oversized_shared = dir.path().join("huge.bin");
+            {
+                let f = std::fs::File::create(&oversized_shared).map_err(|e| e.to_string())?;
+                f.set_len((crate::host::MAX_SHARED_ATTACHMENT_BYTES + 1) as u64)
+                    .map_err(|e| e.to_string())?;
+            }
+            service.error.set(None);
+            service.receive_shared_attachments(vec![crate::host::SharedAttachment {
+                path: oversized_shared.to_string_lossy().into_owned(),
+                label: "huge.bin".to_owned(),
+                mime_type: "application/octet-stream".to_owned(),
+            }]);
+            if service.attachments.get_untracked().len() != 1 {
+                return Err("oversized shared attachment must be rejected".to_owned());
+            }
+            if oversized_shared.exists() {
+                return Err("oversized staged regular file was not cleaned up".to_owned());
+            }
+            let err_msg = service
+                .error
+                .get_untracked()
+                .ok_or_else(|| "missing too_large error for shared attachment".to_owned())?;
+            if !err_msg.contains("huge.bin") {
+                return Err(format!("unexpected oversized shared error: {err_msg}"));
+            }
+
+            // 3. receive_shared_attachments rejects symlink without following or removing it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let secret = dir.path().join("secret.txt");
+                std::fs::write(&secret, b"do-not-read").map_err(|e| e.to_string())?;
+                let symlink_shared = dir.path().join("sneaky.txt");
+                symlink(&secret, &symlink_shared).map_err(|e| e.to_string())?;
+                service.error.set(None);
+                service.receive_shared_attachments(vec![crate::host::SharedAttachment {
+                    path: symlink_shared.to_string_lossy().into_owned(),
+                    label: "sneaky.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                }]);
+                if service.attachments.get_untracked().len() != 1 {
+                    return Err("symlinked shared attachment must be rejected".to_owned());
+                }
+                if std::fs::symlink_metadata(&symlink_shared).is_err() || !secret.exists() {
+                    return Err("planted symlink or target must not be deleted".to_owned());
+                }
+                if service.error.get_untracked().is_none() {
+                    return Err("missing read_error for symlinked shared attachment".to_owned());
+                }
+            }
+
+            // 4. attach_camera_photo accepts valid regular photo.
+            let valid_photo = dir.path().join("pic.jpg");
+            std::fs::write(&valid_photo, b"\xff\xd8\xff\xd9").map_err(|e| e.to_string())?;
+            service.error.set(None);
+            service.attach_camera_photo(valid_photo.to_string_lossy().into_owned());
+            if service.attachments.get_untracked().len() != 2 {
+                return Err("valid camera photo was not attached".to_owned());
+            }
+
+            // 5. attach_camera_photo rejects oversized photo (> MAX_SHARED_ATTACHMENT_BYTES).
+            let huge_photo = dir.path().join("huge.jpg");
+            {
+                let f = std::fs::File::create(&huge_photo).map_err(|e| e.to_string())?;
+                f.set_len((crate::host::MAX_SHARED_ATTACHMENT_BYTES + 1) as u64)
+                    .map_err(|e| e.to_string())?;
+            }
+            service.error.set(None);
+            service.attach_camera_photo(huge_photo.to_string_lossy().into_owned());
+            if service.attachments.get_untracked().len() != 2 {
+                return Err("oversized camera photo must be rejected".to_owned());
+            }
+            let photo_err = service
+                .error
+                .get_untracked()
+                .ok_or_else(|| "missing too_large error for camera photo".to_owned())?;
+            if !photo_err.contains("huge.jpg") {
+                return Err(format!("unexpected oversized photo error: {photo_err}"));
+            }
+
+            // 6. attach_camera_photo rejects symlinked photo.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let link_photo = dir.path().join("link.jpg");
+                symlink(&valid_photo, &link_photo).map_err(|e| e.to_string())?;
+                service.error.set(None);
+                service.attach_camera_photo(link_photo.to_string_lossy().into_owned());
+                if service.attachments.get_untracked().len() != 2 {
+                    return Err("symlinked camera photo must be rejected".to_owned());
+                }
+                if service.error.get_untracked().is_none() {
+                    return Err("missing read error for symlinked camera photo".to_owned());
+                }
+            }
+
+            Ok(())
+        })();
+
+        service.shutdown();
+        status.set(match outcome {
+            Ok(()) => "safe-attachments-ok".to_owned(),
+            Err(error) => format!("safe-attachments-failed {error}"),
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn shared_attachments_and_camera_photo_reject_symlinks_and_oversized_files() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<SafeAttachmentsGuardView>())).unwrap();
+        app.wait_for("safe-attachments-ok").unwrap();
     }
 }

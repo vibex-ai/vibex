@@ -653,34 +653,101 @@ pub fn load_plugin_themes_str(
     Ok((compiled, errors))
 }
 
+/// Maximum byte size accepted for a single user theme file (2 MiB).
+const MAX_THEME_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum number of discovered theme files returned by [`discover`].
+const MAX_DISCOVERED_THEME_FILES: usize = 256;
+
+/// Maximum number of directory entries scanned by [`discover`].
+const MAX_DISCOVERED_DIR_ENTRIES: usize = 4_096;
+
 /// Read and compile one theme file.
 pub fn load_path(
     path: &Path,
 ) -> Result<(Vec<ThemeDefinition>, Vec<ThemeFileError>), ThemeFileError> {
+    use std::io::Read as _;
+
+    let lstat =
+        std::fs::symlink_metadata(path).map_err(|error| ThemeFileError::Io(error.to_string()))?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(ThemeFileError::Io(
+            "refusing to read symlink or non-regular theme file".to_owned(),
+        ));
+    }
+
+    let mut file =
+        std::fs::File::open(path).map_err(|error| ThemeFileError::Io(error.to_string()))?;
+    let fstat = file
+        .metadata()
+        .map_err(|error| ThemeFileError::Io(error.to_string()))?;
+    if !fstat.is_file() {
+        return Err(ThemeFileError::Io(
+            "refusing to read non-regular theme file".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(ThemeFileError::Io(
+                "theme file changed concurrently while opening".to_owned(),
+            ));
+        }
+    }
+    if fstat.len() > MAX_THEME_FILE_BYTES {
+        return Err(ThemeFileError::Io(format!(
+            "theme file exceeds maximum size of {MAX_THEME_FILE_BYTES} bytes"
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity((fstat.len() as usize).min(64 * 1024));
+    (&mut file)
+        .take(MAX_THEME_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| ThemeFileError::Io(error.to_string()))?;
+    if bytes.len() as u64 > MAX_THEME_FILE_BYTES {
+        return Err(ThemeFileError::Io(format!(
+            "theme file exceeds maximum size of {MAX_THEME_FILE_BYTES} bytes"
+        )));
+    }
+
     let contents =
-        std::fs::read_to_string(path).map_err(|error| ThemeFileError::Io(error.to_string()))?;
+        String::from_utf8(bytes).map_err(|error| ThemeFileError::Io(error.to_string()))?;
     load_str(&contents)
 }
 
 /// Every `*.json` file in `directory`, in stable path order.
 ///
 /// A missing directory is not an error: it is the state before a user has
-/// added any themes.
+/// added any themes. Symlinked directories and entries are ignored, and at
+/// most 256 theme files are returned.
 pub fn discover(directory: &Path) -> Vec<PathBuf> {
+    let Ok(dir_meta) = std::fs::symlink_metadata(directory) else {
+        return Vec::new();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = entries
+        .take(MAX_DISCOVERED_DIR_ENTRIES)
         .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+        })
         .map(|entry| entry.path())
         .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == THEME_FILE_EXTENSION)
+            path.extension()
+                .is_some_and(|extension| extension == THEME_FILE_EXTENSION)
         })
         .collect();
     paths.sort();
+    paths.truncate(MAX_DISCOVERED_THEME_FILES);
     paths
 }
 
@@ -1012,5 +1079,89 @@ mod tests {
 
         // A directory that does not exist yet is not an error.
         assert!(discover(&directory.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn load_path_rejects_symlinks_non_regular_and_oversized_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let valid_json = r#"{"schemaVersion":"vibex-theme-file.v1","themes":[{"id":"ok","name":"Ok","mode":"dark"}]}"#;
+        let valid_path = directory.path().join("valid.json");
+        std::fs::write(&valid_path, valid_json).unwrap();
+        let (themes, errors) = load_path(&valid_path).unwrap();
+        assert_eq!(themes.len(), 1);
+        assert!(errors.is_empty());
+
+        // Directories (non-regular) fail with Io.
+        assert!(matches!(
+            load_path(directory.path()).unwrap_err(),
+            ThemeFileError::Io(_)
+        ));
+
+        // Oversized (> 2 MiB) theme files fail with Io.
+        let oversized = directory.path().join("huge.json");
+        {
+            let file = std::fs::File::create(&oversized).unwrap();
+            file.set_len(MAX_THEME_FILE_BYTES + 1).unwrap();
+        }
+        assert!(matches!(
+            load_path(&oversized).unwrap_err(),
+            ThemeFileError::Io(_)
+        ));
+
+        // Invalid UTF-8 fails with Io.
+        let invalid_utf8 = directory.path().join("invalid.json");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe]).unwrap();
+        assert!(matches!(
+            load_path(&invalid_utf8).unwrap_err(),
+            ThemeFileError::Io(_)
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_path = directory.path().join("link.json");
+            symlink(&valid_path, &link_path).unwrap();
+            assert!(matches!(
+                load_path(&link_path).unwrap_err(),
+                ThemeFileError::Io(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn discover_skips_symlinks_and_caps_theme_files_at_256_sorted() {
+        let directory = tempfile::tempdir().unwrap();
+        let themes_dir = directory.path().join("themes");
+        std::fs::create_dir(&themes_dir).unwrap();
+
+        for index in 0..270_usize {
+            let file = themes_dir.join(format!("theme-{index:03}.json"));
+            std::fs::write(&file, "{}").unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let external = directory.path().join("external.json");
+            std::fs::write(&external, "{}").unwrap();
+            // Name starts with `000-` so it would sort first if not ignored.
+            symlink(&external, themes_dir.join("000-symlink.json")).unwrap();
+
+            // A symlinked root directory itself returns empty.
+            let linked_dir = directory.path().join("themes-link");
+            symlink(&themes_dir, &linked_dir).unwrap();
+            assert!(discover(&linked_dir).is_empty());
+        }
+
+        let discovered = discover(&themes_dir);
+        assert_eq!(discovered.len(), MAX_DISCOVERED_THEME_FILES);
+        let names: Vec<String> = discovered
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let expected: Vec<String> = (0..MAX_DISCOVERED_THEME_FILES)
+            .map(|index| format!("theme-{index:03}.json"))
+            .collect();
+        assert_eq!(names, expected);
     }
 }

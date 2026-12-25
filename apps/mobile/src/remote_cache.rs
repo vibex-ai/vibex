@@ -337,8 +337,12 @@ fn next_use(index: &BTreeMap<String, TimelineIndexEntry>) -> u64 {
         .saturating_add(1)
 }
 
+/// Maximum JSON file size accepted when reading local cache files (16 MiB).
+const MAX_REMOTE_CACHE_JSON_BYTES: usize = 16 * 1024 * 1024;
+
 fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes =
+        crate::session::read_bounded_regular_file(path, MAX_REMOTE_CACHE_JSON_BYTES).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -918,5 +922,50 @@ mod tests {
         cache.save_timeline("session_final", &window(8)).unwrap();
         cache.remove_all();
         assert!(!directory.path().join("host").exists());
+    }
+
+    #[test]
+    fn read_json_rejects_symlinks_non_regular_and_oversized_cache_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let valid = directory.path().join("valid.json");
+        std::fs::write(&valid, br#""ok""#).unwrap();
+        assert_eq!(read_json::<String>(&valid).as_deref(), Some("ok"));
+
+        // Directories are non-regular and rejected.
+        assert_eq!(read_json::<String>(directory.path()), None);
+
+        // Oversized cache file (> 16 MiB) is rejected without OOM.
+        let oversized = directory.path().join("oversized.json");
+        {
+            let f = std::fs::File::create(&oversized).unwrap();
+            f.set_len((MAX_REMOTE_CACHE_JSON_BYTES + 1) as u64).unwrap();
+        }
+        assert_eq!(read_json::<String>(&oversized), None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = directory.path().join("link.json");
+            symlink(&valid, &link).unwrap();
+            assert_eq!(read_json::<String>(&link), None);
+
+            // Symlinked catalog.json inside a RemoteCache directory is ignored.
+            let cache_root = directory.path().join("host-symlink");
+            let cache = RemoteCache::at(cache_root.clone());
+            let catalog = PersistedCatalog::new(
+                SessionCatalogSnapshot {
+                    catalog_epoch: 1,
+                    revision: 1,
+                    sessions: Vec::new(),
+                },
+                Vec::new(),
+                RemoteSidebarOrganizationSnapshot::default(),
+            );
+            let outside = directory.path().join("outside-catalog.json");
+            std::fs::write(&outside, serde_json::to_vec(&catalog).unwrap()).unwrap();
+            std::fs::create_dir_all(&cache_root).unwrap();
+            symlink(&outside, cache_root.join(CATALOG_FILE)).unwrap();
+            assert_eq!(cache.load_catalog(), None);
+        }
     }
 }

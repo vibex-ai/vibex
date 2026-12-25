@@ -46,6 +46,25 @@ const META_FILE: &str = "hosts.json";
 /// straight back to it instead of asking which one to open.
 const LAST_HOST_FILE: &str = "last-runtime.txt";
 
+/// Maximum size for local host metadata JSON (`hosts.json`, 2 MiB).
+const MAX_META_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum size for the last-connected host id text file (`last-runtime.txt`, 4 KiB).
+const MAX_LAST_HOST_FILE_BYTES: usize = 4 * 1024;
+
+fn read_host_meta(path: &std::path::Path) -> BTreeMap<String, HostMeta> {
+    crate::session::read_bounded_regular_file_to_string(path, MAX_META_FILE_BYTES)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn read_last_host_id(path: &std::path::Path) -> Option<String> {
+    crate::session::read_bounded_regular_file_to_string(path, MAX_LAST_HOST_FILE_BYTES)
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+}
+
 static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Persists `bytes` to `path` via a unique sibling `0600` temp file, `sync_all`,
@@ -206,11 +225,7 @@ impl PairingService {
 
     fn with_owner(data_dir: PathBuf) -> Self {
         let store = Rc::new(PairingStore::new(data_dir.join(STORE_FILE)));
-        let mut meta: BTreeMap<String, HostMeta> =
-            std::fs::read_to_string(data_dir.join(META_FILE))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok())
-                .unwrap_or_default();
+        let mut meta: BTreeMap<String, HostMeta> = read_host_meta(&data_dir.join(META_FILE));
         let mut error = None;
         let mut bundles = match store.load() {
             Ok(bundles) => bundles,
@@ -1425,13 +1440,10 @@ impl PairingService {
         if self.connected.get_untracked().is_some() {
             return;
         }
-        let Ok(id) = std::fs::read_to_string(&self.last_host_path) else {
+        let Some(id) = read_last_host_id(&self.last_host_path) else {
             return;
         };
-        let id = id.trim();
-        if id.is_empty() {
-            return;
-        }
+        let id = id.as_str();
         let bundle = self
             .bundles
             .borrow()
@@ -1535,10 +1547,7 @@ impl PairingService {
     }
 
     fn last_host_id(&self) -> Option<String> {
-        std::fs::read_to_string(&self.last_host_path)
-            .ok()
-            .map(|id| id.trim().to_owned())
-            .filter(|id| !id.is_empty())
+        read_last_host_id(&self.last_host_path)
     }
 
     fn save_meta(&self) {
@@ -2559,5 +2568,46 @@ mod tests {
             "concurrent atomic writes must not leave tmp files: {:?}",
             leftover_tmp_files(meta_path.parent().unwrap())
         );
+    }
+
+    #[test]
+    fn read_host_meta_and_last_host_id_enforce_bounds_and_reject_symlinks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let meta_path = dir.path().join(META_FILE);
+        std::fs::write(&meta_path, br#"{"host-1":{"added_at_ms":42}}"#).unwrap();
+        let parsed = read_host_meta(&meta_path);
+        assert_eq!(parsed.get("host-1").map(|m| m.added_at_ms), Some(42));
+
+        let last_path = dir.path().join(LAST_HOST_FILE);
+        std::fs::write(&last_path, "  host-1 \n").unwrap();
+        assert_eq!(read_last_host_id(&last_path).as_deref(), Some("host-1"));
+
+        // Oversized meta (> 2 MiB) and last-host (> 4 KiB) are ignored.
+        let big_meta = dir.path().join("big-hosts.json");
+        {
+            let f = std::fs::File::create(&big_meta).unwrap();
+            f.set_len((MAX_META_FILE_BYTES + 1) as u64).unwrap();
+        }
+        assert!(read_host_meta(&big_meta).is_empty());
+
+        let big_last = dir.path().join("big-last.txt");
+        std::fs::write(&big_last, "x".repeat(MAX_LAST_HOST_FILE_BYTES + 1)).unwrap();
+        assert_eq!(read_last_host_id(&big_last), None);
+
+        // Directories (non-regular) are rejected.
+        assert!(read_host_meta(dir.path()).is_empty());
+        assert_eq!(read_last_host_id(dir.path()), None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let meta_link = dir.path().join("meta-link.json");
+            symlink(&meta_path, &meta_link).unwrap();
+            assert!(read_host_meta(&meta_link).is_empty());
+
+            let last_link = dir.path().join("last-link.txt");
+            symlink(&last_path, &last_link).unwrap();
+            assert_eq!(read_last_host_id(&last_link), None);
+        }
     }
 }
