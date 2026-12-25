@@ -23,7 +23,7 @@
 //! attach to, and a gateway's identity is not the user's desktop identity.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -519,6 +519,94 @@ fn rename_lock_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Maximum size of a computer-use helper owner lock file (4 KiB).
+const MAX_HELPER_OWNER_LOCK_BYTES: usize = 4096;
+
+fn read_regular_lock_file_bounded(path: &Path) -> std::io::Result<(String, std::fs::Metadata)> {
+    let lstat = std::fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "lock path is not a regular file",
+        ));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened lock handle is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock file changed concurrently while opening",
+            ));
+        }
+    }
+    if fstat.len() > MAX_HELPER_OWNER_LOCK_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "lock file exceeded maximum size",
+        ));
+    }
+
+    let initial_cap = usize::try_from(fstat.len())
+        .unwrap_or(0)
+        .min(MAX_HELPER_OWNER_LOCK_BYTES);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((MAX_HELPER_OWNER_LOCK_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_HELPER_OWNER_LOCK_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "lock file exceeded maximum size",
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    Ok((text, fstat))
+}
+
+#[cfg(unix)]
+fn tighten_owned_lock_permissions(
+    path: &Path,
+    expected_meta: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    if (expected_meta.permissions().mode() & 0o777) == 0o600 {
+        return Ok(());
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file()
+        || (fstat.dev(), fstat.ino()) != (expected_meta.dev(), expected_meta.ino())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "lock file changed concurrently while tightening permissions",
+        ));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
 fn lock_storage_error(message: &str, error: std::io::Error) -> ComputerError {
     ComputerError::storage("computer_helper_lock_failed", message)
         .with_diagnostic("error", error.to_string())
@@ -592,27 +680,21 @@ impl HelperOwnerLock {
             }
         }
 
-        let is_regular_file = std::fs::symlink_metadata(&self.path)
-            .map(|meta| meta.file_type().is_file())
-            .unwrap_or(false);
-        if is_regular_file
-            && let Some(existing) = std::fs::read_to_string(&self.path)
-                .ok()
-                .and_then(|text| text.trim().parse::<i32>().ok())
+        if let Ok((text, fstat)) = read_regular_lock_file_bounded(&self.path)
+            && let Some(existing) = text.trim().parse::<i32>().ok()
         {
             if existing == my_pid {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    if let Err(error) =
-                        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
-                    {
+                    if let Err(error) = tighten_owned_lock_permissions(&self.path, &fstat) {
                         return Err(lock_storage_error(
                             "the computer-use helper could not secure its lock file",
                             error,
                         ));
                     }
                 }
+                #[cfg(not(unix))]
+                let _ = fstat;
                 return Ok(());
             }
             if process_is_alive(existing) {
@@ -661,18 +743,9 @@ impl HelperOwnerLock {
             ));
         }
 
-        let confirmed_regular = std::fs::symlink_metadata(&self.path)
-            .map(|meta| meta.file_type().is_file())
-            .unwrap_or(false);
-        if !confirmed_regular {
-            return Err(ComputerError::storage(
-                "computer_helper_lock_failed",
-                "the computer-use helper lock file was replaced during claim",
-            ));
-        }
-        let observed = std::fs::read_to_string(&self.path)
+        let observed = read_regular_lock_file_bounded(&self.path)
             .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok());
+            .and_then(|(text, _)| text.trim().parse::<i32>().ok());
         match observed {
             Some(pid) if pid == my_pid => Ok(()),
             Some(other) if process_is_alive(other) => Err(ComputerError::conflict(
@@ -689,14 +762,31 @@ impl HelperOwnerLock {
 
     /// Releases the lock when this process owns it.
     pub fn release(&self) {
-        if std::fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.file_type().is_file())
-            && let Some(owner) = std::fs::read_to_string(&self.path)
-                .ok()
-                .and_then(|text| text.trim().parse::<i32>().ok())
-            && owner == std::process::id() as i32
-        {
-            let _ = std::fs::remove_file(&self.path);
+        let Ok((text, fstat)) = read_regular_lock_file_bounded(&self.path) else {
+            return;
+        };
+        let Some(owner) = text.trim().parse::<i32>().ok() else {
+            return;
+        };
+        if owner != std::process::id() as i32 {
+            return;
         }
+        let Ok(current) = std::fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if current.file_type().is_symlink() || !current.file_type().is_file() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (current.dev(), current.ino()) != (fstat.dev(), fstat.ino()) {
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = fstat;
+        let _ = std::fs::remove_file(&self.path);
     }
 
     pub fn path(&self) -> &Path {
@@ -2936,6 +3026,125 @@ mod tests {
         assert!(
             helper_lock_tmp_entries(directory.path()).is_empty(),
             "symlink replacement must leave no sibling .tmp. files"
+        );
+    }
+
+    #[test]
+    fn owner_lock_bounded_reader_and_release_reject_directories_and_oversized_files() {
+        let directory = tempfile::tempdir().unwrap();
+
+        // Directory is rejected by bounded reader and untouched by release.
+        let dir_path = directory.path().join("dir.owner");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert_eq!(
+            read_regular_lock_file_bounded(&dir_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        HelperOwnerLock::new(&dir_path).release();
+        assert!(dir_path.is_dir());
+
+        // Oversized (> 4 KiB) lock file starting with our PID is rejected without slurping:
+        // release leaves it alone, while claim atomically replaces it.
+        let oversized_path = directory.path().join("oversized.owner");
+        let mut oversized = format!("{}\n", std::process::id()).into_bytes();
+        oversized.resize(MAX_HELPER_OWNER_LOCK_BYTES + 1, b' ');
+        std::fs::write(&oversized_path, &oversized).unwrap();
+        assert_eq!(
+            read_regular_lock_file_bounded(&oversized_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let oversized_lock = HelperOwnerLock::new(&oversized_path);
+        oversized_lock.release();
+        assert!(
+            oversized_path.is_file(),
+            "release must not delete an oversized lock file"
+        );
+
+        oversized_lock.claim().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&oversized_path).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        oversized_lock.release();
+        assert!(
+            !oversized_path.exists(),
+            "release must remove an owned regular lock file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_lock_rejects_symlinks_and_fifos_in_claim_and_release() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+
+        // Symlink pointing to a file containing our own PID must be rejected by
+        // read_regular_lock_file_bounded and left untouched by release().
+        let victim = directory.path().join("victim-pid.txt");
+        let victim_content = format!("{}\n", std::process::id());
+        std::fs::write(&victim, &victim_content).unwrap();
+        let link_path = directory.path().join("symlink.owner");
+        symlink(&victim, &link_path).unwrap();
+
+        assert_eq!(
+            read_regular_lock_file_bounded(&link_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        HelperOwnerLock::new(&link_path).release();
+        assert!(
+            std::fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "release must never unlink a symlink"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), victim_content);
+
+        // Named pipe (FIFO) must never hang claim() or release().
+        let fifo_path = directory.path().join("fifo.owner");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path for creating a test FIFO.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let start = std::time::Instant::now();
+        assert_eq!(
+            read_regular_lock_file_bounded(&fifo_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let fifo_lock = HelperOwnerLock::new(&fifo_path);
+        fifo_lock.release();
+        assert!(
+            std::fs::symlink_metadata(&fifo_path).is_ok(),
+            "release must not unlink a FIFO"
+        );
+        fifo_lock.claim().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "FIFO claim/release must not block"
+        );
+        assert!(
+            std::fs::symlink_metadata(&fifo_path)
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "claim must atomically replace a FIFO with a regular lock file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fifo_path).unwrap().trim(),
+            std::process::id().to_string()
         );
     }
 

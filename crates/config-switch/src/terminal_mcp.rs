@@ -26,12 +26,16 @@
 //! variables that hold the values instead.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use vibex_core::{RequestId, VibexError, VibexResult};
+
+/// Upper bound on external CLI config and `.env` files read when preparing
+/// additive terminal MCP launches (4 MiB).
+const MAX_TERMINAL_MCP_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
 /// One MCP server a terminal-mode Agent should be able to call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,7 +365,10 @@ fn hermes_managed_scope(request: &TerminalMcpRequest<'_>) -> VibexResult<Termina
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| request.system_root.join("etc/hermes"));
-    let mut document = match fs::read_to_string(source.join("config.yaml")) {
+    let mut document = match read_regular_file_utf8_bounded(
+        &source.join("config.yaml"),
+        MAX_TERMINAL_MCP_CONFIG_BYTES,
+    ) {
         Ok(text) => match serde_yaml::from_str::<serde_yaml::Value>(&text) {
             Ok(serde_yaml::Value::Mapping(document)) => document,
             _ => serde_yaml::Mapping::new(),
@@ -388,7 +395,7 @@ fn hermes_managed_scope(request: &TerminalMcpRequest<'_>) -> VibexResult<Termina
         })?;
     write_private_file(&managed_dir.join("config.yaml"), content.as_bytes())?;
     let managed_env = managed_dir.join(".env");
-    match fs::read(source.join(".env")) {
+    match read_regular_file_bytes_bounded(&source.join(".env"), MAX_TERMINAL_MCP_CONFIG_BYTES) {
         Ok(bytes) => write_private_file(&managed_env, &bytes)?,
         Err(_) => {
             let _ = fs::remove_file(&managed_env);
@@ -924,12 +931,63 @@ fn env_value(env: &[(String, String)], key: &str) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
+fn read_regular_file_bytes_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    let file = File::open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened handle is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            ));
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeded {max_bytes}-byte safety ceiling"),
+        ));
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeded {max_bytes}-byte safety ceiling"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_regular_file_utf8_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let bytes = read_regular_file_bytes_bounded(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 fn json_servers_in_file(
     path: &Path,
     container: &str,
     launch: &mut TerminalMcpLaunch,
 ) -> Vec<(String, Value)> {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = read_regular_file_utf8_bounded(path, MAX_TERMINAL_MCP_CONFIG_BYTES) else {
         return Vec::new();
     };
     if text.trim().is_empty() {
@@ -955,7 +1013,7 @@ fn yaml_servers_in_file(
     container: &str,
     launch: &mut TerminalMcpLaunch,
 ) -> Vec<(String, serde_yaml::Value)> {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = read_regular_file_utf8_bounded(path, MAX_TERMINAL_MCP_CONFIG_BYTES) else {
         return Vec::new();
     };
     match serde_yaml::from_str::<serde_yaml::Value>(&text) {
@@ -980,7 +1038,7 @@ fn yaml_servers_in_file(
 }
 
 fn toml_servers_in_file(path: &Path, launch: &mut TerminalMcpLaunch) -> Vec<(String, toml::Table)> {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = read_regular_file_utf8_bounded(path, MAX_TERMINAL_MCP_CONFIG_BYTES) else {
         return Vec::new();
     };
     match text.parse::<toml::Table>() {
@@ -1453,5 +1511,72 @@ mod tests {
         );
         assert_eq!(terminal_mcp_server_name("  ", "mcp_1"), "mcp_1");
         assert_eq!(terminal_mcp_server_name("中文", "!!"), "vibex-mcp");
+    }
+
+    #[test]
+    fn terminal_mcp_bounds_config_and_env_reads_and_allows_dotfile_symlinks() {
+        let fixture = Fixture::new();
+
+        // Oversized (> 4 MiB) Hermes config.yaml and .env are skipped without slurping.
+        let etc_hermes = fixture.temp.path().join("etc/hermes");
+        fs::create_dir_all(&etc_hermes).unwrap();
+        File::create(etc_hermes.join("config.yaml"))
+            .unwrap()
+            .set_len((MAX_TERMINAL_MCP_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+        File::create(etc_hermes.join(".env"))
+            .unwrap()
+            .set_len((MAX_TERMINAL_MCP_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+
+        let launch = fixture.prepare("hermes", &[browser()]);
+        let managed_dir = PathBuf::from(env_of(&launch, "HERMES_MANAGED_DIR").unwrap());
+        let document: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(managed_dir.join("config.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            document["mcp_servers"]["Embedded-browser"]["url"].as_str(),
+            Some("http://127.0.0.1:4000/mcp/browser")
+        );
+        assert!(
+            !managed_dir.join(".env").exists(),
+            "oversized .env must not be copied into managed dir"
+        );
+
+        // Oversized JSON/YAML/TOML MCP files and directories are rejected by bounded helpers.
+        let oversized_json = fixture.temp.path().join("oversized.json");
+        File::create(&oversized_json)
+            .unwrap()
+            .set_len((MAX_TERMINAL_MCP_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+        let mut scratch_launch = TerminalMcpLaunch::default();
+        assert!(
+            json_servers_in_file(&oversized_json, "mcpServers", &mut scratch_launch).is_empty()
+        );
+        assert!(
+            yaml_servers_in_file(&oversized_json, "mcp_servers", &mut scratch_launch).is_empty()
+        );
+        assert!(toml_servers_in_file(&oversized_json, &mut scratch_launch).is_empty());
+        assert!(
+            read_regular_file_bytes_bounded(fixture.temp.path(), MAX_TERMINAL_MCP_CONFIG_BYTES)
+                .is_err()
+        );
+
+        // User dotfile symlinks to regular files are still read cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_json = fixture.temp.path().join("real-mcp.json");
+            fs::write(
+                &real_json,
+                r#"{"mcpServers":{"mine":{"type":"stdio","command":"mine"}}}"#,
+            )
+            .unwrap();
+            let linked_json = fixture.temp.path().join("linked-mcp.json");
+            symlink(&real_json, &linked_json).unwrap();
+            let parsed = json_servers_in_file(&linked_json, "mcpServers", &mut scratch_launch);
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].0, "mine");
+        }
     }
 }

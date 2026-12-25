@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -33,6 +34,8 @@ const CC_SWITCH_APP_TYPE_OPTION_KEY: &str = "ccSwitchAppType";
 const CC_SWITCH_WEBSITE_URL_OPTION_KEY: &str = "ccSwitchWebsiteUrl";
 const CC_SWITCH_CLAUDE_ENV_HYDRATED_OPTION_KEY: &str = "ccSwitchClaudeEnvHydrated";
 const CLAUDE_ACP_COMMAND: &str = "claude-agent-acp";
+/// Upper bound on native CLI configuration files read during import preview (4 MiB).
+const MAX_NATIVE_IMPORT_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
 // These values change Claude Code's model selection, routing, or timeouts but
 // do not carry credentials. Keep this list explicit: importing arbitrary
@@ -1856,7 +1859,7 @@ fn cc_switch_store_override_db_candidates() -> Vec<PathBuf> {
     cc_switch_app_paths_store_candidates()
         .into_iter()
         .filter_map(|path| {
-            let raw = fs::read_to_string(path).ok()?;
+            let raw = read_regular_file_utf8_bounded(&path, MAX_NATIVE_IMPORT_CONFIG_BYTES).ok()?;
             let value = serde_json::from_str::<JsonValue>(&raw).ok()?;
             let override_path = value
                 .get("app_config_dir_override")
@@ -2330,26 +2333,59 @@ fn default_cc_switch_secret_kind(provider_kind: ProviderKind) -> ProviderSecretK
     }
 }
 
+fn read_regular_file_utf8_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    let file = File::open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened handle is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            ));
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeded {max_bytes}-byte safety ceiling"),
+        ));
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeded {max_bytes}-byte safety ceiling"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 fn read_json_file(
     source: ProviderNativeImportSource,
     kind: ProviderNativeConfigFileKind,
     path: PathBuf,
 ) -> ReadJsonResult {
     let path_string = path.display().to_string();
-    if !path.exists() {
-        return ReadJsonResult {
-            value: None,
-            file: config_file(
-                source,
-                kind,
-                path_string,
-                ProviderNativeConfigFileStatus::Missing,
-                Vec::new(),
-            ),
-        };
-    }
-
-    match fs::read_to_string(&path) {
+    match read_regular_file_utf8_bounded(&path, MAX_NATIVE_IMPORT_CONFIG_BYTES) {
         Ok(raw) => match serde_json::from_str::<JsonValue>(&raw) {
             Ok(value) => ReadJsonResult {
                 value: Some(value),
@@ -2384,6 +2420,16 @@ fn read_json_file(
                 }
             }
         },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ReadJsonResult {
+            value: None,
+            file: config_file(
+                source,
+                kind,
+                path_string,
+                ProviderNativeConfigFileStatus::Missing,
+                Vec::new(),
+            ),
+        },
         Err(error) => {
             let diagnostics = vec![diagnostic(
                 source,
@@ -2415,20 +2461,7 @@ fn read_toml_file(
     path: PathBuf,
 ) -> ReadTomlResult {
     let path_string = path.display().to_string();
-    if !path.exists() {
-        return ReadTomlResult {
-            value: None,
-            file: config_file(
-                source,
-                kind,
-                path_string,
-                ProviderNativeConfigFileStatus::Missing,
-                Vec::new(),
-            ),
-        };
-    }
-
-    match fs::read_to_string(&path) {
+    match read_regular_file_utf8_bounded(&path, MAX_NATIVE_IMPORT_CONFIG_BYTES) {
         Ok(raw) => match raw.parse::<TomlValue>() {
             Ok(value) => ReadTomlResult {
                 value: Some(value),
@@ -2462,6 +2495,16 @@ fn read_toml_file(
                     ),
                 }
             }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ReadTomlResult {
+            value: None,
+            file: config_file(
+                source,
+                kind,
+                path_string,
+                ProviderNativeConfigFileStatus::Missing,
+                Vec::new(),
+            ),
         },
         Err(error) => {
             let diagnostics = vec![diagnostic(
@@ -4095,5 +4138,86 @@ wire_api = "responses"
             create_request.preview_request.sources,
             vec![ProviderNativeImportSource::Codex]
         );
+    }
+
+    #[test]
+    fn native_import_bounds_json_and_toml_reads_and_allows_user_dotfile_symlinks() {
+        let dir = tempdir().unwrap();
+
+        // Oversized (> 4 MiB) JSON & TOML files report Unreadable without slurping.
+        let big_json = dir.path().join("settings.json");
+        File::create(&big_json)
+            .unwrap()
+            .set_len((MAX_NATIVE_IMPORT_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+        let json_res = read_json_file(
+            ProviderNativeImportSource::Claude,
+            ProviderNativeConfigFileKind::ClaudeSettingsJson,
+            big_json,
+        );
+        assert!(json_res.value.is_none());
+        assert_eq!(
+            json_res.file.status,
+            ProviderNativeConfigFileStatus::Unreadable
+        );
+
+        let big_toml = dir.path().join("config.toml");
+        File::create(&big_toml)
+            .unwrap()
+            .set_len((MAX_NATIVE_IMPORT_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+        let toml_res = read_toml_file(
+            ProviderNativeImportSource::Codex,
+            ProviderNativeConfigFileKind::CodexConfigToml,
+            big_toml,
+        );
+        assert!(toml_res.value.is_none());
+        assert_eq!(
+            toml_res.file.status,
+            ProviderNativeConfigFileStatus::Unreadable
+        );
+
+        // Directories report Unreadable, missing files report Missing.
+        let dir_as_cfg = dir.path().join("dir.json");
+        fs::create_dir(&dir_as_cfg).unwrap();
+        let dir_res = read_json_file(
+            ProviderNativeImportSource::Claude,
+            ProviderNativeConfigFileKind::ClaudeSettingsJson,
+            dir_as_cfg,
+        );
+        assert_eq!(
+            dir_res.file.status,
+            ProviderNativeConfigFileStatus::Unreadable
+        );
+
+        let missing_res = read_toml_file(
+            ProviderNativeImportSource::Codex,
+            ProviderNativeConfigFileKind::CodexConfigToml,
+            dir.path().join("missing.toml"),
+        );
+        assert_eq!(
+            missing_res.file.status,
+            ProviderNativeConfigFileStatus::Missing
+        );
+
+        // User dotfile symlinks to regular files are still parsed cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = dir.path().join("real-settings.json");
+            fs::write(&target, r#"{"model":"claude-sonnet"}"#).unwrap();
+            let link = dir.path().join("linked-settings.json");
+            symlink(&target, &link).unwrap();
+            let linked_res = read_json_file(
+                ProviderNativeImportSource::Claude,
+                ProviderNativeConfigFileKind::ClaudeSettingsJson,
+                link,
+            );
+            assert_eq!(
+                linked_res.file.status,
+                ProviderNativeConfigFileStatus::Parsed
+            );
+            assert!(linked_res.value.is_some());
+        }
     }
 }

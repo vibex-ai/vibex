@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -33,6 +33,8 @@ fn lock_ledger_io() -> std::sync::MutexGuard<'static, ()> {
 /// Default age after which an unclosed prepared-session entry is considered an
 /// orphan from a crashed process (10 minutes).
 pub const DEFAULT_STALE_PREPARED_SESSION_AGE_MS: i64 = 10 * 60 * 1_000;
+/// Maximum size of a prepared-session ledger JSON file loaded from disk (4 MiB).
+const MAX_PREPARED_LEDGER_BYTES: usize = 4 * 1024 * 1024;
 
 /// One hidden ACP session tracked for anti-pollution cleanup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,12 +275,77 @@ pub fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn read_regular_file_utf8_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened handle is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            ));
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeded {max_bytes}-byte limit"),
+        ));
+    }
+
+    let initial_cap =
+        usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeded {max_bytes}-byte limit"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 impl PreparedSessionLedger {
     fn load_file(&self) -> PreparedSessionLedgerFile {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
-            return PreparedSessionLedgerFile::default();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
+        match read_regular_file_utf8_bounded(&self.path, MAX_PREPARED_LEDGER_BYTES) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                PreparedSessionLedgerFile::default()
+            }
+            Err(error) => {
+                tracing::debug!(
+                    path = %self.path.display(),
+                    error = %error,
+                    "ignoring unreadable, oversized, or non-regular prepared-session ledger"
+                );
+                PreparedSessionLedgerFile::default()
+            }
+        }
     }
 
     fn save_file(&self, file: &PreparedSessionLedgerFile) {
@@ -1261,5 +1328,80 @@ mod tests {
             b"INFO: No tasks are running which match the specified criteria.",
             4242,
         ));
+    }
+
+    #[test]
+    fn load_file_rejects_directories_and_oversized_files_and_handles_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Missing file -> NotFound -> empty default ledger.
+        let missing = dir.path().join("does-not-exist.json");
+        let missing_err = read_regular_file_utf8_bounded(&missing, MAX_PREPARED_LEDGER_BYTES)
+            .expect_err("missing ledger must return NotFound");
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+        assert!(PreparedSessionLedger::new(missing).entries().is_empty());
+
+        // Directory at ledger path -> rejected cleanly.
+        let as_dir = dir.path().join("dir-ledger.json");
+        fs::create_dir(&as_dir).expect("mkdir");
+        let dir_err = read_regular_file_utf8_bounded(&as_dir, MAX_PREPARED_LEDGER_BYTES)
+            .expect_err("directory must be rejected");
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(PreparedSessionLedger::new(as_dir).entries().is_empty());
+
+        // Oversized (> 4 MiB) valid JSON ledger -> rejected without slurping.
+        let oversized = dir.path().join("oversized.json");
+        let prefix =
+            r#"{"entries":[{"nativeSessionId":"big-1","agentId":"claude","createdAtMs":1000}]}"#;
+        let mut padded = Vec::with_capacity(MAX_PREPARED_LEDGER_BYTES + 128);
+        padded.extend_from_slice(prefix.as_bytes());
+        padded.resize(MAX_PREPARED_LEDGER_BYTES + 1, b' ');
+        fs::write(&oversized, &padded).expect("write oversized ledger");
+        let size_err = read_regular_file_utf8_bounded(&oversized, MAX_PREPARED_LEDGER_BYTES)
+            .expect_err("oversized ledger must be rejected");
+        assert_eq!(size_err.kind(), io::ErrorKind::InvalidData);
+        assert!(PreparedSessionLedger::new(oversized).entries().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_file_rejects_symlinks_and_fifos_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Symlink pointing to a valid ledger JSON must not be followed.
+        let real_ledger = dir.path().join("real.json");
+        fs::write(
+            &real_ledger,
+            r#"{"entries":[{"nativeSessionId":"via-symlink","agentId":"claude","createdAtMs":1000}]}"#,
+        )
+        .expect("write real ledger");
+        let link_path = dir.path().join("symlink.json");
+        symlink(&real_ledger, &link_path).expect("create symlink");
+
+        let link_err = read_regular_file_utf8_bounded(&link_path, MAX_PREPARED_LEDGER_BYTES)
+            .expect_err("symlink ledger must be rejected");
+        assert_eq!(link_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(PreparedSessionLedger::new(link_path).entries().is_empty());
+
+        // Named pipe (FIFO) must be rejected immediately without blocking.
+        let fifo_path = dir.path().join("ledger.fifo");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstr");
+        // SAFETY: `c_path` is a valid NUL-terminated path for creating a test FIFO.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        let start = std::time::Instant::now();
+        let fifo_err = read_regular_file_utf8_bounded(&fifo_path, MAX_PREPARED_LEDGER_BYTES)
+            .expect_err("FIFO ledger must be rejected");
+        assert_eq!(fifo_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(PreparedSessionLedger::new(fifo_path).entries().is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "FIFO rejection must not block"
+        );
     }
 }

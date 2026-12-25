@@ -1,5 +1,5 @@
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,6 +35,12 @@ const MAX_SKILL_SIBLING_BYTES: u64 = 512 * 1024;
 /// Upper bound on sibling files copied for one Skill, so an accidental dump of
 /// a huge directory cannot turn one export into thousands of file plans.
 const MAX_SKILL_SIBLING_FILES: usize = 64;
+/// Upper bound on directory recursion depth while walking a Skill folder.
+const MAX_SKILL_WALK_DEPTH: usize = 16;
+/// Upper bound on total directory entries visited while walking a Skill folder.
+const MAX_SKILL_WALK_ENTRIES: usize = 1_024;
+/// Upper bound on native config and backup files read during export/rollback (16 MiB).
+const MAX_NATIVE_EXPORT_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 const CODEX_MARKER_START: &str = "# >>> VIBEX MANAGED PROVIDER EXPORT";
 const CODEX_MARKER_END: &str = "# <<< VIBEX MANAGED PROVIDER EXPORT";
@@ -885,6 +891,181 @@ fn skill_export_plans(
     Ok(plans)
 }
 
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+#[derive(Debug)]
+enum BoundedReadError {
+    Io(std::io::Error),
+    NotRegularFile,
+    TooLarge { max_bytes: usize },
+    InvalidUtf8,
+}
+
+impl std::fmt::Display for BoundedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+            Self::NotRegularFile => write!(f, "path is not a regular file"),
+            Self::TooLarge { max_bytes } => {
+                write!(f, "file exceeded {max_bytes}-byte safety ceiling")
+            }
+            Self::InvalidUtf8 => write!(f, "file is not valid UTF-8"),
+        }
+    }
+}
+
+fn read_opened_regular_file_bounded(
+    file: File,
+    fstat: &fs::Metadata,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    if fstat.len() > max_bytes as u64 {
+        return Err(BoundedReadError::TooLarge { max_bytes });
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge { max_bytes });
+    }
+    Ok(bytes)
+}
+
+fn read_regular_file_nofollow_bytes_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let lstat = fs::symlink_metadata(path).map_err(BoundedReadError::Io)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = options.open(path).map_err(BoundedReadError::Io)?;
+    let fstat = file.metadata().map_err(BoundedReadError::Io)?;
+    if !fstat.is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(BoundedReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            )));
+        }
+    }
+    read_opened_regular_file_bounded(file, &fstat, max_bytes)
+}
+
+fn read_regular_file_nofollow_utf8_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, BoundedReadError> {
+    let bytes = read_regular_file_nofollow_bytes_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| BoundedReadError::InvalidUtf8)
+}
+
+fn read_user_regular_file_with_metadata_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, fs::Metadata), BoundedReadError> {
+    let meta = fs::metadata(path).map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    let file = File::open(path).map_err(BoundedReadError::Io)?;
+    let fstat = file.metadata().map_err(BoundedReadError::Io)?;
+    if !fstat.is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(BoundedReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            )));
+        }
+    }
+    let bytes = read_opened_regular_file_bounded(file, &fstat, max_bytes)?;
+    Ok((bytes, fstat))
+}
+
+fn read_user_regular_file_utf8_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, BoundedReadError> {
+    let (bytes, _) = read_user_regular_file_with_metadata_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| BoundedReadError::InvalidUtf8)
+}
+
 /// Reads the UTF-8 files that sit beside a Skill's `SKILL.md`.
 fn skill_sibling_files(
     directory: &Path,
@@ -893,37 +1074,29 @@ fn skill_sibling_files(
 ) -> Vec<(PathBuf, String)> {
     let mut files = Vec::new();
     for entry in walk_skill_directory(directory).into_iter().take(256) {
-        let Ok(file_metadata) = fs::metadata(&entry) else {
-            continue;
-        };
-        if !file_metadata.is_file() {
-            continue;
-        }
         if entry.file_name().and_then(|name| name.to_str()) == Some(SKILL_MANIFEST_NAME) {
             continue;
         }
         let Ok(relative) = entry.strip_prefix(directory) else {
             continue;
         };
-        if file_metadata.len() > MAX_SKILL_SIBLING_BYTES {
-            diagnostics.push(metadata(
+        match read_regular_file_nofollow_utf8_bounded(&entry, MAX_SKILL_SIBLING_BYTES as usize) {
+            Ok(content) => files.push((relative.to_path_buf(), content)),
+            Err(BoundedReadError::TooLarge { .. }) => diagnostics.push(metadata(
                 "provider_native_export_skill_file_skipped",
                 format!(
                     "Skill '{skill_name}': {} exceeds the per-file copy limit",
                     relative.display()
                 ),
-            ));
-            continue;
-        }
-        match fs::read_to_string(&entry) {
-            Ok(content) => files.push((relative.to_path_buf(), content)),
-            Err(_) => diagnostics.push(metadata(
+            )),
+            Err(BoundedReadError::InvalidUtf8) => diagnostics.push(metadata(
                 "provider_native_export_skill_file_skipped",
                 format!(
                     "Skill '{skill_name}': {} is not UTF-8 text and was not copied",
                     relative.display()
                 ),
             )),
+            Err(BoundedReadError::NotRegularFile | BoundedReadError::Io(_)) => continue,
         }
     }
     files
@@ -936,25 +1109,37 @@ fn skill_sibling_files(
 /// stay comparable across exports of unchanged content.
 fn walk_skill_directory(directory: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let mut stack = vec![directory.to_path_buf()];
-    while let Some(current) = stack.pop() {
+    let mut stack = vec![(directory.to_path_buf(), 0usize)];
+    let mut visited_entries = 0usize;
+    while let Some((current, depth)) = stack.pop() {
+        if visited_entries >= MAX_SKILL_WALK_ENTRIES {
+            break;
+        }
         let Ok(read_dir) = fs::read_dir(&current) else {
             continue;
         };
         for entry in read_dir.flatten() {
-            let path = entry.path();
+            if visited_entries >= MAX_SKILL_WALK_ENTRIES {
+                break;
+            }
+            visited_entries += 1;
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
             if file_type.is_dir() {
-                if path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| !matches!(name, ".git" | "node_modules" | "target"))
+                if depth < MAX_SKILL_WALK_DEPTH
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| !matches!(name, ".git" | "node_modules" | "target"))
                 {
-                    stack.push(path);
+                    stack.push((path, depth + 1));
                 }
-            } else {
+            } else if file_type.is_file() {
                 files.push(path);
             }
         }
@@ -1371,60 +1556,60 @@ fn apply_file_plan(file: &ProviderNativeExportFilePlan) -> Result<(), ApplyFileE
         })
         .map_err(unrestored)?;
 
-    let existing_permissions = if target.exists() {
-        let perms = fs::metadata(&target).ok().map(|meta| meta.permissions());
-        let backup = file
-            .backup_path
-            .as_ref()
-            .ok_or_else(|| {
-                VibexError::storage(
-                    "provider_native_export_backup_failed",
-                    "native export backup path was missing",
-                )
-            })
-            .map_err(unrestored)?;
-        let backup_path = Path::new(backup);
-        if let Some(backup_parent) = backup_path.parent()
-            && !backup_parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(backup_parent)
-                .map_err(|err| {
+    let existing_permissions =
+        match read_user_regular_file_with_metadata_bounded(&target, MAX_NATIVE_EXPORT_FILE_BYTES) {
+            Ok((backup_bytes, fstat)) => {
+                let backup = file
+                    .backup_path
+                    .as_ref()
+                    .ok_or_else(|| {
+                        VibexError::storage(
+                            "provider_native_export_backup_failed",
+                            "native export backup path was missing",
+                        )
+                    })
+                    .map_err(unrestored)?;
+                let backup_path = Path::new(backup);
+                if let Some(backup_parent) = backup_path.parent()
+                    && !backup_parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(backup_parent)
+                        .map_err(|err| {
+                            VibexError::storage(
+                                "provider_native_export_backup_failed",
+                                "failed to create native export backup directory",
+                            )
+                            .with_diagnostic("targetPath", file.target_path.clone())
+                            .with_diagnostic("backupPath", backup.clone())
+                            .with_diagnostic("error", err.to_string())
+                        })
+                        .map_err(unrestored)?;
+                }
+                atomic_write_file_from_bytes(backup_path, &backup_bytes, None, "backup")
+                    .map_err(|err| {
+                        VibexError::storage(
+                            "provider_native_export_backup_failed",
+                            "failed to back up native config",
+                        )
+                        .with_diagnostic("targetPath", file.target_path.clone())
+                        .with_diagnostic("backupPath", backup.clone())
+                        .with_diagnostic("error", err.to_string())
+                    })
+                    .map_err(unrestored)?;
+                Some(fstat.permissions())
+            }
+            Err(BoundedReadError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(unrestored(
                     VibexError::storage(
                         "provider_native_export_backup_failed",
-                        "failed to create native export backup directory",
+                        "failed to back up native config",
                     )
                     .with_diagnostic("targetPath", file.target_path.clone())
-                    .with_diagnostic("backupPath", backup.clone())
-                    .with_diagnostic("error", err.to_string())
-                })
-                .map_err(unrestored)?;
-        }
-        let backup_bytes = fs::read(&target)
-            .map_err(|err| {
-                VibexError::storage(
-                    "provider_native_export_backup_failed",
-                    "failed to back up native config",
-                )
-                .with_diagnostic("targetPath", file.target_path.clone())
-                .with_diagnostic("backupPath", backup.clone())
-                .with_diagnostic("error", err.to_string())
-            })
-            .map_err(unrestored)?;
-        atomic_write_file_from_bytes(backup_path, &backup_bytes, None, "backup")
-            .map_err(|err| {
-                VibexError::storage(
-                    "provider_native_export_backup_failed",
-                    "failed to back up native config",
-                )
-                .with_diagnostic("targetPath", file.target_path.clone())
-                .with_diagnostic("backupPath", backup.clone())
-                .with_diagnostic("error", err.to_string())
-            })
-            .map_err(unrestored)?;
-        perms
-    } else {
-        None
-    };
+                    .with_diagnostic("error", err.to_string()),
+                ));
+            }
+        };
 
     let temp = file
         .temp_path
@@ -1552,26 +1737,32 @@ fn restore_from_backup(file: &ProviderNativeExportFilePlan) -> VibexResult<()> {
         .with_diagnostic("operationId", file.operation_id.as_str())
     })?;
     let backup_path = PathBuf::from(backup);
-    if !backup_path.exists() {
-        return Err(VibexError::validation(
-            "provider_native_export_rollback_failed",
-            "Vibex-created backup file is missing",
-        )
-        .with_diagnostic("backupPath", backup.clone()));
-    }
+    let bytes = match read_regular_file_nofollow_bytes_bounded(
+        &backup_path,
+        MAX_NATIVE_EXPORT_FILE_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(BoundedReadError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(VibexError::validation(
+                "provider_native_export_rollback_failed",
+                "Vibex-created backup file is missing",
+            )
+            .with_diagnostic("backupPath", backup.clone()));
+        }
+        Err(err) => {
+            return Err(VibexError::storage(
+                "provider_native_export_restore_failed",
+                "failed to read Vibex backup while restoring native config",
+            )
+            .with_diagnostic("targetPath", file.target_path.clone())
+            .with_diagnostic("backupPath", backup.clone())
+            .with_diagnostic("error", err.to_string()));
+        }
+    };
     let target_path = PathBuf::from(&file.target_path);
     let existing_permissions = fs::metadata(&target_path)
         .ok()
         .map(|meta| meta.permissions());
-    let bytes = fs::read(&backup_path).map_err(|err| {
-        VibexError::storage(
-            "provider_native_export_restore_failed",
-            "failed to read Vibex backup while restoring native config",
-        )
-        .with_diagnostic("targetPath", file.target_path.clone())
-        .with_diagnostic("backupPath", backup.clone())
-        .with_diagnostic("error", err.to_string())
-    })?;
     atomic_write_file_from_bytes(&target_path, &bytes, existing_permissions, "restore").map_err(
         |err| {
             VibexError::storage(
@@ -1711,9 +1902,9 @@ fn replace_marked_block(current: &str, block: &str) -> Option<String> {
 }
 
 fn read_optional(path: &Path) -> VibexResult<Option<String>> {
-    match fs::read_to_string(path) {
+    match read_user_regular_file_utf8_bounded(path, MAX_NATIVE_EXPORT_FILE_BYTES) {
         Ok(value) => Ok(Some(value)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(BoundedReadError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(VibexError::storage(
             "provider_native_export_file_read_failed",
             "failed to read native config file for export preview",
@@ -3128,5 +3319,145 @@ mod tests {
             restore_leftovers.is_empty(),
             "atomic restore must leave no temp files: {restore_leftovers:?}"
         );
+    }
+
+    #[test]
+    fn walk_skill_directory_skips_symlinks_and_enforces_depth_and_entry_caps() {
+        let dir = tempdir().unwrap();
+
+        // 1. Symlink files and symlink directories are skipped.
+        let skill_dir = dir.path().join("skill-symlinks");
+        fs::create_dir_all(skill_dir.join("refs")).unwrap();
+        let kept = skill_dir.join("refs").join("ok.md");
+        fs::write(&kept, "ok").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_file = dir.path().join("outside-secret.txt");
+            let outside_dir = dir.path().join("outside-dir");
+            fs::write(&outside_file, "secret").unwrap();
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("nested.md"), "secret-nested").unwrap();
+            symlink(&outside_file, skill_dir.join("link-file.md")).unwrap();
+            symlink(&outside_dir, skill_dir.join("link-dir")).unwrap();
+        }
+        let walked = walk_skill_directory(&skill_dir);
+        assert_eq!(walked, vec![kept]);
+
+        // 2. Depth cap (16): depth 16 is collected, depth 17 is skipped.
+        let depth_root = dir.path().join("skill-depth");
+        let mut current = depth_root.clone();
+        for level in 1..=MAX_SKILL_WALK_DEPTH {
+            current = current.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&current).unwrap();
+        let at_limit = current.join("at-limit.md");
+        fs::write(&at_limit, "ok").unwrap();
+        let too_deep_dir = current.join("d17");
+        fs::create_dir_all(&too_deep_dir).unwrap();
+        let too_deep_file = too_deep_dir.join("too-deep.md");
+        fs::write(&too_deep_file, "skip").unwrap();
+
+        let walked_depth = walk_skill_directory(&depth_root);
+        assert!(walked_depth.contains(&at_limit));
+        assert!(!walked_depth.contains(&too_deep_file));
+
+        // 3. Entry cap (1,024) bounds directory traversal.
+        let flat_root = dir.path().join("skill-many");
+        fs::create_dir_all(&flat_root).unwrap();
+        for idx in 0..(MAX_SKILL_WALK_ENTRIES + 32) {
+            fs::write(flat_root.join(format!("f{idx:04}.txt")), "x").unwrap();
+        }
+        let walked_many = walk_skill_directory(&flat_root);
+        assert_eq!(walked_many.len(), MAX_SKILL_WALK_ENTRIES);
+        assert!(walked_many.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn native_export_bounds_skill_sibling_config_and_backup_reads() {
+        let dir = tempdir().unwrap();
+
+        // Skill sibling reader rejects oversized and non-UTF-8 files with diagnostics.
+        let skill_dir = dir.path().join("skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("ok.md"), "hello").unwrap();
+        fs::write(
+            skill_dir.join("too-big.md"),
+            vec![b'a'; (MAX_SKILL_SIBLING_BYTES as usize) + 1],
+        )
+        .unwrap();
+        fs::write(skill_dir.join("binary.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        let mut diagnostics = Vec::new();
+        let collected = skill_sibling_files(&skill_dir, &mut diagnostics, "demo");
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].0, PathBuf::from("ok.md"));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.value.contains("exceeds the per-file copy limit"))
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.value.contains("not UTF-8 text"))
+        );
+
+        // read_optional rejects directories and oversized (> 16 MiB) files.
+        let as_dir = dir.path().join("config-dir");
+        fs::create_dir(&as_dir).unwrap();
+        assert_eq!(
+            read_optional(&as_dir).unwrap_err().code,
+            "provider_native_export_file_read_failed"
+        );
+        let oversized_cfg = dir.path().join("oversized.json");
+        let oversized_file = File::create(&oversized_cfg).unwrap();
+        oversized_file
+            .set_len((MAX_NATIVE_EXPORT_FILE_BYTES as u64) + 1)
+            .unwrap();
+        assert_eq!(
+            read_optional(&oversized_cfg).unwrap_err().code,
+            "provider_native_export_file_read_failed"
+        );
+
+        // restore_from_backup rejects symlinked and oversized backups, while user dotfile symlinks read cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_cfg = dir.path().join("real-settings.json");
+            fs::write(&real_cfg, r#"{"theme":"dark"}"#).unwrap();
+            let linked_cfg = dir.path().join("linked-settings.json");
+            symlink(&real_cfg, &linked_cfg).unwrap();
+            assert_eq!(
+                read_optional(&linked_cfg).unwrap().as_deref(),
+                Some(r#"{"theme":"dark"}"#)
+            );
+
+            let secret = dir.path().join("secret.txt");
+            fs::write(&secret, "do-not-restore").unwrap();
+            let symlink_bak = dir.path().join("settings.json.bak");
+            symlink(&secret, &symlink_bak).unwrap();
+            let target = dir.path().join("settings.json");
+            let plan = ProviderNativeExportFilePlan {
+                operation_id: RequestId::new(),
+                source: ProviderNativeExportSource::Claude,
+                file_kind: ProviderNativeConfigFileKind::ClaudeSettingsJson,
+                operation_kind: ProviderNativeExportOperationKind::UpdateFile,
+                target_path: target.display().to_string(),
+                backup_path: Some(symlink_bak.display().to_string()),
+                temp_path: None,
+                marker: None,
+                redacted_before: String::new(),
+                redacted_after: String::new(),
+                redacted_diff: String::new(),
+                rollback_plan: String::new(),
+                diagnostics: Vec::new(),
+                status: ProviderNativeExportFileStatus::Applied,
+            };
+            assert_eq!(
+                restore_from_backup(&plan).unwrap_err().code,
+                "provider_native_export_restore_failed"
+            );
+            assert!(!target.exists());
+        }
     }
 }

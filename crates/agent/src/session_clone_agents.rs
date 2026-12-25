@@ -14,8 +14,8 @@
 //! - `zcode`
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
@@ -56,6 +56,8 @@ const MAX_AGENT_PAYLOAD_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_BUNDLE_FILES: usize = 256;
 const MAX_BUNDLE_TOTAL_BYTES: usize = 96 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_METADATA_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SESSION_SCAN_ENTRIES: usize = 16_384;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -511,7 +513,7 @@ pub(crate) fn private_home_candidates(
             if include_projection_siblings && let Some(binding_dir) = projected_path.parent() {
                 push_unique(projected_path.clone());
                 if let Ok(entries) = fs::read_dir(binding_dir) {
-                    for entry in entries.flatten() {
+                    for entry in entries.flatten().take(MAX_SESSION_SCAN_ENTRIES) {
                         if entry.path().is_dir() {
                             push_unique(entry.path());
                         }
@@ -908,22 +910,154 @@ fn validate_relative_bundle_path(raw: &str) -> VibexResult<PathBuf> {
     Ok(clean)
 }
 
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+#[derive(Debug)]
+enum BoundedFileReadError {
+    TooLarge,
+    Io,
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+}
+
+fn is_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+}
+
+fn read_regular_file_nofollow_bytes_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedFileReadError> {
+    let lstat = fs::symlink_metadata(path).map_err(|_| BoundedFileReadError::Io)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(BoundedFileReadError::Io);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file: File = options.open(path).map_err(|_| BoundedFileReadError::Io)?;
+    let fstat = file.metadata().map_err(|_| BoundedFileReadError::Io)?;
+    if !fstat.file_type().is_file() {
+        return Err(BoundedFileReadError::Io);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(BoundedFileReadError::Io);
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(BoundedFileReadError::TooLarge);
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| BoundedFileReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedFileReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+fn read_regular_file_nofollow_utf8_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, BoundedFileReadError> {
+    let bytes = read_regular_file_nofollow_bytes_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| BoundedFileReadError::Io)
+}
+
 fn collect_session_directory_files(
     dir: &Path,
     skip_dirs: &[&str],
 ) -> Result<Vec<BundleFileEntry>, bool> {
+    if !is_non_symlink_dir(dir) {
+        return Ok(Vec::new());
+    }
     let mut files = Vec::new();
     let mut total_bytes = 0usize;
+    let mut scanned_entries = 0usize;
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
 
     while let Some((current, depth)) = stack.pop() {
-        if depth > 6 {
+        if depth > 6 || scanned_entries >= MAX_SESSION_SCAN_ENTRIES {
             continue;
         }
         let Ok(entries) = fs::read_dir(&current) else {
             continue;
         };
         for entry in entries.flatten() {
+            if scanned_entries >= MAX_SESSION_SCAN_ENTRIES {
+                break;
+            }
+            scanned_entries += 1;
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
@@ -947,10 +1081,6 @@ fn collect_session_directory_files(
                 {
                     continue;
                 }
-                let len = meta.len() as usize;
-                if len > MAX_SINGLE_FILE_BYTES || total_bytes + len > MAX_BUNDLE_TOTAL_BYTES {
-                    return Err(true);
-                }
                 if files.len() >= MAX_BUNDLE_FILES {
                     return Err(true);
                 }
@@ -965,8 +1095,12 @@ fn collect_session_directory_files(
                 if validate_relative_bundle_path(&rel_str).is_err() {
                     continue;
                 }
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
+                let remaining = MAX_BUNDLE_TOTAL_BYTES.saturating_sub(total_bytes);
+                let file_limit = MAX_SINGLE_FILE_BYTES.min(remaining);
+                let bytes = match read_regular_file_nofollow_bytes_bounded(&path, file_limit) {
+                    Ok(bytes) => bytes,
+                    Err(BoundedFileReadError::TooLarge) => return Err(true),
+                    Err(BoundedFileReadError::Io) => continue,
                 };
                 total_bytes += bytes.len();
                 files.push(BundleFileEntry {
@@ -1411,9 +1545,9 @@ fn export_deepseek_harness(
         let Ok(slug_dirs) = fs::read_dir(home.join("sessions")) else {
             continue;
         };
-        for slug_entry in slug_dirs.flatten() {
+        for slug_entry in slug_dirs.flatten().take(MAX_SESSION_SCAN_ENTRIES) {
             let session_dir = slug_entry.path().join(native_session_id);
-            if !session_dir.is_dir() {
+            if !is_non_symlink_dir(&session_dir) {
                 continue;
             }
             let Ok(files) = fs::read_dir(&session_dir) else {
@@ -1421,13 +1555,17 @@ fn export_deepseek_harness(
             };
             let mut candidates: Vec<PathBuf> = files
                 .flatten()
+                .take(MAX_SESSION_SCAN_ENTRIES)
+                .filter(|e| {
+                    e.file_type()
+                        .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+                })
                 .map(|e| e.path())
                 .filter(|p| {
-                    p.is_file()
-                        && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-                            name.starts_with("session.")
-                                && (name.ends_with(".jsonl.zstd") || name.ends_with(".jsonl"))
-                        })
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        name.starts_with("session.")
+                            && (name.ends_with(".jsonl.zstd") || name.ends_with(".jsonl"))
+                    })
                 })
                 .collect();
             candidates.sort();
@@ -1441,8 +1579,13 @@ fn export_deepseek_harness(
             else {
                 continue;
             };
-            let Ok(raw_bytes) = fs::read(&session_file) else {
-                continue;
+            let raw_bytes = match read_regular_file_nofollow_bytes_bounded(
+                &session_file,
+                MAX_SINGLE_FILE_BYTES,
+            ) {
+                Ok(bytes) => bytes,
+                Err(BoundedFileReadError::TooLarge) => return ExportOutcome::TooLarge,
+                Err(BoundedFileReadError::Io) => continue,
             };
             let jsonl_bytes = if file_name.ends_with(".zstd") {
                 match decompress_zstd_bounded(&raw_bytes, MAX_SINGLE_FILE_BYTES) {
@@ -1450,9 +1593,6 @@ fn export_deepseek_harness(
                     Err(_) => return ExportOutcome::TooLarge,
                 }
             } else {
-                if raw_bytes.len() > MAX_SINGLE_FILE_BYTES {
-                    return ExportOutcome::TooLarge;
-                }
                 raw_bytes
             };
             let Ok(jsonl_utf8) = String::from_utf8(jsonl_bytes) else {
@@ -1602,20 +1742,14 @@ fn export_codebuddy_code(
         let Ok(projects) = fs::read_dir(home.join("projects")) else {
             continue;
         };
-        for entry in projects.flatten() {
+        for entry in projects.flatten().take(MAX_SESSION_SCAN_ENTRIES) {
             let candidate = entry.path().join(&file_name);
-            if !candidate.is_file() {
-                continue;
-            }
-            let Ok(meta) = fs::metadata(&candidate) else {
-                continue;
-            };
-            if meta.len() as usize > MAX_SINGLE_FILE_BYTES {
-                return ExportOutcome::TooLarge;
-            }
-            let Ok(jsonl_utf8) = fs::read_to_string(&candidate) else {
-                continue;
-            };
+            let jsonl_utf8 =
+                match read_regular_file_nofollow_utf8_bounded(&candidate, MAX_SINGLE_FILE_BYTES) {
+                    Ok(text) => text,
+                    Err(BoundedFileReadError::TooLarge) => return ExportOutcome::TooLarge,
+                    Err(BoundedFileReadError::Io) => continue,
+                };
             if !jsonl_utf8.trim().is_empty() {
                 return ExportOutcome::Payload(AgentPayloadV1::CodebuddyCode { jsonl_utf8 });
             }
@@ -1699,11 +1833,12 @@ fn import_codebuddy_code(
 
 fn gemini_project_slug_for_workspace(gemini_home: &Path, workspace_root: &str) -> String {
     let projects_json_path = gemini_home.join("projects.json");
-    let mut projects_map = fs::read_to_string(&projects_json_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|val| val.get("projects").and_then(Value::as_object).cloned())
-        .unwrap_or_default();
+    let mut projects_map =
+        read_regular_file_nofollow_utf8_bounded(&projects_json_path, MAX_METADATA_JSON_BYTES)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|val| val.get("projects").and_then(Value::as_object).cloned())
+            .unwrap_or_default();
 
     if let Some(existing) = projects_map.get(workspace_root).and_then(Value::as_str)
         && !existing.trim().is_empty()
@@ -1767,16 +1902,19 @@ fn export_gemini(
         let Ok(tmp_entries) = fs::read_dir(home.join("tmp")) else {
             continue;
         };
-        for project_dir in tmp_entries.flatten() {
+        for project_dir in tmp_entries.flatten().take(MAX_SESSION_SCAN_ENTRIES) {
             let chats_dir = project_dir.path().join("chats");
             let Ok(chat_entries) = fs::read_dir(&chats_dir) else {
                 continue;
             };
-            for chat_entry in chat_entries.flatten() {
-                let path = chat_entry.path();
-                if !path.is_file() {
+            for chat_entry in chat_entries.flatten().take(MAX_SESSION_SCAN_ENTRIES) {
+                if !chat_entry
+                    .file_type()
+                    .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+                {
                     continue;
                 }
+                let path = chat_entry.path();
                 let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
                     continue;
                 };
@@ -1789,15 +1927,12 @@ fn export_gemini(
                 if !name.contains(&short_id) && !name.contains(native_session_id) {
                     continue;
                 }
-                let Ok(meta) = fs::metadata(&path) else {
-                    continue;
-                };
-                if meta.len() as usize > MAX_SINGLE_FILE_BYTES {
-                    return ExportOutcome::TooLarge;
-                }
-                let Ok(content_utf8) = fs::read_to_string(&path) else {
-                    continue;
-                };
+                let content_utf8 =
+                    match read_regular_file_nofollow_utf8_bounded(&path, MAX_SINGLE_FILE_BYTES) {
+                        Ok(text) => text,
+                        Err(BoundedFileReadError::TooLarge) => return ExportOutcome::TooLarge,
+                        Err(BoundedFileReadError::Io) => continue,
+                    };
                 let is_jsonl = ext == "jsonl";
                 let first_obj = if is_jsonl {
                     content_utf8
@@ -1937,7 +2072,7 @@ fn export_pi(
 ) -> ExportOutcome {
     // 1. Check pi-acp/session-map.json directly first (covers projected and custom homes).
     if let Some(map_path) = pi_acp_session_map_path(profile)
-        && let Ok(raw) = fs::read_to_string(&map_path)
+        && let Ok(raw) = read_regular_file_nofollow_utf8_bounded(&map_path, MAX_METADATA_JSON_BYTES)
         && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
         && let Some(file_str) = parsed
             .get("sessions")
@@ -1946,15 +2081,12 @@ fn export_pi(
             .and_then(Value::as_str)
     {
         let path = PathBuf::from(file_str);
-        if path.is_file() {
-            if fs::metadata(&path).ok().map(|m| m.len() as usize) > Some(MAX_SINGLE_FILE_BYTES) {
-                return ExportOutcome::TooLarge;
-            }
-            if let Ok(jsonl_utf8) = fs::read_to_string(&path)
-                && !jsonl_utf8.trim().is_empty()
-            {
+        match read_regular_file_nofollow_utf8_bounded(&path, MAX_SINGLE_FILE_BYTES) {
+            Ok(jsonl_utf8) if !jsonl_utf8.trim().is_empty() => {
                 return ExportOutcome::Payload(AgentPayloadV1::Pi { jsonl_utf8 });
             }
+            Err(BoundedFileReadError::TooLarge) => return ExportOutcome::TooLarge,
+            Ok(_) | Err(BoundedFileReadError::Io) => {}
         }
     }
 
@@ -1971,28 +2103,28 @@ fn export_pi(
         let Ok(slug_dirs) = fs::read_dir(agent_dir.join("sessions")) else {
             continue;
         };
-        for slug_entry in slug_dirs.flatten() {
+        for slug_entry in slug_dirs.flatten().take(MAX_SESSION_SCAN_ENTRIES) {
             let Ok(files) = fs::read_dir(slug_entry.path()) else {
                 continue;
             };
-            for file_entry in files.flatten() {
-                let path = file_entry.path();
-                if !path.is_file() {
+            for file_entry in files.flatten().take(MAX_SESSION_SCAN_ENTRIES) {
+                if !file_entry
+                    .file_type()
+                    .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+                {
                     continue;
                 }
+                let path = file_entry.path();
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
                 if name.ends_with(&suffix) || name == format!("{native_session_id}.jsonl") {
-                    if fs::metadata(&path).ok().map(|m| m.len() as usize)
-                        > Some(MAX_SINGLE_FILE_BYTES)
-                    {
-                        return ExportOutcome::TooLarge;
-                    }
-                    if let Ok(jsonl_utf8) = fs::read_to_string(&path)
-                        && !jsonl_utf8.trim().is_empty()
-                    {
-                        return ExportOutcome::Payload(AgentPayloadV1::Pi { jsonl_utf8 });
+                    match read_regular_file_nofollow_utf8_bounded(&path, MAX_SINGLE_FILE_BYTES) {
+                        Ok(jsonl_utf8) if !jsonl_utf8.trim().is_empty() => {
+                            return ExportOutcome::Payload(AgentPayloadV1::Pi { jsonl_utf8 });
+                        }
+                        Err(BoundedFileReadError::TooLarge) => return ExportOutcome::TooLarge,
+                        Ok(_) | Err(BoundedFileReadError::Io) => {}
                     }
                 }
             }
@@ -2071,7 +2203,7 @@ fn import_pi(
     write_file_atomic(&target_file, rewritten.as_bytes())?;
 
     if let Some(map_path) = pi_acp_session_map_path(target_profile) {
-        let mut root = fs::read_to_string(&map_path)
+        let mut root = read_regular_file_nofollow_utf8_bounded(&map_path, MAX_METADATA_JSON_BYTES)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .filter(Value::is_object)
@@ -2146,9 +2278,9 @@ fn export_kimi(
         let Ok(wd_entries) = fs::read_dir(home.join("sessions")) else {
             continue;
         };
-        for wd_entry in wd_entries.flatten() {
+        for wd_entry in wd_entries.flatten().take(MAX_SESSION_SCAN_ENTRIES) {
             let session_dir = wd_entry.path().join(&dir_name);
-            if !session_dir.is_dir() {
+            if !is_non_symlink_dir(&session_dir) {
                 continue;
             }
             match collect_session_directory_files(&session_dir, &["logs", "cache"]) {
@@ -2201,11 +2333,12 @@ fn import_kimi(
 
     // Ensure projects.json registers the target workspace directory.
     let projects_path = kimi_home.join("projects.json");
-    let mut projects_doc = fs::read_to_string(&projects_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({ "schema_version": 2, "projects": {} }));
+    let mut projects_doc =
+        read_regular_file_nofollow_utf8_bounded(&projects_path, MAX_METADATA_JSON_BYTES)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({ "schema_version": 2, "projects": {} }));
     if !projects_doc.get("projects").is_some_and(Value::is_object) {
         projects_doc["projects"] = json!({});
     }
@@ -2306,7 +2439,7 @@ fn export_copilot(
         true,
     ) {
         let session_dir = home.join("session-state").join(native_session_id);
-        if !session_dir.is_dir() {
+        if !is_non_symlink_dir(&session_dir) {
             continue;
         }
         let files = match collect_session_directory_files(&session_dir, &["logs", "cache"]) {
@@ -2589,10 +2722,10 @@ fn export_cursor(
         let Ok(hash_dirs) = fs::read_dir(cursor_dir.join("chats")) else {
             continue;
         };
-        for hash_entry in hash_dirs.flatten() {
+        for hash_entry in hash_dirs.flatten().take(MAX_SESSION_SCAN_ENTRIES) {
             let chat_dir = hash_entry.path().join(native_session_id);
             let store_db_path = chat_dir.join("store.db");
-            if !store_db_path.is_file() {
+            if !is_non_symlink_file(&store_db_path) {
                 continue;
             }
             let Some(src_conn) = open_sqlite_read_connection(&store_db_path) else {
@@ -2613,26 +2746,28 @@ fn export_cursor(
             }
             drop(src_conn);
 
-            let Ok(meta) = fs::metadata(&snap_path) else {
-                continue;
-            };
-            if meta.len() as usize > MAX_SINGLE_FILE_BYTES {
-                return ExportOutcome::TooLarge;
-            }
-            let Ok(raw_db) = fs::read(&snap_path) else {
-                continue;
-            };
+            let raw_db =
+                match read_regular_file_nofollow_bytes_bounded(&snap_path, MAX_SINGLE_FILE_BYTES) {
+                    Ok(bytes) => bytes,
+                    Err(BoundedFileReadError::TooLarge) => return ExportOutcome::TooLarge,
+                    Err(BoundedFileReadError::Io) => continue,
+                };
             if raw_db.len() < SQLITE_HEADER_MAGIC.len()
                 || &raw_db[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC
             {
                 continue;
             }
-            let chat_meta_json = fs::read_to_string(chat_dir.join("meta.json")).ok();
-            let acp_meta_json = fs::read_to_string(
-                cursor_dir
+            let chat_meta_json = read_regular_file_nofollow_utf8_bounded(
+                &chat_dir.join("meta.json"),
+                MAX_METADATA_JSON_BYTES,
+            )
+            .ok();
+            let acp_meta_json = read_regular_file_nofollow_utf8_bounded(
+                &cursor_dir
                     .join("acp-sessions")
                     .join(native_session_id)
                     .join("meta.json"),
+                MAX_METADATA_JSON_BYTES,
             )
             .ok();
 
@@ -2781,9 +2916,9 @@ fn export_grok(
         let Ok(cwd_dirs) = fs::read_dir(home.join("sessions")) else {
             continue;
         };
-        for cwd_entry in cwd_dirs.flatten() {
+        for cwd_entry in cwd_dirs.flatten().take(MAX_SESSION_SCAN_ENTRIES) {
             let session_dir = cwd_entry.path().join(native_session_id);
-            if !session_dir.is_dir() {
+            if !is_non_symlink_dir(&session_dir) {
                 continue;
             }
             match collect_session_directory_files(&session_dir, &["logs", "cache"]) {
@@ -3236,29 +3371,21 @@ fn export_cline(
     ) {
         let session_dir = data_dir.join("sessions").join(native_session_id);
         let session_json_path = session_dir.join(format!("{native_session_id}.json"));
-        if !session_json_path.is_file() {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&session_json_path) else {
-            continue;
-        };
-        if meta.len() as usize > MAX_SINGLE_FILE_BYTES {
-            return ExportOutcome::TooLarge;
-        }
-        let Ok(session_json) = fs::read_to_string(&session_json_path) else {
-            continue;
+        let session_json = match read_regular_file_nofollow_utf8_bounded(
+            &session_json_path,
+            MAX_SINGLE_FILE_BYTES,
+        ) {
+            Ok(text) => text,
+            Err(BoundedFileReadError::TooLarge) => return ExportOutcome::TooLarge,
+            Err(BoundedFileReadError::Io) => continue,
         };
         let messages_path = session_dir.join(format!("{native_session_id}.messages.json"));
-        let messages_json = if messages_path.is_file() {
-            if fs::metadata(&messages_path).ok().map(|m| m.len() as usize)
-                > Some(MAX_SINGLE_FILE_BYTES)
-            {
-                return ExportOutcome::TooLarge;
-            }
-            fs::read_to_string(&messages_path).ok()
-        } else {
-            None
-        };
+        let messages_json =
+            match read_regular_file_nofollow_utf8_bounded(&messages_path, MAX_SINGLE_FILE_BYTES) {
+                Ok(text) => Some(text),
+                Err(BoundedFileReadError::TooLarge) => return ExportOutcome::TooLarge,
+                Err(BoundedFileReadError::Io) => None,
+            };
 
         let db_dump = open_sqlite_read_connection(&data_dir.join("db").join("sessions.db"))
             .and_then(|conn| {
@@ -3459,16 +3586,19 @@ fn export_zcode(
         }
         // Resolve ACP session UUID -> internal `zcodeSid` (`sess_...`) via
         // `v2/acp-lazy-sessions.json`, falling back to direct `native_session_id`.
-        let zcode_sid = fs::read_to_string(zcode_root.join("v2").join("acp-lazy-sessions.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|doc| {
-                doc.get(native_session_id)
-                    .and_then(|entry| entry.get("zcodeSid"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-            })
-            .unwrap_or_else(|| native_session_id.to_string());
+        let zcode_sid = read_regular_file_nofollow_utf8_bounded(
+            &zcode_root.join("v2").join("acp-lazy-sessions.json"),
+            MAX_METADATA_JSON_BYTES,
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|doc| {
+            doc.get(native_session_id)
+                .and_then(|entry| entry.get("zcodeSid"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| native_session_id.to_string());
 
         let Some(conn) = open_sqlite_read_connection(&db_file) else {
             continue;
@@ -3689,11 +3819,12 @@ fn import_zcode(
 
     // Register ACP UUID -> zcodeSid mapping in v2/acp-lazy-sessions.json.
     let lazy_path = zcode_root.join("v2").join("acp-lazy-sessions.json");
-    let mut lazy_map: Map<String, Value> = fs::read_to_string(&lazy_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|val| val.as_object().cloned())
-        .unwrap_or_default();
+    let mut lazy_map: Map<String, Value> =
+        read_regular_file_nofollow_utf8_bounded(&lazy_path, MAX_METADATA_JSON_BYTES)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|val| val.as_object().cloned())
+            .unwrap_or_default();
     lazy_map.insert(
         new_acp_id.clone(),
         json!({
@@ -3718,12 +3849,12 @@ fn find_generic_session_entry(
     native_session_id: &str,
 ) -> Option<(PathBuf, bool)> {
     let direct_dir = sessions_dir.join(native_session_id);
-    if direct_dir.is_dir() {
+    if is_non_symlink_dir(&direct_dir) {
         return Some((direct_dir, true));
     }
     for ext in ["jsonl", "json"] {
         let direct_file = sessions_dir.join(format!("{native_session_id}.{ext}"));
-        if direct_file.is_file() {
+        if is_non_symlink_file(&direct_file) {
             return Some((direct_file, false));
         }
     }
@@ -3731,34 +3862,53 @@ fn find_generic_session_entry(
     let suffix_jsonl = format!("_{native_session_id}.jsonl");
     let suffix_json = format!("_{native_session_id}.json");
     let entries = fs::read_dir(sessions_dir).ok()?;
+    let mut scanned = 0usize;
     for entry in entries.flatten() {
+        if scanned >= MAX_SESSION_SCAN_ENTRIES {
+            break;
+        }
+        scanned += 1;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if path.is_file() && (name.ends_with(&suffix_jsonl) || name.ends_with(&suffix_json)) {
+        if ft.is_file() && (name.ends_with(&suffix_jsonl) || name.ends_with(&suffix_json)) {
             return Some((path, false));
         }
-        if path.is_dir() {
+        if ft.is_dir() {
             let nested_dir = path.join(native_session_id);
-            if nested_dir.is_dir() {
+            if is_non_symlink_dir(&nested_dir) {
                 return Some((nested_dir, true));
             }
             for ext in ["jsonl", "json"] {
                 let nested_file = path.join(format!("{native_session_id}.{ext}"));
-                if nested_file.is_file() {
+                if is_non_symlink_file(&nested_file) {
                     return Some((nested_file, false));
                 }
             }
             if let Ok(sub_entries) = fs::read_dir(&path) {
                 for sub in sub_entries.flatten() {
+                    if scanned >= MAX_SESSION_SCAN_ENTRIES {
+                        break;
+                    }
+                    scanned += 1;
+                    let Ok(sub_ft) = sub.file_type() else {
+                        continue;
+                    };
+                    if sub_ft.is_symlink() || !sub_ft.is_file() {
+                        continue;
+                    }
                     let sub_path = sub.path();
                     let Some(sub_name) = sub_path.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
-                    if sub_path.is_file()
-                        && (sub_name.ends_with(&suffix_jsonl) || sub_name.ends_with(&suffix_json))
-                    {
+                    if sub_name.ends_with(&suffix_jsonl) || sub_name.ends_with(&suffix_json) {
                         return Some((sub_path, false));
                     }
                 }
@@ -3847,14 +3997,13 @@ fn export_generic_agent(
                 _ => continue,
             }
         } else {
-            let Ok(meta) = fs::metadata(&entry_path) else {
-                continue;
-            };
-            if meta.len() as usize > MAX_SINGLE_FILE_BYTES {
-                return ExportOutcome::TooLarge;
-            }
-            let Ok(bytes) = fs::read(&entry_path) else {
-                continue;
+            let bytes = match read_regular_file_nofollow_bytes_bounded(
+                &entry_path,
+                MAX_SINGLE_FILE_BYTES,
+            ) {
+                Ok(bytes) => bytes,
+                Err(BoundedFileReadError::TooLarge) => return ExportOutcome::TooLarge,
+                Err(BoundedFileReadError::Io) => continue,
             };
             if bytes.is_empty() {
                 continue;
@@ -5053,5 +5202,143 @@ mod tests {
                 .unwrap();
             assert_eq!(part_count, 1);
         }
+    }
+
+    #[test]
+    fn oversized_deepseek_and_generic_session_files_return_too_large_without_slurping() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let src_ws = dir.path().join("src-ws");
+        fs::create_dir_all(&src_ws).unwrap();
+
+        // 1. Oversized DeepSeek raw .jsonl (> MAX_SINGLE_FILE_BYTES) returns TooLarge.
+        let dsh_home = dir.path().join("dsh-oversized");
+        let dsh_sid = "dsh-big-1";
+        let dsh_dir = dsh_home.join("sessions").join("-src-ws").join(dsh_sid);
+        fs::create_dir_all(&dsh_dir).unwrap();
+        let dsh_file = dsh_dir.join("session.v3.jsonl");
+        File::create(&dsh_file)
+            .unwrap()
+            .set_len((MAX_SINGLE_FILE_BYTES as u64) + 1)
+            .unwrap();
+        let dsh_profile = profile_with_env(DEEPSEEK_HARNESS_AGENT_ID, "DSH_HOME", &dsh_home);
+        assert!(matches!(
+            export_deepseek_harness(&db_path, dsh_sid, &src_ws, Some(&dsh_profile)),
+            ExportOutcome::TooLarge
+        ));
+
+        // 2. Oversized DeepSeek .jsonl.zstd (> MAX_SINGLE_FILE_BYTES) returns TooLarge before reading.
+        let dsh_zstd_home = dir.path().join("dsh-zstd-oversized");
+        let dsh_zstd_dir = dsh_zstd_home.join("sessions").join("-src-ws").join(dsh_sid);
+        fs::create_dir_all(&dsh_zstd_dir).unwrap();
+        let dsh_zstd_file = dsh_zstd_dir.join("session.v3.jsonl.zstd");
+        File::create(&dsh_zstd_file)
+            .unwrap()
+            .set_len((MAX_SINGLE_FILE_BYTES as u64) + 1)
+            .unwrap();
+        let dsh_zstd_profile =
+            profile_with_env(DEEPSEEK_HARNESS_AGENT_ID, "DSH_HOME", &dsh_zstd_home);
+        assert!(matches!(
+            export_deepseek_harness(&db_path, dsh_sid, &src_ws, Some(&dsh_zstd_profile)),
+            ExportOutcome::TooLarge
+        ));
+
+        // 3. Oversized generic agent session file returns TooLarge without slurping.
+        let omp_spec = generic_agent_clone_spec("omp").expect("omp generic spec");
+        let omp_home = dir.path().join("omp-oversized");
+        let omp_sid = "omp-big-1";
+        let omp_sessions = omp_home.join(omp_spec.sessions_subdir);
+        fs::create_dir_all(&omp_sessions).unwrap();
+        File::create(omp_sessions.join(format!("{omp_sid}.jsonl")))
+            .unwrap()
+            .set_len((MAX_SINGLE_FILE_BYTES as u64) + 1)
+            .unwrap();
+        let omp_profile = profile_with_env("omp", omp_spec.env_key, &omp_home);
+        assert!(matches!(
+            export_generic_agent(omp_spec, &db_path, omp_sid, &src_ws, Some(&omp_profile)),
+            ExportOutcome::TooLarge
+        ));
+
+        // 4. Oversized (> 4 MiB) metadata JSON is rejected by bounded metadata reader.
+        let oversized_meta = dir.path().join("projects.json");
+        File::create(&oversized_meta)
+            .unwrap()
+            .set_len((MAX_METADATA_JSON_BYTES as u64) + 1)
+            .unwrap();
+        assert!(matches!(
+            read_regular_file_nofollow_utf8_bounded(&oversized_meta, MAX_METADATA_JSON_BYTES),
+            Err(BoundedFileReadError::TooLarge)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exporters_reject_symlinked_session_artifacts() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let src_ws = dir.path().join("src-ws");
+        fs::create_dir_all(&src_ws).unwrap();
+
+        let outside_secret = dir.path().join("secret.jsonl");
+        fs::write(
+            &outside_secret,
+            "{\"role\":\"user\",\"content\":\"secret\"}\n",
+        )
+        .unwrap();
+
+        // 1. Symlinked DeepSeek session file is rejected.
+        let dsh_home = dir.path().join("dsh-symlink");
+        let dsh_sid = "dsh-link-1";
+        let dsh_dir = dsh_home.join("sessions").join("-src-ws").join(dsh_sid);
+        fs::create_dir_all(&dsh_dir).unwrap();
+        symlink(&outside_secret, dsh_dir.join("session.v3.jsonl")).unwrap();
+        let dsh_profile = profile_with_env(DEEPSEEK_HARNESS_AGENT_ID, "DSH_HOME", &dsh_home);
+        assert!(matches!(
+            export_deepseek_harness(&db_path, dsh_sid, &src_ws, Some(&dsh_profile)),
+            ExportOutcome::Missing
+        ));
+
+        // 2. Symlinked CodeBuddy session file is rejected.
+        let cb_home = dir.path().join("cb-symlink");
+        let cb_sid = "cb-link-1";
+        let cb_proj = cb_home.join("projects").join("proj-a");
+        fs::create_dir_all(&cb_proj).unwrap();
+        symlink(&outside_secret, cb_proj.join(format!("{cb_sid}.jsonl"))).unwrap();
+        let cb_profile = profile_with_env(CODEBUDDY_CODE_AGENT_ID, "CODEBUDDY_HOME", &cb_home);
+        assert!(matches!(
+            export_codebuddy_code(cb_sid, Some(&cb_profile)),
+            ExportOutcome::Missing
+        ));
+
+        // 3. Symlinked generic agent session file is rejected.
+        let omp_spec = generic_agent_clone_spec("omp").expect("omp generic spec");
+        let omp_home = dir.path().join("omp-symlink");
+        let omp_sid = "omp-link-1";
+        let omp_sessions = omp_home.join(omp_spec.sessions_subdir);
+        fs::create_dir_all(&omp_sessions).unwrap();
+        symlink(
+            &outside_secret,
+            omp_sessions.join(format!("{omp_sid}.jsonl")),
+        )
+        .unwrap();
+        let omp_profile = profile_with_env("omp", omp_spec.env_key, &omp_home);
+        assert!(matches!(
+            export_generic_agent(omp_spec, &db_path, omp_sid, &src_ws, Some(&omp_profile)),
+            ExportOutcome::Missing
+        ));
+
+        // 4. Symlinked session directory is rejected by collect_session_directory_files.
+        let outside_dir = dir.path().join("outside-session-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("state.json"), "{}").unwrap();
+        let link_dir = dir.path().join("linked-session-dir");
+        symlink(&outside_dir, &link_dir).unwrap();
+        assert!(
+            collect_session_directory_files(&link_dir, &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 }
