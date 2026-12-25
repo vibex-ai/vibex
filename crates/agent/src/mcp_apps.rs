@@ -30,6 +30,9 @@ pub const MCP_APP_HTML_MIME_TYPE: &str = "text/html;profile=mcp-app";
 pub const MCP_APP_PROTOCOL_VERSION: &str = "2025-03-26";
 /// Default per-RPC timeout for MCP App client calls.
 const MCP_APP_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum size of a single newline-delimited JSON-RPC frame read from an MCP
+/// stdio server (32 MiB).
+const MAX_MCP_APP_STDIO_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Normalized visibility of an MCP tool per SEP-1865 `_meta.ui.visibility`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,6 +538,7 @@ impl<T: McpAppTransport> McpAppClient<T> {
 pub struct StreamMcpTransport<R, W> {
     io: AsyncMutex<(BufReader<R>, W)>,
     next_id: AtomicU64,
+    max_line_bytes: usize,
     _child: Option<AsyncMutex<Child>>,
 }
 
@@ -547,8 +551,15 @@ where
         Self {
             io: AsyncMutex::new((BufReader::new(reader), writer)),
             next_id: AtomicU64::new(1),
+            max_line_bytes: MAX_MCP_APP_STDIO_LINE_BYTES,
             _child: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
+        self.max_line_bytes = max_line_bytes;
+        self
     }
 }
 
@@ -600,6 +611,7 @@ impl StreamMcpTransport<tokio::process::ChildStdout, tokio::process::ChildStdin>
         Ok(Self {
             io: AsyncMutex::new((BufReader::new(stdout), stdin)),
             next_id: AtomicU64::new(1),
+            max_line_bytes: MAX_MCP_APP_STDIO_LINE_BYTES,
             _child: Some(AsyncMutex::new(child)),
         })
     }
@@ -645,13 +657,8 @@ where
 
             let mut buf = String::new();
             loop {
-                buf.clear();
-                let bytes = reader.read_line(&mut buf).await.map_err(|err| {
-                    VibexError::process(
-                        "mcp_app_read_failed",
-                        format!("failed to read MCP JSON-RPC response: {err}"),
-                    )
-                })?;
+                let bytes =
+                    read_bounded_jsonrpc_line(reader, &mut buf, self.max_line_bytes).await?;
                 if bytes == 0 {
                     return Err(VibexError::process(
                         "mcp_app_eof",
@@ -719,6 +726,100 @@ where
             )
         })?;
         Ok(())
+    }
+}
+
+/// Reads one newline-delimited UTF-8 JSON-RPC frame up to `max_bytes`.
+///
+/// If a line exceeds `max_bytes`, stops buffering immediately and drains the
+/// remainder of the line up to `\n` (or EOF) so subsequent frames stay aligned
+/// on the stream, then returns `mcp_app_response_too_large`.
+async fn read_bounded_jsonrpc_line<R>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> VibexResult<usize>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut raw = std::mem::take(out).into_bytes();
+    raw.clear();
+    let mut total_read = 0usize;
+    let mut exceeded = false;
+
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(VibexError::process(
+                    "mcp_app_read_failed",
+                    format!("failed to read MCP JSON-RPC response: {err}"),
+                ));
+            }
+        };
+        if available.is_empty() {
+            if exceeded {
+                return Err(VibexError::process(
+                    "mcp_app_response_too_large",
+                    format!("MCP server response exceeded {max_bytes} bytes"),
+                ));
+            }
+            break;
+        }
+
+        let (to_take, found_newline) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+
+        if exceeded {
+            reader.consume(to_take);
+            if found_newline {
+                return Err(VibexError::process(
+                    "mcp_app_response_too_large",
+                    format!("MCP server response exceeded {max_bytes} bytes"),
+                ));
+            }
+            continue;
+        }
+
+        let remaining = max_bytes.saturating_sub(total_read);
+        if to_take > remaining {
+            exceeded = true;
+            raw.clear();
+            reader.consume(to_take);
+            if found_newline {
+                return Err(VibexError::process(
+                    "mcp_app_response_too_large",
+                    format!("MCP server response exceeded {max_bytes} bytes"),
+                ));
+            }
+            continue;
+        }
+
+        let needed = raw.len() + to_take;
+        if needed > raw.capacity() {
+            let target_cap = needed.max(raw.capacity().saturating_mul(2)).min(max_bytes);
+            raw.reserve_exact(target_cap - raw.len());
+        }
+        raw.extend_from_slice(&available[..to_take]);
+        reader.consume(to_take);
+        total_read += to_take;
+        if found_newline {
+            break;
+        }
+    }
+
+    match String::from_utf8(raw) {
+        Ok(text) => {
+            *out = text;
+            Ok(total_read)
+        }
+        Err(err) => Err(VibexError::process(
+            "mcp_app_decode_failed",
+            format!("invalid UTF-8 JSON-RPC line from MCP server: {err}"),
+        )),
     }
 }
 
@@ -949,5 +1050,159 @@ mod tests {
         assert!(body.contains("apply_windows_no_window"));
         assert!(body.contains("spawn_on_parent_death_signal_thread"));
         assert!(body.contains("attach_parent_death_signal"));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_jsonrpc_line_caps_growth_drains_oversized_and_handles_eof_and_utf8() {
+        assert_eq!(MAX_MCP_APP_STDIO_LINE_BYTES, 32 * 1024 * 1024);
+
+        // Normal lines + clean EOF + exact boundary fit.
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"{\"id\":1}\n");
+        stream.extend_from_slice(&[b'a'; 128]);
+        stream.push(b'\n');
+        stream.extend_from_slice(b"{\"id\":2}\n");
+
+        let mut reader = BufReader::with_capacity(16, &stream[..]);
+        let mut line = String::new();
+
+        let n1 = read_bounded_jsonrpc_line(&mut reader, &mut line, 32)
+            .await
+            .expect("first line fits");
+        assert_eq!(n1, 9);
+        assert_eq!(line, "{\"id\":1}\n");
+
+        // Second line (129 bytes > 32) errors without growing past cap and drains through '\n'.
+        let err = read_bounded_jsonrpc_line(&mut reader, &mut line, 32)
+            .await
+            .expect_err("oversized line must fail");
+        assert_eq!(err.code, "mcp_app_response_too_large");
+        assert!(line.is_empty());
+        assert!(line.capacity() <= 32);
+
+        // Next line immediately after the drained oversized line reads cleanly.
+        let n2 = read_bounded_jsonrpc_line(&mut reader, &mut line, 32)
+            .await
+            .expect("subsequent line after drained oversized frame succeeds");
+        assert_eq!(n2, 9);
+        assert_eq!(line, "{\"id\":2}\n");
+
+        // Clean EOF returns Ok(0).
+        let eof = read_bounded_jsonrpc_line(&mut reader, &mut line, 32)
+            .await
+            .expect("clean EOF returns Ok(0)");
+        assert_eq!(eof, 0);
+
+        // Exact limit fits; oversized line terminated only by EOF still returns too_large.
+        let exact = b"abcd\n";
+        let mut exact_reader = BufReader::new(&exact[..]);
+        assert_eq!(
+            read_bounded_jsonrpc_line(&mut exact_reader, &mut line, 5)
+                .await
+                .expect("exact boundary fits"),
+            5
+        );
+        assert_eq!(line, "abcd\n");
+
+        let oversized_eof = [b'x'; 200];
+        let mut eof_reader = BufReader::with_capacity(16, &oversized_eof[..]);
+        let err = read_bounded_jsonrpc_line(&mut eof_reader, &mut line, 32)
+            .await
+            .expect_err("oversized line hitting EOF must fail");
+        assert_eq!(err.code, "mcp_app_response_too_large");
+
+        // Invalid UTF-8 line returns mcp_app_decode_failed.
+        let bad_utf8 = b"\xff\xfe\xfd\n";
+        let mut utf8_reader = BufReader::new(&bad_utf8[..]);
+        let err = read_bounded_jsonrpc_line(&mut utf8_reader, &mut line, 32)
+            .await
+            .expect_err("invalid UTF-8 must fail");
+        assert_eq!(err.code, "mcp_app_decode_failed");
+    }
+
+    #[tokio::test]
+    async fn stream_transport_drains_oversized_response_and_recovers_for_subsequent_request() {
+        let (client_to_server_w, server_from_client_r) = duplex(16 * 1024);
+        let (server_to_client_w, client_from_server_r) = duplex(16 * 1024);
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(server_from_client_r);
+            let mut writer = server_to_client_w;
+            let mut req_line = String::new();
+            while reader.read_line(&mut req_line).await.unwrap_or(0) > 0 {
+                let req: Value = serde_json::from_str(req_line.trim()).expect("valid request");
+                req_line.clear();
+                let id = req.get("id").and_then(Value::as_u64).unwrap();
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let resp = if method == "oversized/reply" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "blob": "x".repeat(4096) }
+                    })
+                } else if method == "oversized/notification" {
+                    let notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/message",
+                        "params": { "blob": "y".repeat(4096) }
+                    });
+                    let mut notif_line = serde_json::to_string(&notif).unwrap();
+                    notif_line.push('\n');
+                    let _ = writer.write_all(notif_line.as_bytes()).await;
+                    let _ = writer.flush().await;
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "after_notification": true }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "ok": true, "id": id }
+                    })
+                };
+                let mut encoded = serde_json::to_string(&resp).unwrap();
+                encoded.push('\n');
+                let _ = writer.write_all(encoded.as_bytes()).await;
+                let _ = writer.flush().await;
+            }
+        });
+
+        let transport = StreamMcpTransport::from_streams(
+            BufReader::with_capacity(64, client_from_server_r),
+            client_to_server_w,
+        )
+        .with_max_line_bytes(256);
+
+        // Request 1 receives an oversized response (> 256 bytes); it must fail cleanly and drain to '\n'.
+        let err = transport
+            .request("oversized/reply", json!({}))
+            .await
+            .expect_err("oversized response must fail");
+        assert_eq!(err.code, "mcp_app_response_too_large");
+
+        // Request 2 on the same stream must still succeed because framing remained synchronized.
+        let ok = transport
+            .request("ping", json!({}))
+            .await
+            .expect("subsequent valid frame must succeed after draining oversized reply");
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(ok["id"], json!(2));
+
+        // Request 3 encounters an oversized notification before its reply; returns too_large cleanly.
+        let notif_err = transport
+            .request("oversized/notification", json!({}))
+            .await
+            .expect_err("oversized notification line must fail cleanly");
+        assert_eq!(notif_err.code, "mcp_app_response_too_large");
+
+        // Request 4 skips the leftover id=3 reply and receives its own id=4 reply cleanly.
+        let recovered = transport
+            .request("ping", json!({}))
+            .await
+            .expect("transport recovers after oversized notification");
+        assert_eq!(recovered["ok"], json!(true));
+        assert_eq!(recovered["id"], json!(4));
     }
 }

@@ -275,49 +275,53 @@ fn orbit_store() -> &'static Mutex<HashMap<String, AvatarOrbitDrag>> {
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn with_orbit_state<R>(key: &str, f: impl FnOnce(&mut AvatarOrbitDrag) -> R) -> R {
-    let Ok(mut map) = orbit_store().lock() else {
-        let mut fallback = AvatarOrbitDrag::default();
-        return f(&mut fallback);
-    };
-    if map.len() > 64 {
+const MAX_TRANSITION_ENTRIES: usize = 64;
+const TRANSITION_BLEND_DURATION: f32 = 0.34;
+const MAX_ORBIT_ENTRIES: usize = 64;
+
+fn with_orbit_state_in<R>(
+    map: &mut HashMap<String, AvatarOrbitDrag>,
+    key: &str,
+    f: impl FnOnce(&mut AvatarOrbitDrag) -> R,
+) -> R {
+    if let Some(entry) = map.get_mut(key) {
+        return f(entry);
+    }
+    if map.len() >= MAX_ORBIT_ENTRIES {
         map.retain(|_, v| v.is_active());
+        while map.len() >= MAX_ORBIT_ENTRIES {
+            let Some(evict_key) = map
+                .iter()
+                .min_by(|a, b| {
+                    a.1.dragging
+                        .cmp(&b.1.dragging)
+                        .then_with(|| a.1.last_step_time.total_cmp(&b.1.last_step_time))
+                        .then_with(|| a.0.cmp(b.0))
+                })
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&evict_key);
+        }
     }
     let entry = map.entry(key.to_string()).or_default();
     f(entry)
 }
 
-const MAX_TRANSITION_ENTRIES: usize = 64;
-const TRANSITION_BLEND_DURATION: f32 = 0.34;
+fn with_orbit_state<R>(key: &str, f: impl FnOnce(&mut AvatarOrbitDrag) -> R) -> R {
+    let Ok(mut map) = orbit_store().lock() else {
+        let mut fallback = AvatarOrbitDrag::default();
+        return f(&mut fallback);
+    };
+    with_orbit_state_in(&mut map, key, f)
+}
 
-fn evaluate_blended_transition_in(
-    map: &mut HashMap<String, LiveTransition>,
-    key: &str,
+fn apply_blended_transition(
+    entry: &mut LiveTransition,
     target: AvatarMotionState,
     now_secs: f32,
 ) -> (Option<AvatarMotionState>, f32) {
-    if !map.contains_key(key) && map.len() >= MAX_TRANSITION_ENTRIES {
-        map.retain(|_, v| {
-            v.prev != v.curr
-                && (now_secs - v.changed_at) >= 0.0
-                && (now_secs - v.changed_at) < TRANSITION_BLEND_DURATION
-        });
-        while map.len() >= MAX_TRANSITION_ENTRIES {
-            let Some(oldest_key) = map
-                .iter()
-                .min_by(|a, b| a.1.changed_at.total_cmp(&b.1.changed_at))
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            map.remove(&oldest_key);
-        }
-    }
-    let entry = map.entry(key.to_string()).or_insert(LiveTransition {
-        prev: target,
-        curr: target,
-        changed_at: now_secs - TRANSITION_BLEND_DURATION,
-    });
     if entry.curr != target {
         entry.prev = entry.curr;
         entry.curr = target;
@@ -335,6 +339,47 @@ fn evaluate_blended_transition_in(
     } else {
         (None, 1.0)
     }
+}
+
+fn evaluate_blended_transition_in(
+    map: &mut HashMap<String, LiveTransition>,
+    key: &str,
+    target: AvatarMotionState,
+    now_secs: f32,
+) -> (Option<AvatarMotionState>, f32) {
+    if let Some(entry) = map.get_mut(key) {
+        return apply_blended_transition(entry, target, now_secs);
+    }
+    if map.len() >= MAX_TRANSITION_ENTRIES {
+        map.retain(|_, v| {
+            v.prev != v.curr
+                && (now_secs - v.changed_at) >= 0.0
+                && (now_secs - v.changed_at) < TRANSITION_BLEND_DURATION
+        });
+        while map.len() >= MAX_TRANSITION_ENTRIES {
+            let Some(oldest_key) = map
+                .iter()
+                .min_by(|a, b| {
+                    a.1.changed_at
+                        .total_cmp(&b.1.changed_at)
+                        .then_with(|| a.0.cmp(b.0))
+                })
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(
+        key.to_string(),
+        LiveTransition {
+            prev: target,
+            curr: target,
+            changed_at: now_secs - TRANSITION_BLEND_DURATION,
+        },
+    );
+    (None, 1.0)
 }
 
 fn evaluate_blended_transition(
@@ -789,5 +834,151 @@ mod tests {
         );
         assert_eq!(prev_newest, Some(AvatarMotionState::Idle));
         assert!(progress_newest > 0.0 && progress_newest < 1.0);
+    }
+
+    #[test]
+    fn evaluate_blended_transition_existing_key_fast_path_and_deterministic_tie_break() {
+        let mut map = HashMap::new();
+        let tied_t = 30.0_f32;
+
+        // Fill all 64 slots with identical timestamps so lexicographical key tie-breaking decides.
+        for i in 0..MAX_TRANSITION_ENTRIES {
+            let key = format!("tie-{i:02}");
+            let _ = evaluate_blended_transition_in(&mut map, &key, AvatarMotionState::Idle, tied_t);
+            let (prev, _) =
+                evaluate_blended_transition_in(&mut map, &key, AvatarMotionState::Working, tied_t);
+            assert_eq!(prev, Some(AvatarMotionState::Idle));
+        }
+        assert_eq!(map.len(), MAX_TRANSITION_ENTRIES);
+
+        // Updating an existing key at capacity transitions in place without evicting any entry.
+        let (prev_hit, progress_hit) = evaluate_blended_transition_in(
+            &mut map,
+            "tie-10",
+            AvatarMotionState::Thinking,
+            tied_t + 0.05,
+        );
+        assert_eq!(prev_hit, Some(AvatarMotionState::Working));
+        assert!(progress_hit.abs() < 1e-5);
+        assert_eq!(map.len(), MAX_TRANSITION_ENTRIES);
+        assert!(map.contains_key("tie-00"));
+
+        // Backward clock jump on an existing key snaps cleanly instead of freezing.
+        let (prev_jump, progress_jump) = evaluate_blended_transition_in(
+            &mut map,
+            "tie-10",
+            AvatarMotionState::Thinking,
+            tied_t - 5.0,
+        );
+        assert_eq!(prev_jump, None);
+        assert!((progress_jump - 1.0).abs() < 1e-6);
+
+        // Re-activate tie-10 with newer timestamp so all 64 entries are active again.
+        let _ = evaluate_blended_transition_in(
+            &mut map,
+            "tie-10",
+            AvatarMotionState::Working,
+            tied_t + 0.10,
+        );
+        assert_eq!(map.len(), MAX_TRANSITION_ENTRIES);
+
+        // Inserting a new key while all 64 are active with tied oldest timestamp evicts "tie-00".
+        let _ = evaluate_blended_transition_in(
+            &mut map,
+            "tie-overflow",
+            AvatarMotionState::Idle,
+            tied_t + 0.12,
+        );
+        assert_eq!(map.len(), MAX_TRANSITION_ENTRIES);
+        assert!(
+            !map.contains_key("tie-00"),
+            "deterministic lexicographical tie-breaker should evict tie-00"
+        );
+        assert!(map.contains_key("tie-01"));
+        assert!(map.contains_key("tie-overflow"));
+    }
+
+    #[test]
+    fn with_orbit_state_stays_bounded_and_preserves_active_orbits() {
+        let mut map = HashMap::new();
+
+        // Start one active orbit drag, then insert >64 inactive keys.
+        with_orbit_state_in(&mut map, "orbit:dragged", |orbit| {
+            orbit.begin_drag(0.0, 0.0, 1.0);
+            orbit.update_drag(40.0, 0.0);
+        });
+        for i in 0..(MAX_ORBIT_ENTRIES + 20) {
+            let key = format!("orbit:inactive:{i}");
+            let active = with_orbit_state_in(&mut map, &key, |orbit| orbit.is_active());
+            assert!(!active);
+            assert!(map.len() <= MAX_ORBIT_ENTRIES);
+        }
+        let still_dragging = with_orbit_state_in(&mut map, "orbit:dragged", |orbit| orbit.dragging);
+        assert!(still_dragging, "active orbit must survive inactive churn");
+
+        // Populate 64 active entries: one springing-back (dragging=false) with a newer timestamp
+        // and 63 actively dragging (dragging=true) with older timestamps.
+        map.clear();
+        for i in 0..(MAX_ORBIT_ENTRIES - 1) {
+            let key = format!("orbit:active:{i:02}");
+            with_orbit_state_in(&mut map, &key, |orbit| {
+                orbit.begin_drag(0.0, 0.0, 2.0 + i as f32 * 0.01);
+                orbit.update_drag(25.0, 10.0);
+            });
+        }
+        with_orbit_state_in(&mut map, "orbit:springing", |orbit| {
+            orbit.begin_drag(0.0, 0.0, 50.0);
+            orbit.update_drag(30.0, 0.0);
+            orbit.end_drag(0.0, 0.0, 50.0);
+            assert!(!orbit.dragging && orbit.is_active());
+        });
+        assert_eq!(map.len(), MAX_ORBIT_ENTRIES);
+
+        // Overflow must evict the non-dragging active entry before any actively dragging orbit.
+        with_orbit_state_in(&mut map, "orbit:drag-new", |orbit| {
+            orbit.begin_drag(0.0, 0.0, 60.0);
+            orbit.update_drag(25.0, 10.0);
+        });
+        assert_eq!(map.len(), MAX_ORBIT_ENTRIES);
+        assert!(
+            !map.contains_key("orbit:springing"),
+            "non-dragging orbit should be evicted before actively dragging orbits"
+        );
+        assert!(map.contains_key("orbit:active:00"));
+
+        // Now push >64 actively dragging orbits and verify hard 64-entry cap and oldest eviction.
+        for i in 0..16 {
+            let key = format!("orbit:extra:{i:02}");
+            with_orbit_state_in(&mut map, &key, |orbit| {
+                orbit.begin_drag(0.0, 0.0, 70.0 + i as f32 * 0.01);
+                orbit.update_drag(25.0, 10.0);
+            });
+            assert!(
+                map.len() <= MAX_ORBIT_ENTRIES,
+                "orbit map exceeded cap: {}",
+                map.len()
+            );
+        }
+        assert_eq!(map.len(), MAX_ORBIT_ENTRIES);
+        assert!(
+            !map.contains_key("orbit:active:00"),
+            "oldest actively dragging orbit should be evicted when all 64 are dragging"
+        );
+
+        // Existing-key hit at capacity preserves state without evicting.
+        let latest_yaw = with_orbit_state_in(&mut map, "orbit:extra:15", |orbit| orbit.yaw);
+        assert!(latest_yaw > 0.0);
+        assert_eq!(map.len(), MAX_ORBIT_ENTRIES);
+
+        // Also exercise global wrapper past 64 entries.
+        for i in 0..(MAX_ORBIT_ENTRIES + 10) {
+            let key = format!("test:mobile_global_orbit_bound:{i}");
+            let _ = with_orbit_state(&key, |orbit| orbit.is_active());
+        }
+        let global_len = orbit_store().lock().unwrap().len();
+        assert!(
+            global_len <= MAX_ORBIT_ENTRIES,
+            "global orbit store exceeded cap: {global_len}"
+        );
     }
 }

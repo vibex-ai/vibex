@@ -252,68 +252,125 @@ pub fn with_terminal_restored<T>(
 }
 
 /// Replace `exec`-style hand-off: run a program and wait for it.
+///
+/// Sanitizes inherited Linux AppImage environment variables so host programs
+/// such as `$EDITOR` load system libraries instead of the AppImage mount.
 pub fn run_child(program: &str, arguments: &[String]) -> BackendResult<i32> {
-    let status = std::process::Command::new(program)
-        .args(arguments)
-        .status()
-        .map_err(|error| {
-            BackendError::failed(
-                "tui_child_spawn_failed",
-                format!("could not run {program}: {error}"),
-            )
-        })?;
+    let mut command = std::process::Command::new(program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    let status = command.args(arguments).status().map_err(|error| {
+        BackendError::failed(
+            "tui_child_spawn_failed",
+            format!("could not run {program}: {error}"),
+        )
+    })?;
     Ok(status.code().unwrap_or(-1))
 }
 
-/// Hand a URL to whatever this desktop uses to open links.
-///
-/// The child is not waited on: a browser outlives the key press that asked for
-/// it, and a client that blocked on one would freeze until the reader closed a
-/// window it never opened.
-///
-/// Only `http` and `https` are handed over. Everything else — a `file:`, a
-/// `javascript:`, or something with no scheme at all — reaches the opener as a
-/// path or a flag, which is how a "link" becomes a way to run something.
-pub fn open_url(url: &str) -> BackendResult<()> {
-    let url = url.trim();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlOpenPlatform {
+    MacOs,
+    Windows,
+    OtherUnix,
+}
+
+impl UrlOpenPlatform {
+    const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::OtherUnix
+        }
+    }
+}
+
+fn validate_open_url(raw: &str) -> BackendResult<&str> {
+    if raw.chars().any(char::is_control) {
+        return Err(BackendError::failed(
+            "tui_open_url_refused",
+            "URL contains control characters and will not be opened",
+        ));
+    }
+    let url = raw.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(BackendError::failed(
             "tui_open_url_refused",
             format!("{url} is not a link this client will open"),
         ));
     }
-    let (program, arguments): (&str, Vec<String>) = if cfg!(target_os = "macos") {
-        ("open", vec![url.to_string()])
-    } else if cfg!(target_os = "windows") {
-        (
-            "cmd",
-            vec![
-                "/C".to_string(),
-                "start".to_string(),
-                String::new(),
-                url.to_string(),
-            ],
-        )
-    } else {
-        ("xdg-open", vec![url.to_string()])
-    };
+    Ok(url)
+}
+
+fn url_open_command_spec_for(platform: UrlOpenPlatform, url: &str) -> (&'static str, Vec<String>) {
+    match platform {
+        UrlOpenPlatform::MacOs => ("open", vec![url.to_string()]),
+        UrlOpenPlatform::Windows => (
+            "rundll32.exe",
+            vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
+        ),
+        UrlOpenPlatform::OtherUnix => ("xdg-open", vec![url.to_string()]),
+    }
+}
+
+fn url_open_command_spec(url: &str) -> (&'static str, Vec<String>) {
+    url_open_command_spec_for(UrlOpenPlatform::current(), url)
+}
+
+#[cfg(unix)]
+fn spawn_detached_child_reaper(
+    mut child: std::process::Child,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("vibex-tui-open-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .ok()
+}
+
+fn reap_detached_child(child: std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = spawn_detached_child_reaper(child);
+    }
+
+    #[cfg(not(unix))]
+    let _ = child;
+}
+
+/// Hand a URL to whatever this desktop uses to open links.
+///
+/// The caller does not block on the child: a browser outlives the key press
+/// that asked for it, and a client that blocked on one would freeze until the
+/// reader closed a window it never opened. On Unix, a lightweight background
+/// reaper thread collects the detached opener's exit status so it never
+/// lingers as a zombie process.
+///
+/// Only `http` and `https` without control characters are handed over.
+/// Everything else — a `file:`, a `javascript:`, or something with no scheme
+/// at all — reaches the opener as a path or a flag, which is how a "link"
+/// becomes a way to run something.
+pub fn open_url(url: &str) -> BackendResult<()> {
+    let url = validate_open_url(url)?;
+    let (program, arguments) = url_open_command_spec(url);
     let mut command = std::process::Command::new(program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    vibex_core::process_environment::apply_windows_no_window(&mut command);
     command
         .args(&arguments)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(0x0800_0000);
-    }
-    command.spawn().map(|_| ()).map_err(|error| {
+    let child = command.spawn().map_err(|error| {
         BackendError::failed(
             "tui_open_url_failed",
             format!("could not open {url}: {error}"),
         )
-    })
+    })?;
+    reap_detached_child(child);
+    Ok(())
 }
 
 /// Open `$EDITOR` (or `$VISUAL`) on `body` and return the edited text.
@@ -922,5 +979,121 @@ mod tests {
     #[test]
     fn non_interactive_help_points_at_a_working_command() {
         assert!(non_interactive_help().contains("--help"));
+    }
+
+    #[test]
+    fn open_url_rejects_non_http_schemes_and_control_characters() {
+        for refused in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/file",
+            "example.com",
+            "https://example.com/a\nb",
+            "https://example.com/a\rb",
+            "https://example.com/a\0b",
+            "https://example.com/\x1b]52;c;abc\x07",
+            "https://example.com/trailing\n",
+            "https://example.com/trailing\r\n",
+            "https://example.com/tab\tpath",
+        ] {
+            let err = open_url(refused).expect_err("unsafe URL must be refused");
+            assert_eq!(
+                err.code, "tui_open_url_refused",
+                "expected refusal for {refused:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_open_url(
+                "  https://github.com/login/oauth/authorize?client_id=abc&scope=repo  "
+            )
+            .expect("valid https URL with query params should pass"),
+            "https://github.com/login/oauth/authorize?client_id=abc&scope=repo"
+        );
+        assert_eq!(
+            validate_open_url("http://127.0.0.1:8080/callback?a=1&b=2")
+                .expect("valid http URL should pass"),
+            "http://127.0.0.1:8080/callback?a=1&b=2"
+        );
+    }
+
+    #[test]
+    fn url_open_command_spec_uses_rundll32_on_windows_and_preserves_ampersands() {
+        let oauth_url = "https://github.com/login/oauth/authorize?client_id=abc&scope=repo";
+
+        let (win_prog, win_args) = url_open_command_spec_for(UrlOpenPlatform::Windows, oauth_url);
+        assert_eq!(win_prog, "rundll32.exe");
+        assert_ne!(win_prog, "cmd");
+        assert!(!win_args.iter().any(|arg| arg.eq_ignore_ascii_case("/C")));
+        assert_eq!(
+            win_args,
+            vec![
+                "url.dll,FileProtocolHandler".to_string(),
+                oauth_url.to_string(),
+            ]
+        );
+
+        let (mac_prog, mac_args) = url_open_command_spec_for(UrlOpenPlatform::MacOs, oauth_url);
+        assert_eq!(mac_prog, "open");
+        assert_eq!(mac_args, vec![oauth_url.to_string()]);
+
+        let (unix_prog, unix_args) =
+            url_open_command_spec_for(UrlOpenPlatform::OtherUnix, oauth_url);
+        assert_eq!(unix_prog, "xdg-open");
+        assert_eq!(unix_args, vec![oauth_url.to_string()]);
+    }
+
+    #[test]
+    fn external_spawn_paths_sanitize_inherited_appimage_environment() {
+        let source = include_str!("terminal.rs");
+        let run_child_body = source
+            .split("pub fn run_child(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n#[derive(").next())
+            .expect("run_child body");
+        assert!(run_child_body.contains("sanitize_inherited_appimage_environment"));
+
+        let open_url_body = source
+            .split("pub fn open_url(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n/// Open `$EDITOR`").next())
+            .expect("open_url body");
+        assert!(open_url_body.contains("sanitize_inherited_appimage_environment"));
+        assert!(open_url_body.contains("reap_detached_child"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_child_reaper_waits_and_leaves_no_zombie() {
+        let child = std::process::Command::new("true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn true");
+        #[cfg(target_os = "linux")]
+        let pid = child.id();
+
+        let handle = spawn_detached_child_reaper(child).expect("reaper thread should spawn");
+        handle
+            .join()
+            .expect("reaper thread should wait for child exit without panicking");
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some(after_comm) = stat.rsplit_once(") ").map(|(_, rest)| rest)
+            {
+                let mut fields = after_comm.split_whitespace();
+                let state = fields.next();
+                let ppid = fields.next().and_then(|s| s.parse::<u32>().ok());
+                assert!(
+                    !(state == Some("Z") && ppid == Some(std::process::id())),
+                    "detached child {pid} remained a zombie after reaping: {stat}"
+                );
+            }
+        }
     }
 }

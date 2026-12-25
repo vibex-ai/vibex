@@ -2,7 +2,7 @@
 //! for the Vibex Repo Hub.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use nsh_base::{button, input, text_view};
@@ -723,25 +723,76 @@ pub fn set_active_avatar_host(kind: ForgeKind, host: Option<&str>) {
     });
 }
 
-fn loaded_avatar_cache() -> &'static RwLock<HashSet<String>> {
-    static CACHE: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashSet::new()))
+const MAX_LOADED_AVATAR_URLS: usize = 2048;
+
+struct BoundedAvatarUrlCache {
+    urls: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
+    capacity: usize,
+}
+
+impl BoundedAvatarUrlCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            urls: HashSet::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn contains(&self, url: &str) -> bool {
+        self.urls.contains(url)
+    }
+
+    fn insert(&mut self, url: &str) -> bool {
+        if self.capacity == 0 || self.urls.contains(url) {
+            return false;
+        }
+        while self.urls.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.urls.remove(oldest.as_ref());
+        }
+        let owned: Arc<str> = Arc::from(url);
+        self.order.push_back(Arc::clone(&owned));
+        self.urls.insert(owned);
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.urls.len()
+    }
+}
+
+fn loaded_avatar_cache() -> &'static RwLock<BoundedAvatarUrlCache> {
+    static CACHE: OnceLock<RwLock<BoundedAvatarUrlCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(BoundedAvatarUrlCache::new(MAX_LOADED_AVATAR_URLS)))
+}
+
+fn is_avatar_loaded_in(lock: &RwLock<BoundedAvatarUrlCache>, url: &str) -> bool {
+    lock.read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(url)
+}
+
+fn mark_avatar_loaded_in(lock: &RwLock<BoundedAvatarUrlCache>, url: &str) {
+    if is_avatar_loaded_in(lock, url) {
+        return;
+    }
+    let mut cache = lock
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.insert(url);
 }
 
 fn is_avatar_loaded(url: &str) -> bool {
-    loaded_avatar_cache()
-        .read()
-        .map(|set| set.contains(url))
-        .unwrap_or(false)
+    is_avatar_loaded_in(loaded_avatar_cache(), url)
 }
 
 fn mark_avatar_loaded(url: &str) {
-    if let Ok(mut set) = loaded_avatar_cache().write() {
-        if set.len() > 2048 {
-            set.clear();
-        }
-        set.insert(url.to_string());
-    }
+    mark_avatar_loaded_in(loaded_avatar_cache(), url);
 }
 
 /// Resolves a canonical 80px GitHub/GHES avatar URL for `login` so every avatar
@@ -1608,5 +1659,122 @@ mod tests {
             github_avatar_url(ForgeKind::GitHub, None, "../bad/path"),
             None
         );
+    }
+
+    #[test]
+    fn loaded_avatar_cache_evicts_only_oldest_fifo_across_2048_boundary() {
+        let lock = RwLock::new(BoundedAvatarUrlCache::new(MAX_LOADED_AVATAR_URLS));
+        assert_eq!(MAX_LOADED_AVATAR_URLS, 2048);
+
+        for i in 0..MAX_LOADED_AVATAR_URLS {
+            let url = format!("https://github.com/user-{i}.png?size=80");
+            mark_avatar_loaded_in(&lock, &url);
+            assert!(is_avatar_loaded_in(&lock, &url));
+        }
+        assert_eq!(lock.read().unwrap().len(), MAX_LOADED_AVATAR_URLS);
+
+        // Inserting the 2,049th unique URL evicts only user-0; all 2,047 recent URLs stay cached.
+        let overflow_url = "https://github.com/user-2048.png?size=80";
+        mark_avatar_loaded_in(&lock, overflow_url);
+        assert_eq!(lock.read().unwrap().len(), MAX_LOADED_AVATAR_URLS);
+        assert!(!is_avatar_loaded_in(
+            &lock,
+            "https://github.com/user-0.png?size=80"
+        ));
+        assert!(is_avatar_loaded_in(&lock, overflow_url));
+        for i in 1..MAX_LOADED_AVATAR_URLS {
+            let url = format!("https://github.com/user-{i}.png?size=80");
+            assert!(
+                is_avatar_loaded_in(&lock, &url),
+                "recent avatar URL {url} must not be evicted"
+            );
+        }
+
+        // Inserting 10 more unique URLs evicts strictly user-1..=user-10 in FIFO order.
+        for i in 2049..2059 {
+            let url = format!("https://github.com/user-{i}.png?size=80");
+            mark_avatar_loaded_in(&lock, &url);
+        }
+        assert_eq!(lock.read().unwrap().len(), MAX_LOADED_AVATAR_URLS);
+        for i in 0..=10 {
+            let evicted = format!("https://github.com/user-{i}.png?size=80");
+            assert!(
+                !is_avatar_loaded_in(&lock, &evicted),
+                "oldest avatar URL {evicted} should have been evicted"
+            );
+        }
+        for i in 11..2059 {
+            let retained = format!("https://github.com/user-{i}.png?size=80");
+            assert!(
+                is_avatar_loaded_in(&lock, &retained),
+                "newer avatar URL {retained} should remain cached"
+            );
+        }
+    }
+
+    #[test]
+    fn mark_avatar_loaded_is_idempotent_and_uses_read_lock_fast_path() {
+        let lock = RwLock::new(BoundedAvatarUrlCache::new(4));
+        for i in 0..4 {
+            mark_avatar_loaded_in(&lock, &format!("https://github.com/u{i}.png?size=80"));
+        }
+        assert_eq!(lock.read().unwrap().len(), 4);
+
+        // Re-marking an already cached URL while a concurrent reader holds the read lock
+        // proves mark_avatar_loaded_in returns via the read-lock fast path without blocking
+        // on a write lock or evicting existing entries.
+        let existing = "https://github.com/u2.png?size=80";
+        let _reader_guard = lock.read().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                mark_avatar_loaded_in(&lock, existing);
+            });
+        });
+        drop(_reader_guard);
+
+        assert_eq!(lock.read().unwrap().len(), 4);
+        assert_eq!(lock.read().unwrap().order.len(), 4);
+        for i in 0..4 {
+            assert!(is_avatar_loaded_in(
+                &lock,
+                &format!("https://github.com/u{i}.png?size=80")
+            ));
+        }
+
+        // Also exercise global wrappers.
+        let global_url = "https://github.com/vibex-avatar-cache-smoke.png?size=80";
+        mark_avatar_loaded(global_url);
+        mark_avatar_loaded(global_url);
+        assert!(is_avatar_loaded(global_url));
+    }
+
+    #[test]
+    fn loaded_avatar_cache_recovers_from_poisoned_rwlock() {
+        let lock = Arc::new(RwLock::new(BoundedAvatarUrlCache::new(4)));
+        mark_avatar_loaded_in(&lock, "https://github.com/before-panic.png?size=80");
+
+        let lock_for_panic = Arc::clone(&lock);
+        let join = std::thread::spawn(move || {
+            let mut guard = lock_for_panic.write().unwrap();
+            guard.insert("https://github.com/during-panic.png?size=80");
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(join.is_err());
+        assert!(lock.is_poisoned());
+
+        assert!(is_avatar_loaded_in(
+            &lock,
+            "https://github.com/before-panic.png?size=80"
+        ));
+        assert!(is_avatar_loaded_in(
+            &lock,
+            "https://github.com/during-panic.png?size=80"
+        ));
+        mark_avatar_loaded_in(&lock, "https://github.com/after-panic.png?size=80");
+        assert!(is_avatar_loaded_in(
+            &lock,
+            "https://github.com/after-panic.png?size=80"
+        ));
     }
 }
