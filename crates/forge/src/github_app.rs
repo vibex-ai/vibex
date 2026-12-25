@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -17,7 +18,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use vibex_core::unix_timestamp_ms;
+use vibex_core::{ForgeRepoRef, unix_timestamp_ms};
 
 use crate::error::{ForgeError, ForgeResult};
 use crate::redaction::redact_text;
@@ -576,6 +577,259 @@ impl GitHubAppTokenCache {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2: Ephemeral Git Commit & Push Identity Environment for Bot Workers
+// ---------------------------------------------------------------------------
+
+/// Builds GitHub's canonical noreply commit email for a GitHub App bot user so
+/// GitHub links commits directly to the App's `[bot]` avatar and profile.
+pub fn github_app_noreply_email(bot_login: &str, bot_user_id: Option<u64>) -> String {
+    let login = bot_login.trim();
+    match bot_user_id.filter(|id| *id > 0) {
+        Some(id) => format!("{id}+{login}@users.noreply.github.com"),
+        None => format!("{login}@users.noreply.github.com"),
+    }
+}
+
+/// Formats a Git `credential.helper` `!` shell command invoking `exe_path` with
+/// `--forge-git-credential`. Uses POSIX single-quoting (compatible with Unix
+/// `/bin/sh` and Git for Windows MSYS `sh`) and converts Windows backslashes.
+pub fn format_git_credential_helper_command(exe_path: &Path) -> Option<String> {
+    let raw = exe_path.to_str()?.trim();
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return None;
+    }
+    #[cfg(windows)]
+    let normalized = raw.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = raw.to_string();
+
+    let escaped = normalized.replace('\'', "'\\''");
+    Some(format!("!'{escaped}' --forge-git-credential"))
+}
+
+/// Parses a Git credential `path` attribute (e.g. `vibex-ai/vibex.git` or
+/// `/vibex-ai/vibex`) into canonical `(owner, repo_name)`.
+pub fn parse_github_credential_repo_path(path: &str) -> Option<(String, String)> {
+    let trimmed = path.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\0') {
+        return None;
+    }
+    let mut segments = trimmed.split('/');
+    let owner = segments.next()?.trim();
+    let raw_repo = segments.next()?.trim();
+    if segments.next().is_some() || owner.is_empty() || raw_repo.is_empty() {
+        return None;
+    }
+    let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo).trim();
+    if repo.is_empty() {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
+}
+
+/// Reads the configured URL of `remote_name` directly from a workspace's Git
+/// config file (resolving worktree `.git` pointer files and `commondir` without
+/// spawning a subprocess).
+pub fn read_git_remote_url_from_workspace(
+    workspace_root: &Path,
+    remote_name: &str,
+) -> Option<String> {
+    let git_dir = resolve_git_common_dir(workspace_root)?;
+    let config_text = std::fs::read_to_string(git_dir.join("config")).ok()?;
+    extract_remote_url_from_git_config(&config_text, remote_name)
+}
+
+fn resolve_git_common_dir(workspace_root: &Path) -> Option<PathBuf> {
+    let dot_git = workspace_root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let pointer = std::fs::read_to_string(&dot_git).ok()?;
+    let raw_dir = pointer
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if raw_dir.is_empty() {
+        return None;
+    }
+    let git_dir = {
+        let candidate = PathBuf::from(raw_dir);
+        if candidate.is_absolute() {
+            candidate
+        } else {
+            workspace_root.join(candidate)
+        }
+    };
+    let commondir_file = git_dir.join("commondir");
+    if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+        let trimmed = common_raw.trim();
+        if !trimmed.is_empty() {
+            let common = PathBuf::from(trimmed);
+            return Some(if common.is_absolute() {
+                common
+            } else {
+                git_dir.join(common)
+            });
+        }
+    }
+    Some(git_dir)
+}
+
+fn extract_remote_url_from_git_config(config_text: &str, remote_name: &str) -> Option<String> {
+    let target_header = format!("[remote \"{}\"]", remote_name.trim());
+    let mut in_section = false;
+    for raw_line in config_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_section = line.eq_ignore_ascii_case(&target_header);
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            let url = value.trim().trim_matches('"').trim();
+            if !url.is_empty() {
+                return Some(url.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parameters required to synthesize zero-disk-footprint Git commit & push
+/// attribution environment variables for a Steward Bot coding worker session.
+#[derive(Debug, Clone)]
+pub struct StewardGitEnvSpec {
+    pub repo: ForgeRepoRef,
+    pub bot_login: String,
+    pub bot_user_id: Option<u64>,
+    pub extra_rewrite_urls: Vec<String>,
+    pub credential_helper_cmd: String,
+}
+
+/// Builds process-scoped `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, and `GIT_CONFIG_*`
+/// environment variables so a Bot coding worker commits and pushes as
+/// `<slug>[bot]` without modifying `.git/config` or persisting any token.
+pub fn build_steward_git_identity_env(spec: &StewardGitEnvSpec) -> Vec<(String, String)> {
+    let host = spec.repo.host.trim().to_ascii_lowercase();
+    let owner = spec.repo.owner.trim();
+    let name = spec.repo.name.trim();
+    let bot_login = spec.bot_login.trim();
+    if host.is_empty() || owner.is_empty() || name.is_empty() || bot_login.is_empty() {
+        return Vec::new();
+    }
+
+    let noreply_email = github_app_noreply_email(bot_login, spec.bot_user_id);
+    let https_with_git = format!("https://{host}/{owner}/{name}.git");
+    let https_without_git = format!("https://{host}/{owner}/{name}");
+
+    let mut env = vec![
+        ("GIT_AUTHOR_NAME".to_string(), bot_login.to_string()),
+        ("GIT_AUTHOR_EMAIL".to_string(), noreply_email.clone()),
+        ("GIT_COMMITTER_NAME".to_string(), bot_login.to_string()),
+        ("GIT_COMMITTER_EMAIL".to_string(), noreply_email.clone()),
+        ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+    ];
+
+    let mut git_configs: Vec<(String, String)> = vec![
+        ("user.name".to_string(), bot_login.to_string()),
+        ("user.email".to_string(), noreply_email),
+        ("commit.gpgsign".to_string(), "false".to_string()),
+        ("tag.gpgsign".to_string(), "false".to_string()),
+        (
+            format!("credential.https://{host}.useHttpPath"),
+            "true".to_string(),
+        ),
+        // Reset any global/host credential helper (e.g. osxkeychain / gh CLI)
+        // strictly for this single repository before registering Vibex's helper.
+        (format!("credential.{https_with_git}.helper"), String::new()),
+        (
+            format!("credential.{https_with_git}.helper"),
+            spec.credential_helper_cmd.clone(),
+        ),
+        (
+            format!("credential.{https_without_git}.helper"),
+            String::new(),
+        ),
+        (
+            format!("credential.{https_without_git}.helper"),
+            spec.credential_helper_cmd.clone(),
+        ),
+    ];
+
+    // Transparently rewrite exact SSH URLs for this repository to HTTPS so
+    // `git push` authenticates via the ephemeral GitHub App credential helper
+    // instead of the human user's ~/.ssh key. Also include an identity rewrite
+    // for `https_with_git` itself (both `insteadOf` and `pushInsteadOf`) so a
+    // user's global `url.git@github.com:.insteadOf=https://github.com/` rule
+    // cannot bounce this repository back to SSH.
+    let mut rewrite_sources = vec![
+        https_with_git.clone(),
+        format!("git@{host}:{owner}/{name}.git"),
+        format!("ssh://git@{host}/{owner}/{name}.git"),
+        format!("ssh://git@{host}:22/{owner}/{name}.git"),
+    ];
+    for raw in &spec.extra_rewrite_urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(&https_with_git)
+            || trimmed.eq_ignore_ascii_case(&https_without_git)
+            || rewrite_sources
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            continue;
+        }
+        // Only rewrite non-canonical SSH / credentialed HTTPS URLs that refer
+        // explicitly to this repository so sibling repos (e.g. `vibex-docs`) are
+        // never rewritten accidentally.
+        let lower = trimmed.to_ascii_lowercase();
+        let expected_suffix = format!(
+            "/{}/{}",
+            owner.to_ascii_lowercase(),
+            name.to_ascii_lowercase()
+        );
+        let expected_suffix_git = format!("{expected_suffix}.git");
+        let expected_scp_suffix = format!(
+            ":{}/{}",
+            owner.to_ascii_lowercase(),
+            name.to_ascii_lowercase()
+        );
+        let expected_scp_suffix_git = format!("{expected_scp_suffix}.git");
+        if lower.ends_with(&expected_suffix_git)
+            || lower.ends_with(&expected_suffix)
+            || lower.ends_with(&expected_scp_suffix_git)
+            || lower.ends_with(&expected_scp_suffix)
+        {
+            rewrite_sources.push(trimmed.to_string());
+        }
+    }
+
+    let instead_of_key = format!("url.{https_with_git}.insteadOf");
+    let push_instead_of_key = format!("url.{https_with_git}.pushInsteadOf");
+    for src in rewrite_sources {
+        git_configs.push((instead_of_key.clone(), src.clone()));
+        git_configs.push((push_instead_of_key.clone(), src));
+    }
+
+    env.push((
+        "GIT_CONFIG_COUNT".to_string(),
+        git_configs.len().to_string(),
+    ));
+    for (idx, (key, value)) in git_configs.into_iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{idx}"), key));
+        env.push((format!("GIT_CONFIG_VALUE_{idx}"), value));
+    }
+    env
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,5 +964,143 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn noreply_email_and_credential_helper_formatting_are_safe() {
+        assert_eq!(
+            github_app_noreply_email("vibex-ai[bot]", Some(98765432)),
+            "98765432+vibex-ai[bot]@users.noreply.github.com"
+        );
+        assert_eq!(
+            github_app_noreply_email("vibex-ai[bot]", None),
+            "vibex-ai[bot]@users.noreply.github.com"
+        );
+        assert_eq!(
+            format_git_credential_helper_command(Path::new(
+                "/Applications/Vibex App/vibex-desktop"
+            ))
+            .as_deref(),
+            Some("!'/Applications/Vibex App/vibex-desktop' --forge-git-credential")
+        );
+        assert_eq!(
+            format_git_credential_helper_command(Path::new("/tmp/it's/vibex")).as_deref(),
+            Some("!'/tmp/it'\\''s/vibex' --forge-git-credential")
+        );
+        assert!(format_git_credential_helper_command(Path::new("bad\npath")).is_none());
+
+        assert_eq!(
+            parse_github_credential_repo_path("vibex-ai/vibex.git"),
+            Some(("vibex-ai".to_string(), "vibex".to_string()))
+        );
+        assert_eq!(
+            parse_github_credential_repo_path("/vibex-ai/vibex/"),
+            Some(("vibex-ai".to_string(), "vibex".to_string()))
+        );
+        assert!(parse_github_credential_repo_path("../etc/passwd").is_none());
+        assert!(parse_github_credential_repo_path("vibex-ai/vibex/extra").is_none());
+    }
+
+    #[test]
+    fn steward_git_identity_env_configures_real_git_author_and_ssh_rewrite() {
+        let repo = ForgeRepoRef {
+            kind: vibex_core::ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let env = build_steward_git_identity_env(&StewardGitEnvSpec {
+            repo,
+            bot_login: "vibex-ai[bot]".to_string(),
+            bot_user_id: Some(777777),
+            extra_rewrite_urls: vec!["git@gh-alias:vibex-ai/vibex.git".to_string()],
+            credential_helper_cmd: "!'/usr/bin/vibex-desktop' --forge-git-credential".to_string(),
+        });
+
+        let get_env = |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+        assert_eq!(get_env("GIT_AUTHOR_NAME"), Some("vibex-ai[bot]"));
+        assert_eq!(
+            get_env("GIT_AUTHOR_EMAIL"),
+            Some("777777+vibex-ai[bot]@users.noreply.github.com")
+        );
+        assert_eq!(get_env("GIT_COMMITTER_NAME"), Some("vibex-ai[bot]"));
+        assert_eq!(get_env("GIT_TERMINAL_PROMPT"), Some("0"));
+
+        // Verify with real `git` if available on PATH.
+        let mut cmd = std::process::Command::new("git");
+        cmd.args([
+            "ls-remote",
+            "--get-url",
+            "git@github.com:vibex-ai/vibex.git",
+        ]);
+        for (k, v) in &env {
+            cmd.env(k, v);
+        }
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+        {
+            let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            assert_eq!(resolved, "https://github.com/vibex-ai/vibex.git");
+        }
+
+        // Verify sibling repo `vibex-docs` is NOT rewritten!
+        let mut sibling = std::process::Command::new("git");
+        sibling.args([
+            "ls-remote",
+            "--get-url",
+            "git@github.com:vibex-ai/vibex-docs.git",
+        ]);
+        for (k, v) in &env {
+            sibling.env(k, v);
+        }
+        if let Ok(out) = sibling.output()
+            && out.status.success()
+        {
+            let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            assert_eq!(resolved, "git@github.com:vibex-ai/vibex-docs.git");
+        }
+
+        // Verify a user's global `url.git@github.com:.insteadOf=https://github.com/`
+        // rule does NOT bounce the stewarded repo back to SSH!
+        let mut override_global = std::process::Command::new("git");
+        override_global.args([
+            "-c",
+            "url.git@github.com:.insteadOf=https://github.com/",
+            "ls-remote",
+            "--get-url",
+            "https://github.com/vibex-ai/vibex.git",
+        ]);
+        for (k, v) in &env {
+            override_global.env(k, v);
+        }
+        if let Ok(out) = override_global.output()
+            && out.status.success()
+        {
+            let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            assert_eq!(resolved, "https://github.com/vibex-ai/vibex.git");
+        }
+    }
+
+    #[test]
+    fn extracts_remote_url_from_git_config_text() {
+        let cfg = r#"
+[core]
+    repositoryformatversion = 0
+[remote "cnb"]
+    url = https://cnb.cool/vibex-ai/vibex.git
+[remote "origin"]
+    url = git@github.com:vibex-ai/vibex.git
+    fetch = +refs/heads/*:refs/remotes/origin/*
+"#;
+        assert_eq!(
+            extract_remote_url_from_git_config(cfg, "origin").as_deref(),
+            Some("git@github.com:vibex-ai/vibex.git")
+        );
+        assert_eq!(
+            extract_remote_url_from_git_config(cfg, "cnb").as_deref(),
+            Some("https://cnb.cool/vibex-ai/vibex.git")
+        );
+        assert!(extract_remote_url_from_git_config(cfg, "upstream").is_none());
     }
 }

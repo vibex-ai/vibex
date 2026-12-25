@@ -7,7 +7,7 @@ use gpui::{
     AnyView, App, AppContext as _, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size,
 };
 use gpui_component::{Root, TitleBar};
-use vibex_agent::run_delegation_mcp_stdio;
+use vibex_agent::{run_delegation_mcp_stdio, run_forge_git_credential_helper};
 use vibex_browser::stdio::run_browser_mcp_stdio;
 use vibex_computer::cli::run as run_computer_cli;
 use vibex_desktop::single_instance::LaunchClaim;
@@ -175,6 +175,13 @@ fn run() {
     if arguments.len() == 1 && arguments[0] == "--agent-delegation-mcp" {
         if let Err(error) = run_delegation_mcp_stdio() {
             eprintln!("Agent delegation MCP sidecar failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if arguments.first().map(String::as_str) == Some("--forge-git-credential") {
+        if let Err(error) = run_forge_git_credential_helper(&arguments[1..]) {
+            eprintln!("Forge git credential helper failed: {error}");
             std::process::exit(1);
         }
         return;

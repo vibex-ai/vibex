@@ -1518,9 +1518,9 @@ fn render_github_identity_card(
                 )
                 .child(
                     text(locale.tr_fmt(
-                        "Bot acts as {bot} (installation #{inst}); @{owner} retains Owner review authority.",
-                        "Bot 将以 {bot} 身份执行（安装 #{inst}）；@{owner} 仍保留 Owner 评审权限。",
-                        "Bot 將以 {bot} 身份執行（安裝 #{inst}）；@{owner} 仍保留 Owner 評審權限。",
+                        "Bot API actions and delegated worker git commit/push run as {bot} (installation #{inst}); @{owner} retains Owner review authority.",
+                        "Bot 的 GitHub 操作及委派 Worker 的 git commit/push 均以 {bot} 身份执行（安装 #{inst}）；@{owner} 仍保留 Owner 评审权限。",
+                        "Bot 的 GitHub 操作及委派 Worker 的 git commit/push 均以 {bot} 身份執行（安裝 #{inst}）；@{owner} 仍保留 Owner 評審權限。",
                         &[
                             ("bot", bot_login.clone()),
                             ("inst", installation_id.to_string()),

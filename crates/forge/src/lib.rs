@@ -21,7 +21,10 @@ pub use forgejo::ForgejoForgeProvider;
 pub use github::{GhForgeProvider, MIN_GH_VERSION};
 pub use github_app::{
     GitHubAppClient, GitHubAppInstallationInfo, GitHubAppMetadata, GitHubAppTokenCache,
-    MintedInstallationToken, decode_pem_rsa_key_pair, github_api_base_url, sign_github_app_jwt,
+    MintedInstallationToken, StewardGitEnvSpec, build_steward_git_identity_env,
+    decode_pem_rsa_key_pair, format_git_credential_helper_command, github_api_base_url,
+    github_app_noreply_email, parse_github_credential_repo_path,
+    read_git_remote_url_from_workspace, sign_github_app_jwt,
 };
 pub use gitlab::GlabForgeProvider;
 pub use provider::{

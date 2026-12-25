@@ -22,8 +22,13 @@ use vibex_core::{
 use crate::manager::{AgentDelegationToolConfig, AgentManager};
 
 mod framing;
+pub mod git_credential;
 mod stdio;
 
+pub use git_credential::{
+    GIT_CREDENTIAL_ACTIVATION_ENV, GIT_CREDENTIAL_AUTHORITY_ENV, GIT_CREDENTIAL_ENDPOINT_ENV,
+    GIT_CREDENTIAL_SESSION_ENV, GIT_CREDENTIAL_TOKEN_ENV, run_forge_git_credential_helper,
+};
 pub use stdio::run_delegation_mcp_stdio;
 
 use framing::{encode_json, read_bounded_line, write_frame};
@@ -549,6 +554,30 @@ async fn handle_broker_request(
             )?;
             Ok((value, None))
         }
+        "forge_git_credential" => {
+            let git_host = params
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "forge_git_credential_host_missing",
+                        "git credential host is required",
+                    )
+                })?
+                .to_string();
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let value = host
+                .resolve_git_credential(actor.clone(), git_host, path)
+                .await?;
+            Ok((value, None))
+        }
         method => {
             if !params.is_object() {
                 return Err(VibexError::validation(
@@ -560,7 +589,10 @@ async fn handle_broker_request(
                 let value = host.call(actor.clone(), tool, params).await?;
                 return Ok((value, Some(tool)));
             }
-            if let Some(value) = host.call_dynamic_tool(actor.clone(), method, params).await? {
+            if let Some(value) = host
+                .call_dynamic_tool(actor.clone(), method, params)
+                .await?
+            {
                 return Ok((value, None));
             }
             Err(VibexError::validation(

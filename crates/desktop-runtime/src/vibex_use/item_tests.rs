@@ -559,3 +559,204 @@ async fn open_skips_migrations_when_database_is_current_and_applies_when_behind(
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn steward_worker_gets_github_app_git_env_and_scoped_credentials_while_human_is_isolated() {
+    let fx = ItemFixture::new().await;
+    let (bot, bot_session_id, _bot_actor) = fx.create_bot("Vibex Steward").await;
+
+    // Create a project with a main workspace + an isolated Bot worktree workspace.
+    let main_dir = fx._home.path().join("repo-main");
+    let worktree_dir = fx._home.path().join("repo-wt");
+    std::fs::create_dir_all(main_dir.join(".git")).expect("create main .git");
+    std::fs::write(
+        main_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:vibex-ai/vibex.git\n",
+    )
+    .expect("write git config");
+    std::fs::create_dir_all(&worktree_dir).expect("create worktree dir");
+    std::fs::write(
+        worktree_dir.join(".git"),
+        format!("gitdir: {}\n", main_dir.join(".git").display()),
+    )
+    .expect("write worktree .git pointer");
+
+    let repo = vibex_core::ForgeRepoRef {
+        kind: vibex_core::ForgeKind::GitHub,
+        host: "github.com".to_string(),
+        owner: "vibex-ai".to_string(),
+        name: "vibex".to_string(),
+        remote_name: "origin".to_string(),
+    };
+    let profile = vibex_core::ForgeGitHubAppProfile {
+        id: "ghapp_phase2_test".to_string(),
+        host: "github.com".to_string(),
+        app_id: 555111,
+        app_slug: "vibex-ai".to_string(),
+        bot_login: "vibex-ai[bot]".to_string(),
+        bot_user_id: Some(777777),
+        private_key_secret_ref: "forge_ghapp:ghapp_phase2_test:pem".to_string(),
+        secret_backend: vibex_core::ProviderSecretBackend::OsKeychain,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    };
+
+    let human_session_id = VibexSessionId::new();
+    let worker_session_id = VibexSessionId::new();
+    let (project_id, main_ws_id) = {
+        let conn = fx.open_db();
+        let now = unix_timestamp_ms();
+        let (project, main_ws) =
+            WorkspaceRepository::ensure(&conn, &main_dir, WorkspaceMode::CurrentCheckout)
+                .expect("ensure project + main ws");
+        let wt_ws = WorkspaceRepository::ensure_for_project(
+            &conn,
+            &project.id,
+            &worktree_dir,
+            WorkspaceMode::VibexWorktree,
+        )
+        .expect("ensure worktree ws");
+
+        vibex_db::ForgeStewardRepository::upsert_github_app_profile(&conn, &profile)
+            .expect("insert github app profile");
+
+        let agent_id = AgentId::parse("claude").unwrap();
+        let make_session = |sid: &VibexSessionId, ws: &WorkspaceRecord| AgentSession {
+            id: sid.clone(),
+            title: "Session".to_string(),
+            project_id: ws.project_id.clone(),
+            workspace_id: ws.id.clone(),
+            workspace_root: ws.root_path.clone(),
+            workspace_mode: ws.mode,
+            agent_id: agent_id.clone(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: vibex_core::SessionToolSettings::default(),
+            transport: Default::default(),
+            terminal: None,
+        };
+        SessionRepository::insert(&conn, &make_session(&human_session_id, &main_ws))
+            .expect("insert human session");
+        SessionRepository::insert(&conn, &make_session(&worker_session_id, &wt_ws))
+            .expect("insert worker session");
+        vibex_db::SessionOwnershipRepository::upsert(
+            &conn,
+            &worker_session_id,
+            &bot_session_id,
+            None,
+        )
+        .expect("record bot -> worker session ownership");
+
+        (project.id, main_ws.id)
+    };
+
+    let forge = fx.runtime.forge();
+    forge
+        .bind_repo_steward(vibex_core::BindRepoStewardInput {
+            repo: repo.clone(),
+            bot_id: bot.id.clone(),
+            primary_project_id: Some(project_id),
+            primary_workspace_id: Some(main_ws_id),
+            account_login: Some("PeatBoy".to_string()),
+            auth_identity: Some(vibex_core::StewardAuthIdentity::GitHubApp {
+                app_profile_id: profile.id.clone(),
+                installation_id: 998877,
+                bot_login: "vibex-ai[bot]".to_string(),
+                bot_user_id: Some(777777),
+            }),
+            also_grant_project: true,
+            policy: None,
+            poll_interval_secs: Some(60),
+            daily_budget_micro_usd: None,
+            max_concurrent_workers: Some(2),
+        })
+        .expect("bind steward with github app");
+
+    forge
+        .seed_github_app_token_for_test(
+            &profile.id,
+            998877,
+            "vibex",
+            "ghs_phase2_worker_push_token_123456",
+        )
+        .await;
+
+    let fake_exe = std::path::Path::new("/usr/local/bin/vibex-desktop");
+
+    // 1. Human session must remain completely isolated (empty env, denied credential).
+    let human_env = fx
+        .service
+        .session_git_identity_env(&human_session_id, Some(fake_exe));
+    assert!(
+        human_env.is_empty(),
+        "human sessions must not receive bot git env"
+    );
+    let human_actor = fx.actor_for(human_session_id);
+    let human_err = fx
+        .service
+        .resolve_session_git_credential(&human_actor, "github.com", Some("vibex-ai/vibex.git"))
+        .await
+        .expect_err("human session must be denied bot git credential");
+    assert_eq!(human_err.category, ErrorCategory::Permission);
+
+    // 2. Bot-delegated Worker in a managed worktree receives full vibex-ai[bot] git env.
+    let worker_env = fx
+        .service
+        .session_git_identity_env(&worker_session_id, Some(fake_exe));
+    let get_val = |key: &str| {
+        worker_env
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(get_val("GIT_AUTHOR_NAME"), Some("vibex-ai[bot]"));
+    assert_eq!(
+        get_val("GIT_AUTHOR_EMAIL"),
+        Some("777777+vibex-ai[bot]@users.noreply.github.com")
+    );
+    assert_eq!(get_val("GIT_COMMITTER_NAME"), Some("vibex-ai[bot]"));
+    assert!(
+        worker_env
+            .iter()
+            .any(|(_, v)| v.contains("--forge-git-credential")),
+        "worker env must register the --forge-git-credential helper"
+    );
+    assert!(
+        !worker_env
+            .iter()
+            .any(|(_, v)| v.contains("ghs_phase2_worker_push_token")),
+        "worker env must never embed raw GitHub installation tokens"
+    );
+
+    // 3. Loopback credential resolution succeeds ONLY for the authorized repo.
+    let worker_actor = fx.actor_for(worker_session_id);
+    let cred = fx
+        .service
+        .resolve_session_git_credential(&worker_actor, "github.com", Some("vibex-ai/vibex.git"))
+        .await
+        .expect("worker credential for authorized repo should succeed");
+    assert_eq!(cred["username"], "x-access-token");
+    assert_eq!(cred["password"], "ghs_phase2_worker_push_token_123456");
+
+    // 4. Fail closed on other repositories or missing path.
+    let wrong_repo = fx
+        .service
+        .resolve_session_git_credential(&worker_actor, "github.com", Some("vibex-ai/other.git"))
+        .await
+        .expect_err("wrong repository must be rejected");
+    assert_eq!(wrong_repo.category, ErrorCategory::Permission);
+
+    let missing_path = fx
+        .service
+        .resolve_session_git_credential(&worker_actor, "github.com", None)
+        .await
+        .expect_err("missing repo path must be rejected");
+    assert_eq!(missing_path.category, ErrorCategory::Permission);
+
+    fx.shutdown().await;
+}

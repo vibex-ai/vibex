@@ -72,6 +72,10 @@ fn secret_patterns() -> &'static [(Regex, &'static str)] {
     PATTERNS.get_or_init(|| {
         vec![
             (
+                Regex::new(r"(?i)(x-access-token:)([^\s@'\x22]+)").unwrap(),
+                "${1}[REDACTED_GH_TOKEN]",
+            ),
+            (
                 Regex::new(r"gh[pousr]_[A-Za-z0-9_]{20,}").unwrap(),
                 "[REDACTED_GH_TOKEN]",
             ),
@@ -282,12 +286,13 @@ mod tests {
 
     #[test]
     fn redacts_tokens_and_truncates_tail() {
-        let raw = "token=supersecretvalue12345\nAuthorization: Bearer abcdef1234567890\nghp_1234567890abcdefghij123456\nerror[E0425]: cannot find value";
+        let raw = "token=supersecretvalue12345\nAuthorization: Bearer abcdef1234567890\nghp_1234567890abcdefghij123456\nhttps://x-access-token:ghs_secret_url_tok@github.com/vibex-ai/vibex.git\nerror[E0425]: cannot find value";
         let res = redact_and_tail_log(raw, 4096);
         assert!(!res.truncated);
-        assert!(res.redacted_count >= 3);
+        assert!(res.redacted_count >= 4);
         assert!(!res.text.contains("supersecretvalue12345"));
         assert!(!res.text.contains("ghp_1234567890abcdefghij123456"));
+        assert!(!res.text.contains("ghs_secret_url_tok"));
         assert!(!res.text.contains("abcdef1234567890"));
         assert_eq!(classify_ci_failure(&res.text), vec!["compile_error"]);
     }

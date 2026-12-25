@@ -18345,6 +18345,12 @@ impl AcpRuntimeClient {
                 native_config_fingerprint,
             );
         }
+        if let Some(runtime_env_fp) = runtime_env_fingerprint(runtime_resources) {
+            non_secret_env.insert(
+                "__vibex_runtime_env_fingerprint".to_string(),
+                runtime_env_fp,
+            );
+        }
         let ambient_bridged_cli =
             resolve_ambient_bridged_binary(agent_id, &non_secret_env, &env_unsets);
         Ok(ProcessSpawnConfigSnapshot {
@@ -18463,6 +18469,12 @@ impl AcpRuntimeClient {
         );
         if let Some(revision) = profile_process_options_revision(profile) {
             non_secret_env.insert("__vibex_opencode_process_projection".to_string(), revision);
+        }
+        if let Some(runtime_env_fp) = runtime_env_fingerprint(runtime_resources) {
+            non_secret_env.insert(
+                "__vibex_runtime_env_fingerprint".to_string(),
+                runtime_env_fp,
+            );
         }
         let mcp_servers = resolve_acp_mcp_descriptors(config, runtime_resources)?;
         let mcp_revision = (!mcp_servers.is_empty()).then(|| mcp_servers_fingerprint(&mcp_servers));
@@ -25233,6 +25245,29 @@ fn profile_process_options_revision(profile: &ProviderProfile) -> Option<String>
         hash_named_absent(&mut hasher, b"custom_user_agent");
     }
 
+    Some(format!(
+        "sha256:{}",
+        hex_digest(hasher.finalize().as_slice())
+    ))
+}
+
+fn runtime_env_fingerprint(resources: &ProviderRuntimeResources) -> Option<String> {
+    if resources.env.is_empty() {
+        return None;
+    }
+    let mut entries = resources.env.iter().collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let mut hasher = Sha256::new();
+    hash_component(&mut hasher, b"vibex/acp/runtime-env/v1");
+    hash_named_component(
+        &mut hasher,
+        b"env_count",
+        &(entries.len() as u64).to_be_bytes(),
+    );
+    for (key, value) in entries {
+        hash_named_component(&mut hasher, b"env_key", key.as_bytes());
+        hash_named_component(&mut hasher, b"env_value", value.as_bytes());
+    }
     Some(format!(
         "sha256:{}",
         hex_digest(hasher.finalize().as_slice())

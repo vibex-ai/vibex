@@ -3357,6 +3357,37 @@ pub trait VibexUseToolHost: Send + Sync + 'static {
         let _ = (actor, name, arguments);
         Box::pin(async { Ok(None) })
     }
+
+    /// Returns session-scoped Git author/committer and credential-helper
+    /// environment variables when `session_id` belongs to a Bot or
+    /// Bot-delegated coding worker operating on a repository whose Repo Steward
+    /// authenticates via a GitHub App. Human sessions always return empty.
+    fn session_git_identity_env(
+        &self,
+        session_id: &VibexSessionId,
+        credential_helper_executable: Option<&std::path::Path>,
+    ) -> Vec<(String, String)> {
+        let _ = (session_id, credential_helper_executable);
+        Vec::new()
+    }
+
+    /// Mints or fetches a cached ephemeral Git HTTPS credential (`username`,
+    /// `password`) for an authorized Bot / Bot-delegated Worker session running
+    /// the `--forge-git-credential` helper over the loopback broker.
+    fn resolve_git_credential(
+        &self,
+        actor: VibexUseActor,
+        host: String,
+        path: Option<String>,
+    ) -> VibexUseToolFuture<'_> {
+        let _ = (actor, host, path);
+        Box::pin(async {
+            Err(crate::VibexError::capability(
+                "forge_git_credential_unsupported",
+                "Git credential resolution is not available in this runtime",
+            ))
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

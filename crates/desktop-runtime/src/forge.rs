@@ -3600,6 +3600,95 @@ impl ForgeHandle {
         self.bound_account_login_for_repo(repo)
     }
 
+    /// Resolves the [`RepoStewardBinding`] governing `workspace_id`, checking
+    /// both a direct workspace Forge binding and the workspace's parent project
+    /// (so isolated Bot-managed worktrees inherit their project's Steward).
+    pub fn steward_binding_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> VibexResult<Option<RepoStewardBinding>> {
+        let conn = open_database(&self.inner.db_path)?;
+        if let Some(ws_binding) = ForgeRepository::get_workspace_binding(&conn, workspace_id)?
+            && let Some(steward) =
+                ForgeStewardRepository::get_steward_binding(&conn, &ws_binding.repo.repo_key())?
+        {
+            return Ok(Some(steward));
+        }
+        if let Some((_, ws)) = WorkspaceRepository::get(&conn, workspace_id)? {
+            let stewards = ForgeStewardRepository::list_steward_bindings(&conn, false)?;
+            if let Some(steward) = stewards
+                .into_iter()
+                .find(|b| b.primary_project_id.as_ref() == Some(&ws.project_id))
+            {
+                return Ok(Some(steward));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Mints or returns a cached 1-hour GitHub App installation access token
+    /// (`ghs_...`) for `repo`'s Repo Steward, used by the `--forge-git-credential`
+    /// loopback helper for Bot worker `git push` / `git fetch`.
+    pub async fn mint_steward_github_app_token_for_repo(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> VibexResult<(String, String)> {
+        let Some(ctx) = self
+            .for_steward()
+            .resolve_steward_call_context(repo)
+            .await?
+        else {
+            return Err(VibexError::permission(
+                "forge_steward_github_app_not_configured",
+                format!(
+                    "repository '{}' does not have a GitHub App Steward identity configured",
+                    repo.repo_key()
+                ),
+            ));
+        };
+        let bot_login = ctx
+            .account_login
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "forge_steward_bot_login_missing",
+                    "GitHub App steward binding is missing bot login",
+                )
+            })?;
+        let token = ctx
+            .ephemeral_token
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "forge_steward_token_missing",
+                    "GitHub App installation token could not be minted",
+                )
+            })?;
+        Ok((bot_login, token))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn seed_github_app_token_for_test(
+        &self,
+        app_profile_id: &str,
+        installation_id: u64,
+        repo_name: &str,
+        token: &str,
+    ) {
+        self.inner
+            .github_app_cache
+            .put(
+                app_profile_id,
+                installation_id,
+                Some(repo_name),
+                vibex_forge::MintedInstallationToken {
+                    token: token.to_string(),
+                    expires_at_ms: unix_timestamp_ms() + 30 * 60 * 1_000,
+                },
+            )
+            .await;
+    }
+
     async fn resolve_steward_call_context(
         &self,
         repo: &ForgeRepoRef,

@@ -242,6 +242,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
+    if arguments.first().map(String::as_str) == Some("--forge-git-credential") {
+        if let Err(error) = vibex_agent::run_forge_git_credential_helper(&arguments[1..]) {
+            eprintln!("Forge git credential helper failed: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     // The browser MCP stdio sidecar is a stateless bridge to the runtime's own
     // loopback endpoint, so the headless server serves it from the same binary
     // that hosts the endpoint.

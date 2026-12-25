@@ -1282,3 +1282,213 @@ fn preview_text(raw: &str, max_chars: usize) -> String {
     let prefix: String = trimmed.chars().take(max_chars).collect();
     format!("{prefix}...")
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2: Ephemeral Bot Worker Git Commit & Push Identity
+// ---------------------------------------------------------------------------
+
+impl VibexUseService {
+    /// Resolves the Bot owning `session_id` — either directly via `bot_sessions`,
+    /// via active `Controlled` bot custody (`bot_managed_sessions`), indirectly by
+    /// walking parent delegations / `session_ownership_edges` (up to depth 4 for
+    /// Bot-delegated coding workers), or via `forge_steward_workflows`.
+    /// Returns `Ok(None)` for ordinary human sessions and sessions paused by a
+    /// human takeover (`PausedByHuman`).
+    fn resolve_session_owning_bot(
+        &self,
+        conn: &vibex_db::DbConnection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<vibex_core::BotRecord>> {
+        if let Some(bot) = self.actor_bot(conn, session_id)? {
+            return Ok(Some(bot));
+        }
+
+        if let Some(managed) =
+            vibex_db::BotManagedSessionRepository::active_for_session(conn, session_id)?
+        {
+            return match managed.state {
+                vibex_core::BotManagedSessionState::Controlled => {
+                    vibex_db::BotRepository::get(conn, &managed.bot_id)
+                }
+                vibex_core::BotManagedSessionState::PausedByHuman
+                | vibex_core::BotManagedSessionState::Released => Ok(None),
+            };
+        }
+
+        let mut visited = std::collections::HashSet::new();
+        let mut frontier = std::collections::VecDeque::new();
+        visited.insert(session_id.clone());
+        frontier.push_back((session_id.clone(), 0_u8));
+
+        while let Some((current, depth)) = frontier.pop_front() {
+            if depth >= 4 {
+                continue;
+            }
+            let mut parents = Vec::new();
+            for delegation in vibex_db::list_delegations_for_child(conn, &current)? {
+                parents.push(delegation.parent_session_id);
+            }
+            if let Some(parent_id) =
+                vibex_db::SessionOwnershipRepository::parent_of(conn, &current)?
+            {
+                parents.push(parent_id);
+            }
+            for parent_id in parents {
+                if !visited.insert(parent_id.clone()) {
+                    continue;
+                }
+                if let Some(bot) = self.actor_bot(conn, &parent_id)? {
+                    return Ok(Some(bot));
+                }
+                frontier.push_back((parent_id, depth + 1));
+            }
+        }
+
+        // Fallback: check active Repo Steward workflows directly linked to this worker.
+        if let Ok(workflows) =
+            vibex_db::ForgeStewardRepository::list_workflows(conn, None, false, 64)
+            && let Some(wf) = workflows
+                .into_iter()
+                .find(|w| w.worker_session_id.as_ref() == Some(session_id))
+            && let Some(bot) = vibex_db::BotRepository::get(conn, &wf.bot_id)?
+        {
+            return Ok(Some(bot));
+        }
+
+        Ok(None)
+    }
+
+    fn resolve_authorized_steward_git_binding(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<(vibex_core::RepoStewardBinding, std::path::PathBuf)>> {
+        let Some(forge) = self.forge.get() else {
+            return Ok(None);
+        };
+        let conn = self.open()?;
+        let Some(owning_bot) = self.resolve_session_owning_bot(&conn, session_id)? else {
+            return Ok(None);
+        };
+        let Some(session) = vibex_db::SessionRepository::get(&conn, session_id)? else {
+            return Ok(None);
+        };
+        drop(conn);
+
+        let Some(binding) = forge.steward_binding_for_workspace(&session.workspace_id)? else {
+            return Ok(None);
+        };
+        if binding.repo.kind != vibex_core::ForgeKind::GitHub
+            || !binding.auth_identity.is_github_app()
+        {
+            return Ok(None);
+        }
+
+        let authorized = owning_bot.id == binding.bot_id
+            || forge
+                .resolve_bot_repo_access(&owning_bot.id, &binding.repo_key)
+                .map(|access| access.access_level.can_write_with_approval())
+                .unwrap_or(false);
+        if !authorized {
+            return Ok(None);
+        }
+
+        Ok(Some((
+            binding,
+            std::path::PathBuf::from(session.workspace_root),
+        )))
+    }
+
+    pub(super) fn session_git_identity_env(
+        &self,
+        session_id: &VibexSessionId,
+        credential_helper_executable: Option<&std::path::Path>,
+    ) -> Vec<(String, String)> {
+        let Some(exe) = credential_helper_executable else {
+            return Vec::new();
+        };
+        let Some(credential_helper_cmd) = vibex_forge::format_git_credential_helper_command(exe)
+        else {
+            return Vec::new();
+        };
+        let Ok(Some((binding, workspace_root))) =
+            self.resolve_authorized_steward_git_binding(session_id)
+        else {
+            return Vec::new();
+        };
+        let vibex_core::StewardAuthIdentity::GitHubApp {
+            bot_login,
+            bot_user_id,
+            ..
+        } = binding.auth_identity
+        else {
+            return Vec::new();
+        };
+
+        let mut extra_rewrite_urls = Vec::new();
+        if let Some(raw_remote_url) = vibex_forge::read_git_remote_url_from_workspace(
+            &workspace_root,
+            &binding.repo.remote_name,
+        ) {
+            extra_rewrite_urls.push(raw_remote_url);
+        }
+
+        vibex_forge::build_steward_git_identity_env(&vibex_forge::StewardGitEnvSpec {
+            repo: binding.repo,
+            bot_login,
+            bot_user_id,
+            extra_rewrite_urls,
+            credential_helper_cmd,
+        })
+    }
+
+    pub(super) async fn resolve_session_git_credential(
+        &self,
+        actor: &VibexUseActor,
+        requested_host: &str,
+        requested_path: Option<&str>,
+    ) -> VibexResult<Value> {
+        let forge = self.require_forge()?;
+        let Some((binding, _)) = self.resolve_authorized_steward_git_binding(&actor.session_id)?
+        else {
+            return Err(VibexError::permission(
+                "forge_git_credential_denied",
+                "caller session is not authorized for GitHub App git credentials",
+            ));
+        };
+
+        let Some(raw_path) = requested_path.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(VibexError::permission(
+                "forge_git_credential_path_required",
+                "repository path is required to scope GitHub App git credentials",
+            ));
+        };
+        let Some((req_owner, req_repo)) = vibex_forge::parse_github_credential_repo_path(raw_path)
+        else {
+            return Err(VibexError::permission(
+                "forge_git_credential_path_invalid",
+                "repository path is invalid",
+            ));
+        };
+        let normalized_host = normalize_forge_host(requested_host);
+        if !normalized_host.eq_ignore_ascii_case(&binding.repo.host)
+            || !req_owner.eq_ignore_ascii_case(&binding.repo.owner)
+            || !req_repo.eq_ignore_ascii_case(&binding.repo.name)
+        {
+            return Err(VibexError::permission(
+                "forge_git_credential_repo_mismatch",
+                format!(
+                    "credential request for '{normalized_host}/{req_owner}/{req_repo}' does not match authorized steward repository '{}'",
+                    binding.repo.repo_key()
+                ),
+            ));
+        }
+
+        let (_bot_login, token) = forge
+            .mint_steward_github_app_token_for_repo(&binding.repo)
+            .await?;
+        Ok(json!({
+            "username": "x-access-token",
+            "password": token,
+        }))
+    }
+}

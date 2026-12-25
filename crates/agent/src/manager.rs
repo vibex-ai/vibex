@@ -1355,6 +1355,12 @@ impl AgentManager {
             && let Some(tool) = self.delegation_tool.get()
         {
             let activation_revision = self.vibex_use_activation_revision();
+            let session_token = crate::delegation::session_activation_capability_token(
+                &tool.capability_token,
+                session_id,
+                &tool.authority,
+                activation_revision,
+            );
             resources.mcp_servers.push(ProviderRuntimeMcpServer {
                 id: AGENT_DELEGATION_MCP_SERVER_ID.to_string(),
                 display_name: "Agent delegation".to_string(),
@@ -1368,12 +1374,7 @@ impl AgentManager {
                     ),
                     (
                         "VIBEX_AGENT_DELEGATION_TOKEN".to_string(),
-                        crate::delegation::session_activation_capability_token(
-                            &tool.capability_token,
-                            session_id,
-                            &tool.authority,
-                            activation_revision,
-                        ),
+                        session_token.clone(),
                     ),
                     (
                         "VIBEX_AGENT_DELEGATION_PARENT_SESSION".to_string(),
@@ -1391,6 +1392,35 @@ impl AgentManager {
                 url: None,
                 headers: Vec::new(),
             });
+            // Inject ephemeral Git author/committer + credential-helper config
+            // when this session belongs to a Bot / Bot-delegated Worker on a
+            // repository whose Repo Steward uses a GitHub App identity.
+            if let Some(host) = self.vibex_use_host() {
+                let git_env = host.session_git_identity_env(session_id, Some(&tool.command));
+                if !git_env.is_empty() {
+                    resources.env.extend(git_env);
+                    resources.env.push((
+                        crate::delegation::GIT_CREDENTIAL_ENDPOINT_ENV.to_string(),
+                        tool.broker_endpoint.clone(),
+                    ));
+                    resources.env.push((
+                        crate::delegation::GIT_CREDENTIAL_TOKEN_ENV.to_string(),
+                        session_token,
+                    ));
+                    resources.env.push((
+                        crate::delegation::GIT_CREDENTIAL_SESSION_ENV.to_string(),
+                        session_id.as_str().to_string(),
+                    ));
+                    resources.env.push((
+                        crate::delegation::GIT_CREDENTIAL_AUTHORITY_ENV.to_string(),
+                        tool.authority.clone(),
+                    ));
+                    resources.env.push((
+                        crate::delegation::GIT_CREDENTIAL_ACTIVATION_ENV.to_string(),
+                        activation_revision.to_string(),
+                    ));
+                }
+            }
         }
         if provider_kind == ProviderKind::Acp
             && enabled_tools.contains(&vibex_core::AgentBuiltinTool::Browser)

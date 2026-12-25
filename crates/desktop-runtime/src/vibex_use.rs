@@ -43,14 +43,13 @@ use vibex_core::{
     VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX, VIBEX_USE_REACTION_CORRELATION_PREFIX,
     VIBEX_USE_REACTION_MAX_CHARS, VIBEX_USE_SUMMARY_CHARS, VIBEX_USE_TITLE_CHARS, VibexError,
     VibexExecutionId, VibexOperationId, VibexResult, VibexSessionId, VibexUseActor,
-    VibexUseCapabilitySnapshot, VibexUseDelivery, VibexUseGroupSummary, VibexUseMention,
-    VibexUseMentionKind, VibexUseOperation, VibexUseOperationResource, VibexUseOperationState,
-    VibexUsePresentationCapability, VibexUseRef, VibexUseResourceKind, VibexUseRuntimeOption,
-    VibexUseScope, VibexUseSendDelivery, VibexUseSessionSummary, VibexUseTool,
-    VibexUseToolDefinition, VibexUseToolFuture, VibexUseToolHost, VibexUseUnavailableReason,
-    VibexUseDynamicToolFuture,
-    VibexUseWorkspaceOption, WaitOutcome, WaitResponse, WorkspaceRecord, bounded_chars,
-    unix_timestamp_ms, vibex_use_codes as use_codes,
+    VibexUseCapabilitySnapshot, VibexUseDelivery, VibexUseDynamicToolFuture, VibexUseGroupSummary,
+    VibexUseMention, VibexUseMentionKind, VibexUseOperation, VibexUseOperationResource,
+    VibexUseOperationState, VibexUsePresentationCapability, VibexUseRef, VibexUseResourceKind,
+    VibexUseRuntimeOption, VibexUseScope, VibexUseSendDelivery, VibexUseSessionSummary,
+    VibexUseTool, VibexUseToolDefinition, VibexUseToolFuture, VibexUseToolHost,
+    VibexUseUnavailableReason, VibexUseWorkspaceOption, WaitOutcome, WaitResponse, WorkspaceRecord,
+    bounded_chars, unix_timestamp_ms, vibex_use_codes as use_codes,
 };
 use vibex_db::{
     AgentDelegationRepository, AgentSessionRuntimeRepository, DbConnection, ElicitationRepository,
@@ -6885,6 +6884,27 @@ impl VibexUseToolHost for VibexUseService {
                 return Ok(None);
             };
             rt.invoke_tool(name, arguments).await
+        })
+    }
+
+    fn session_git_identity_env(
+        &self,
+        session_id: &VibexSessionId,
+        credential_helper_executable: Option<&std::path::Path>,
+    ) -> Vec<(String, String)> {
+        VibexUseService::session_git_identity_env(self, session_id, credential_helper_executable)
+    }
+
+    fn resolve_git_credential(
+        &self,
+        actor: VibexUseActor,
+        host: String,
+        path: Option<String>,
+    ) -> VibexUseToolFuture<'_> {
+        Box::pin(async move {
+            self.authorize_actor(&actor)?;
+            VibexUseService::resolve_session_git_credential(self, &actor, &host, path.as_deref())
+                .await
         })
     }
 }

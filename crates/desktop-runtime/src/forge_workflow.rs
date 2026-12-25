@@ -311,13 +311,20 @@ pub async fn on_issue_implement_requested(
         .await;
     }
 
+    let git_identity_note = match binding.auth_identity.bot_login() {
+        Some(bot_login) => format!(
+            "\n- Git commit and push identity is pre-configured as `{bot_login}` by Vibex; do NOT override `git config user.name` / `user.email` or hardcode remote tokens."
+        ),
+        None => String::new(),
+    };
+
     let prompt = format!(
         "Implement GitHub issue #{issue_number} in `{}`: {issue_title}\n\
          Requirements:\n\
          - Work in an isolated git worktree branch.\n\
          - Run focused tests for the crates/files you modify and record verified vs skipped checks honestly.\n\
          - Open a Pull Request referencing `Closes #{issue_number}` (do NOT approve or merge it yourself).\n\
-         - Never run `git push --force`.",
+         - Never run `git push --force`.{git_identity_note}",
         binding.repo.full_name(),
     );
 
