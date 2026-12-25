@@ -1169,6 +1169,20 @@ pub trait ProcessRunner: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct TokioProcessRunner;
 
+fn build_tailscale_command(program: &str, args: &[String]) -> Command {
+    let mut command = Command::new(program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(command.as_std_mut());
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
 #[async_trait]
 impl ProcessRunner for TokioProcessRunner {
     async fn run(&self, program: &str, args: &[String]) -> VibexResult<ProcessOutput> {
@@ -1178,15 +1192,7 @@ impl ProcessRunner for TokioProcessRunner {
                 "remote publication commands must use the fixed Tailscale executable",
             ));
         }
-        let mut command = Command::new(program);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let mut command = build_tailscale_command(program, args);
         let mut child = command.spawn().map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => VibexError::capability(
                 "tailscale_binary_missing",
@@ -6408,6 +6414,84 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0,
             current_rev
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tokio_process_runner_sanitizes_inherited_appimage_environment() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if std::env::var_os("VIBEX_REMOTE_TEST_TAILSCALE_APPIMAGE_SANITIZE").is_some() {
+            let output = TokioProcessRunner
+                .run("tailscale", &["status".to_string()])
+                .await
+                .expect("run stub tailscale");
+            assert_eq!(output.status, Some(0));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("APPDIR=\n"),
+                "APPDIR must be stripped before spawning tailscale: {stdout}"
+            );
+            assert!(
+                stdout.contains("APPIMAGE=\n"),
+                "APPIMAGE must be stripped before spawning tailscale: {stdout}"
+            );
+            assert!(
+                stdout.contains("LD_LIBRARY_PATH=/opt/host/lib\n"),
+                "mount-local LD_LIBRARY_PATH must be stripped while retaining host paths: {stdout}"
+            );
+            assert!(
+                !stdout.contains("/tmp/.mount_vibex-test"),
+                "no AppImage mount entries may leak into tailscale env: {stdout}"
+            );
+            return;
+        }
+
+        let rejected = TokioProcessRunner
+            .run("not-tailscale", &[])
+            .await
+            .expect_err("non-tailscale executable must be rejected");
+        assert_eq!(rejected.code, "remote_process_command_invalid");
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = temp_dir.path().join("bin");
+        fs::create_dir(&bin_dir).expect("mkdir bin");
+        let stub_tailscale = bin_dir.join("tailscale");
+        fs::write(
+            &stub_tailscale,
+            "#!/bin/sh\nprintf 'APPDIR=%s\\nAPPIMAGE=%s\\nLD_LIBRARY_PATH=%s\\nPATH=%s\\n' \"${APPDIR-}\" \"${APPIMAGE-}\" \"${LD_LIBRARY_PATH-}\" \"${PATH-}\"\n",
+        )
+        .expect("write stub tailscale");
+        fs::set_permissions(&stub_tailscale, fs::Permissions::from_mode(0o755))
+            .expect("chmod stub tailscale");
+
+        let test_path = format!(
+            "/tmp/.mount_vibex-test/usr/bin:{}:/usr/bin:/bin",
+            bin_dir.display()
+        );
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "remote_connectivity::tests::tokio_process_runner_sanitizes_inherited_appimage_environment",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_REMOTE_TEST_TAILSCALE_APPIMAGE_SANITIZE", "1")
+            .env("APPDIR", "/tmp/.mount_vibex-test")
+            .env("APPIMAGE", "/home/test/Vibex.AppImage")
+            .env(
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_vibex-test/usr/lib:/opt/host/lib",
+            )
+            .env("PATH", test_path)
+            .output()
+            .expect("run tailscale appimage sanitize subprocess");
+        assert!(
+            output.status.success(),
+            "tailscale sanitize subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

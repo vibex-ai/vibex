@@ -422,30 +422,98 @@ fn owner_pid_is_alive(pid: u32) -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
+const WINDOWS_TASKLIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(any(windows, test))]
+const WINDOWS_TASKLIST_MAX_STDOUT_BYTES: usize = 64 * 1024;
+#[cfg(any(windows, test))]
+const WINDOWS_TASKLIST_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
 #[cfg(unix)]
 fn unix_kill_zero_is_alive(pid: u32) -> bool {
-    if i32::try_from(pid).is_err() {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
         return false;
     }
-    let pid_arg = pid.to_string();
-    let probe = |program: &str| {
-        std::process::Command::new(program)
-            .args(["-0", &pid_arg])
-            .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output()
-    };
-    let Ok(output) = probe("/bin/kill").or_else(|_| probe("kill")) else {
-        return true;
-    };
-    if output.status.success() {
+    // SAFETY: signal 0 performs existence/permission checks without sending a signal.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
         return true;
     }
-    !String::from_utf8_lossy(&output.stderr)
-        .to_ascii_lowercase()
-        .contains("no such process")
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(any(windows, test))]
+fn run_command_bounded_stdout(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+    max_stdout_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+
+    let stdout_reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let _ = (&mut stdout)
+                .take(max_stdout_bytes as u64)
+                .read_to_end(&mut captured);
+            // Drain any remainder so a noisy child never stalls on a full pipe.
+            let _ = io::copy(&mut stdout, &mut io::sink());
+            captured
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = stdout_reader {
+                        let _ = reader.join();
+                    }
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(WINDOWS_TASKLIST_POLL_INTERVAL));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
+                return None;
+            }
+        }
+    };
+
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        return None;
+    }
+    Some(stdout)
+}
+
+#[cfg(any(windows, test))]
+fn parse_tasklist_csv_contains_pid(stdout: &[u8], pid: u32) -> bool {
+    let needle = format!(",\"{pid}\",");
+    String::from_utf8_lossy(stdout).contains(&needle)
 }
 
 #[cfg(windows)]
@@ -454,21 +522,18 @@ fn windows_pid_is_alive(pid: u32) -> bool {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let filter = format!("PID eq {pid}");
-    let Ok(output) = std::process::Command::new("tasklist")
+    let mut command = std::process::Command::new("tasklist");
+    command
         .args(["/FI", &filter, "/NH", "/FO", "CSV"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+        .creation_flags(CREATE_NO_WINDOW);
+    let Some(stdout) = run_command_bounded_stdout(
+        command,
+        WINDOWS_TASKLIST_TIMEOUT,
+        WINDOWS_TASKLIST_MAX_STDOUT_BYTES,
+    ) else {
         return true;
     };
-    if !output.status.success() {
-        return true;
-    }
-    let needle = format!(",\"{pid}\",");
-    String::from_utf8_lossy(&output.stdout).contains(&needle)
+    parse_tasklist_csv_contains_pid(&stdout, pid)
 }
 
 fn cleanup_entry_transcript(entry: &PreparedSessionEntry, home_dir: Option<&Path>) -> bool {
@@ -1119,5 +1184,82 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         assert!(tmp_entries(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_kill_zero_is_alive_handles_live_invalid_and_reaped_pids() {
+        assert!(unix_kill_zero_is_alive(std::process::id()));
+        assert!(!unix_kill_zero_is_alive(0));
+        assert!(!unix_kill_zero_is_alive(u32::MAX));
+        assert!(!unix_kill_zero_is_alive((i32::MAX as u32) + 1));
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let exited_pid = child.id();
+        let status = child.wait().expect("reap short-lived child");
+        assert!(status.success());
+        assert!(
+            !unix_kill_zero_is_alive(exited_pid),
+            "reaped child PID {exited_pid} must be reported dead"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_stdout_command_caps_output_drains_remainder_and_enforces_timeout() {
+        // 1. Noisy output exceeding the 64 KiB cap is truncated cleanly while draining.
+        let mut noisy = std::process::Command::new("/bin/sh");
+        noisy.args(["-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null"]);
+        let captured = run_command_bounded_stdout(
+            noisy,
+            WINDOWS_TASKLIST_TIMEOUT,
+            WINDOWS_TASKLIST_MAX_STDOUT_BYTES,
+        )
+        .expect("bounded noisy command should succeed");
+        assert_eq!(captured.len(), WINDOWS_TASKLIST_MAX_STDOUT_BYTES);
+
+        // 2. Hanging child is terminated promptly once the deadline expires.
+        let mut hanging = std::process::Command::new("/bin/sh");
+        hanging.args(["-c", "exec sleep 30"]);
+        let start = std::time::Instant::now();
+        let timed_out = run_command_bounded_stdout(
+            hanging,
+            std::time::Duration::from_millis(120),
+            WINDOWS_TASKLIST_MAX_STDOUT_BYTES,
+        );
+        assert!(timed_out.is_none());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "timed-out child must be killed promptly"
+        );
+
+        // 3. Non-zero exit returns None so callers conservatively keep the entry.
+        let mut failing = std::process::Command::new("/bin/sh");
+        failing.args(["-c", "exit 1"]);
+        assert!(
+            run_command_bounded_stdout(
+                failing,
+                WINDOWS_TASKLIST_TIMEOUT,
+                WINDOWS_TASKLIST_MAX_STDOUT_BYTES,
+            )
+            .is_none()
+        );
+
+        // 4. CSV PID matching checks exact quoted PID column.
+        assert!(parse_tasklist_csv_contains_pid(
+            br#""vibex.exe","4242","Console","1","12,345 K""#,
+            4242,
+        ));
+        assert!(!parse_tasklist_csv_contains_pid(
+            br#""vibex.exe","42420","Console","1","12,345 K""#,
+            4242,
+        ));
+        assert!(!parse_tasklist_csv_contains_pid(
+            b"INFO: No tasks are running which match the specified criteria.",
+            4242,
+        ));
     }
 }

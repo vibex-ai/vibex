@@ -4111,56 +4111,118 @@ fn schedule_delayed_runtime_shutdown(runtime: Arc<crate::DesktopRuntime>) {
     });
 }
 
+#[cfg(any(unix, test))]
+const RELAUNCH_PARENT_EXIT_TIMEOUT_TICKS: u32 = 300;
+#[cfg(any(windows, test))]
+const RELAUNCH_PARENT_EXIT_TIMEOUT_MS: u32 = 30_000;
+
+fn resolve_relaunch_executable(
+    appimage_env: Option<std::ffi::OsString>,
+    current_exe: PathBuf,
+) -> PathBuf {
+    if let Some(raw) = appimage_env
+        && !raw.is_empty()
+    {
+        let candidate = PathBuf::from(raw);
+        if candidate.is_absolute() && candidate.is_file() {
+            return candidate;
+        }
+    }
+    current_exe
+}
+
+#[cfg(any(unix, test))]
+fn unix_relaunch_shell_script(max_ticks: u32) -> String {
+    format!(
+        r#"pid="$1"; shift; ticks=0; while kill -0 "$pid" 2>/dev/null; do ticks=$((ticks + 1)); if [ "$ticks" -ge {max_ticks} ]; then exit 1; fi; sleep 0.1; done; exec "$@""#
+    )
+}
+
+#[cfg(unix)]
+fn build_unix_relaunch_command(
+    pid: u32,
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    max_ticks: u32,
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut cmd = std::process::Command::new("/bin/sh");
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut cmd);
+    cmd.process_group(0);
+    cmd.arg("-c")
+        .arg(unix_relaunch_shell_script(max_ticks))
+        .arg("vibex-operator-relaunch")
+        .arg(pid.to_string())
+        .arg(exe)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
+#[cfg(any(windows, test))]
+fn windows_relaunch_powershell_script(
+    pid: u32,
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    timeout_ms: u32,
+) -> String {
+    let exe_str = exe.to_string_lossy().replace('\'', "''");
+    let args_list = args
+        .iter()
+        .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if args_list.is_empty() {
+        format!(
+            "$proc = Get-Process -Id {pid} -ErrorAction SilentlyContinue; if ($null -ne $proc -and -not $proc.WaitForExit({timeout_ms})) {{ exit 1 }}; Start-Process -FilePath '{exe_str}'"
+        )
+    } else {
+        format!(
+            "$proc = Get-Process -Id {pid} -ErrorAction SilentlyContinue; if ($null -ne $proc -and -not $proc.WaitForExit({timeout_ms})) {{ exit 1 }}; Start-Process -FilePath '{exe_str}' -ArgumentList @({args_list})"
+        )
+    }
+}
+
 fn spawn_runtime_relaunch_helper() -> VibexResult<()> {
-    let exe = std::env::current_exe().map_err(|error| {
+    let current_exe = std::env::current_exe().map_err(|error| {
         VibexError::process(
             "runtime_restart_exe_unavailable",
             format!("failed to resolve current executable: {error}"),
         )
     })?;
+    let exe = resolve_relaunch_executable(std::env::var_os("APPIMAGE"), current_exe);
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let pid = std::process::id();
 
     #[cfg(unix)]
     {
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(r#"pid="$1"; shift; while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done; exec "$@""#)
-            .arg("vibex-operator-relaunch")
-            .arg(pid.to_string())
-            .arg(&exe)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        cmd.spawn().map_err(|error| {
+        let mut cmd =
+            build_unix_relaunch_command(pid, &exe, &args, RELAUNCH_PARENT_EXIT_TIMEOUT_TICKS);
+        let mut child = cmd.spawn().map_err(|error| {
             VibexError::process(
                 "runtime_restart_spawn_failed",
                 format!("failed to spawn runtime relaunch helper: {error}"),
             )
         })?;
+        let _ = std::thread::Builder::new()
+            .name("vibex-relaunch-reaper".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let exe_str = exe.to_string_lossy().replace('\'', "''");
-        let args_list = args
-            .iter()
-            .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let script = if args_list.is_empty() {
-            format!(
-                "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Process -FilePath '{exe_str}'"
-            )
-        } else {
-            format!(
-                "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Process -FilePath '{exe_str}' -ArgumentList @({args_list})"
-            )
-        };
-        std::process::Command::new("powershell.exe")
+        let script =
+            windows_relaunch_powershell_script(pid, &exe, &args, RELAUNCH_PARENT_EXIT_TIMEOUT_MS);
+        let mut cmd = std::process::Command::new("powershell.exe");
+        vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut cmd);
+        let mut child = cmd
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
@@ -4173,6 +4235,11 @@ fn spawn_runtime_relaunch_helper() -> VibexResult<()> {
                     format!("failed to spawn runtime relaunch helper: {error}"),
                 )
             })?;
+        let _ = std::thread::Builder::new()
+            .name("vibex-relaunch-reaper".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
 
     Ok(())
@@ -6017,6 +6084,232 @@ mod tests {
         assert!(
             store_tmp_entries(temp_dir.path()).is_empty(),
             "bare relative write must leave no sibling .tmp. files"
+        );
+    }
+
+    #[test]
+    fn resolve_relaunch_executable_prefers_existing_absolute_appimage_file() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let current_exe = temp_dir.path().join("current-exe");
+        let appimage = temp_dir.path().join("Vibex.AppImage");
+        fs::write(&appimage, b"appimage-binary").expect("write appimage");
+        let dir_candidate = temp_dir.path().join("appimage-dir");
+        fs::create_dir(&dir_candidate).expect("mkdir");
+
+        assert_eq!(
+            resolve_relaunch_executable(
+                Some(appimage.as_os_str().to_os_string()),
+                current_exe.clone()
+            ),
+            appimage
+        );
+        assert_eq!(
+            resolve_relaunch_executable(None, current_exe.clone()),
+            current_exe
+        );
+        assert_eq!(
+            resolve_relaunch_executable(Some(std::ffi::OsString::new()), current_exe.clone()),
+            current_exe
+        );
+        assert_eq!(
+            resolve_relaunch_executable(
+                Some(std::ffi::OsString::from("relative/Vibex.AppImage")),
+                current_exe.clone()
+            ),
+            current_exe
+        );
+        assert_eq!(
+            resolve_relaunch_executable(
+                Some(temp_dir.path().join("missing.AppImage").into_os_string()),
+                current_exe.clone()
+            ),
+            current_exe
+        );
+        assert_eq!(
+            resolve_relaunch_executable(Some(dir_candidate.into_os_string()), current_exe.clone()),
+            current_exe
+        );
+    }
+
+    #[test]
+    fn relaunch_helper_scripts_bound_parent_exit_wait_to_30_seconds() {
+        let unix_script = unix_relaunch_shell_script(RELAUNCH_PARENT_EXIT_TIMEOUT_TICKS);
+        assert_eq!(
+            unix_script,
+            r#"pid="$1"; shift; ticks=0; while kill -0 "$pid" 2>/dev/null; do ticks=$((ticks + 1)); if [ "$ticks" -ge 300 ]; then exit 1; fi; sleep 0.1; done; exec "$@""#
+        );
+
+        let win_no_args = windows_relaunch_powershell_script(
+            4242,
+            Path::new(r"C:\Program Files\O'Brien\vibex.exe"),
+            &[],
+            RELAUNCH_PARENT_EXIT_TIMEOUT_MS,
+        );
+        assert_eq!(
+            win_no_args,
+            "$proc = Get-Process -Id 4242 -ErrorAction SilentlyContinue; if ($null -ne $proc -and -not $proc.WaitForExit(30000)) { exit 1 }; Start-Process -FilePath 'C:\\Program Files\\O''Brien\\vibex.exe'"
+        );
+
+        let win_with_args = windows_relaunch_powershell_script(
+            4242,
+            Path::new(r"C:\vibex.exe"),
+            &[
+                std::ffi::OsString::from("--flag"),
+                std::ffi::OsString::from("it's"),
+            ],
+            RELAUNCH_PARENT_EXIT_TIMEOUT_MS,
+        );
+        assert_eq!(
+            win_with_args,
+            "$proc = Get-Process -Id 4242 -ErrorAction SilentlyContinue; if ($null -ne $proc -and -not $proc.WaitForExit(30000)) { exit 1 }; Start-Process -FilePath 'C:\\vibex.exe' -ArgumentList @('--flag', 'it''s')"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_relaunch_helper_bounds_live_parent_wait_and_detaches_process_group() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. When the parent PID stays alive past the tick bound, the helper exits
+        // non-zero without executing the relaunch target.
+        let blocked_marker = temp_dir.path().join("must-not-exist");
+        let blocked_args = vec![
+            std::ffi::OsString::from("-c"),
+            std::ffi::OsString::from(r#"printf launched > "$1""#),
+            std::ffi::OsString::from("relaunch-target"),
+            blocked_marker.as_os_str().to_os_string(),
+        ];
+        let mut timeout_cmd =
+            build_unix_relaunch_command(std::process::id(), Path::new("/bin/sh"), &blocked_args, 2);
+        let timeout_status = timeout_cmd.status().expect("run bounded relaunch helper");
+        assert!(
+            !timeout_status.success(),
+            "helper must exit non-zero when parent stays alive past timeout"
+        );
+        assert!(
+            !blocked_marker.exists(),
+            "helper must not exec relaunch target after parent-exit timeout"
+        );
+
+        // 2. When the parent PID has exited, the helper executes the target in a
+        // detached process group (pgid == child pid).
+        let mut exited_child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived parent");
+        let dead_pid = exited_child.id();
+        let _ = exited_child.wait().expect("reap short-lived parent");
+
+        let launched_marker = temp_dir.path().join("launched.txt");
+        let launch_script = if cfg!(target_os = "linux") {
+            r#"cat /proc/self/stat > "$1""#
+        } else {
+            r#"printf ok > "$1""#
+        };
+        let launch_args = vec![
+            std::ffi::OsString::from("-c"),
+            std::ffi::OsString::from(launch_script),
+            std::ffi::OsString::from("relaunch-target"),
+            launched_marker.as_os_str().to_os_string(),
+        ];
+        let mut launch_cmd =
+            build_unix_relaunch_command(dead_pid, Path::new("/bin/sh"), &launch_args, 20);
+        let mut child = launch_cmd.spawn().expect("spawn relaunch helper");
+        let helper_pid = child.id();
+        let launch_status = child.wait().expect("wait relaunch helper");
+        assert!(
+            launch_status.success(),
+            "helper should exec after parent exits"
+        );
+        let contents = fs::read_to_string(&launched_marker).expect("read launched marker");
+        #[cfg(target_os = "linux")]
+        {
+            let rest = contents
+                .rsplit_once(") ")
+                .map(|(_, rest)| rest)
+                .expect("parse /proc/self/stat");
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            // After ") ", fields are: state(0), ppid(1), pgrp(2)
+            assert_eq!(
+                fields.get(2).copied(),
+                Some(helper_pid.to_string().as_str()),
+                "relaunch helper must run in its own detached process group"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = helper_pid;
+            assert_eq!(contents, "ok");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_relaunch_helper_sanitizes_inherited_appimage_environment() {
+        if std::env::var_os("VIBEX_OPERATOR_RELAUNCH_SANITIZE_TEST").is_some() {
+            let output_path = PathBuf::from(
+                std::env::var_os("VIBEX_OPERATOR_RELAUNCH_SANITIZE_OUT")
+                    .expect("sanitize output path"),
+            );
+            let mut exited_child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .expect("spawn short-lived parent");
+            let dead_pid = exited_child.id();
+            let _ = exited_child.wait().expect("reap short-lived parent");
+
+            let args = vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from(
+                    r#"printf 'APPDIR=%s\nAPPIMAGE=%s\nLD_LIBRARY_PATH=%s\n' "${APPDIR-}" "${APPIMAGE-}" "${LD_LIBRARY_PATH-}" > "$1""#,
+                ),
+                std::ffi::OsString::from("relaunch-env-probe"),
+                output_path.into_os_string(),
+            ];
+            let status = build_unix_relaunch_command(dead_pid, Path::new("/bin/sh"), &args, 20)
+                .status()
+                .expect("run relaunch env probe");
+            assert!(status.success());
+            return;
+        }
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let output_path = temp_dir.path().join("env.txt");
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "operator::tests::unix_relaunch_helper_sanitizes_inherited_appimage_environment",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_OPERATOR_RELAUNCH_SANITIZE_TEST", "1")
+            .env("VIBEX_OPERATOR_RELAUNCH_SANITIZE_OUT", &output_path)
+            .env("APPDIR", "/tmp/.mount_vibex-test")
+            .env("APPIMAGE", "/home/test/Vibex.AppImage")
+            .env(
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_vibex-test/usr/lib:/opt/host/lib",
+            )
+            .output()
+            .expect("run relaunch sanitize subprocess");
+        assert!(
+            output.status.success(),
+            "relaunch sanitize subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let env_dump = fs::read_to_string(&output_path).expect("read sanitized env dump");
+        assert!(
+            env_dump.contains("APPDIR=\n"),
+            "APPDIR should be stripped: {env_dump}"
+        );
+        assert!(
+            env_dump.contains("APPIMAGE=\n"),
+            "APPIMAGE should be stripped: {env_dump}"
+        );
+        assert!(
+            env_dump.contains("LD_LIBRARY_PATH=/opt/host/lib\n"),
+            "mount-local LD_LIBRARY_PATH should be stripped while preserving host paths: {env_dump}"
         );
     }
 }

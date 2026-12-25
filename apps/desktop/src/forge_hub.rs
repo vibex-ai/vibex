@@ -6841,6 +6841,25 @@ fn is_loopback_http_url(url: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn same_redirect_origin(initial_url: &str, current_url: &str) -> bool {
+    let (Ok(initial), Ok(current)) = (url::Url::parse(initial_url), url::Url::parse(current_url))
+    else {
+        return false;
+    };
+    let (Some(initial_host), Some(current_host)) = (initial.host_str(), current.host_str()) else {
+        return false;
+    };
+    initial.scheme().eq_ignore_ascii_case(current.scheme())
+        && initial_host.eq_ignore_ascii_case(current_host)
+        && initial.port_or_known_default() == current.port_or_known_default()
+}
+
+fn is_sensitive_cross_origin_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+}
+
 impl nsh_core::image::loader::Transport for ReqwestNshImageTransport {
     fn get(
         &self,
@@ -6850,6 +6869,7 @@ impl nsh_core::image::loader::Transport for ReqwestNshImageTransport {
             return Err("image transport runtime stopped".to_string());
         };
         let mut current_url = get.url.to_string();
+        let initial_url = current_url.clone();
         let mut redirects = Vec::new();
         let headers: Vec<(&'static str, String)> = get.headers.to_vec();
         let access = get.access;
@@ -6861,8 +6881,12 @@ impl nsh_core::image::loader::Transport for ReqwestNshImageTransport {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err("cancelled".to_string());
                 }
+                let same_origin = same_redirect_origin(&initial_url, &current_url);
                 let mut req = self.client_for(&current_url).get(&current_url);
                 for (name, value) in &headers {
+                    if !same_origin && is_sensitive_cross_origin_header(name) {
+                        continue;
+                    }
                     req = req.header(*name, value);
                 }
                 let mut resp = req.send().await.map_err(|e| e.to_string())?;
@@ -6951,4 +6975,254 @@ fn compact_workspace_display_path(raw: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use nsh_core::image::loader::Transport as _;
+
+    use super::*;
+
+    #[test]
+    fn same_redirect_origin_and_sensitive_header_classification() {
+        assert!(same_redirect_origin(
+            "https://example.com/a.png",
+            "https://example.com:443/b.png"
+        ));
+        assert!(same_redirect_origin(
+            "HTTPS://Example.COM/a.png",
+            "https://example.com/nested/b.png"
+        ));
+        assert!(same_redirect_origin(
+            "http://127.0.0.1:80/a.png",
+            "http://127.0.0.1/b.png"
+        ));
+        assert!(!same_redirect_origin(
+            "https://github.com/avatar.png",
+            "https://objects.githubusercontent.com/avatar.png"
+        ));
+        assert!(!same_redirect_origin(
+            "https://example.com/a.png",
+            "https://cdn.example.com/a.png"
+        ));
+        assert!(!same_redirect_origin(
+            "http://127.0.0.1:8080/a.png",
+            "http://127.0.0.1:8081/a.png"
+        ));
+        assert!(!same_redirect_origin(
+            "http://example.com/a.png",
+            "https://example.com/a.png"
+        ));
+        assert!(!same_redirect_origin(
+            "not-a-valid-url",
+            "https://example.com/a.png"
+        ));
+        assert!(!same_redirect_origin(
+            "data:image/png;base64,AA==",
+            "data:image/png;base64,AA=="
+        ));
+
+        assert!(is_sensitive_cross_origin_header("authorization"));
+        assert!(is_sensitive_cross_origin_header("Authorization"));
+        assert!(is_sensitive_cross_origin_header("AUTHORIZATION"));
+        assert!(is_sensitive_cross_origin_header("proxy-authorization"));
+        assert!(is_sensitive_cross_origin_header("Proxy-Authorization"));
+        assert!(is_sensitive_cross_origin_header("cookie"));
+        assert!(is_sensitive_cross_origin_header("Cookie"));
+        assert!(!is_sensitive_cross_origin_header("Accept"));
+        assert!(!is_sensitive_cross_origin_header("User-Agent"));
+        assert!(!is_sensitive_cross_origin_header("If-None-Match"));
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, HashMap<String, String>) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        reader
+            .read_line(&mut request_line)
+            .expect("read request line");
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        let mut headers = HashMap::new();
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).expect("read header line");
+            if read == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        (path, headers)
+    }
+
+    #[test]
+    fn reqwest_nsh_image_transport_strips_sensitive_headers_on_cross_origin_redirect() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").expect("bind origin A");
+        let addr_a = listener_a.local_addr().expect("addr A");
+        let listener_b = TcpListener::bind("127.0.0.1:0").expect("bind origin B");
+        let addr_b = listener_b.local_addr().expect("addr B");
+
+        let cross_target = format!("http://{addr_b}/cross-final");
+        let cross_target_for_a = cross_target.clone();
+        let server_a = std::thread::spawn(move || {
+            let mut recorded = HashMap::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener_a.accept().expect("accept on origin A");
+                let (path, headers) = read_http_request(&mut stream);
+                let response = match path.as_str() {
+                    "/same-start" => {
+                        "HTTP/1.1 302 Found\r\nLocation: /same-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "/same-final" => {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nsame"
+                            .to_string()
+                    }
+                    "/cross-start" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {cross_target_for_a}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    other => panic!("unexpected request on origin A: {other}"),
+                };
+                recorded.insert(path, headers);
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write origin A response");
+                let _ = stream.flush();
+            }
+            recorded
+        });
+
+        let server_b = std::thread::spawn(move || {
+            let (mut stream, _) = listener_b.accept().expect("accept on origin B");
+            let (path, headers) = read_http_request(&mut stream);
+            assert_eq!(path, "/cross-final");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\ncross",
+                )
+                .expect("write origin B response");
+            let _ = stream.flush();
+            headers
+        });
+
+        let transport = ReqwestNshImageTransport::new().expect("create transport");
+        let access = nsh_core::access::Access::all();
+        let cancelled = AtomicBool::new(false);
+        let headers = [
+            ("Authorization", "Bearer top-secret-token".to_string()),
+            ("Proxy-Authorization", "Basic cHJveHk6c2VjcmV0".to_string()),
+            ("Cookie", "session=super-secret".to_string()),
+            ("Accept", "image/png".to_string()),
+            ("User-Agent", "VibexRedirectTest/1.0".to_string()),
+        ];
+
+        let mut progress = |_loaded: u64, _total: u64| {};
+        let same_url = format!("http://{addr_a}/same-start");
+        let same_fetched = transport
+            .get(nsh_core::image::loader::Get {
+                url: &same_url,
+                headers: &headers,
+                cached: false,
+                access: &access,
+                cancelled: &cancelled,
+                progress: &mut progress,
+            })
+            .expect("same-origin redirect fetch");
+        assert_eq!(same_fetched.status, 200);
+        assert_eq!(same_fetched.body, b"same");
+        assert_eq!(
+            same_fetched.redirects,
+            vec![format!("http://{addr_a}/same-final")]
+        );
+
+        let cross_url = format!("http://{addr_a}/cross-start");
+        let cross_fetched = transport
+            .get(nsh_core::image::loader::Get {
+                url: &cross_url,
+                headers: &headers,
+                cached: false,
+                access: &access,
+                cancelled: &cancelled,
+                progress: &mut progress,
+            })
+            .expect("cross-origin redirect fetch");
+        assert_eq!(cross_fetched.status, 200);
+        assert_eq!(cross_fetched.body, b"cross");
+        assert_eq!(cross_fetched.redirects, vec![cross_target]);
+
+        let recorded_a = server_a.join().expect("join origin A");
+        let cross_final_headers = server_b.join().expect("join origin B");
+
+        let same_final_headers = recorded_a
+            .get("/same-final")
+            .expect("same-final headers recorded");
+        assert_eq!(
+            same_final_headers.get("authorization").map(String::as_str),
+            Some("Bearer top-secret-token")
+        );
+        assert_eq!(
+            same_final_headers
+                .get("proxy-authorization")
+                .map(String::as_str),
+            Some("Basic cHJveHk6c2VjcmV0")
+        );
+        assert_eq!(
+            same_final_headers.get("cookie").map(String::as_str),
+            Some("session=super-secret")
+        );
+        assert_eq!(
+            same_final_headers.get("accept").map(String::as_str),
+            Some("image/png")
+        );
+        assert_eq!(
+            same_final_headers.get("user-agent").map(String::as_str),
+            Some("VibexRedirectTest/1.0")
+        );
+
+        let cross_start_headers = recorded_a
+            .get("/cross-start")
+            .expect("cross-start headers recorded");
+        assert_eq!(
+            cross_start_headers.get("authorization").map(String::as_str),
+            Some("Bearer top-secret-token")
+        );
+        assert_eq!(
+            cross_start_headers.get("cookie").map(String::as_str),
+            Some("session=super-secret")
+        );
+
+        assert!(
+            !cross_final_headers.contains_key("authorization"),
+            "Authorization must be stripped on cross-origin redirect: {cross_final_headers:?}"
+        );
+        assert!(
+            !cross_final_headers.contains_key("proxy-authorization"),
+            "Proxy-Authorization must be stripped on cross-origin redirect: {cross_final_headers:?}"
+        );
+        assert!(
+            !cross_final_headers.contains_key("cookie"),
+            "Cookie must be stripped on cross-origin redirect: {cross_final_headers:?}"
+        );
+        assert_eq!(
+            cross_final_headers.get("accept").map(String::as_str),
+            Some("image/png")
+        );
+        assert_eq!(
+            cross_final_headers.get("user-agent").map(String::as_str),
+            Some("VibexRedirectTest/1.0")
+        );
+    }
 }
