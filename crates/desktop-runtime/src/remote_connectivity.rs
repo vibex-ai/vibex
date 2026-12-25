@@ -662,8 +662,75 @@ pub enum DirectProbeProxyPolicy {
 
 #[derive(Debug, Clone)]
 pub struct HttpDirectPublicationProbe {
-    system_proxy_client: reqwest::Client,
+    system_proxy_client: Arc<std::sync::Mutex<(u64, reqwest::Client)>>,
     direct_client: Option<reqwest::Client>,
+}
+
+fn build_system_proxy_probe_client() -> Option<reqwest::Client> {
+    crate::network_proxy::async_client_builder()
+        .ok()
+        .and_then(|builder| {
+            builder
+                .timeout(DIRECT_PROBE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
+}
+
+fn initial_system_proxy_probe_client() -> (u64, reqwest::Client) {
+    let revision = crate::network_proxy::revision();
+    let client = build_system_proxy_probe_client().unwrap_or_else(|| {
+        reqwest::Client::builder()
+            .timeout(DIRECT_PROBE_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+    (revision, client)
+}
+
+fn cached_system_proxy_probe_client(
+    cache: &std::sync::Mutex<(u64, reqwest::Client)>,
+) -> reqwest::Client {
+    cached_system_proxy_probe_client_with(
+        cache,
+        crate::network_proxy::revision,
+        build_system_proxy_probe_client,
+    )
+}
+
+fn cached_system_proxy_probe_client_with(
+    cache: &std::sync::Mutex<(u64, reqwest::Client)>,
+    read_revision: impl Fn() -> u64,
+    build_client: impl FnOnce() -> Option<reqwest::Client>,
+) -> reqwest::Client {
+    let current_rev = read_revision();
+    {
+        let cached = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cached.0 == current_rev {
+            return cached.1.clone();
+        }
+    }
+    let rebuilt = build_client();
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let latest_rev = read_revision();
+    if cached.0 == latest_rev {
+        return cached.1.clone();
+    }
+    match rebuilt {
+        Some(fresh_client) => {
+            if latest_rev == current_rev && cached.0 != current_rev {
+                *cached = (current_rev, fresh_client.clone());
+            }
+            fresh_client
+        }
+        None => cached.1.clone(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -683,12 +750,7 @@ impl Default for WebPkiDirectPublicationProbe {
 
 impl Default for HttpDirectPublicationProbe {
     fn default() -> Self {
-        let system_proxy_client = crate::network_proxy::async_client_builder()
-            .unwrap_or_else(|_| reqwest::Client::builder())
-            .timeout(DIRECT_PROBE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let (revision, system_proxy_client) = initial_system_proxy_probe_client();
         let direct_client = reqwest::Client::builder()
             .no_proxy()
             .timeout(DIRECT_PROBE_TIMEOUT)
@@ -696,9 +758,15 @@ impl Default for HttpDirectPublicationProbe {
             .build()
             .ok();
         Self {
-            system_proxy_client,
+            system_proxy_client: Arc::new(std::sync::Mutex::new((revision, system_proxy_client))),
             direct_client,
         }
+    }
+}
+
+impl HttpDirectPublicationProbe {
+    fn system_proxy_client(&self) -> reqwest::Client {
+        cached_system_proxy_probe_client(&self.system_proxy_client)
     }
 }
 
@@ -712,16 +780,7 @@ impl DirectPublicationProbe for HttpDirectPublicationProbe {
         let origin = normalize_https_origin(origin)?;
         let url = format!("{origin}/api/v2/info");
         let client = match proxy_policy {
-            DirectProbeProxyPolicy::System => crate::network_proxy::async_client_builder()
-                .ok()
-                .and_then(|builder| {
-                    builder
-                        .timeout(DIRECT_PROBE_TIMEOUT)
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .ok()
-                })
-                .unwrap_or_else(|| self.system_proxy_client.clone()),
+            DirectProbeProxyPolicy::System => self.system_proxy_client(),
             DirectProbeProxyPolicy::Bypass => self.direct_client.clone().ok_or_else(|| {
                 VibexError::process(
                     "remote_direct_probe_client_unavailable",
@@ -957,18 +1016,21 @@ pub trait RelayPublicationProbe: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct HttpRelayPublicationProbe {
-    client: reqwest::Client,
+    client: Arc<std::sync::Mutex<(u64, reqwest::Client)>>,
 }
 
 impl Default for HttpRelayPublicationProbe {
     fn default() -> Self {
-        let client = crate::network_proxy::async_client_builder()
-            .unwrap_or_else(|_| reqwest::Client::builder())
-            .timeout(DIRECT_PROBE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
+        let (revision, client) = initial_system_proxy_probe_client();
+        Self {
+            client: Arc::new(std::sync::Mutex::new((revision, client))),
+        }
+    }
+}
+
+impl HttpRelayPublicationProbe {
+    fn system_proxy_client(&self) -> reqwest::Client {
+        cached_system_proxy_probe_client(&self.client)
     }
 }
 
@@ -976,16 +1038,7 @@ impl Default for HttpRelayPublicationProbe {
 impl RelayPublicationProbe for HttpRelayPublicationProbe {
     async fn probe(&self, origin: &str) -> VibexResult<RelayPublicationInfo> {
         let origin = normalize_https_origin(origin)?;
-        let client = crate::network_proxy::async_client_builder()
-            .ok()
-            .and_then(|builder| {
-                builder
-                    .timeout(DIRECT_PROBE_TIMEOUT)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .ok()
-            });
-        let client = client.as_ref().unwrap_or(&self.client);
+        let client = self.system_proxy_client();
         let response = client
             .get(format!("{origin}/api/info"))
             .send()
@@ -4207,7 +4260,10 @@ mod tests {
     #[tokio::test]
     async fn direct_probe_fails_closed_when_bypass_client_is_unavailable() {
         let probe = HttpDirectPublicationProbe {
-            system_proxy_client: reqwest::Client::new(),
+            system_proxy_client: Arc::new(StdMutex::new((
+                crate::network_proxy::revision(),
+                reqwest::Client::new(),
+            ))),
             direct_client: None,
         };
 
@@ -6064,6 +6120,294 @@ mod tests {
         assert_eq!(
             loaded_custom.relay.origin.as_deref(),
             Some("https://relay.example.com")
+        );
+    }
+
+    struct NetworkProxyRestoreGuard {
+        original: vibex_desktop_model::NetworkProxyUiState,
+    }
+
+    impl NetworkProxyRestoreGuard {
+        fn capture() -> Self {
+            Self {
+                original: crate::network_proxy::current_settings(),
+            }
+        }
+    }
+
+    impl Drop for NetworkProxyRestoreGuard {
+        fn drop(&mut self) {
+            let _ = crate::network_proxy::configure(&self.original);
+        }
+    }
+
+    async fn spawn_keep_alive_test_server() -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepted_task = Arc::clone(&accepted);
+        let requests_task = Arc::clone(&requests);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_task.fetch_add(1, Ordering::SeqCst);
+                let requests_conn = Arc::clone(&requests_task);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 512];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    buf.drain(..end + 4);
+                                    requests_conn.fetch_add(1, Ordering::SeqCst);
+                                    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                                    if stream.write_all(response).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        (addr, accepted, requests, handle)
+    }
+
+    #[tokio::test]
+    async fn http_publication_probes_reuse_pooled_client_and_rebuild_on_proxy_revision_change() {
+        let _guard = CONTROLLER_TEST_LOCK.lock().await;
+        let _restore = NetworkProxyRestoreGuard::capture();
+
+        crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
+            mode: vibex_desktop_model::NetworkProxyMode::Direct,
+            proxy_url: None,
+            bypass: "localhost,127.0.0.1".to_string(),
+        })
+        .unwrap();
+
+        let (direct_addr, direct_accepts, direct_requests, direct_server) =
+            spawn_keep_alive_test_server().await;
+        let direct_url = format!("http://{direct_addr}/api/v2/info");
+        let direct_probe = HttpDirectPublicationProbe::default();
+        let rev1 = crate::network_proxy::revision();
+        assert_eq!(direct_probe.system_proxy_client.lock().unwrap().0, rev1);
+
+        for _ in 0..2 {
+            let body = direct_probe
+                .system_proxy_client()
+                .get(&direct_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+        assert_eq!(
+            direct_accepts.load(Ordering::SeqCst),
+            1,
+            "consecutive Direct probes at the same proxy revision must reuse the pooled client connection"
+        );
+        assert_eq!(direct_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(direct_probe.system_proxy_client.lock().unwrap().0, rev1);
+
+        crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
+            mode: vibex_desktop_model::NetworkProxyMode::Direct,
+            proxy_url: None,
+            bypass: "localhost,127.0.0.1,::1".to_string(),
+        })
+        .unwrap();
+        let rev2 = crate::network_proxy::revision();
+        assert_ne!(rev2, rev1);
+
+        for _ in 0..2 {
+            let body = direct_probe
+                .system_proxy_client()
+                .get(&direct_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+        assert_eq!(
+            direct_accepts.load(Ordering::SeqCst),
+            2,
+            "advancing proxy revision must rebuild the Direct probe client and reuse the new pool"
+        );
+        assert_eq!(direct_requests.load(Ordering::SeqCst), 4);
+        assert_eq!(direct_probe.system_proxy_client.lock().unwrap().0, rev2);
+        direct_server.abort();
+
+        let (relay_addr, relay_accepts, relay_requests, relay_server) =
+            spawn_keep_alive_test_server().await;
+        let relay_url = format!("http://{relay_addr}/api/info");
+        let relay_probe = HttpRelayPublicationProbe::default();
+        assert_eq!(relay_probe.client.lock().unwrap().0, rev2);
+
+        for _ in 0..2 {
+            let body = relay_probe
+                .system_proxy_client()
+                .get(&relay_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+        assert_eq!(
+            relay_accepts.load(Ordering::SeqCst),
+            1,
+            "consecutive Relay probes at the same proxy revision must reuse the pooled client connection"
+        );
+        assert_eq!(relay_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(relay_probe.client.lock().unwrap().0, rev2);
+
+        crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
+            mode: vibex_desktop_model::NetworkProxyMode::Direct,
+            proxy_url: None,
+            bypass: "localhost,127.0.0.1,::1,10.0.0.0/8".to_string(),
+        })
+        .unwrap();
+        let rev3 = crate::network_proxy::revision();
+        assert_ne!(rev3, rev2);
+
+        for _ in 0..2 {
+            let body = relay_probe
+                .system_proxy_client()
+                .get(&relay_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+        assert_eq!(
+            relay_accepts.load(Ordering::SeqCst),
+            2,
+            "advancing proxy revision must rebuild the Relay probe client and reuse the new pool"
+        );
+        assert_eq!(relay_requests.load(Ordering::SeqCst), 4);
+        assert_eq!(relay_probe.client.lock().unwrap().0, rev3);
+        relay_server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_publication_probes_recover_poisoned_cache_and_refresh_on_probe() {
+        let _guard = CONTROLLER_TEST_LOCK.lock().await;
+        let _restore = NetworkProxyRestoreGuard::capture();
+
+        crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
+            mode: vibex_desktop_model::NetworkProxyMode::Direct,
+            proxy_url: None,
+            bypass: "localhost,127.0.0.1".to_string(),
+        })
+        .unwrap();
+
+        let current_rev = crate::network_proxy::revision();
+        let cache = Arc::new(StdMutex::new((current_rev, reqwest::Client::new())));
+        let build_calls = AtomicUsize::new(0);
+        let _ = cached_system_proxy_probe_client_with(
+            &cache,
+            || current_rev,
+            || {
+                build_calls.fetch_add(1, Ordering::SeqCst);
+                Some(reqwest::Client::new())
+            },
+        );
+        assert_eq!(
+            build_calls.load(Ordering::SeqCst),
+            0,
+            "matching revision must not invoke client builder"
+        );
+
+        let next_rev = current_rev.wrapping_add(1);
+        let _ = cached_system_proxy_probe_client_with(
+            &cache,
+            || next_rev,
+            || {
+                build_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert_eq!(build_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cache.lock().unwrap().0,
+            current_rev,
+            "builder failure must fall back to existing client without advancing cached revision"
+        );
+
+        // Poison the mutexes on both probes and confirm probe() recovers and refreshes stale revisions.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let closed_origin = format!("https://127.0.0.1:{closed_port}");
+
+        let direct_probe = HttpDirectPublicationProbe::default();
+        {
+            let mut guard = direct_probe.system_proxy_client.lock().unwrap();
+            guard.0 = current_rev.wrapping_sub(1);
+        }
+        let poison_direct = Arc::clone(&direct_probe.system_proxy_client);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_direct.lock().unwrap();
+            panic!("poison direct probe client cache");
+        })
+        .join();
+        assert!(direct_probe.system_proxy_client.is_poisoned());
+        let _ = direct_probe
+            .probe(&closed_origin, DirectProbeProxyPolicy::System)
+            .await;
+        assert_eq!(
+            direct_probe
+                .system_proxy_client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0,
+            current_rev
+        );
+
+        let relay_probe = HttpRelayPublicationProbe::default();
+        {
+            let mut guard = relay_probe.client.lock().unwrap();
+            guard.0 = current_rev.wrapping_sub(1);
+        }
+        let poison_relay = Arc::clone(&relay_probe.client);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_relay.lock().unwrap();
+            panic!("poison relay probe client cache");
+        })
+        .join();
+        assert!(relay_probe.client.is_poisoned());
+        let _ = relay_probe.probe(&closed_origin).await;
+        assert_eq!(
+            relay_probe
+                .client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0,
+            current_rev
         );
     }
 }

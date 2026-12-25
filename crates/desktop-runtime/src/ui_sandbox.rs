@@ -678,6 +678,81 @@ pub async fn capture_html_snapshot_png(
     .await
 }
 
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && meta.file_type().is_dir()
+        {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_private_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+    }
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn prepare_private_snapshot_scratch(
+    scratch_root: &Path,
+    run_dir: &Path,
+    sandboxed_html: &[u8],
+) -> std::io::Result<PathBuf> {
+    ensure_private_dir(scratch_root)?;
+    if let Ok(meta) = std::fs::symlink_metadata(run_dir)
+        && !meta.file_type().is_dir()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "snapshot run directory path is not a regular directory",
+        ));
+    }
+    ensure_private_dir(run_dir)?;
+    let html_path = run_dir.join("index.html");
+    if let Err(error) = write_private_new_file(&html_path, sandboxed_html) {
+        let _ = std::fs::remove_dir_all(run_dir);
+        return Err(error);
+    }
+    Ok(html_path)
+}
+
 async fn capture_html_snapshot_png_with_executable(
     executable: &Path,
     sandboxed_html: &str,
@@ -690,20 +765,18 @@ async fn capture_html_snapshot_png_with_executable(
     let render_height = height.clamp(240, 1600);
 
     let run_dir = scratch_root.join(format!("snap-{}", uuid_like_token()));
-    if tokio::fs::create_dir_all(&run_dir).await.is_err() {
+    let scratch_root_owned = scratch_root.to_path_buf();
+    let run_dir_for_prep = run_dir.clone();
+    let html_bytes = sandboxed_html.as_bytes().to_vec();
+    let Ok(Ok(html_path)) = tokio::task::spawn_blocking(move || {
+        prepare_private_snapshot_scratch(&scratch_root_owned, &run_dir_for_prep, &html_bytes)
+    })
+    .await
+    else {
         return None;
-    }
+    };
 
-    let html_path = run_dir.join("index.html");
     let png_path = run_dir.join("snapshot.png");
-    let write_ok = tokio::fs::write(&html_path, sandboxed_html.as_bytes())
-        .await
-        .is_ok();
-    if !write_ok {
-        let _ = tokio::fs::remove_dir_all(&run_dir).await;
-        return None;
-    }
-
     let Ok(file_url) = Url::from_file_path(&html_path) else {
         let _ = tokio::fs::remove_dir_all(&run_dir).await;
         return None;
@@ -1640,5 +1713,100 @@ mod tests {
             remaining_entries.is_empty(),
             "run_dir must be removed after killing the process group"
         );
+    }
+
+    #[test]
+    fn private_snapshot_scratch_enforces_0700_0600_and_rejects_symlinked_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let scratch_root = temp.path().join("scratch");
+        std::fs::create_dir_all(&scratch_root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&scratch_root, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        let run_dir = scratch_root.join("snap-private");
+        let html = b"<!DOCTYPE html><html><body>private card</body></html>";
+        let html_path =
+            prepare_private_snapshot_scratch(&scratch_root, &run_dir, html).expect("prepare");
+        assert_eq!(html_path, run_dir.join("index.html"));
+        assert_eq!(std::fs::read(&html_path).unwrap(), html);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            assert_eq!(
+                std::fs::metadata(&scratch_root)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "scratch_root must be tightened to 0700"
+            );
+            assert_eq!(
+                std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "run_dir must be created with mode 0700"
+            );
+            assert_eq!(
+                std::fs::metadata(&html_path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "index.html must be created with mode 0600"
+            );
+
+            // "." must be accepted without altering directory permissions.
+            ensure_private_dir(Path::new(".")).expect("dot dir no-op");
+
+            // Symlinked scratch_root must not have its target permissions mutated.
+            let external_dir = temp.path().join("external-dir");
+            std::fs::create_dir_all(&external_dir).unwrap();
+            std::fs::set_permissions(&external_dir, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let linked_root = temp.path().join("linked-scratch");
+            symlink(&external_dir, &linked_root).unwrap();
+            ensure_private_dir(&linked_root).unwrap();
+            assert_eq!(
+                std::fs::metadata(&external_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "ensure_private_dir must not follow symlinks when tightening permissions"
+            );
+
+            // Pre-existing symlinked index.html inside run_dir must be rejected and run_dir cleaned up.
+            let victim = temp.path().join("victim.html");
+            std::fs::write(&victim, b"untouched").unwrap();
+            let symlink_run_dir = scratch_root.join("snap-symlink");
+            std::fs::create_dir_all(&symlink_run_dir).unwrap();
+            symlink(&victim, symlink_run_dir.join("index.html")).unwrap();
+
+            let err = prepare_private_snapshot_scratch(&scratch_root, &symlink_run_dir, html)
+                .expect_err("pre-existing symlinked index.html must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(
+                std::fs::read(&victim).unwrap(),
+                b"untouched",
+                "create_new(true) must never write through a pre-existing symlink"
+            );
+            assert!(
+                !symlink_run_dir.exists(),
+                "run_dir must be cleaned up when index.html creation fails"
+            );
+
+            // Pre-existing symlink at run_dir itself must be rejected without touching its target.
+            let linked_run_dir = scratch_root.join("snap-linked-dir");
+            symlink(&external_dir, &linked_run_dir).unwrap();
+            let err = prepare_private_snapshot_scratch(&scratch_root, &linked_run_dir, html)
+                .expect_err("symlinked run_dir must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(external_dir.is_dir());
+            assert!(!external_dir.join("index.html").exists());
+        }
     }
 }

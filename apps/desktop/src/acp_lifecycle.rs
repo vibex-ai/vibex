@@ -1,9 +1,13 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -610,8 +614,98 @@ fn command_version(binary: &Path) -> VibexResult<String> {
     Ok(version)
 }
 
+static ACP_REPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_ACP_REPORT_TEMP_ATTEMPTS: usize = 64;
+
+fn create_unique_private_report_temp(
+    path: &Path,
+    file_name: &str,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_ACP_REPORT_TEMP_ATTEMPTS {
+        let seq = ACP_REPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary ACP report file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_report_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_report_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ACP report path must include a file name",
+            )
+        })?;
+    let (tmp_path, mut file) = create_unique_private_report_temp(path, &file_name)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = rename_report_replacing(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn write_report(path: &Path, report: &AcpLifecycleReport) -> VibexResult<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent).map_err(|error| {
             VibexError::storage(
                 "acp_report_directory_failed",
@@ -626,7 +720,7 @@ fn write_report(path: &Path, report: &AcpLifecycleReport) -> VibexResult<()> {
             "GPUI ACP report could not be encoded",
         )
     })?;
-    fs::write(path, bytes).map_err(|error| {
+    write_report_bytes_atomic(path, &bytes).map_err(|error| {
         VibexError::storage(
             "acp_report_write_failed",
             "GPUI ACP report could not be written",
@@ -684,5 +778,127 @@ mod tests {
         assert!(!serialized.contains("nativeSessionId"));
         assert!(value.get("responseText").is_none());
         assert_eq!(value["gpui"]["responseTextStored"], false);
+    }
+
+    fn report_tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn write_report_atomic_enforces_0600_overwrites_and_cleans_up_on_rename_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("nested").join("acp-report.json");
+
+        let mut initial = empty_report();
+        initial.status = "running";
+        write_report(&target, &initial).expect("initial report write");
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&target).expect("read initial report"))
+                .expect("valid initial json");
+        assert_eq!(parsed["status"], "running");
+        assert!(report_tmp_entries(target.parent().unwrap()).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let mut updated = empty_report();
+        updated.status = "passed";
+        write_report(&target, &updated).expect("atomic overwrite");
+        let parsed_updated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&target).expect("read updated report"))
+                .expect("valid updated json");
+        assert_eq!(parsed_updated["status"], "passed");
+        assert!(report_tmp_entries(target.parent().unwrap()).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let blocking_dir = dir.path().join("blocked-report.json");
+        fs::create_dir(&blocking_dir).expect("create blocking dir");
+        let err = write_report(&blocking_dir, &updated)
+            .expect_err("rename over existing directory must fail");
+        assert_eq!(err.code, "acp_report_write_failed");
+        assert!(
+            report_tmp_entries(dir.path()).is_empty(),
+            "failed write_report must remove sibling .tmp. files"
+        );
+
+        let invalid = write_report(Path::new(""), &updated)
+            .expect_err("empty report path must fail with acp_report_write_failed");
+        assert_eq!(invalid.code, "acp_report_write_failed");
+
+        let file_as_parent = dir.path().join("file-parent");
+        fs::write(&file_as_parent, b"blocker").expect("create blocking parent file");
+        let dir_err = write_report(&file_as_parent.join("report.json"), &updated)
+            .expect_err("non-directory parent must fail with acp_report_directory_failed");
+        assert_eq!(dir_err.code, "acp_report_directory_failed");
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by acp_lifecycle tests"]
+    fn write_report_bare_relative_helper() {
+        if std::env::var_os("VIBEX_ACP_REPORT_BARE_RELATIVE").is_none() {
+            return;
+        }
+        let path = Path::new("report.json");
+        assert_eq!(path.parent(), Some(Path::new("")));
+        let mut report = empty_report();
+        report.status = "passed";
+        write_report(path, &report).expect("bare relative write_report must succeed");
+    }
+
+    #[test]
+    fn write_report_supports_bare_relative_filename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "acp_lifecycle::tests::write_report_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_ACP_REPORT_BARE_RELATIVE", "1")
+            .output()
+            .expect("run acp report bare relative helper");
+        assert!(
+            output.status.success(),
+            "acp report bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written = dir.path().join("report.json");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&written).expect("read bare relative report"))
+                .expect("valid json");
+        assert_eq!(parsed["status"], "passed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&written).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(report_tmp_entries(dir.path()).is_empty());
     }
 }

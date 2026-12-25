@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -40,6 +41,164 @@ use crate::code_workbench::UiSurfacePreviewMeta;
 use crate::locale;
 
 const MAX_UI_SURFACE_SELECTION_SURFACES: usize = 32;
+static UI_SURFACE_FILE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_UI_SURFACE_TEMP_ATTEMPTS: usize = 64;
+
+#[derive(Debug)]
+enum UiSurfaceWriteStage {
+    Directory,
+    File,
+}
+
+fn ensure_private_ui_surface_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && meta.file_type().is_dir()
+        {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn create_unique_private_ui_surface_temp(
+    path: &Path,
+    file_name: &str,
+    seq_counter: &AtomicU64,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_UI_SURFACE_TEMP_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary UI surface file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_ui_surface_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_ui_surface_file_atomic_with_seq(
+    path: &Path,
+    bytes: &[u8],
+    seq_counter: &AtomicU64,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "UI surface file path must include a file name",
+            )
+        })?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        ensure_private_ui_surface_dir(parent)?;
+    }
+    let (tmp_path, mut file) =
+        create_unique_private_ui_surface_temp(path, &file_name, seq_counter)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = rename_ui_surface_file_replacing(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn write_ui_surface_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_ui_surface_file_atomic_with_seq(path, bytes, &UI_SURFACE_FILE_TEMP_SEQ)
+}
+
+fn write_private_ui_surface_artifact(
+    preview_dir: &Path,
+    subdir: Option<&str>,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, (UiSurfaceWriteStage, std::io::Error)> {
+    ensure_private_ui_surface_dir(preview_dir)
+        .map_err(|error| (UiSurfaceWriteStage::Directory, error))?;
+    let target_dir = match subdir {
+        Some(child) => {
+            let dir = preview_dir.join(child);
+            ensure_private_ui_surface_dir(&dir)
+                .map_err(|error| (UiSurfaceWriteStage::Directory, error))?;
+            dir
+        }
+        None => preview_dir.to_path_buf(),
+    };
+    let path = target_dir.join(file_name);
+    write_ui_surface_file_atomic(&path, bytes)
+        .map_err(|error| (UiSurfaceWriteStage::File, error))?;
+    Ok(path)
+}
 
 pub(super) enum UiSurfaceInputEntity {
     Single(Entity<InputState>),
@@ -954,16 +1113,16 @@ impl VibexWorkbench {
         html: &str,
     ) -> Result<PathBuf, String> {
         let dir = self.ui_surface_preview_dir();
-        std::fs::create_dir_all(&dir)
-            .map_err(|err| format!("failed to prepare preview directory: {err}"))?;
-        let path = dir.join(format!(
-            "{}.html",
-            Self::ui_surface_safe_filename(surface_id)
-        ));
+        let filename = format!("{}.html", Self::ui_surface_safe_filename(surface_id));
         let normalized = normalize_legacy_sandbox_html(html);
-        std::fs::write(&path, normalized.as_bytes())
-            .map_err(|err| format!("failed to write preview HTML: {err}"))?;
-        Ok(path)
+        write_private_ui_surface_artifact(&dir, None, &filename, normalized.as_bytes()).map_err(
+            |(stage, err)| match stage {
+                UiSurfaceWriteStage::Directory => {
+                    format!("failed to prepare preview directory: {err}")
+                }
+                UiSurfaceWriteStage::File => format!("failed to write preview HTML: {err}"),
+            },
+        )
     }
 
     pub(super) fn insert_ui_surface_html_cache(&mut self, cache_key: String, html: String) {
@@ -1000,13 +1159,13 @@ impl VibexWorkbench {
         revision: u32,
         png_bytes: &[u8],
     ) -> Option<String> {
-        let dir = self.ui_surface_preview_dir().join("snapshots");
-        std::fs::create_dir_all(&dir).ok()?;
-        let path = dir.join(format!(
+        let dir = self.ui_surface_preview_dir();
+        let filename = format!(
             "{}-r{revision}.png",
             Self::ui_surface_safe_filename(surface_id)
-        ));
-        std::fs::write(&path, png_bytes).ok()?;
+        );
+        let path = write_private_ui_surface_artifact(&dir, Some("snapshots"), &filename, png_bytes)
+            .ok()?;
         Some(path.to_string_lossy().to_string())
     }
 
@@ -1652,29 +1811,33 @@ impl VibexWorkbench {
         for_bot: bool,
         cx: &mut Context<Self>,
     ) {
-        let exports_dir = self.ui_surface_preview_dir().join("exports");
-        if let Err(error) = std::fs::create_dir_all(&exports_dir) {
-            self.record_ui_surface_error(
-                for_bot,
-                format!("failed to create export directory: {error}"),
-            );
-            cx.notify();
-            return;
-        }
+        let preview_dir = self.ui_surface_preview_dir();
         let filename = format!(
             "{}-r{}.png",
             Self::ui_surface_safe_filename(surface_id),
             revision
         );
-        let export_path = exports_dir.join(filename);
-        if let Err(error) = std::fs::write(&export_path, png_bytes) {
-            self.record_ui_surface_error(
-                for_bot,
-                format!("failed to export PNG snapshot: {error}"),
-            );
-            cx.notify();
-            return;
-        }
+        let export_path = match write_private_ui_surface_artifact(
+            &preview_dir,
+            Some("exports"),
+            &filename,
+            png_bytes,
+        ) {
+            Ok(path) => path,
+            Err((stage, error)) => {
+                let message = match stage {
+                    UiSurfaceWriteStage::Directory => {
+                        format!("failed to create export directory: {error}")
+                    }
+                    UiSurfaceWriteStage::File => {
+                        format!("failed to export PNG snapshot: {error}")
+                    }
+                };
+                self.record_ui_surface_error(for_bot, message);
+                cx.notify();
+                return;
+            }
+        };
         let _ = crate::platform::reveal_path_in_file_manager(&export_path);
         if for_bot {
             self.bot_shell.export_notice = Some(
@@ -6684,5 +6847,200 @@ mod tests {
                 "plain click on an Agent UI table row must still expand row details"
             );
         });
+    }
+
+    fn ui_surface_tmp_entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn private_ui_surface_artifact_enforces_0700_0600_and_overwrites_atomically() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let preview_dir = temp.path().join("ui-surface-preview");
+        let snapshots_dir = preview_dir.join("snapshots");
+        let exports_dir = preview_dir.join("exports");
+
+        // Pre-create permissive directories and file to confirm tightening on write.
+        std::fs::create_dir_all(&snapshots_dir).unwrap();
+        std::fs::create_dir_all(&exports_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for dir in [&preview_dir, &snapshots_dir, &exports_dir] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let stale_html = preview_dir.join("card-1.html");
+            std::fs::write(&stale_html, b"old-html").unwrap();
+            std::fs::set_permissions(&stale_html, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let html_path = write_private_ui_surface_artifact(
+            &preview_dir,
+            None,
+            "card-1.html",
+            b"<html>v1</html>",
+        )
+        .expect("write preview html");
+        let snap_path = write_private_ui_surface_artifact(
+            &preview_dir,
+            Some("snapshots"),
+            "card-1-r1.png",
+            b"png-v1",
+        )
+        .expect("write snapshot png");
+        let export_path = write_private_ui_surface_artifact(
+            &preview_dir,
+            Some("exports"),
+            "card-1-r1.png",
+            b"export-v1",
+        )
+        .expect("write export png");
+
+        assert_eq!(std::fs::read(&html_path).unwrap(), b"<html>v1</html>");
+        assert_eq!(std::fs::read(&snap_path).unwrap(), b"png-v1");
+        assert_eq!(std::fs::read(&export_path).unwrap(), b"export-v1");
+
+        // Overwrite atomically.
+        write_private_ui_surface_artifact(&preview_dir, None, "card-1.html", b"<html>v2</html>")
+            .expect("overwrite preview html");
+        assert_eq!(std::fs::read(&html_path).unwrap(), b"<html>v2</html>");
+
+        for dir in [&preview_dir, &snapshots_dir, &exports_dir] {
+            assert!(ui_surface_tmp_entries(dir).is_empty());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for dir in [&preview_dir, &snapshots_dir, &exports_dir] {
+                assert_eq!(
+                    std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                    0o700,
+                    "UI surface directory {dir:?} must be restricted to 0700"
+                );
+            }
+            for file in [&html_path, &snap_path, &export_path] {
+                assert_eq!(
+                    std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "UI surface artifact {file:?} must be restricted to 0600"
+                );
+            }
+        }
+
+        // "." must be accepted as a safe no-op.
+        ensure_private_ui_surface_dir(Path::new(".")).expect("dot dir no-op");
+    }
+
+    #[test]
+    fn private_ui_surface_artifact_blocks_symlink_traversal_and_cleans_up_on_rename_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let preview_dir = temp.path().join("ui-surface-preview");
+        std::fs::create_dir_all(&preview_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            // 1. Directory tightening must never follow symlinks.
+            let external_dir = temp.path().join("external-dir");
+            std::fs::create_dir_all(&external_dir).unwrap();
+            std::fs::set_permissions(&external_dir, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let linked_dir = temp.path().join("linked-preview");
+            symlink(&external_dir, &linked_dir).unwrap();
+            ensure_private_ui_surface_dir(&linked_dir).unwrap();
+            assert_eq!(
+                std::fs::metadata(&external_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "ensure_private_ui_surface_dir must not follow symlinked directories"
+            );
+
+            // 2. Planted sibling .tmp. symlinks (live and dangling) must be skipped by create_new(true).
+            let victim = temp.path().join("victim.txt");
+            std::fs::write(&victim, b"untouched").unwrap();
+            let dangling_victim = temp.path().join("dangling-victim.txt");
+            let pid = std::process::id();
+            let target = preview_dir.join("card-symlink.html");
+            symlink(
+                &victim,
+                preview_dir.join(format!(".card-symlink.html.tmp.{pid}.10")),
+            )
+            .unwrap();
+            symlink(
+                &dangling_victim,
+                preview_dir.join(format!(".card-symlink.html.tmp.{pid}.11")),
+            )
+            .unwrap();
+            let seq = AtomicU64::new(10);
+            write_ui_surface_file_atomic_with_seq(&target, b"<html>safe</html>", &seq)
+                .expect("write must skip colliding symlinks");
+            assert_eq!(std::fs::read(&target).unwrap(), b"<html>safe</html>");
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+            assert!(!dangling_victim.exists());
+            assert_eq!(seq.load(Ordering::Relaxed), 13);
+
+            // 3. Replacing a symlink at the target path replaces the link itself without traversing it.
+            let target_symlink = preview_dir.join("target-link.html");
+            symlink(&victim, &target_symlink).unwrap();
+            write_ui_surface_file_atomic(&target_symlink, b"<html>replaced</html>")
+                .expect("atomic rename replaces target symlink");
+            assert!(
+                !std::fs::symlink_metadata(&target_symlink)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                std::fs::read(&target_symlink).unwrap(),
+                b"<html>replaced</html>"
+            );
+            assert_eq!(
+                std::fs::read(&victim).unwrap(),
+                b"untouched",
+                "atomic rename must never overwrite the target of a pre-existing symlink"
+            );
+
+            // 4. Exhausting all 64 sibling .tmp. slots fails cleanly without traversing symlinks.
+            let exhausted = preview_dir.join("exhausted.html");
+            for offset in 0..MAX_UI_SURFACE_TEMP_ATTEMPTS as u64 {
+                symlink(
+                    &victim,
+                    preview_dir.join(format!(".exhausted.html.tmp.{pid}.{offset}")),
+                )
+                .unwrap();
+            }
+            let exhausted_seq = AtomicU64::new(0);
+            let err = write_ui_surface_file_atomic_with_seq(
+                &exhausted,
+                b"<html>nope</html>",
+                &exhausted_seq,
+            )
+            .expect_err("exhausted temp slots must error");
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(!exhausted.exists());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        }
+
+        // Rename failure over an existing directory must remove the allocated sibling temp file.
+        let rename_fail_dir = temp.path().join("rename-fail-root");
+        let blocking_dir = rename_fail_dir.join("blocked.png");
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+        let err = write_private_ui_surface_artifact(&rename_fail_dir, None, "blocked.png", b"png")
+            .expect_err("rename over existing directory must fail");
+        assert!(matches!(err.0, UiSurfaceWriteStage::File));
+        assert!(
+            ui_surface_tmp_entries(&rename_fail_dir).is_empty(),
+            "failed rename must clean up sibling .tmp. files"
+        );
     }
 }
