@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 
 #[cfg(target_os = "linux")]
@@ -466,11 +466,18 @@ fn system_font_paths(family: &str) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn fc_match_path(pattern: &str, requested_family: &str) -> Option<PathBuf> {
-    let output = Command::new("fc-match")
+fn build_fc_match_command(pattern: &str) -> Command {
+    let mut command = Command::new("fc-match");
+    command
         .args(["--format=%{family}\t%{file}\n", "--", pattern])
-        .output()
-        .ok()?;
+        .stdin(Stdio::null());
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn fc_match_path(pattern: &str, requested_family: &str) -> Option<PathBuf> {
+    let output = build_fc_match_command(pattern).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -539,13 +546,19 @@ fn assemble_font_families(
 }
 
 #[cfg(target_os = "linux")]
+fn build_fc_list_command() -> Command {
+    let mut command = Command::new("fc-list");
+    command.args(["--format=%{family}\n"]).stdin(Stdio::null());
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    command
+}
+
+#[cfg(target_os = "linux")]
 fn discover_system_font_families() -> Vec<String> {
     // This asks fontconfig for names only. The child process may inspect its
     // own caches, but no font files are loaded into Vibex's address space until
     // the user selects a family through `load_selected_font_families`.
-    let output = Command::new("fc-list")
-        .args(["--format=%{family}\n"])
-        .output();
+    let output = build_fc_list_command().output();
     let Ok(output) = output else {
         return Vec::new();
     };
@@ -764,6 +777,22 @@ pub fn reveal_path_in_file_manager(path: &Path) -> VibexResult<()> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_default_app_open_command(path: &Path) -> Command {
+    let mut command = Command::new("rundll32.exe");
+    command.arg("url.dll,FileProtocolHandler").arg(path);
+    command
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_native_terminal_command(cwd: &Path) -> Command {
+    let mut command = Command::new("cmd");
+    command
+        .current_dir(cwd)
+        .args(["/C", "start", "", "cmd.exe"]);
+    command
+}
+
 pub fn open_path_with_default_app(path: &Path) -> VibexResult<()> {
     ensure_existing_absolute_path(path)?;
     #[cfg(target_os = "macos")]
@@ -776,8 +805,9 @@ pub fn open_path_with_default_app(path: &Path) -> VibexResult<()> {
     }
     #[cfg(target_os = "windows")]
     {
+        let mut command = windows_default_app_open_command(path);
         spawn_open_command(
-            Command::new("cmd").args(["/C", "start", ""]).arg(path),
+            &mut command,
             "file_open_default_app_failed",
             "failed to open path in the default app",
         )
@@ -792,8 +822,12 @@ pub fn open_path_with_default_app(path: &Path) -> VibexResult<()> {
         ] {
             let mut command = Command::new(program);
             command.args(args).arg(path);
+            configure_detached_open_command(&mut command);
             match command.spawn() {
-                Ok(_) => return Ok(()),
+                Ok(child) => {
+                    reap_detached_child(child);
+                    return Ok(());
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     return Err(VibexError::process(
@@ -822,6 +856,12 @@ pub fn open_external_url(url: &str) -> VibexResult<()> {
             "external URL must not be empty",
         ));
     }
+    if url.chars().any(char::is_control) {
+        return Err(VibexError::validation(
+            "external_url_invalid",
+            "external URL must not contain control characters",
+        ));
+    }
     #[cfg(target_os = "macos")]
     {
         spawn_open_command(
@@ -847,8 +887,13 @@ pub fn open_external_url(url: &str) -> VibexResult<()> {
             if program == "gio" {
                 command.arg("open");
             }
-            match command.arg(url).spawn() {
-                Ok(_) => return Ok(()),
+            command.arg(url);
+            configure_detached_open_command(&mut command);
+            match command.spawn() {
+                Ok(child) => {
+                    reap_detached_child(child);
+                    return Ok(());
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     return Err(VibexError::process(
@@ -889,10 +934,9 @@ pub fn open_native_terminal_for_path(path: &Path) -> VibexResult<()> {
     }
     #[cfg(target_os = "windows")]
     {
+        let mut command = windows_native_terminal_command(cwd);
         spawn_open_command(
-            Command::new("cmd")
-                .args(["/C", "start", "", "cmd", "/K", "cd", "/d"])
-                .arg(cwd),
+            &mut command,
             "file_open_native_terminal_failed",
             "failed to open the native terminal",
         )
@@ -921,8 +965,14 @@ pub fn open_native_terminal_for_path(path: &Path) -> VibexResult<()> {
         candidates.sort();
         candidates.dedup();
         for program in candidates {
-            match Command::new(&program).current_dir(cwd).spawn() {
-                Ok(_) => return Ok(()),
+            let mut command = Command::new(&program);
+            command.current_dir(cwd);
+            configure_detached_open_command(&mut command);
+            match command.spawn() {
+                Ok(child) => {
+                    reap_detached_child(child);
+                    return Ok(());
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     return Err(VibexError::process(
@@ -1043,21 +1093,45 @@ fn executable_candidates(program: &str) -> Vec<String> {
     vec![program.to_string()]
 }
 
+fn configure_detached_open_command(command: &mut Command) {
+    suppress_child_console_window(command);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+}
+
+fn reap_detached_child(child: Child) {
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let _ = std::thread::Builder::new()
+            .name("vibex-open-reaper".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+
+    #[cfg(not(unix))]
+    let _ = child;
+}
+
 fn spawn_open_command(
     command: &mut Command,
     code: &'static str,
     message: &'static str,
 ) -> VibexResult<()> {
-    suppress_child_console_window(command);
-    command.spawn().map(|_| ()).map_err(|error| {
+    configure_detached_open_command(command);
+    command.spawn().map(reap_detached_child).map_err(|error| {
         VibexError::process(code, message).with_diagnostic("error", error.to_string())
     })
 }
 
-/// Keep spawned helpers such as `powershell.exe` or `cmd.exe` from allocating a
-/// visible console window while the desktop app runs as a GUI-subsystem binary.
-/// The native terminal launcher opts out: `start` there opens the terminal
-/// window the user asked for.
+/// Keep spawned helpers such as `rundll32.exe` or the outer `cmd.exe /C start`
+/// launcher from allocating a visible console window while the desktop app runs
+/// as a GUI-subsystem binary. For the native terminal launcher, `start "" cmd.exe`
+/// still opens the visible terminal window the user asked for.
 fn suppress_child_console_window(command: &mut Command) {
     #[cfg(target_os = "windows")]
     {
@@ -1255,6 +1329,370 @@ mod tests {
         assert_eq!(
             windows_batch_escape(r"C:\\Apps\\Vibex %preview%\\vibex.exe"),
             r"C:\\Apps\\Vibex %%preview%%\\vibex.exe"
+        );
+    }
+
+    #[test]
+    fn windows_default_app_open_command_uses_rundll32_without_cmd_shell() {
+        let path = Path::new(r"C:\Users\me\notes & drafts ^ (1) %TEMP%\report.pdf");
+        let command = windows_default_app_open_command(path);
+        assert_eq!(command.get_program(), std::ffi::OsStr::new("rundll32.exe"));
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("url.dll,FileProtocolHandler"),
+                path.as_os_str(),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_native_terminal_command_uses_current_dir_without_passing_cwd_to_cmd_args() {
+        let cwd = Path::new(r"C:\Work\a & b ^ (1) %TEMP%");
+        let command = windows_native_terminal_command(cwd);
+        assert_eq!(command.get_program(), std::ffi::OsStr::new("cmd"));
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("/C"),
+                std::ffi::OsStr::new("start"),
+                std::ffi::OsStr::new(""),
+                std::ffi::OsStr::new("cmd.exe"),
+            ]
+        );
+        assert_eq!(command.get_current_dir(), Some(cwd));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| *arg == cwd.as_os_str() || arg.to_string_lossy().contains('&')),
+            "cwd must be passed via current_dir rather than cmd.exe shell args: {args:?}"
+        );
+    }
+
+    #[test]
+    fn open_external_url_rejects_empty_and_control_character_urls() {
+        for empty in ["", "   "] {
+            let error = open_external_url(empty).expect_err("empty URL must be rejected");
+            assert_eq!(error.code, "external_url_empty");
+        }
+        for bad in [
+            "https://example.com\nhttps://evil.example",
+            "https://example.com/\rfoo",
+            "https://example.com/\0bar",
+            "https://example.com/\x1b[31m",
+            "https://example.com/\x7f",
+        ] {
+            let error =
+                open_external_url(bad).expect_err("URL with control chars must be rejected");
+            assert_eq!(
+                error.code, "external_url_invalid",
+                "unexpected error code for {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn unix_child_is_reaped(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                Ok(stat) => stat
+                    .rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                    .and_then(|ppid| ppid.parse::<u32>().ok())
+                    .is_some_and(|ppid| ppid != std::process::id()),
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_detached_child_reaps_exited_unix_child_without_leaving_zombie() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn quick child");
+        let pid = child.id();
+        reap_detached_child(child);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut reaped = false;
+        while std::time::Instant::now() < deadline {
+            if unix_child_is_reaped(pid) {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(reaped, "detached Unix child {pid} remained unreaped");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_appimage_env_sanitized(command: &Command, context: &str) {
+        let envs = command.get_envs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("APPDIR")),
+            Some(&None),
+            "{context}: APPDIR must be removed"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("APPIMAGE")),
+            Some(&None),
+            "{context}: APPIMAGE must be removed"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("LD_LIBRARY_PATH")),
+            Some(&Some(std::ffi::OsStr::new("/usr/lib"))),
+            "{context}: mount-local LD_LIBRARY_PATH entry must be stripped"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("QT_PLUGIN_PATH")),
+            Some(&None),
+            "{context}: fully mount-local QT_PLUGIN_PATH must be removed"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("XDG_DATA_DIRS")),
+            Some(&Some(std::ffi::OsStr::new("/usr/share"))),
+            "{context}: mount-local XDG_DATA_DIRS entry must be stripped"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by AppImage sanitization tests"]
+    fn platform_appimage_sanitization_test_helper() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if env::var_os("VIBEX_PLATFORM_APPIMAGE_TEST").is_none() {
+            return;
+        }
+
+        assert_appimage_env_sanitized(
+            &build_fc_match_command("JetBrains Mono"),
+            "platform::build_fc_match_command",
+        );
+        assert_appimage_env_sanitized(&build_fc_list_command(), "platform::build_fc_list_command");
+        assert_appimage_env_sanitized(
+            &bounded_text::build_fc_match_family_command("JetBrains Mono"),
+            "bounded_text::build_fc_match_family_command",
+        );
+        assert_appimage_env_sanitized(
+            &bounded_text::build_fc_match_cjk_command(":lang=zh-cn:weight=regular"),
+            "bounded_text::build_fc_match_cjk_command",
+        );
+
+        let mut detached = Command::new("xdg-open");
+        detached.arg("/opt/example.txt");
+        configure_detached_open_command(&mut detached);
+        assert_appimage_env_sanitized(&detached, "platform::configure_detached_open_command");
+
+        let wait_file = |path: &Path| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Ok(content) = fs::read_to_string(path) {
+                    return content;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {}",
+                    path.display()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let wait_reaped = |pid: u32| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if unix_child_is_reaped(pid) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("detached Unix child {pid} remained unreaped");
+        };
+
+        let bin_dir = PathBuf::from(
+            env::var_os("VIBEX_PLATFORM_FAKE_BIN").expect("VIBEX_PLATFORM_FAKE_BIN env"),
+        );
+        let work_dir = fs::canonicalize(PathBuf::from(
+            env::var_os("VIBEX_PLATFORM_WORK_DIR").expect("VIBEX_PLATFORM_WORK_DIR env"),
+        ))
+        .expect("canonicalize work dir");
+        let sample_file = work_dir.join("note & draft.txt");
+        fs::write(&sample_file, "hello").expect("write sample file");
+
+        let report_path = work_dir.join("detached-env.txt");
+        let mut live_command = Command::new("/bin/sh");
+        live_command
+            .args([
+                "-c",
+                "ORIG_PATH=\"$PATH\"; PATH=/usr/bin:/bin; OUT=\"$1\"; \
+                 printf '%s|%s|%s|%s|%s|%s|%s|%s' \
+                   \"${APPDIR:-UNSET}\" \
+                   \"${LD_LIBRARY_PATH:-UNSET}\" \
+                   \"${QT_PLUGIN_PATH:-UNSET}\" \
+                   \"${XDG_DATA_DIRS:-UNSET}\" \
+                   \"$ORIG_PATH\" \
+                   \"$(readlink /proc/$$/fd/0)\" \
+                   \"$(readlink /proc/$$/fd/1)\" \
+                   \"$(readlink /proc/$$/fd/2)\" \
+                   > \"$OUT.tmp\" && mv \"$OUT.tmp\" \"$OUT\"",
+                "--",
+            ])
+            .arg(&report_path);
+        spawn_open_command(&mut live_command, "test_open_failed", "test open failed")
+            .expect("spawn_open_command should succeed");
+        assert_eq!(
+            wait_file(&report_path),
+            format!(
+                "UNSET|/usr/lib|UNSET|/usr/share|{}|/dev/null|/dev/null|/dev/null",
+                bin_dir.display()
+            )
+        );
+
+        let gio_out = work_dir.join("gio-out.txt");
+        let gio_pid_file = work_dir.join("gio.pid");
+        let gio_script = bin_dir.join("gio");
+        fs::write(
+            &gio_script,
+            format!(
+                "#!/bin/sh\n\
+                 ORIG_PATH=\"$PATH\"\n\
+                 PATH=/usr/bin:/bin\n\
+                 printf '%s' \"$$\" > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\n\
+                 printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+                   \"$1\" \"$2\" \
+                   \"${{APPDIR:-UNSET}}\" \
+                   \"${{LD_LIBRARY_PATH:-UNSET}}\" \
+                   \"${{QT_PLUGIN_PATH:-UNSET}}\" \
+                   \"$ORIG_PATH\" \
+                   \"$(readlink /proc/$$/fd/0)\" \
+                   \"$(readlink /proc/$$/fd/1)\" \
+                   \"$(readlink /proc/$$/fd/2)\" \
+                   > '{out}.tmp' && mv '{out}.tmp' '{out}'\n",
+                pid = gio_pid_file.display(),
+                out = gio_out.display(),
+            ),
+        )
+        .expect("write fake gio");
+        fs::set_permissions(&gio_script, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake gio");
+
+        open_path_with_default_app(&sample_file).expect("open_path_with_default_app via gio");
+        assert_eq!(
+            wait_file(&gio_out),
+            format!(
+                "open|{}|UNSET|/usr/lib|UNSET|{}|/dev/null|/dev/null|/dev/null",
+                sample_file.display(),
+                bin_dir.display()
+            )
+        );
+        wait_reaped(wait_file(&gio_pid_file).parse::<u32>().expect("gio pid"));
+
+        let _ = fs::remove_file(&gio_out);
+        let _ = fs::remove_file(&gio_pid_file);
+
+        let test_url = "https://example.com/docs?a=1&b=2";
+        open_external_url(test_url).expect("open_external_url via gio");
+        assert_eq!(
+            wait_file(&gio_out),
+            format!(
+                "open|{test_url}|UNSET|/usr/lib|UNSET|{}|/dev/null|/dev/null|/dev/null",
+                bin_dir.display()
+            )
+        );
+        wait_reaped(wait_file(&gio_pid_file).parse::<u32>().expect("gio pid"));
+
+        let term_out = work_dir.join("term-out.txt");
+        let term_pid_file = work_dir.join("term.pid");
+        let term_script = bin_dir.join("vibex-fake-term");
+        fs::write(
+            &term_script,
+            format!(
+                "#!/bin/sh\n\
+                 ORIG_PATH=\"$PATH\"\n\
+                 PATH=/usr/bin:/bin\n\
+                 printf '%s' \"$$\" > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\n\
+                 printf '%s|%s|%s|%s|%s|%s|%s|%s' \
+                   \"$(pwd)\" \
+                   \"${{APPDIR:-UNSET}}\" \
+                   \"${{LD_LIBRARY_PATH:-UNSET}}\" \
+                   \"${{QT_PLUGIN_PATH:-UNSET}}\" \
+                   \"$ORIG_PATH\" \
+                   \"$(readlink /proc/$$/fd/0)\" \
+                   \"$(readlink /proc/$$/fd/1)\" \
+                   \"$(readlink /proc/$$/fd/2)\" \
+                   > '{out}.tmp' && mv '{out}.tmp' '{out}'\n",
+                pid = term_pid_file.display(),
+                out = term_out.display(),
+            ),
+        )
+        .expect("write fake terminal");
+        fs::set_permissions(&term_script, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake terminal");
+
+        open_native_terminal_for_path(&sample_file).expect("open_native_terminal_for_path");
+        assert_eq!(
+            wait_file(&term_out),
+            format!(
+                "{}|UNSET|/usr/lib|UNSET|{}|/dev/null|/dev/null|/dev/null",
+                work_dir.display(),
+                bin_dir.display()
+            )
+        );
+        wait_reaped(wait_file(&term_pid_file).parse::<u32>().expect("term pid"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_sanitization_strips_mount_env_across_platform_and_bounded_text_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        let work_dir = dir.path().join("work");
+        fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+        let appimage_path = format!("/opt/vibex-test-mount/usr/bin:{}", bin_dir.display());
+
+        let output = Command::new(env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "platform::tests::platform_appimage_sanitization_test_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_PLATFORM_APPIMAGE_TEST", "1")
+            .env("VIBEX_PLATFORM_FAKE_BIN", &bin_dir)
+            .env("VIBEX_PLATFORM_WORK_DIR", &work_dir)
+            .env("TERMINAL", "vibex-fake-term")
+            .env("PATH", &appimage_path)
+            .env("APPDIR", "/opt/vibex-test-mount")
+            .env("APPIMAGE", "/opt/vibex-test.AppImage")
+            .env("LD_LIBRARY_PATH", "/opt/vibex-test-mount/usr/lib:/usr/lib")
+            .env("QT_PLUGIN_PATH", "/opt/vibex-test-mount/usr/plugins")
+            .env(
+                "XDG_DATA_DIRS",
+                "/opt/vibex-test-mount/usr/share:/usr/share",
+            )
+            .output()
+            .expect("run AppImage sanitization helper");
+        assert!(
+            output.status.success(),
+            "AppImage sanitization helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

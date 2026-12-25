@@ -1,8 +1,13 @@
 use std::{
-    fs,
+    ffi::OsString,
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
     path::{Path, PathBuf},
-    process::{Child, Command},
-    sync::Arc,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -1490,21 +1495,44 @@ fn is_pdf_path(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
+static PDF_REPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(target_os = "linux")]
-fn spawn_system_open(path: &Path) -> std::io::Result<Child> {
-    Command::new("xdg-open")
+fn build_linux_system_open_command(program: &str, args: &[&str], path: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
         .arg(path)
-        .spawn()
-        .or_else(|_| Command::new("gio").arg("open").arg(path).spawn())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_system_open(path: &Path) -> io::Result<Child> {
+    match build_linux_system_open_command("xdg-open", &[], path).spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            build_linux_system_open_command("gio", &["open"], path).spawn()
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_system_open(path: &Path) -> std::io::Result<Child> {
-    Command::new("open").arg(path).spawn()
+fn spawn_system_open(path: &Path) -> io::Result<Child> {
+    Command::new("open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_system_open(path: &Path) -> std::io::Result<Child> {
+fn spawn_system_open(path: &Path) -> io::Result<Child> {
     use std::os::windows::process::CommandExt as _;
 
     // The GUI app must not make rundll32 flash a console window.
@@ -1512,24 +1540,73 @@ fn spawn_system_open(path: &Path) -> std::io::Result<Child> {
     command
         .arg("url.dll,FileProtocolHandler")
         .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(0x0800_0000);
     command.spawn()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn spawn_system_open(_: &Path) -> std::io::Result<Child> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
+fn spawn_system_open(_: &Path) -> io::Result<Child> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
         "system PDF open is unsupported on this platform",
     ))
 }
 
-fn write_report(path: &Path, report: &PdfSurfaceRunReport) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+fn write_report(path: &Path, report: &PdfSurfaceRunReport) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(report).map_err(std::io::Error::other)?;
-    fs::write(path, bytes)
+    let Some(file_name) = path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PDF surface report path must include a file name",
+        ));
+    };
+    let bytes = serde_json::to_vec_pretty(report).map_err(io::Error::other)?;
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = PDF_REPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for PDF surface report",
+        ));
+    };
+    let write_result = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1588,5 +1665,271 @@ mod tests {
         assert_eq!(pages.len(), PDF_UI_IMAGE_PAGE_LIMIT);
         assert!(pages.iter().any(|page| page.page_index == 2));
         assert!(ui_image_metrics(&pages).is_within_budget());
+    }
+
+    fn sample_run_report(status: &'static str) -> PdfSurfaceRunReport {
+        PdfSurfaceRunReport {
+            schema_version: "pdf-surface-run.v1",
+            status,
+            page_count: 3,
+            current_page: 1,
+            target_width: 972,
+            rendered_page_indexes: vec![0, 1, 2],
+            zoom_mode: "Fit width".to_string(),
+            controls: PdfSurfaceControlReport {
+                page_list: true,
+                scrolling: true,
+                zoom: true,
+                fit_width: true,
+                loading: true,
+                typed_error: true,
+                retry: true,
+                explicit_system_open: true,
+            },
+            resources: ContentResourceMetrics {
+                resident_items: 3,
+                resident_bytes: 1024,
+                budget_items: PDF_UI_IMAGE_PAGE_LIMIT,
+                budget_bytes: PDF_UI_IMAGE_BUDGET_BYTES,
+                evictions: 0,
+            },
+            last_worker_resources: ContentResourceMetrics {
+                resident_items: 0,
+                resident_bytes: 0,
+                budget_items: PDF_UI_IMAGE_PAGE_LIMIT,
+                budget_bytes: PDF_UI_IMAGE_BUDGET_BYTES,
+                evictions: 0,
+            },
+            worker_processes: PdfWorkerProcessMetrics::default().report(0),
+            ui_images: ContentResourceMetrics {
+                resident_items: 3,
+                resident_bytes: 1024,
+                budget_items: PDF_UI_IMAGE_PAGE_LIMIT,
+                budget_bytes: PDF_UI_IMAGE_BUDGET_BYTES,
+                evictions: 0,
+            },
+            error: None,
+            privacy: PdfSurfacePrivacyReport {
+                document_path_stored: false,
+                page_content_stored: false,
+                password_stored: false,
+            },
+            limitations: Vec::new(),
+        }
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn write_report_writes_nested_paths_atomically_and_cleans_up_on_rename_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("nested").join("dir").join("report.json");
+
+        write_report(&target, &sample_run_report("loading")).expect("initial nested write_report");
+        let first: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(first["status"], "loading");
+        assert!(tmp_entries(target.parent().unwrap()).is_empty());
+
+        write_report(&target, &sample_run_report("ready")).expect("overwrite nested write_report");
+        let second: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(second["status"], "ready");
+        assert!(tmp_entries(target.parent().unwrap()).is_empty());
+
+        let blocking_dir = dir.path().join("blocked.json");
+        fs::create_dir(&blocking_dir).expect("create blocking directory");
+        assert!(
+            write_report(&blocking_dir, &sample_run_report("ready")).is_err(),
+            "rename over an existing directory must fail"
+        );
+        assert!(
+            tmp_entries(dir.path()).is_empty(),
+            "failed atomic report write must clean up sibling temp files"
+        );
+
+        let invalid = write_report(Path::new(""), &sample_run_report("ready"))
+            .expect_err("empty report path must be rejected");
+        assert_eq!(invalid.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by pdf_surface tests"]
+    fn pdf_surface_subprocess_test_helper() {
+        let Ok(role) = std::env::var("VIBEX_PDF_TEST_ROLE") else {
+            return;
+        };
+        match role.as_str() {
+            "bare_relative_report" => {
+                let path = Path::new("bare-report.json");
+                assert_eq!(path.parent(), Some(Path::new("")));
+                write_report(path, &sample_run_report("ready"))
+                    .expect("bare relative filename must succeed");
+            }
+            #[cfg(target_os = "linux")]
+            "appimage_sanitization" => {
+                use std::collections::BTreeMap;
+                use std::ffi::OsStr;
+                use std::os::unix::fs::PermissionsExt as _;
+
+                let target = Path::new("/docs/manual.pdf");
+                for (label, command) in [
+                    (
+                        "xdg-open",
+                        build_linux_system_open_command("xdg-open", &[], target),
+                    ),
+                    (
+                        "gio open",
+                        build_linux_system_open_command("gio", &["open"], target),
+                    ),
+                ] {
+                    let envs = command.get_envs().collect::<BTreeMap<_, _>>();
+                    assert_eq!(
+                        envs.get(OsStr::new("APPDIR")),
+                        Some(&None),
+                        "{label}: APPDIR must be removed"
+                    );
+                    assert_eq!(
+                        envs.get(OsStr::new("APPIMAGE")),
+                        Some(&None),
+                        "{label}: APPIMAGE must be removed"
+                    );
+                    assert_eq!(
+                        envs.get(OsStr::new("LD_LIBRARY_PATH")),
+                        Some(&Some(OsStr::new("/usr/lib"))),
+                        "{label}: mount-local LD_LIBRARY_PATH entry must be stripped"
+                    );
+                    assert_eq!(
+                        envs.get(OsStr::new("QT_PLUGIN_PATH")),
+                        Some(&None),
+                        "{label}: mount-local QT_PLUGIN_PATH must be removed"
+                    );
+                    assert_eq!(
+                        envs.get(OsStr::new("XDG_DATA_DIRS")),
+                        Some(&Some(OsStr::new("/usr/share"))),
+                        "{label}: mount-local XDG_DATA_DIRS entry must be stripped"
+                    );
+                }
+
+                let out_path = PathBuf::from(
+                    std::env::var_os("VIBEX_PDF_GIO_OUT").expect("VIBEX_PDF_GIO_OUT env"),
+                );
+                let bin_dir = PathBuf::from(
+                    std::env::var_os("VIBEX_PDF_FAKE_BIN").expect("VIBEX_PDF_FAKE_BIN env"),
+                );
+                let gio_script = bin_dir.join("gio");
+                fs::write(
+                    &gio_script,
+                    "#!/bin/sh\n\
+                     ORIG_PATH=\"$PATH\"\n\
+                     PATH=/usr/bin:/bin\n\
+                     printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+                       \"$1\" \"$2\" \
+                       \"${APPDIR:-UNSET}\" \
+                       \"${LD_LIBRARY_PATH:-UNSET}\" \
+                       \"${QT_PLUGIN_PATH:-UNSET}\" \
+                       \"$ORIG_PATH\" \
+                       \"$(readlink /proc/$$/fd/0)\" \
+                       \"$(readlink /proc/$$/fd/1)\" \
+                       \"$(readlink /proc/$$/fd/2)\" \
+                       > \"$VIBEX_PDF_GIO_OUT\"\n",
+                )
+                .expect("write fake gio script");
+                fs::set_permissions(&gio_script, fs::Permissions::from_mode(0o755))
+                    .expect("chmod fake gio script");
+
+                let mut child =
+                    spawn_system_open(target).expect("spawn_system_open should fall back to gio");
+                assert!(
+                    child.wait().expect("wait fake gio").success(),
+                    "fake gio script should exit 0"
+                );
+                let observed = fs::read_to_string(&out_path).expect("read fake gio output");
+                let expected = format!(
+                    "open|{}|UNSET|/usr/lib|UNSET|{}|/dev/null|/dev/null|/dev/null",
+                    target.display(),
+                    bin_dir.display()
+                );
+                assert_eq!(observed, expected);
+            }
+            other => panic!("unexpected VIBEX_PDF_TEST_ROLE: {other}"),
+        }
+    }
+
+    #[test]
+    fn write_report_supports_bare_relative_filename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "pdf_surface::tests::pdf_surface_subprocess_test_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_PDF_TEST_ROLE", "bare_relative_report")
+            .output()
+            .expect("run bare_relative_report helper");
+        assert!(
+            output.status.success(),
+            "bare_relative_report helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("bare-report.json")).unwrap())
+                .unwrap();
+        assert_eq!(written["status"], "ready");
+        assert!(
+            tmp_entries(dir.path()).is_empty(),
+            "bare relative write_report must not leave sibling temp files"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_system_open_sanitizes_appimage_env_falls_back_to_gio_and_nulls_stdio() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+        let out_path = dir.path().join("gio-out.txt");
+        let appimage_path = format!("/opt/vibex-test-mount/usr/bin:{}", bin_dir.display());
+
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "pdf_surface::tests::pdf_surface_subprocess_test_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_PDF_TEST_ROLE", "appimage_sanitization")
+            .env("VIBEX_PDF_FAKE_BIN", &bin_dir)
+            .env("VIBEX_PDF_GIO_OUT", &out_path)
+            .env("PATH", &appimage_path)
+            .env("APPDIR", "/opt/vibex-test-mount")
+            .env("APPIMAGE", "/opt/vibex-test.AppImage")
+            .env("LD_LIBRARY_PATH", "/opt/vibex-test-mount/usr/lib:/usr/lib")
+            .env("QT_PLUGIN_PATH", "/opt/vibex-test-mount/usr/plugins")
+            .env(
+                "XDG_DATA_DIRS",
+                "/opt/vibex-test-mount/usr/share:/usr/share",
+            )
+            .output()
+            .expect("run pdf_surface AppImage helper");
+        assert!(
+            output.status.success(),
+            "pdf_surface AppImage helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

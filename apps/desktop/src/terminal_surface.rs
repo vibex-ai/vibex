@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     ops::Range,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -4672,13 +4672,37 @@ fn shell_matches(active: &str, candidate: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn build_linux_external_url_command(program: &str, args: &[&str], url: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    command
+}
+
+#[cfg(target_os = "linux")]
 fn spawn_external_url(url: &str) -> std::io::Result<std::process::Child> {
-    Command::new("xdg-open").arg(url).spawn()
+    match build_linux_external_url_command("xdg-open", &[], url).spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            build_linux_external_url_command("gio", &["open"], url).spawn()
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn spawn_external_url(url: &str) -> std::io::Result<std::process::Child> {
-    Command::new("open").arg(url).spawn()
+    Command::new("open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 #[cfg(target_os = "windows")]
@@ -4689,6 +4713,9 @@ fn spawn_external_url(url: &str) -> std::io::Result<std::process::Child> {
     let mut command = Command::new("rundll32.exe");
     command
         .args(["url.dll,FileProtocolHandler", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(0x0800_0000);
     command.spawn()
 }
@@ -5842,6 +5869,137 @@ mod tests {
         assert_eq!(
             surface.read_with(&cx, |surface, _| surface.selection_text.clone()),
             Some("needle".to_string())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by terminal_surface AppImage tests"]
+    fn terminal_external_url_appimage_test_helper() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if std::env::var_os("VIBEX_TERMINAL_APPIMAGE_TEST").is_none() {
+            return;
+        }
+
+        let url = "https://example.com/docs?a=1&b=2";
+        for (label, command) in [
+            (
+                "xdg-open",
+                build_linux_external_url_command("xdg-open", &[], url),
+            ),
+            (
+                "gio open",
+                build_linux_external_url_command("gio", &["open"], url),
+            ),
+        ] {
+            let envs = command.get_envs().collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                envs.get(OsStr::new("APPDIR")),
+                Some(&None),
+                "{label}: APPDIR must be removed"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("APPIMAGE")),
+                Some(&None),
+                "{label}: APPIMAGE must be removed"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("LD_LIBRARY_PATH")),
+                Some(&Some(OsStr::new("/usr/lib"))),
+                "{label}: mount-local LD_LIBRARY_PATH entry must be stripped"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("QT_PLUGIN_PATH")),
+                Some(&None),
+                "{label}: mount-local QT_PLUGIN_PATH must be removed"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("XDG_DATA_DIRS")),
+                Some(&Some(OsStr::new("/usr/share"))),
+                "{label}: mount-local XDG_DATA_DIRS entry must be stripped"
+            );
+        }
+
+        let out_path = PathBuf::from(
+            std::env::var_os("VIBEX_TERMINAL_GIO_OUT").expect("VIBEX_TERMINAL_GIO_OUT env"),
+        );
+        let bin_dir = PathBuf::from(
+            std::env::var_os("VIBEX_TERMINAL_FAKE_BIN").expect("VIBEX_TERMINAL_FAKE_BIN env"),
+        );
+        let gio_script = bin_dir.join("gio");
+        std::fs::write(
+            &gio_script,
+            "#!/bin/sh\n\
+             ORIG_PATH=\"$PATH\"\n\
+             PATH=/usr/bin:/bin\n\
+             printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+               \"$1\" \"$2\" \
+               \"${APPDIR:-UNSET}\" \
+               \"${LD_LIBRARY_PATH:-UNSET}\" \
+               \"${QT_PLUGIN_PATH:-UNSET}\" \
+               \"$ORIG_PATH\" \
+               \"$(readlink /proc/$$/fd/0)\" \
+               \"$(readlink /proc/$$/fd/1)\" \
+               \"$(readlink /proc/$$/fd/2)\" \
+               > \"$VIBEX_TERMINAL_GIO_OUT\"\n",
+        )
+        .expect("write fake gio script");
+        std::fs::set_permissions(&gio_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake gio script");
+
+        let mut child =
+            spawn_external_url(url).expect("spawn_external_url should fall back to gio");
+        assert!(
+            child.wait().expect("wait fake gio").success(),
+            "fake gio script should exit 0"
+        );
+        let observed = std::fs::read_to_string(&out_path).expect("read fake gio output");
+        let expected = format!(
+            "open|{url}|UNSET|/usr/lib|UNSET|{}|/dev/null|/dev/null|/dev/null",
+            bin_dir.display()
+        );
+        assert_eq!(observed, expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_external_url_sanitizes_appimage_env_falls_back_to_gio_and_nulls_stdio() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+        let out_path = dir.path().join("gio-out.txt");
+        let appimage_path = format!("/opt/vibex-test-mount/usr/bin:{}", bin_dir.display());
+
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "terminal_surface::tests::terminal_external_url_appimage_test_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_TERMINAL_APPIMAGE_TEST", "1")
+            .env("VIBEX_TERMINAL_FAKE_BIN", &bin_dir)
+            .env("VIBEX_TERMINAL_GIO_OUT", &out_path)
+            .env("PATH", &appimage_path)
+            .env("APPDIR", "/opt/vibex-test-mount")
+            .env("APPIMAGE", "/opt/vibex-test.AppImage")
+            .env("LD_LIBRARY_PATH", "/opt/vibex-test-mount/usr/lib:/usr/lib")
+            .env("QT_PLUGIN_PATH", "/opt/vibex-test-mount/usr/plugins")
+            .env(
+                "XDG_DATA_DIRS",
+                "/opt/vibex-test-mount/usr/share:/usr/share",
+            )
+            .output()
+            .expect("run terminal_surface AppImage helper");
+        assert!(
+            output.status.success(),
+            "terminal_surface AppImage helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

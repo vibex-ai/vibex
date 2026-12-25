@@ -1,4 +1,8 @@
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+};
 
 use gpui::{
     AnyElement, Context, IntoElement, Render, WeakEntity, Window, div, prelude::*, px, uniform_list,
@@ -46,8 +50,9 @@ pub struct OfficePhysicalObservation {
     pub system_open_available: bool,
 }
 
-/// `cmd.exe` is console-subsystem; without this flag it would briefly flash a
-/// console window when the GUI app opens a document through it.
+/// Keep Windows helper processes (such as `rundll32.exe`) from briefly
+/// flashing a console window when the GUI app opens a document through them.
+#[cfg(any(target_os = "windows", test))]
 fn suppress_child_console_window(command: &mut Command) {
     #[cfg(target_os = "windows")]
     {
@@ -58,6 +63,59 @@ fn suppress_child_console_window(command: &mut Command) {
 
     #[cfg(not(target_os = "windows"))]
     let _ = command;
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_system_open_command(path: &Path) -> Command {
+    let mut command = Command::new("rundll32.exe");
+    command
+        .arg("url.dll,FileProtocolHandler")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    suppress_child_console_window(&mut command);
+    command
+}
+
+#[cfg(any(all(not(target_os = "macos"), not(target_os = "windows")), test))]
+fn build_unix_system_open_command(program: &str, args: &[&str], path: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_system_open(path: &Path) -> io::Result<Child> {
+    let mut command = Command::new("open");
+    command
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command.spawn()
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_system_open(path: &Path) -> io::Result<Child> {
+    build_windows_system_open_command(path).spawn()
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn spawn_system_open(path: &Path) -> io::Result<Child> {
+    match build_unix_system_open_command("xdg-open", &[], path).spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            build_unix_system_open_command("gio", &["open"], path).spawn()
+        }
+        Err(error) => Err(error),
+    }
 }
 
 impl OfficeSurface {
@@ -183,21 +241,14 @@ impl OfficeSurface {
         let Some(path) = self.document_path.as_ref() else {
             return;
         };
-        let result = if cfg!(target_os = "macos") {
-            Command::new("open").arg(path).spawn()
-        } else if cfg!(target_os = "windows") {
-            let mut command = Command::new("cmd");
-            command.args(["/C", "start", ""]).arg(path);
-            suppress_child_console_window(&mut command);
-            command.spawn()
-        } else {
-            Command::new("xdg-open").arg(path).spawn()
-        };
+        let result = spawn_system_open(path);
         self.note = Some(match result {
             Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                let _ = std::thread::Builder::new()
+                    .name("vibex-office-open-reaper".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
                 locale::text(
                     "System open requested",
                     "已请求系统应用打开",
@@ -607,4 +658,172 @@ fn load_office_document(
         },
     };
     (controller, phase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_system_open_uses_rundll32_instead_of_cmd_start() {
+        let path = Path::new(r"C:\Docs\Q1 & Q2 ^ (final) %TEMP%.xlsx");
+        let command = build_windows_system_open_command(path);
+        assert_eq!(command.get_program(), std::ffi::OsStr::new("rundll32.exe"));
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("url.dll,FileProtocolHandler"),
+                path.as_os_str(),
+            ]
+        );
+    }
+
+    #[test]
+    fn unix_system_open_builds_xdg_open_and_gio_commands() {
+        let path = Path::new("/docs/Q1 & Q2.docx");
+        let xdg = build_unix_system_open_command("xdg-open", &[], path);
+        assert_eq!(xdg.get_program(), std::ffi::OsStr::new("xdg-open"));
+        assert_eq!(xdg.get_args().collect::<Vec<_>>(), vec![path.as_os_str()]);
+
+        let gio = build_unix_system_open_command("gio", &["open"], path);
+        assert_eq!(gio.get_program(), std::ffi::OsStr::new("gio"));
+        assert_eq!(
+            gio.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new("open"), path.as_os_str()]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by office_surface AppImage tests"]
+    fn office_appimage_sanitization_test_helper() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if std::env::var_os("VIBEX_OFFICE_APPIMAGE_TEST").is_none() {
+            return;
+        }
+
+        let target = Path::new("/docs/report & notes.docx");
+        for (label, command) in [
+            (
+                "xdg-open",
+                build_unix_system_open_command("xdg-open", &[], target),
+            ),
+            (
+                "gio open",
+                build_unix_system_open_command("gio", &["open"], target),
+            ),
+        ] {
+            let envs = command.get_envs().collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                envs.get(OsStr::new("APPDIR")),
+                Some(&None),
+                "{label}: APPDIR must be removed"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("APPIMAGE")),
+                Some(&None),
+                "{label}: APPIMAGE must be removed"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("LD_LIBRARY_PATH")),
+                Some(&Some(OsStr::new("/usr/lib"))),
+                "{label}: mount-local LD_LIBRARY_PATH entry must be stripped"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("QT_PLUGIN_PATH")),
+                Some(&None),
+                "{label}: mount-local QT_PLUGIN_PATH must be removed"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("XDG_DATA_DIRS")),
+                Some(&Some(OsStr::new("/usr/share"))),
+                "{label}: mount-local XDG_DATA_DIRS entry must be stripped"
+            );
+        }
+
+        // Verify live fallback from missing xdg-open to sanitized gio open with null stdio.
+        let out_path = PathBuf::from(
+            std::env::var_os("VIBEX_OFFICE_GIO_OUT").expect("VIBEX_OFFICE_GIO_OUT env"),
+        );
+        let bin_dir = PathBuf::from(
+            std::env::var_os("VIBEX_OFFICE_FAKE_BIN").expect("VIBEX_OFFICE_FAKE_BIN env"),
+        );
+        let gio_script = bin_dir.join("gio");
+        fs::write(
+            &gio_script,
+            "#!/bin/sh\n\
+             ORIG_PATH=\"$PATH\"\n\
+             PATH=/usr/bin:/bin\n\
+             printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+               \"$1\" \"$2\" \
+               \"${APPDIR:-UNSET}\" \
+               \"${LD_LIBRARY_PATH:-UNSET}\" \
+               \"${QT_PLUGIN_PATH:-UNSET}\" \
+               \"$ORIG_PATH\" \
+               \"$(readlink /proc/$$/fd/0)\" \
+               \"$(readlink /proc/$$/fd/1)\" \
+               \"$(readlink /proc/$$/fd/2)\" \
+               > \"$VIBEX_OFFICE_GIO_OUT\"\n",
+        )
+        .expect("write fake gio script");
+        fs::set_permissions(&gio_script, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake gio script");
+
+        let mut child =
+            spawn_system_open(target).expect("spawn_system_open should fall back to gio");
+        assert!(
+            child.wait().expect("wait fake gio").success(),
+            "fake gio script should exit 0"
+        );
+        let observed = fs::read_to_string(&out_path).expect("read fake gio output");
+        let expected = format!(
+            "open|{}|UNSET|/usr/lib|UNSET|{}|/dev/null|/dev/null|/dev/null",
+            target.display(),
+            bin_dir.display()
+        );
+        assert_eq!(observed, expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_system_open_sanitizes_appimage_env_falls_back_to_gio_and_nulls_stdio() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+        let out_path = dir.path().join("gio-out.txt");
+        let appimage_path = format!("/opt/vibex-test-mount/usr/bin:{}", bin_dir.display());
+
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "office_surface::tests::office_appimage_sanitization_test_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_OFFICE_APPIMAGE_TEST", "1")
+            .env("VIBEX_OFFICE_FAKE_BIN", &bin_dir)
+            .env("VIBEX_OFFICE_GIO_OUT", &out_path)
+            .env("PATH", &appimage_path)
+            .env("APPDIR", "/opt/vibex-test-mount")
+            .env("APPIMAGE", "/opt/vibex-test.AppImage")
+            .env("LD_LIBRARY_PATH", "/opt/vibex-test-mount/usr/lib:/usr/lib")
+            .env("QT_PLUGIN_PATH", "/opt/vibex-test-mount/usr/plugins")
+            .env(
+                "XDG_DATA_DIRS",
+                "/opt/vibex-test-mount/usr/share:/usr/share",
+            )
+            .output()
+            .expect("run office_surface AppImage helper");
+        assert!(
+            output.status.success(),
+            "office_surface AppImage helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

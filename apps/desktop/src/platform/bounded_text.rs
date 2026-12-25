@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
@@ -1295,13 +1295,19 @@ impl Platform for BoundedFontPlatform {
     }
 }
 
+pub(super) fn build_fc_match_family_command(family: &str) -> Command {
+    let mut command = Command::new("fc-match");
+    command
+        .args(["--format=%{family}\t%{file}\n", "--", family])
+        .stdin(Stdio::null());
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    command
+}
+
 /// Asks fontconfig which file backs `family`, refusing a substitution: a
 /// fallback match would silently pull in a different face than requested.
 fn resolved_system_font_data(family: &str) -> Option<Vec<u8>> {
-    let output = Command::new("fc-match")
-        .args(["--format=%{family}\t%{file}\n", "--", family])
-        .output()
-        .ok()?;
+    let output = build_fc_match_family_command(family).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1423,18 +1429,24 @@ struct ResolvedSystemCjkFamily {
     shared_families: Vec<String>,
 }
 
-/// Resolves a single system CJK face via fontconfig, rejecting entries whose
-/// declared `%{lang}` set does not cover `required_lang_prefix` or whose file
-/// is unreadable.
-fn fc_match_cjk_face(pattern: &str, required_lang_prefix: &str) -> Option<ResolvedSystemCjkFace> {
-    let output = Command::new("fc-match")
+pub(super) fn build_fc_match_cjk_command(pattern: &str) -> Command {
+    let mut command = Command::new("fc-match");
+    command
         .args([
             "--format=%{family}\t%{weight}\t%{lang}\t%{file}\n",
             "--",
             pattern,
         ])
-        .output()
-        .ok()?;
+        .stdin(Stdio::null());
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    command
+}
+
+/// Resolves a single system CJK face via fontconfig, rejecting entries whose
+/// declared `%{lang}` set does not cover `required_lang_prefix` or whose file
+/// is unreadable.
+fn fc_match_cjk_face(pattern: &str, required_lang_prefix: &str) -> Option<ResolvedSystemCjkFace> {
+    let output = build_fc_match_cjk_command(pattern).output().ok()?;
     if !output.status.success() {
         return None;
     }
