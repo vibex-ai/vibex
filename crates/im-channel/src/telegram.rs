@@ -121,6 +121,7 @@ impl TelegramAdapter {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            .redirect(crate::im_http_redirect_policy())
             .build()
             .map_err(|_| ImError::Internal)?;
         Ok(Self {
@@ -1829,5 +1830,83 @@ mod tests {
             guard.last_error.as_ref().map(|e| e.code.as_str()),
             Some("poll_timeout")
         );
+    }
+
+    #[tokio::test]
+    async fn telegram_adapter_enforces_hardened_redirect_hop_limit_and_allows_local_redirect() {
+        use axum::Json;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let router = axum::Router::new()
+            .route(
+                "/bot123:test/getFile",
+                post(|Json(body): Json<Value>| async move {
+                    let file_id = body
+                        .get("file_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let file_path = match file_id {
+                        "one_hop" => "photos/one_hop.jpg",
+                        _ => "photos/too_many.jpg",
+                    };
+                    Json(json!({
+                        "ok": true,
+                        "result": { "file_id": file_id, "file_path": file_path }
+                    }))
+                }),
+            )
+            .route(
+                "/file/bot123:test/photos/one_hop.jpg",
+                get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/cdn/final.jpg")]).into_response()
+                }),
+            )
+            .route(
+                "/cdn/final.jpg",
+                get(|| async { (StatusCode::OK, b"TGIMG".to_vec()).into_response() }),
+            )
+            .route(
+                "/file/bot123:test/photos/too_many.jpg",
+                get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/hop/1")]).into_response()
+                }),
+            )
+            .route(
+                "/hop/{n}",
+                get(
+                    |axum::extract::Path(n): axum::extract::Path<usize>| async move {
+                        if n < 8 {
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, format!("/hop/{}", n + 1))],
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, b"SHOULD_NOT_REACH".to_vec()).into_response()
+                        }
+                    },
+                ),
+            );
+        let (api_base, server) = spawn_mock_telegram_server(router).await;
+        let adapter = adapter_with_base(api_base);
+
+        // 1-hop local redirect succeeds.
+        let bytes = adapter
+            .download_file("one_hop")
+            .await
+            .expect("1-hop local redirect should succeed")
+            .expect("some bytes");
+        assert_eq!(bytes, b"TGIMG");
+
+        // >5 redirect hops is rejected by im_http_redirect_policy (default reqwest allows 10).
+        let err = adapter
+            .download_file("too_many")
+            .await
+            .expect_err("TelegramAdapter must reject redirect chains exceeding 5 hops");
+        assert!(matches!(err, ImError::Transport));
+
+        server.abort();
     }
 }

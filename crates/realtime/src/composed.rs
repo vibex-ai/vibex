@@ -467,6 +467,8 @@ fn standard_http_client() -> Result<&'static reqwest::Client, &'static str> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent(BOT_LIVE_GATEWAY_AGENT)
+                .connect_timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())
         })
@@ -480,6 +482,7 @@ fn direct_http_client() -> Result<&'static reqwest::Client, &'static str> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent(BOT_LIVE_GATEWAY_AGENT)
+                .connect_timeout(Duration::from_secs(15))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -880,6 +883,21 @@ async fn run_wav_stdout_command(
     run_wav_stdout_command_with_limit(program, args, timeout, MAX_TTS_RESPONSE_BYTES).await
 }
 
+#[cfg(unix)]
+fn kill_unix_process_group(child: &tokio::process::Child) {
+    if let Some(pid) = child.id()
+        && let Ok(pgid) = libc::pid_t::try_from(pid)
+        && pgid > 1
+    {
+        // SAFETY: `child` was placed in its own process group (`process_group(0)`)
+        // and has not been reaped while `child.id()` returns `Some(pid)`, so
+        // `-pgid` targets only this child's process group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
 async fn run_wav_stdout_command_with_limit(
     program: &std::path::Path,
     args: &[String],
@@ -889,6 +907,11 @@ async fn run_wav_stdout_command_with_limit(
     let mut cmd = tokio::process::Command::new(program);
     vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
     vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -927,6 +950,8 @@ async fn run_wav_stdout_command_with_limit(
     let wav = match tokio::time::timeout(timeout, read_and_wait).await {
         Ok(Some(wav)) => wav,
         Ok(None) | Err(_) => {
+            #[cfg(unix)]
+            kill_unix_process_group(&child);
             let _ = child.kill().await;
             let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
             return None;
@@ -1115,6 +1140,11 @@ async fn run_wav_file_command_with_limit(
     let mut cmd = tokio::process::Command::new(program);
     vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
     vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1127,6 +1157,8 @@ async fn run_wav_file_command_with_limit(
             }
             Ok(Ok(_)) => None,
             Ok(Err(_)) | Err(_) => {
+                #[cfg(unix)]
+                kill_unix_process_group(&child);
                 let _ = child.kill().await;
                 let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
                 None
@@ -1759,6 +1791,204 @@ mod tests {
             "directory must be rejected"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_http_client_does_not_follow_302_redirects() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_server = Arc::clone(&target_hits);
+        let target_server = tokio::spawn(async move {
+            while target_listener.accept().await.is_ok() {
+                target_hits_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_server = tokio::spawn(async move {
+            let (mut socket, _) = origin_listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut socket).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.flush().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), socket.read(&mut [0u8; 32])).await;
+        });
+
+        let client = standard_http_client().expect("standard client");
+        let response = client
+            .get(format!("http://{origin_addr}/start"))
+            .header("authorization", "Bearer secret-token")
+            .header("xi-api-key", "xi-secret-key")
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "standard_http_client must not follow 302 redirects"
+        );
+
+        let _ = origin_server.await;
+        target_server.abort();
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_is_gone_or_zombie(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only probes process existence without delivering a signal.
+        if unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next())
+                .is_some_and(|state| matches!(state, 'Z' | 'X'))
+        {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    struct GrandchildCleanupGuard {
+        pid_file: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl GrandchildCleanupGuard {
+        fn read_pid(&self) -> Option<libc::pid_t> {
+            std::fs::read_to_string(&self.pid_file)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<libc::pid_t>().ok())
+                .filter(|&pid| pid > 1)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for GrandchildCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.read_pid() {
+                // SAFETY: test cleanup for spawned background helper process.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            let _ = std::fs::remove_file(&self.pid_file);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_wav_commands_kill_unix_process_group_grandchildren() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-realtime-pgid-timeout-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = std::path::Path::new("/bin/sh");
+
+        // 1. Timed-out stdout command wrapper kills its background grandchild holding stdout.
+        let stdout_pid_guard = GrandchildCleanupGuard {
+            pid_file: dir.join("stdout-grandchild.pid"),
+        };
+        let stdout_args = vec![
+            "-c".to_string(),
+            format!(
+                "sleep 30 & printf '%s' \"$!\" > '{}'; wait",
+                stdout_pid_guard.pid_file.display()
+            ),
+        ];
+        let started = std::time::Instant::now();
+        let stdout_res = run_wav_stdout_command_with_limit(
+            sh,
+            &stdout_args,
+            Duration::from_millis(300),
+            64 * 1024,
+        )
+        .await;
+        assert!(
+            stdout_res.is_none(),
+            "timed-out stdout command must return None"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stdout timeout cleanup took too long: {:?}",
+            started.elapsed()
+        );
+        let stdout_grandchild = stdout_pid_guard
+            .read_pid()
+            .expect("stdout wrapper should have recorded grandchild PID before timeout");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !unix_pid_is_gone_or_zombie(stdout_grandchild)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            unix_pid_is_gone_or_zombie(stdout_grandchild),
+            "stdout grandchild pid {stdout_grandchild} must be killed with process group on timeout"
+        );
+
+        // 2. Timed-out file command wrapper kills its background grandchild and removes out_path.
+        let file_pid_guard = GrandchildCleanupGuard {
+            pid_file: dir.join("file-grandchild.pid"),
+        };
+        let out_path = dir.join("timeout-pgid.wav");
+        std::fs::write(&out_path, b"partial").unwrap();
+        let file_args = vec![
+            "-c".to_string(),
+            format!(
+                "sleep 30 & printf '%s' \"$!\" > '{}'; wait",
+                file_pid_guard.pid_file.display()
+            ),
+        ];
+        let started = std::time::Instant::now();
+        let file_res = run_wav_file_command_with_limit(
+            sh,
+            &file_args,
+            &out_path,
+            Duration::from_millis(300),
+            64 * 1024,
+        )
+        .await;
+        assert!(
+            file_res.is_none(),
+            "timed-out file command must return None"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "file timeout cleanup took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !out_path.exists(),
+            "out_path must be removed after file command timeout"
+        );
+        let file_grandchild = file_pid_guard
+            .read_pid()
+            .expect("file wrapper should have recorded grandchild PID before timeout");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !unix_pid_is_gone_or_zombie(file_grandchild) && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            unix_pid_is_gone_or_zombie(file_grandchild),
+            "file grandchild pid {file_grandchild} must be killed with process group on timeout"
+        );
+
+        drop(stdout_pid_guard);
+        drop(file_pid_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

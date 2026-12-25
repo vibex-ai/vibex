@@ -20,6 +20,7 @@ pub const DEFAULT_CLI_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_MAX_STDOUT_BYTES: usize = 10 * 1024 * 1024;
 pub const DEFAULT_MAX_STDERR_BYTES: usize = 1024 * 1024;
 pub const MAX_CONCURRENT_PER_HOST: usize = 3;
+const MAX_TRACKED_FORGE_HOSTS: usize = 256;
 const POST_EXIT_PIPE_IDLE_TIMEOUT: Duration = Duration::from_millis(200);
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(2_000);
 
@@ -146,6 +147,24 @@ impl TokioCliRunner {
             .host_semaphores
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        if guard.len() >= MAX_TRACKED_FORGE_HOSTS {
+            guard.retain(|_, sem| {
+                !(Arc::strong_count(sem) == 1 && sem.available_permits() == MAX_CONCURRENT_PER_HOST)
+            });
+            while guard.len() >= MAX_TRACKED_FORGE_HOSTS {
+                let Some(evict_key) = guard
+                    .iter()
+                    .find(|(_, sem)| Arc::strong_count(sem) == 1)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&evict_key);
+            }
+        }
         guard
             .entry(key)
             .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PER_HOST)))
@@ -165,6 +184,7 @@ impl TokioCliRunner {
         };
 
         let mut cmd = Command::new(&request.program);
+        vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
         cmd.args(&request.args)
             .stdin(if request.stdin.is_some() {
                 Stdio::piped()
@@ -1103,5 +1123,205 @@ mod tests {
                 "grandchild pid {grandchild_pid} should be killed with its process group on timeout"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn semaphore_for_host_prunes_idle_entries_at_cap_and_preserves_active_hosts() {
+        let runner = TokioCliRunner::new();
+
+        // Acquire permits on two active hosts so they stay in-flight.
+        let active_a_sem = runner.semaphore_for_host("active-a.example");
+        let active_a_permit = Arc::clone(&active_a_sem)
+            .acquire_owned()
+            .await
+            .expect("acquire active-a");
+        let active_b_sem = runner.semaphore_for_host("active-b.example");
+        let active_b_permit = Arc::clone(&active_b_sem)
+            .acquire_owned()
+            .await
+            .expect("acquire active-b");
+
+        // Fill up to the 256-host cap with idle hosts whose Arcs are dropped immediately.
+        for idx in 0..(MAX_TRACKED_FORGE_HOSTS - 2) {
+            let _ = runner.semaphore_for_host(&format!("idle-{idx}.example"));
+        }
+        assert_eq!(
+            runner
+                .host_semaphores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            MAX_TRACKED_FORGE_HOSTS
+        );
+
+        // Accessing an already-tracked host does not prune.
+        let _ = runner.semaphore_for_host("idle-0.example");
+        assert_eq!(
+            runner
+                .host_semaphores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            MAX_TRACKED_FORGE_HOSTS
+        );
+
+        // Adding a new host at the cap prunes all idle entries while keeping active hosts intact.
+        let new_sem = runner.semaphore_for_host("new-host.example");
+        assert_eq!(new_sem.available_permits(), MAX_CONCURRENT_PER_HOST);
+        {
+            let guard = runner
+                .host_semaphores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(guard.len(), 3);
+            assert!(guard.contains_key("active-a.example"));
+            assert!(guard.contains_key("active-b.example"));
+            assert!(guard.contains_key("new-host.example"));
+            assert!(!guard.contains_key("idle-0.example"));
+        }
+        assert!(Arc::ptr_eq(
+            &active_a_sem,
+            &runner.semaphore_for_host("active-a.example")
+        ));
+        assert!(Arc::ptr_eq(
+            &active_b_sem,
+            &runner.semaphore_for_host("active-b.example")
+        ));
+        assert_eq!(
+            active_a_sem.available_permits(),
+            MAX_CONCURRENT_PER_HOST - 1
+        );
+        assert_eq!(
+            active_b_sem.available_permits(),
+            MAX_CONCURRENT_PER_HOST - 1
+        );
+
+        drop(active_a_permit);
+        drop(active_b_permit);
+
+        // Fallback eviction: when all 256 entries have fewer than MAX_CONCURRENT_PER_HOST
+        // permits, an unheld entry (strong_count == 1) is evicted without disturbing held entries.
+        let runner_full = TokioCliRunner::new();
+        let mut held_permits = Vec::with_capacity(MAX_TRACKED_FORGE_HOSTS - 1);
+        let mut held_sems = Vec::with_capacity(MAX_TRACKED_FORGE_HOSTS - 1);
+        for idx in 0..(MAX_TRACKED_FORGE_HOSTS - 1) {
+            let sem = runner_full.semaphore_for_host(&format!("held-{idx}.example"));
+            let permit = Arc::clone(&sem)
+                .acquire_owned()
+                .await
+                .expect("acquire held");
+            held_sems.push(sem);
+            held_permits.push(permit);
+        }
+        {
+            let unheld = runner_full.semaphore_for_host("unheld-depleted.example");
+            let forgotten = unheld.acquire_owned().await.expect("acquire unheld");
+            forgotten.forget();
+        }
+        assert_eq!(
+            runner_full
+                .host_semaphores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            MAX_TRACKED_FORGE_HOSTS
+        );
+
+        let _replacement = runner_full.semaphore_for_host("replacement.example");
+        {
+            let guard = runner_full
+                .host_semaphores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(guard.len(), MAX_TRACKED_FORGE_HOSTS);
+            assert!(!guard.contains_key("unheld-depleted.example"));
+            assert!(guard.contains_key("replacement.example"));
+        }
+        for (idx, sem) in held_sems.iter().enumerate() {
+            assert!(Arc::ptr_eq(
+                sem,
+                &runner_full.semaphore_for_host(&format!("held-{idx}.example"))
+            ));
+        }
+        drop(held_permits);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "invoked as a child process by execute_uncached AppImage sanitization test"]
+    async fn execute_uncached_appimage_sanitization_helper() {
+        if std::env::var_os("VIBEX_TEST_FORGE_APPIMAGE").is_none() {
+            return;
+        }
+        let runner = TokioCliRunner::new();
+        let probe_script = "printf 'LD=%s|PYHOME=%s|PYPATH=%s|APPDIR=%s|APPIMAGE=%s|EXTRA=%s' \
+            \"${LD_LIBRARY_PATH:-<unset>}\" \
+            \"${PYTHONHOME:-<unset>}\" \
+            \"${PYTHONPATH:-<unset>}\" \
+            \"${APPDIR:-<unset>}\" \
+            \"${APPIMAGE:-<unset>}\" \
+            \"${FORGE_EXTRA_ENV:-<unset>}\"";
+
+        let sanitized = runner
+            .run(
+                CliRequest::new("sh", vec!["-c".into(), probe_script.into()])
+                    .with_env("FORGE_EXTRA_ENV", "explicit-value"),
+            )
+            .await
+            .expect("sanitized sh execution should succeed");
+        assert!(sanitized.success());
+        assert_eq!(
+            sanitized.stdout,
+            "LD=/opt/host/lib|PYHOME=<unset>|PYPATH=/opt/host/py|APPDIR=<unset>|APPIMAGE=<unset>|EXTRA=explicit-value"
+        );
+
+        // Explicit request.extra_env entries applied after sanitization must be preserved.
+        let overridden = runner
+            .run(
+                CliRequest::new("sh", vec!["-c".into(), probe_script.into()])
+                    .with_env("LD_LIBRARY_PATH", "/opt/explicit/lib")
+                    .with_env("PYTHONHOME", "/opt/explicit/python")
+                    .with_env("FORGE_EXTRA_ENV", "override-ok"),
+            )
+            .await
+            .expect("extra_env override execution should succeed");
+        assert!(overridden.success());
+        assert_eq!(
+            overridden.stdout,
+            "LD=/opt/explicit/lib|PYHOME=/opt/explicit/python|PYPATH=/opt/host/py|APPDIR=<unset>|APPIMAGE=<unset>|EXTRA=override-ok"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn execute_uncached_sanitizes_appimage_env_and_preserves_extra_env() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli_runner::tests::execute_uncached_appimage_sanitization_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_TEST_FORGE_APPIMAGE", "1")
+            .env("APPDIR", "/opt/.mount_vibex-forge-test")
+            .env("APPIMAGE", "/opt/Vibex.AppImage")
+            .env(
+                "LD_LIBRARY_PATH",
+                "/opt/.mount_vibex-forge-test/usr/lib:/opt/host/lib",
+            )
+            .env("PYTHONHOME", "/opt/.mount_vibex-forge-test/usr")
+            .env(
+                "PYTHONPATH",
+                "/opt/.mount_vibex-forge-test/usr/share/pyshared:/opt/host/py",
+            )
+            .output()
+            .expect("spawn forge AppImage sanitization test helper");
+        assert!(
+            output.status.success(),
+            "forge AppImage helper failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

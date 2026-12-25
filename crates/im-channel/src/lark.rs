@@ -65,6 +65,7 @@ impl LarkAdapter {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            .redirect(crate::im_http_redirect_policy())
             .build()
             .map_err(|_| ImError::Internal)?;
         Ok(Self {
@@ -1504,5 +1505,82 @@ mod tests {
             guard.last_error.as_ref().map(|e| e.code.as_str()),
             Some("ws_closed")
         );
+    }
+
+    #[tokio::test]
+    async fn lark_adapter_enforces_hardened_redirect_hop_limit_and_allows_local_redirect() {
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let router = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    axum::Json(json!({
+                        "code": 0,
+                        "tenant_access_token": "t-token",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_redir/resources/img_one_hop",
+                get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/cdn/final.jpg")]).into_response()
+                }),
+            )
+            .route(
+                "/cdn/final.jpg",
+                get(|| async { (StatusCode::OK, b"LARKIMG".to_vec()).into_response() }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_loop/resources/img_too_many",
+                get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/hop/1")]).into_response()
+                }),
+            )
+            .route(
+                "/hop/{n}",
+                get(
+                    |axum::extract::Path(n): axum::extract::Path<usize>| async move {
+                        if n < 8 {
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, format!("/hop/{}", n + 1))],
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, b"SHOULD_NOT_REACH".to_vec()).into_response()
+                        }
+                    },
+                ),
+            );
+        let (api_base, server) = spawn_mock_lark_server(router).await;
+        let adapter = mock_lark_adapter(api_base);
+
+        // 1-hop local redirect succeeds.
+        let one_hop_msg = json!({
+            "message_id": "om_redir",
+            "content": json!({ "image_key": "img_one_hop" }).to_string(),
+        });
+        let attachments = adapter.download_lark_attachments(&one_hop_msg).await;
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].bytes, b"LARKIMG");
+
+        // >5 redirect hops is rejected by im_http_redirect_policy (default reqwest allows 10).
+        let loop_msg = json!({
+            "message_id": "om_loop",
+            "content": json!({ "image_key": "img_too_many" }).to_string(),
+        });
+        assert!(
+            adapter
+                .download_lark_attachments(&loop_msg)
+                .await
+                .is_empty(),
+            "LarkAdapter must reject redirect chains exceeding 5 hops"
+        );
+
+        server.abort();
     }
 }
