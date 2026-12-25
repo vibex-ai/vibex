@@ -29,6 +29,12 @@ const MAX_OSC_BYTES: usize = 1 << 20;
 const MAX_CSI_BYTES: usize = 256;
 /// Largest title the scanner forwards. A title is painted in a tab, not stored.
 const MAX_TITLE_BYTES: usize = 1024;
+/// Largest number of colour queries retained per batch: enough for a full
+/// 256-slot palette dump plus foreground, background, cursor, and headroom.
+const MAX_COLOR_QUERIES: usize = 260;
+/// Capacity ceiling retained on the sequence scratch buffer once an aborted
+/// sequence returns to idle.
+const MAX_IDLE_BUFFER_CAPACITY: usize = 4096;
 
 /// The mouse-reporting dialects that extend the original X10 encoding.
 ///
@@ -141,6 +147,7 @@ impl TerminalSignalScanner {
                 ScanState::Csi => {
                     if byte == 0x1b {
                         // A new escape aborts the malformed CSI.
+                        self.reset_buffer();
                         self.state = ScanState::Escape;
                     } else if (0x40..=0x7e).contains(&byte) {
                         self.finish_csi(byte);
@@ -174,10 +181,12 @@ impl TerminalSignalScanner {
                     // The OSC is abandoned, but the byte after the ESC can
                     // still introduce a sequence of its own — a truncated
                     // title followed by `CSI ...` must not swallow the CSI.
-                    0x1b => self.state = ScanState::OscEscape,
+                    0x1b => {
+                        self.reset_buffer();
+                        self.state = ScanState::Escape;
+                    }
                     _ => {
-                        self.buffer.clear();
-                        self.overlong = false;
+                        self.reset_buffer();
                         self.state = ScanState::Escape;
                         self.consume_escape(byte);
                     }
@@ -196,21 +205,33 @@ impl TerminalSignalScanner {
         std::mem::take(&mut self.signals)
     }
 
+    fn reset_buffer(&mut self) {
+        self.buffer.clear();
+        if self.buffer.capacity() > MAX_IDLE_BUFFER_CAPACITY {
+            self.buffer.shrink_to(MAX_IDLE_BUFFER_CAPACITY);
+        }
+        self.overlong = false;
+    }
+
     fn consume_escape(&mut self, byte: u8) {
         match byte {
             b'[' => {
-                self.buffer.clear();
-                self.overlong = false;
+                self.reset_buffer();
                 self.state = ScanState::Csi;
             }
             b']' => {
-                self.buffer.clear();
-                self.overlong = false;
+                self.reset_buffer();
                 self.state = ScanState::Osc;
             }
             // A second ESC restarts the sequence; anything else ends it.
-            0x1b => self.state = ScanState::Escape,
-            _ => self.state = ScanState::Ground,
+            0x1b => {
+                self.reset_buffer();
+                self.state = ScanState::Escape;
+            }
+            _ => {
+                self.reset_buffer();
+                self.state = ScanState::Ground;
+            }
         }
     }
 
@@ -301,46 +322,46 @@ impl TerminalSignalScanner {
         }
     }
 
+    fn push_color_query(&mut self, query: TerminalColorQuery) {
+        if self.signals.color_queries.len() < MAX_COLOR_QUERIES {
+            self.signals.color_queries.push(query);
+        }
+    }
+
     /// `OSC 4 ; index ; ? [; index ; ?]` — a palette query.
     ///
     /// A set request (`4 ; index ; #rrggbb`) is left to the emulator: it owns
     /// the palette, and the host has no RGB to answer with beyond the theme.
     fn parse_palette(&mut self, rest: &[u8]) {
-        let fields = rest.split(|byte| *byte == b';').collect::<Vec<_>>();
-        let mut index = 0;
-        while index + 1 < fields.len() {
-            let slot = parse_decimal(fields[index]);
-            let query = fields[index + 1] == b"?";
-            if query && let Some(slot) = slot.and_then(|slot| u8::try_from(slot).ok()) {
-                self.signals
-                    .color_queries
-                    .push(TerminalColorQuery::Palette { index: slot });
+        let mut fields = rest.split(|byte| *byte == b';');
+        while let (Some(slot_bytes), Some(value_bytes)) = (fields.next(), fields.next()) {
+            if self.signals.color_queries.len() >= MAX_COLOR_QUERIES {
+                break;
             }
-            index += 2;
+            if value_bytes.trim_ascii() == b"?"
+                && let Some(slot) =
+                    parse_decimal(slot_bytes).and_then(|slot| u8::try_from(slot).ok())
+            {
+                self.push_color_query(TerminalColorQuery::Palette { index: slot });
+            }
         }
     }
 
     fn parse_color_query(&mut self, rest: &[u8], query: TerminalColorQuery) {
-        if rest.iter().all(|byte| matches!(byte, b'?' | b' ' | b'\t')) {
-            self.signals.color_queries.push(query);
+        if rest.trim_ascii() == b"?" {
+            self.push_color_query(query);
         }
     }
 }
 
 fn parse_decimal(bytes: &[u8]) -> Option<u32> {
-    let digits = bytes
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .copied()
-        .collect::<Vec<_>>();
-    if digits.is_empty() {
+    let digits = bytes.trim_ascii();
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    Some(digits.iter().fold(0_u32, |value, byte| {
-        value
-            .saturating_mul(10)
-            .saturating_add(u32::from(byte - b'0'))
-    }))
+    digits.iter().try_fold(0_u32, |value, &byte| {
+        value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))
+    })
 }
 
 #[cfg(test)]
@@ -464,5 +485,78 @@ mod tests {
         scanner.observe(&vec![b'A'; MAX_OSC_BYTES + 8]);
         scanner.observe(b"\x07");
         assert!(scanner.take().clipboard_store.is_none());
+    }
+
+    #[test]
+    fn rejects_empty_and_malformed_color_and_palette_queries() {
+        let mut scanner = TerminalSignalScanner::new();
+        scanner.observe(b"\x1b]10;\x07");
+        scanner.observe(b"\x1b]10;  \x07");
+        scanner.observe(b"\x1b]10;??\x07");
+        scanner.observe(b"\x1b]11;\x07");
+        scanner.observe(b"\x1b]12;   \x07");
+        scanner.observe(b"\x1b]4;1foo;?\x07");
+        scanner.observe(b"\x1b]4;999999999999999999999;?\x07");
+        scanner.observe(b"\x1b]4;256;?\x07");
+        scanner.observe(b"\x1b]4;1;??\x07");
+        scanner.observe(b"\x1b]4;1;\x07");
+        assert!(scanner.take().color_queries.is_empty());
+
+        scanner.observe(b"\x1b]10; ? \x07\x1b]4; 12 ; ? \x07");
+        assert_eq!(
+            scanner.take().color_queries,
+            vec![
+                TerminalColorQuery::Foreground,
+                TerminalColorQuery::Palette { index: 12 },
+            ]
+        );
+    }
+
+    #[test]
+    fn caps_color_queries_per_batch() {
+        let mut scanner = TerminalSignalScanner::new();
+        for _ in 0..(MAX_COLOR_QUERIES + 50) {
+            scanner.observe(b"\x1b]10;?\x07");
+        }
+        let queries = scanner.take().color_queries;
+        assert_eq!(queries.len(), MAX_COLOR_QUERIES);
+        assert!(
+            queries
+                .iter()
+                .all(|query| *query == TerminalColorQuery::Foreground)
+        );
+
+        // Multi-slot OSC 4 queries are also bounded to MAX_COLOR_QUERIES.
+        let mut payload = b"\x1b]4".to_vec();
+        for slot in 0..(MAX_COLOR_QUERIES + 40) {
+            payload.extend_from_slice(format!(";{};?", slot % 256).as_bytes());
+        }
+        payload.push(0x07);
+        scanner.observe(&payload);
+        assert_eq!(scanner.take().color_queries.len(), MAX_COLOR_QUERIES);
+    }
+
+    #[test]
+    fn aborted_sequences_clear_and_shrink_scratch_buffer() {
+        let mut scanner = TerminalSignalScanner::new();
+        scanner.observe(b"\x1b]52;c;");
+        scanner.observe(&vec![b'A'; MAX_IDLE_BUFFER_CAPACITY * 8]);
+        assert!(scanner.buffer.capacity() > MAX_IDLE_BUFFER_CAPACITY);
+
+        // ESC followed by a non-[/]/\ byte aborts the OSC back to Ground.
+        scanner.observe(b"\x1bX");
+        assert_eq!(scanner.state, ScanState::Ground);
+        assert!(scanner.buffer.is_empty());
+        assert!(!scanner.overlong);
+        assert!(scanner.buffer.capacity() <= MAX_IDLE_BUFFER_CAPACITY);
+
+        // Aborting a malformed CSI with ESC clears buffer and overlong too.
+        scanner.observe(b"\x1b[");
+        scanner.observe(&vec![b'1'; MAX_CSI_BYTES + 16]);
+        assert!(scanner.overlong);
+        scanner.observe(b"\x1bX");
+        assert_eq!(scanner.state, ScanState::Ground);
+        assert!(scanner.buffer.is_empty());
+        assert!(!scanner.overlong);
     }
 }

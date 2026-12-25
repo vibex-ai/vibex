@@ -135,7 +135,15 @@ impl ProgramStatusScanner {
         if bytes.is_empty() {
             return Vec::new();
         }
-        self.pending.extend_from_slice(bytes);
+        let slice = if self.pending.is_empty() {
+            let Some(first_esc) = bytes.iter().position(|&b| b == 0x1b) else {
+                return Vec::new();
+            };
+            &bytes[first_esc..]
+        } else {
+            bytes
+        };
+        self.pending.extend_from_slice(slice);
         let mut reports = Vec::new();
         let mut consumed = 0;
         while let Some(offset) = find(&self.pending[consumed..], INTRODUCER) {
@@ -191,7 +199,10 @@ impl ProgramStatusScanner {
     /// closes it cannot grow this buffer forever.
     fn cap(&mut self) {
         if self.pending.len() > MAX_PENDING {
-            self.pending.clear();
+            self.trim_partial_introducer();
+        }
+        if self.pending.capacity() > MAX_PENDING * 2 {
+            self.pending.shrink_to(MAX_PENDING);
         }
     }
 }
@@ -363,5 +374,58 @@ mod tests {
             scanner.push(&[b'x'; 1024]);
         }
         assert!(scanner.pending.len() <= MAX_PENDING);
+    }
+
+    #[test]
+    fn escape_free_bulk_output_does_not_allocate_pending() {
+        let mut scanner = ProgramStatusScanner::new();
+        let bulk = vec![b'a'; 256 * 1024];
+        assert!(scanner.push(&bulk).is_empty());
+        assert!(scanner.pending.is_empty());
+        assert_eq!(scanner.pending.capacity(), 0);
+    }
+
+    #[test]
+    fn bulk_prefix_before_valid_report_parses_cleanly_without_copying_prefix() {
+        let mut scanner = ProgramStatusScanner::new();
+        let mut chunk = vec![b'z'; 128 * 1024];
+        chunk.extend_from_slice(b"\x1b]7501;state=done:app=codex\x07");
+
+        let reports = scanner.push(&chunk);
+        assert_eq!(states(&reports), vec![ProgramState::Done]);
+        assert_eq!(reports[0].app, "codex");
+        assert!(scanner.pending.is_empty());
+        assert!(
+            scanner.pending.capacity() < 1024,
+            "bulk escape-free prefix should not be copied into pending"
+        );
+    }
+
+    #[test]
+    fn oversized_unterminated_sequence_preserves_trailing_partial_introducer() {
+        let mut scanner = ProgramStatusScanner::new();
+        let mut oversized = b"\x1b]7501;state=working:".to_vec();
+        oversized.resize(MAX_PENDING * 3, b'x');
+        oversized.extend_from_slice(b"\x1b]75");
+
+        assert!(scanner.push(&oversized).is_empty());
+        assert_eq!(scanner.pending.as_slice(), b"\x1b]75");
+        assert!(scanner.pending.capacity() <= MAX_PENDING * 2);
+
+        let reports = scanner.push(b"01;state=idle\x07");
+        assert_eq!(states(&reports), vec![ProgramState::Idle]);
+
+        // Also exercise the Incomplete -> cap() branch directly when an
+        // oversized unterminated report ends with a lone ESC partial introducer.
+        let mut esc_tail = b"\x1b]7501;state=working:".to_vec();
+        esc_tail.resize(MAX_PENDING * 3, b'y');
+        esc_tail.push(0x1b);
+
+        assert!(scanner.push(&esc_tail).is_empty());
+        assert_eq!(scanner.pending.as_slice(), b"\x1b");
+        assert!(scanner.pending.capacity() <= MAX_PENDING * 2);
+
+        let reports = scanner.push(b"]7501;state=idle\x07");
+        assert_eq!(states(&reports), vec![ProgramState::Idle]);
     }
 }

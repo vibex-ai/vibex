@@ -983,6 +983,7 @@ struct TrafficQuotaTracker {
     last_persisted_bytes: u64,
     last_persisted_daily_bytes: u64,
     last_persisted_at_ms: i64,
+    next_persist_seq: u64,
 }
 
 impl TrafficQuotaTracker {
@@ -1006,6 +1007,7 @@ impl TrafficQuotaTracker {
             last_persisted_bytes: 0,
             last_persisted_daily_bytes: 0,
             last_persisted_at_ms: now_ms,
+            next_persist_seq: 0,
         };
         if let Some(path) = config.traffic_state_path.as_deref()
             && let Some(loaded) = load_traffic_state(path)
@@ -1039,7 +1041,7 @@ impl TrafficQuotaTracker {
     fn refresh_period(
         &mut self,
         now_ms: i64,
-    ) -> (bool, Option<(PathBuf, PersistedTrafficQuotaState)>) {
+    ) -> (bool, Option<(u64, PathBuf, PersistedTrafficQuotaState)>) {
         let mut rolled = false;
         if self.limit_bytes.is_some()
             && let Some(current_period) = traffic_period_key(self.mode, self.reset_day, now_ms)
@@ -1104,9 +1106,15 @@ impl TrafficQuotaTracker {
         }
     }
 
-    fn snapshot_for_persist(&self, now_ms: i64) -> Option<(PathBuf, PersistedTrafficQuotaState)> {
+    fn snapshot_for_persist(
+        &mut self,
+        now_ms: i64,
+    ) -> Option<(u64, PathBuf, PersistedTrafficQuotaState)> {
         let path = self.state_path.clone()?;
+        self.next_persist_seq = self.next_persist_seq.saturating_add(1);
+        let seq = self.next_persist_seq;
         Some((
+            seq,
             path,
             PersistedTrafficQuotaState {
                 version: 1,
@@ -1124,7 +1132,7 @@ impl TrafficQuotaTracker {
         &mut self,
         now_ms: i64,
         force: bool,
-    ) -> Option<(PathBuf, PersistedTrafficQuotaState)> {
+    ) -> Option<(u64, PathBuf, PersistedTrafficQuotaState)> {
         self.state_path.as_ref()?;
         let delta_primary = self.used_bytes.saturating_sub(self.last_persisted_bytes);
         let delta_daily = self
@@ -1163,26 +1171,55 @@ fn load_traffic_state(path: &FsPath) -> Option<PersistedTrafficQuotaState> {
     }
 }
 
-fn persist_traffic_state(path: &FsPath, state: &PersistedTrafficQuotaState) {
+fn persist_traffic_state(path: &FsPath, state: &PersistedTrafficQuotaState, seq: u64) -> bool {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && let Err(err) = std::fs::create_dir_all(parent)
     {
         warn!(error = %err, "relay traffic state directory could not be created");
-        return;
+        return false;
     }
     let Ok(payload) = serde_json::to_vec_pretty(state) else {
-        return;
+        return false;
     };
-    let tmp_path = path.with_extension("json.tmp");
-    if let Err(err) = std::fs::write(&tmp_path, payload) {
-        warn!(error = %err, "relay traffic state temp file could not be written");
-        return;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(std::borrow::Cow::Borrowed("traffic-state.json"));
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&tmp_name),
+        _ => PathBuf::from(&tmp_name),
+    };
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_options.mode(0o600);
     }
+    let mut file = match open_options.open(&tmp_path) {
+        Ok(file) => file,
+        Err(err) => {
+            warn!(error = %err, "relay traffic state temp file could not be created");
+            return false;
+        }
+    };
+    if let Err(err) = std::io::Write::write_all(&mut file, &payload).and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        warn!(error = %err, "relay traffic state temp file could not be written");
+        return false;
+    }
+    drop(file);
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         warn!(error = %err, "relay traffic state file could not be updated");
+        return false;
     }
+    true
 }
 
 fn traffic_period_key(
@@ -1306,6 +1343,10 @@ struct RelayServerInner {
     room_daily_traffic: std::sync::Mutex<RoomDailyTrafficTable>,
     /// Cumulative traffic quota state (disabled by default).
     traffic_quota: std::sync::Mutex<TrafficQuotaTracker>,
+    /// Serializes traffic quota persistence and tracks the highest persisted
+    /// sequence number, kept separate from `traffic_quota` so in-memory byte
+    /// accounting never blocks on disk fsync.
+    traffic_persist_gate: std::sync::Mutex<u64>,
     /// Broadcasts `true` as soon as the configured traffic quota is exceeded,
     /// allowing active sockets to terminate immediately.
     traffic_exhausted_tx: watch::Sender<bool>,
@@ -1513,6 +1554,7 @@ impl RelayServerState {
                     bytes_by_room: HashMap::new(),
                 }),
                 traffic_quota: std::sync::Mutex::new(tracker),
+                traffic_persist_gate: std::sync::Mutex::new(0),
                 traffic_exhausted_tx,
                 clock_offset_ms: AtomicI64::new(0),
                 push: Mutex::new(PushState::default()),
@@ -1543,6 +1585,25 @@ impl RelayServerState {
         self.inner.traffic_exhausted_tx.subscribe()
     }
 
+    fn persist_traffic_snapshot(
+        &self,
+        seq: u64,
+        path: &FsPath,
+        state: &PersistedTrafficQuotaState,
+    ) {
+        let mut last_seq = self
+            .inner
+            .traffic_persist_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if seq <= *last_seq {
+            return;
+        }
+        if persist_traffic_state(path, state, seq) {
+            *last_seq = seq;
+        }
+    }
+
     fn traffic_quota_status(&self) -> RelayTrafficQuotaStatus {
         if !self.config().has_global_traffic_limit() {
             return RelayTrafficQuotaStatus::default();
@@ -1554,8 +1615,8 @@ impl RelayServerState {
             (tracker.status(), persist, tracker.is_exceeded())
         };
         self.sync_traffic_exhausted_signal(exhausted);
-        if let Some((path, snapshot)) = persist {
-            persist_traffic_state(&path, &snapshot);
+        if let Some((seq, path, snapshot)) = persist {
+            self.persist_traffic_snapshot(seq, &path, &snapshot);
         }
         status
     }
@@ -1571,8 +1632,8 @@ impl RelayServerState {
             (tracker.is_exceeded(), persist)
         };
         self.sync_traffic_exhausted_signal(exceeded);
-        if let Some((path, snapshot)) = persist {
-            persist_traffic_state(&path, &snapshot);
+        if let Some((seq, path, snapshot)) = persist {
+            self.persist_traffic_snapshot(seq, &path, &snapshot);
         }
         if exceeded {
             return Err(traffic_limit_exceeded_error());
@@ -1624,8 +1685,8 @@ impl RelayServerState {
                 )
             }
         };
-        if let Some((path, snapshot)) = persist {
-            persist_traffic_state(&path, &snapshot);
+        if let Some((seq, path, snapshot)) = persist {
+            self.persist_traffic_snapshot(seq, &path, &snapshot);
         }
         self.sync_traffic_exhausted_signal(exceeded);
         if newly_exceeded {
@@ -7931,5 +7992,157 @@ mod tests {
             1,
             "the receiving PC is not charged"
         );
+    }
+
+    #[test]
+    fn persist_traffic_snapshot_skips_stale_out_of_order_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("traffic.json");
+
+        let mut config = test_config();
+        config.max_traffic_bytes = Some(100_000_000);
+        config.traffic_limit_mode = RelayTrafficLimitMode::Monthly;
+        config.traffic_state_path = Some(state_path.clone());
+        let state = RelayServerState::new(config);
+
+        let snapshot = |used_bytes: u64, updated_at_ms: i64| PersistedTrafficQuotaState {
+            version: 1,
+            mode: RelayTrafficLimitMode::Monthly,
+            period: Some("2026-12".to_string()),
+            used_bytes,
+            daily_period: None,
+            daily_used_bytes: 0,
+            updated_at_ms,
+        };
+
+        // Persist a newer snapshot first, then deliver stale and duplicate
+        // sequence numbers out of order.
+        state.persist_traffic_snapshot(5, &state_path, &snapshot(5_000_000, 5_000));
+        state.persist_traffic_snapshot(3, &state_path, &snapshot(3_000_000, 3_000));
+        state.persist_traffic_snapshot(5, &state_path, &snapshot(123, 5_001));
+
+        let loaded = load_traffic_state(&state_path).expect("state file must contain valid JSON");
+        assert_eq!(loaded.used_bytes, 5_000_000);
+        assert_eq!(loaded.updated_at_ms, 5_000);
+
+        // A strictly newer snapshot (e.g. post-rollover reset to 0) succeeds.
+        state.persist_traffic_snapshot(6, &state_path, &snapshot(0, 6_000));
+        let loaded = load_traffic_state(&state_path).expect("rolled state must be valid JSON");
+        assert_eq!(loaded.used_bytes, 0);
+        assert_eq!(loaded.updated_at_ms, 6_000);
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["traffic.json".to_string()]);
+    }
+
+    #[test]
+    fn concurrent_traffic_snapshot_persists_keep_highest_seq_0600_mode_and_no_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("traffic.json");
+
+        let mut config = test_config();
+        config.max_traffic_bytes = Some(100_000_000);
+        config.traffic_limit_mode = RelayTrafficLimitMode::Total;
+        config.traffic_state_path = Some(state_path.clone());
+        let state = RelayServerState::new(config);
+
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 6;
+        const MAX_SEQ: u64 = (THREADS * ROUNDS) as u64;
+        let barrier = std::sync::Barrier::new(THREADS);
+
+        std::thread::scope(|scope| {
+            for thread_idx in 0..THREADS {
+                let state = state.clone();
+                let state_path = state_path.clone();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for round in 0..ROUNDS {
+                        // Interleave sequence numbers across threads so writes
+                        // contend heavily and arrive out of order.
+                        let seq = (round * THREADS + (THREADS - 1 - thread_idx) + 1) as u64;
+                        let snapshot = PersistedTrafficQuotaState {
+                            version: 1,
+                            mode: RelayTrafficLimitMode::Total,
+                            period: None,
+                            used_bytes: seq * 1_024,
+                            daily_period: None,
+                            daily_used_bytes: 0,
+                            updated_at_ms: seq as i64 * 100,
+                        };
+                        state.persist_traffic_snapshot(seq, &state_path, &snapshot);
+                    }
+                });
+            }
+        });
+
+        let loaded = load_traffic_state(&state_path).expect("state file must contain valid JSON");
+        assert_eq!(loaded.used_bytes, MAX_SEQ * 1_024);
+        assert_eq!(loaded.updated_at_ms, MAX_SEQ as i64 * 100);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["traffic.json".to_string()]);
+
+        // Also verify concurrent end-to-end record_traffic_bytes flushes leave
+        // valid JSON matching the final cumulative total and no temp files.
+        let dir2 = tempfile::tempdir().unwrap();
+        let state_path2 = dir2.path().join("traffic.json");
+        let mut config2 = test_config();
+        config2.max_traffic_bytes = Some(100 * TRAFFIC_PERSIST_MIN_BYTES);
+        config2.traffic_limit_mode = RelayTrafficLimitMode::Total;
+        config2.traffic_state_path = Some(state_path2.clone());
+        let state2 = RelayServerState::new(config2);
+        let barrier2 = std::sync::Barrier::new(THREADS);
+
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let state = state2.clone();
+                let barrier = &barrier2;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..3 {
+                        assert!(state.record_traffic_bytes(TRAFFIC_PERSIST_MIN_BYTES as usize));
+                    }
+                });
+            }
+        });
+
+        let loaded2 =
+            load_traffic_state(&state_path2).expect("concurrent record_traffic_bytes valid JSON");
+        assert_eq!(
+            loaded2.used_bytes,
+            (THREADS * 3) as u64 * TRAFFIC_PERSIST_MIN_BYTES
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path2)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries2: Vec<String> = std::fs::read_dir(dir2.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries2, vec!["traffic.json".to_string()]);
     }
 }
