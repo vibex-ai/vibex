@@ -811,6 +811,12 @@ impl TelegramAdapter {
         let Some(path) = file.get("file_path").and_then(Value::as_str) else {
             return Ok(None);
         };
+        let Some(encoded_path) = crate::adapter::percent_encode_relative_path(path) else {
+            return Err(ImError::ProviderRejected {
+                code: "telegram_file_path_invalid".to_string(),
+                message: "Telegram returned an invalid file path".to_string(),
+            });
+        };
         let declared = file.get("file_size").and_then(Value::as_i64).unwrap_or(0);
         if declared > MAX_ATTACHMENT_BYTES as i64 {
             return Err(ImError::ProviderRejected {
@@ -821,21 +827,48 @@ impl TelegramAdapter {
         let response = self
             .client
             .get(format!(
-                "{}/file/bot{}/{path}",
+                "{}/file/bot{}/{encoded_path}",
                 self.api_base.trim_end_matches('/'),
                 self.token
             ))
             .send()
             .await
             .map_err(|_| ImError::Transport)?;
-        let bytes = response.bytes().await.map_err(|_| ImError::Transport)?;
-        if bytes.len() > MAX_ATTACHMENT_BYTES {
-            return Err(ImError::ProviderRejected {
-                code: "telegram_attachment_too_large".to_string(),
-                message: "the file is larger than this channel accepts".to_string(),
-            });
-        }
-        Ok(Some(bytes.to_vec()))
+        let bytes =
+            match crate::adapter::read_bounded_response_bytes(response, MAX_ATTACHMENT_BYTES).await
+            {
+                Ok(bytes) => bytes,
+                Err(crate::adapter::BoundedDownloadError::HttpStatus(status)) => {
+                    tracing::warn!(
+                        channel_id = %self.channel_id,
+                        file_id,
+                        status = %status,
+                        "Telegram attachment download returned non-success HTTP status"
+                    );
+                    if status == reqwest::StatusCode::UNAUTHORIZED
+                        || status == reqwest::StatusCode::FORBIDDEN
+                    {
+                        return Err(ImError::AuthFailed);
+                    }
+                    return Err(ImError::ProviderRejected {
+                        code: format!("telegram_file_http_{}", status.as_u16()),
+                        message: format!(
+                            "Telegram file download failed with HTTP {}",
+                            status.as_u16()
+                        ),
+                    });
+                }
+                Err(crate::adapter::BoundedDownloadError::TooLarge) => {
+                    return Err(ImError::ProviderRejected {
+                        code: "telegram_attachment_too_large".to_string(),
+                        message: "the file is larger than this channel accepts".to_string(),
+                    });
+                }
+                Err(crate::adapter::BoundedDownloadError::Transport) => {
+                    return Err(ImError::Transport);
+                }
+            };
+        Ok(Some(bytes))
     }
 
     pub async fn is_group_trigger(&self, text: &str) -> bool {
@@ -1203,5 +1236,287 @@ mod tests {
             }
         });
         assert!(adapter.parse_update(&bot_message).await.is_none());
+    }
+
+    async fn spawn_mock_telegram_server(
+        router: axum::Router,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock telegram server");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn adapter_with_base(api_base: String) -> TelegramAdapter {
+        TelegramAdapter::new(
+            ImChannelId::new(),
+            "123:test".to_string(),
+            "-100123".to_string(),
+            true,
+            Some(api_base),
+            Arc::new(Mutex::new(ImChannelStatus::default())),
+        )
+        .expect("adapter")
+    }
+
+    #[tokio::test]
+    async fn download_file_rejects_non_2xx_http_responses() {
+        use axum::Json;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let router = axum::Router::new()
+            .route(
+                "/bot123:test/getFile",
+                post(|Json(body): Json<Value>| async move {
+                    let file_id = body
+                        .get("file_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let path = match file_id {
+                        "missing" => "photos/missing.jpg",
+                        "server_err" => "photos/err.jpg",
+                        "unauth" => "photos/unauth.jpg",
+                        _ => "photos/other.jpg",
+                    };
+                    Json(json!({
+                        "ok": true,
+                        "result": { "file_id": file_id, "file_path": path }
+                    }))
+                }),
+            )
+            .route(
+                "/file/bot123:test/photos/missing.jpg",
+                get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        r#"{"ok":false,"error_code":404,"description":"Not Found"}"#,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/file/bot123:test/photos/err.jpg",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "<html><body>500 Error</body></html>",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/file/bot123:test/photos/unauth.jpg",
+                get(|| async { (StatusCode::UNAUTHORIZED, "unauthorized").into_response() }),
+            );
+        let (api_base, server) = spawn_mock_telegram_server(router).await;
+        let adapter = adapter_with_base(api_base);
+
+        let err_404 = adapter
+            .download_file("missing")
+            .await
+            .expect_err("404 must fail");
+        assert!(matches!(
+            err_404,
+            ImError::ProviderRejected { ref code, .. } if code == "telegram_file_http_404"
+        ));
+
+        let err_500 = adapter
+            .download_file("server_err")
+            .await
+            .expect_err("500 must fail");
+        assert!(matches!(
+            err_500,
+            ImError::ProviderRejected { ref code, .. } if code == "telegram_file_http_500"
+        ));
+
+        let err_401 = adapter
+            .download_file("unauth")
+            .await
+            .expect_err("401 must fail");
+        assert!(matches!(err_401, ImError::AuthFailed));
+
+        // parse_update must not attach 404 error text as a fake image.
+        let update = json!({
+            "update_id": 100,
+            "message": {
+                "message_id": 10,
+                "date": 1,
+                "caption": "look",
+                "chat": { "id": -100123, "type": "private" },
+                "from": { "id": 123, "is_bot": false, "first_name": "Ada" },
+                "photo": [{ "file_id": "missing", "file_size": 128 }]
+            }
+        });
+        let inbound = adapter.parse_update(&update).await.expect("inbound");
+        assert!(inbound.attachments.is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_file_stream_caps_oversized_responses_and_content_length() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Json;
+        use axum::body::Body;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let streamed_bytes = Arc::new(AtomicUsize::new(0));
+        let streamed_bytes_handler = Arc::clone(&streamed_bytes);
+
+        let router = axum::Router::new()
+            .route(
+                "/bot123:test/getFile",
+                post(|Json(body): Json<Value>| async move {
+                    let file_id = body
+                        .get("file_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let path = match file_id {
+                        "stream_huge" => "documents/huge.bin",
+                        "cl_huge" => "documents/cl_huge.bin",
+                        _ => "documents/other.bin",
+                    };
+                    Json(json!({
+                        "ok": true,
+                        "result": { "file_id": file_id, "file_path": path }
+                    }))
+                }),
+            )
+            .route(
+                "/file/bot123:test/documents/huge.bin",
+                get(move || {
+                    let counter = Arc::clone(&streamed_bytes_handler);
+                    async move {
+                        let chunk = vec![b'z'; 256 * 1024];
+                        let total_chunks = 400_usize; // 100 MiB if not aborted
+                        let stream = futures_util::stream::unfold(0_usize, move |sent| {
+                            let counter = Arc::clone(&counter);
+                            let chunk = chunk.clone();
+                            async move {
+                                if sent >= total_chunks {
+                                    return None;
+                                }
+                                counter.fetch_add(chunk.len(), Ordering::SeqCst);
+                                Some((Ok::<_, std::io::Error>(chunk), sent + 1))
+                            }
+                        });
+                        (StatusCode::OK, Body::from_stream(stream)).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/file/bot123:test/documents/cl_huge.bin",
+                get(|| async {
+                    let declared = MAX_ATTACHMENT_BYTES + 1024;
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_LENGTH, declared.to_string())],
+                        vec![b'q'; declared],
+                    )
+                        .into_response()
+                }),
+            );
+        let (api_base, server) = spawn_mock_telegram_server(router).await;
+        let adapter = adapter_with_base(api_base);
+
+        let stream_err = adapter
+            .download_file("stream_huge")
+            .await
+            .expect_err("oversized stream must fail");
+        assert!(matches!(
+            stream_err,
+            ImError::ProviderRejected { ref code, .. } if code == "telegram_attachment_too_large"
+        ));
+        let produced = streamed_bytes.load(Ordering::SeqCst);
+        assert!(
+            produced > MAX_ATTACHMENT_BYTES && produced < 30 * 1024 * 1024,
+            "streaming download should abort near MAX_ATTACHMENT_BYTES without reading 100 MiB, produced={produced}"
+        );
+
+        let cl_err = adapter
+            .download_file("cl_huge")
+            .await
+            .expect_err("oversized content-length must fail");
+        assert!(matches!(
+            cl_err,
+            ImError::ProviderRejected { ref code, .. } if code == "telegram_attachment_too_large"
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_file_encodes_path_segments_and_returns_valid_bytes() {
+        use axum::Json;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+
+        let captured_uri = Arc::new(Mutex::new(None::<String>));
+        let captured_uri_handler = Arc::clone(&captured_uri);
+
+        let router = axum::Router::new()
+            .route(
+                "/bot123:test/getFile",
+                post(|Json(body): Json<Value>| async move {
+                    let file_id = body
+                        .get("file_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let file_path = match file_id {
+                        "traversal_file" => "photos/../secret.jpg",
+                        _ => "photos/my file?foo=1#frag.jpg",
+                    };
+                    Json(json!({
+                        "ok": true,
+                        "result": {
+                            "file_id": file_id,
+                            "file_path": file_path
+                        }
+                    }))
+                }),
+            )
+            .fallback(move |req: axum::extract::Request| {
+                let captured = Arc::clone(&captured_uri_handler);
+                async move {
+                    *captured.lock().unwrap() = Some(req.uri().to_string());
+                    (StatusCode::OK, b"JPEGDATA".to_vec()).into_response()
+                }
+            });
+        let (api_base, server) = spawn_mock_telegram_server(router).await;
+        let adapter = adapter_with_base(api_base);
+
+        let bytes = adapter
+            .download_file("ok_file")
+            .await
+            .expect("download ok")
+            .expect("some bytes");
+        assert_eq!(bytes, b"JPEGDATA");
+        assert_eq!(
+            captured_uri.lock().unwrap().as_deref(),
+            Some("/file/bot123:test/photos/my%20file%3Ffoo%3D1%23frag.jpg")
+        );
+
+        *captured_uri.lock().unwrap() = None;
+        let traversal_err = adapter
+            .download_file("traversal_file")
+            .await
+            .expect_err("traversal path must be rejected");
+        assert!(matches!(
+            traversal_err,
+            ImError::ProviderRejected { ref code, .. } if code == "telegram_file_path_invalid"
+        ));
+        assert_eq!(*captured_uri.lock().unwrap(), None);
+
+        server.abort();
     }
 }

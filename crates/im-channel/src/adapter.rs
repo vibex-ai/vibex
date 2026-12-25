@@ -125,6 +125,83 @@ pub trait ImAdapter: Send + Sync + 'static {
     }
 }
 
+/// Failure modes when streaming an attachment download with a hard byte cap.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedDownloadError {
+    HttpStatus(reqwest::StatusCode),
+    TooLarge,
+    Transport,
+}
+
+/// Reads an HTTP response body only on 2xx status while enforcing `max_bytes`
+/// upfront via `Content-Length` and incrementally per streamed chunk.
+pub(crate) async fn read_bounded_response_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedDownloadError> {
+    let status = response.status();
+    if !status.is_success() {
+        return Err(BoundedDownloadError::HttpStatus(status));
+    }
+    if let Some(content_length) = response.content_length()
+        && content_length > max_bytes as u64
+    {
+        return Err(BoundedDownloadError::TooLarge);
+    }
+    let initial_capacity = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| BoundedDownloadError::Transport)?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BoundedDownloadError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// Percent-encodes a single URL path segment using RFC 3986 unreserved bytes,
+/// returning `None` for empty or dot (`.` / `..`) segments that WHATWG URL
+/// normalization would collapse even if percent-encoded.
+pub(crate) fn percent_encode_path_segment(value: &str) -> Option<String> {
+    if value.is_empty() || matches!(value, "." | "..") {
+        return None;
+    }
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+    }
+    Some(encoded)
+}
+
+/// Percent-encodes each segment of a slash-delimited relative URL path,
+/// returning `None` if the path is empty or contains `.` / `..` segments.
+pub(crate) fn percent_encode_relative_path(path: &str) -> Option<String> {
+    let mut segments = Vec::new();
+    for segment in path.trim_start_matches('/').split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        segments.push(percent_encode_path_segment(segment)?);
+    }
+    (!segments.is_empty()).then(|| segments.join("/"))
+}
+
 /// Encodes a `multipart/form-data` request body with text fields and one binary file part.
 pub(crate) fn encode_multipart_form_data(
     fields: &[(&str, &str)],
@@ -189,5 +266,26 @@ mod tests {
         assert!(text.contains("name=\"photo\"; filename=\"surface1.png\""));
         assert!(text.contains("Content-Type: image/png"));
         assert!(text.ends_with(&format!("--{boundary}--\r\n")));
+    }
+
+    #[test]
+    fn percent_encodes_path_segments_and_relative_paths() {
+        assert_eq!(
+            percent_encode_path_segment("om_123-abc.v1~").as_deref(),
+            Some("om_123-abc.v1~")
+        );
+        assert_eq!(percent_encode_path_segment(""), None);
+        assert_eq!(percent_encode_path_segment("."), None);
+        assert_eq!(percent_encode_path_segment(".."), None);
+        assert_eq!(
+            percent_encode_path_segment("om_1/../secret?a=1#frag").as_deref(),
+            Some("om_1%2F..%2Fsecret%3Fa%3D1%23frag")
+        );
+        assert_eq!(
+            percent_encode_relative_path("/photos/my file?x=1#y.jpg").as_deref(),
+            Some("photos/my%20file%3Fx%3D1%23y.jpg")
+        );
+        assert_eq!(percent_encode_relative_path("photos/../secret.png"), None);
+        assert_eq!(percent_encode_relative_path("///"), None);
     }
 }

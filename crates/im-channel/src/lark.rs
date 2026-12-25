@@ -346,11 +346,17 @@ impl LarkAdapter {
         }
         let token = self.tenant_token().await?;
         let body = message_body(text, buttons);
+        let Some(encoded_message_id) = crate::adapter::percent_encode_path_segment(message_id)
+        else {
+            return Err(ImError::ConfigurationInvalid(
+                "Lark message id is invalid".to_string(),
+            ));
+        };
         let response = self
             .client
             .put(format!(
-                "{}/open-apis/im/v1/messages/{message_id}",
-                self.api_base
+                "{}/open-apis/im/v1/messages/{encoded_message_id}",
+                self.api_base.trim_end_matches('/')
             ))
             .bearer_auth(token)
             .json(&json!({
@@ -371,9 +377,17 @@ impl LarkAdapter {
         let token = self.tenant_token().await?;
         let mut chat_title = None;
         if let Some(chat_id) = self.chat_id.as_deref() {
+            let Some(encoded_chat_id) = crate::adapter::percent_encode_path_segment(chat_id) else {
+                return Err(ImError::ConfigurationInvalid(
+                    "Lark chat id is invalid".to_string(),
+                ));
+            };
             let response = self
                 .client
-                .get(format!("{}/open-apis/im/v1/chats/{chat_id}", self.api_base))
+                .get(format!(
+                    "{}/open-apis/im/v1/chats/{encoded_chat_id}",
+                    self.api_base.trim_end_matches('/')
+                ))
                 .bearer_auth(token)
                 .send()
                 .await
@@ -551,22 +565,75 @@ impl LarkAdapter {
         let Ok(token) = self.tenant_token().await else {
             return Vec::new();
         };
-        let response = self
+        let (Some(encoded_message_id), Some(encoded_file_key)) = (
+            crate::adapter::percent_encode_path_segment(message_id),
+            crate::adapter::percent_encode_path_segment(file_key),
+        ) else {
+            tracing::warn!(
+                channel_id = %self.channel_id,
+                message_id,
+                file_key,
+                "Lark attachment download skipped due to invalid path segment"
+            );
+            return Vec::new();
+        };
+        let response = match self
             .client
             .get(format!(
-                "{}/open-apis/im/v1/messages/{message_id}/resources/{file_key}?type={resource_type}",
-                self.api_base
+                "{}/open-apis/im/v1/messages/{encoded_message_id}/resources/{encoded_file_key}?type={resource_type}",
+                self.api_base.trim_end_matches('/')
             ))
             .bearer_auth(token)
             .send()
-            .await;
-        let Ok(response) = response else {
-            return Vec::new();
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(
+                    channel_id = %self.channel_id,
+                    message_id,
+                    file_key,
+                    error = %error,
+                    "Lark attachment download request failed"
+                );
+                return Vec::new();
+            }
         };
-        let Ok(bytes) = response.bytes().await else {
-            return Vec::new();
-        };
-        if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+        let bytes =
+            match crate::adapter::read_bounded_response_bytes(response, MAX_ATTACHMENT_BYTES).await
+            {
+                Ok(bytes) => bytes,
+                Err(crate::adapter::BoundedDownloadError::HttpStatus(status)) => {
+                    tracing::warn!(
+                        channel_id = %self.channel_id,
+                        message_id,
+                        file_key,
+                        status = %status,
+                        "Lark attachment download returned non-success HTTP status"
+                    );
+                    return Vec::new();
+                }
+                Err(crate::adapter::BoundedDownloadError::TooLarge) => {
+                    tracing::warn!(
+                        channel_id = %self.channel_id,
+                        message_id,
+                        file_key,
+                        max_bytes = MAX_ATTACHMENT_BYTES,
+                        "Lark attachment download exceeded maximum size"
+                    );
+                    return Vec::new();
+                }
+                Err(crate::adapter::BoundedDownloadError::Transport) => {
+                    tracing::warn!(
+                        channel_id = %self.channel_id,
+                        message_id,
+                        file_key,
+                        "Lark attachment download stream failed"
+                    );
+                    return Vec::new();
+                }
+            };
+        if bytes.is_empty() {
             return Vec::new();
         }
         vec![ImAttachment {
@@ -592,7 +659,7 @@ impl LarkAdapter {
                         "application/octet-stream".to_string()
                     }
                 }),
-            bytes: bytes.to_vec(),
+            bytes,
         }]
     }
 
@@ -912,5 +979,246 @@ mod tests {
         assert_eq!(frame.method, 1);
         assert_eq!(frame.payload_type, "event");
         assert_eq!(frame.payload, br#"{"header":{"event_type":"x"}}"#.to_vec());
+    }
+
+    async fn spawn_mock_lark_server(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock lark server");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn mock_lark_adapter(api_base: String) -> LarkAdapter {
+        LarkAdapter::new(
+            ImChannelId::new(),
+            "cli_test".to_string(),
+            "secret".to_string(),
+            Some("oc_test".to_string()),
+            Some(api_base),
+            Arc::new(Mutex::new(ImChannelStatus::default())),
+        )
+        .expect("adapter")
+    }
+
+    #[tokio::test]
+    async fn attachment_download_rejects_non_2xx_http_responses() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let router = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    axum::Json(json!({
+                        "code": 0,
+                        "tenant_access_token": "t-token",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_404/resources/img_missing",
+                get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        r#"{"code":234001,"msg":"resource not found"}"#,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_500/resources/img_err",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "<html><body>500 Internal Server Error</body></html>",
+                    )
+                        .into_response()
+                }),
+            );
+        let (api_base, server) = spawn_mock_lark_server(router).await;
+        let adapter = mock_lark_adapter(api_base);
+
+        for (message_id, image_key) in [("om_404", "img_missing"), ("om_500", "img_err")] {
+            let message = json!({
+                "message_id": message_id,
+                "content": json!({ "image_key": image_key }).to_string(),
+            });
+            let attachments = adapter.download_lark_attachments(&message).await;
+            assert!(
+                attachments.is_empty(),
+                "non-2xx response for {message_id}/{image_key} must not become an attachment"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn attachment_download_stream_caps_oversized_responses_and_content_length() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::body::Body;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let streamed_bytes = Arc::new(AtomicUsize::new(0));
+        let streamed_bytes_handler = Arc::clone(&streamed_bytes);
+        let content_length_served = Arc::new(AtomicUsize::new(0));
+        let content_length_handler = Arc::clone(&content_length_served);
+
+        let router = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    axum::Json(json!({
+                        "code": 0,
+                        "tenant_access_token": "t-token",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_stream/resources/file_huge",
+                get(move || {
+                    let counter = Arc::clone(&streamed_bytes_handler);
+                    async move {
+                        let chunk = vec![b'x'; 256 * 1024];
+                        let total_chunks = 400_usize; // 100 MiB if not aborted
+                        let stream = futures_util::stream::unfold(0_usize, move |sent| {
+                            let counter = Arc::clone(&counter);
+                            let chunk = chunk.clone();
+                            async move {
+                                if sent >= total_chunks {
+                                    return None;
+                                }
+                                counter.fetch_add(chunk.len(), Ordering::SeqCst);
+                                Some((Ok::<_, std::io::Error>(chunk), sent + 1))
+                            }
+                        });
+                        (StatusCode::OK, Body::from_stream(stream)).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_cl/resources/file_cl",
+                get(move || {
+                    let counter = Arc::clone(&content_length_handler);
+                    async move {
+                        let declared = MAX_ATTACHMENT_BYTES + 4096;
+                        let stream = futures_util::stream::unfold(false, move |done| {
+                            let counter = Arc::clone(&counter);
+                            async move {
+                                if done {
+                                    return None;
+                                }
+                                counter.fetch_add(declared, Ordering::SeqCst);
+                                Some((Ok::<_, std::io::Error>(vec![b'y'; declared]), true))
+                            }
+                        });
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_LENGTH, declared.to_string())],
+                            Body::from_stream(stream),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let (api_base, server) = spawn_mock_lark_server(router).await;
+        let adapter = mock_lark_adapter(api_base);
+
+        // Chunked stream with no Content-Length must abort as soon as MAX_ATTACHMENT_BYTES is crossed.
+        let chunked_msg = json!({
+            "message_id": "om_stream",
+            "content": json!({ "file_key": "file_huge", "file_name": "huge.bin" }).to_string(),
+        });
+        assert!(
+            adapter
+                .download_lark_attachments(&chunked_msg)
+                .await
+                .is_empty()
+        );
+        let produced = streamed_bytes.load(Ordering::SeqCst);
+        assert!(
+            produced > MAX_ATTACHMENT_BYTES && produced < 30 * 1024 * 1024,
+            "streaming download should abort near MAX_ATTACHMENT_BYTES without reading 100 MiB, produced={produced}"
+        );
+
+        // Oversized Content-Length must be rejected upfront.
+        let cl_msg = json!({
+            "message_id": "om_cl",
+            "content": json!({ "file_key": "file_cl", "file_name": "cl.bin" }).to_string(),
+        });
+        assert!(adapter.download_lark_attachments(&cl_msg).await.is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn attachment_download_percent_encodes_path_parameters() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+
+        let captured_uri = Arc::new(Mutex::new(None::<String>));
+        let captured_uri_handler = Arc::clone(&captured_uri);
+
+        let router = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    axum::Json(json!({
+                        "code": 0,
+                        "tenant_access_token": "t-token",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .fallback(move |req: axum::extract::Request| {
+                let captured = Arc::clone(&captured_uri_handler);
+                async move {
+                    *captured.lock().unwrap() = Some(req.uri().to_string());
+                    (StatusCode::OK, b"PNGDATA".to_vec()).into_response()
+                }
+            });
+        let (api_base, server) = spawn_mock_lark_server(router).await;
+        let adapter = mock_lark_adapter(api_base);
+
+        let message = json!({
+            "message_id": "om_1/../admin?injected=1",
+            "content": json!({ "image_key": "img_1/../../secret#frag" }).to_string(),
+        });
+        let attachments = adapter.download_lark_attachments(&message).await;
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].bytes, b"PNGDATA");
+        assert_eq!(
+            captured_uri.lock().unwrap().as_deref(),
+            Some(
+                "/open-apis/im/v1/messages/om_1%2F..%2Fadmin%3Finjected%3D1/resources/img_1%2F..%2F..%2Fsecret%23frag?type=image"
+            )
+        );
+
+        // Dot segments (`..` / `.`) must be rejected outright without sending a traversal request.
+        *captured_uri.lock().unwrap() = None;
+        let dot_message = json!({
+            "message_id": "..",
+            "content": json!({ "image_key": "img_ok" }).to_string(),
+        });
+        assert!(
+            adapter
+                .download_lark_attachments(&dot_message)
+                .await
+                .is_empty()
+        );
+        assert_eq!(*captured_uri.lock().unwrap(), None);
+
+        server.abort();
     }
 }

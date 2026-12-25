@@ -5,6 +5,7 @@ use std::fmt;
 use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -44,14 +45,26 @@ type PtyChild = Box<dyn Child + Send + Sync>;
 
 #[derive(Clone)]
 pub struct TerminalManager {
-    sessions: Arc<Mutex<HashMap<TerminalId, TerminalRuntimeHandle>>>,
+    sessions: Arc<Mutex<HashMap<TerminalId, RegisteredTerminal>>>,
+    next_generation: Arc<AtomicU64>,
     ring_capacity: usize,
     raw_observation_capacity: Option<usize>,
     /// The runtime's dev-server detector. Installed after composition, because
     /// the browser service it reports to is built after the terminals are.
     output_observer: Arc<Mutex<Option<TerminalOutputObserver>>>,
     /// Byte taps registered by session observers, keyed by terminal.
-    output_taps: Arc<Mutex<HashMap<TerminalId, TerminalOutputTap>>>,
+    output_taps: Arc<Mutex<HashMap<TerminalId, OutputTapEntry>>>,
+}
+
+#[derive(Clone)]
+struct RegisteredTerminal {
+    generation: u64,
+    handle: TerminalRuntimeHandle,
+}
+
+struct OutputTapEntry {
+    tap: TerminalOutputTap,
+    generation: Option<u64>,
 }
 
 /// Observes raw terminal output as it arrives.
@@ -168,6 +181,7 @@ impl TerminalManager {
     pub fn with_ring_capacity(ring_capacity: usize) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            next_generation: Arc::new(AtomicU64::new(1)),
             ring_capacity: ring_capacity.max(1),
             raw_observation_capacity: None,
             output_observer: Arc::new(Mutex::new(None)),
@@ -181,12 +195,49 @@ impl TerminalManager {
     ) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            next_generation: Arc::new(AtomicU64::new(1)),
             ring_capacity: ring_capacity.max(1),
             raw_observation_capacity: Some(
                 raw_observation_capacity.max(MIN_RAW_OBSERVATION_CAPACITY),
             ),
             output_observer: Arc::new(Mutex::new(None)),
             output_taps: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn allocate_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn advance_output_tap_generation(&self, terminal_id: &TerminalId, generation: u64) {
+        if let Ok(mut taps) = self.output_taps.lock()
+            && let Some(entry) = taps.get_mut(terminal_id)
+        {
+            entry.generation = Some(generation);
+        }
+    }
+
+    fn restore_output_tap_generation(
+        &self,
+        terminal_id: &TerminalId,
+        expected_generation: u64,
+        previous_generation: u64,
+    ) {
+        if let Ok(mut taps) = self.output_taps.lock()
+            && let Some(entry) = taps.get_mut(terminal_id)
+            && entry.generation == Some(expected_generation)
+        {
+            entry.generation = Some(previous_generation);
+        }
+    }
+
+    fn clear_output_tap_for_generation(&self, terminal_id: &TerminalId, expected_generation: u64) {
+        if let Ok(mut taps) = self.output_taps.lock()
+            && taps.get(terminal_id).is_some_and(|entry| {
+                entry.generation == Some(expected_generation) || entry.generation.is_none()
+            })
+        {
+            taps.remove(terminal_id);
         }
     }
 
@@ -210,8 +261,13 @@ impl TerminalManager {
     /// Replaces any previous tap for that terminal. The tap runs on the PTY
     /// reader thread, so it must hand the bytes to its own queue and return.
     pub fn set_output_tap(&self, terminal_id: &TerminalId, tap: TerminalOutputTap) {
+        let generation = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(terminal_id).map(|entry| entry.generation));
         if let Ok(mut taps) = self.output_taps.lock() {
-            taps.insert(terminal_id.clone(), tap);
+            taps.insert(terminal_id.clone(), OutputTapEntry { tap, generation });
         }
     }
 
@@ -222,7 +278,11 @@ impl TerminalManager {
     }
 
     pub fn list(&self, workspace_id: &WorkspaceId) -> VibexResult<Vec<TerminalSession>> {
-        let runtimes = self.lock_sessions()?.values().cloned().collect::<Vec<_>>();
+        let runtimes = self
+            .lock_sessions()?
+            .values()
+            .map(|entry| Arc::clone(&entry.handle))
+            .collect::<Vec<_>>();
         let mut visible = Vec::new();
         for handle in runtimes {
             let mut runtime = lock_runtime(&handle)?;
@@ -239,7 +299,10 @@ impl TerminalManager {
         let Ok(sessions) = self.lock_sessions() else {
             return 0;
         };
-        let runtimes = sessions.values().cloned().collect::<Vec<_>>();
+        let runtimes = sessions
+            .values()
+            .map(|entry| Arc::clone(&entry.handle))
+            .collect::<Vec<_>>();
         drop(sessions);
         let mut running = 0;
         for handle in runtimes {
@@ -373,7 +436,8 @@ impl TerminalManager {
         }
         sanitize_terminal_environment(&mut command);
         declare_pty_terminal_environment(&mut command);
-        self.spawn_runtime_with_command(cwd, session, command, persist_on_shutdown)
+        let generation = self.allocate_generation();
+        self.spawn_runtime_with_command(cwd, session, command, persist_on_shutdown, generation)
     }
 
     pub fn restore(
@@ -382,7 +446,10 @@ impl TerminalManager {
         mut session: TerminalSession,
     ) -> VibexResult<TerminalSession> {
         {
-            let existing = self.lock_sessions()?.get(&session.id).cloned();
+            let existing = self
+                .lock_sessions()?
+                .get(&session.id)
+                .map(|entry| Arc::clone(&entry.handle));
             if let Some(handle) = existing {
                 let mut runtime = lock_runtime(&handle)?;
                 refresh_exit_status(&mut runtime)?;
@@ -415,7 +482,9 @@ impl TerminalManager {
         session.status = TerminalStatus::Running;
         session.updated_at_ms = now;
         session.closed_at_ms = None;
-        self.spawn_runtime(cwd, session)
+        let generation = self.allocate_generation();
+        self.advance_output_tap_generation(&session.id, generation);
+        self.spawn_runtime_with_generation(cwd, session, generation)
     }
 
     /// Rebuilds an explicit-command terminal from its recorded argv.
@@ -471,7 +540,10 @@ impl TerminalManager {
             ));
         }
         {
-            let existing = self.lock_sessions()?.get(&session.id).cloned();
+            let existing = self
+                .lock_sessions()?
+                .get(&session.id)
+                .map(|entry| Arc::clone(&entry.handle));
             if let Some(handle) = existing {
                 let mut runtime = lock_runtime(&handle)?;
                 refresh_exit_status(&mut runtime)?;
@@ -505,7 +577,9 @@ impl TerminalManager {
         }
         sanitize_terminal_environment(&mut command);
         declare_pty_terminal_environment(&mut command);
-        self.spawn_runtime_with_command(cwd, session, command, persist_on_shutdown)
+        let generation = self.allocate_generation();
+        self.advance_output_tap_generation(&session.id, generation);
+        self.spawn_runtime_with_command(cwd, session, command, persist_on_shutdown, generation)
     }
 
     fn spawn_runtime(
@@ -513,13 +587,23 @@ impl TerminalManager {
         cwd: PathBuf,
         session: TerminalSession,
     ) -> VibexResult<TerminalSession> {
+        let generation = self.allocate_generation();
+        self.spawn_runtime_with_generation(cwd, session, generation)
+    }
+
+    fn spawn_runtime_with_generation(
+        &self,
+        cwd: PathBuf,
+        session: TerminalSession,
+        generation: u64,
+    ) -> VibexResult<TerminalSession> {
         let shell = session.shell.clone();
         let mut command = CommandBuilder::new(&shell);
         configure_interactive_shell(&mut command, &shell);
         command.cwd(cwd.as_os_str());
         sanitize_terminal_environment(&mut command);
         declare_pty_terminal_environment(&mut command);
-        self.spawn_runtime_with_command(cwd, session, command, true)
+        self.spawn_runtime_with_command(cwd, session, command, true, generation)
     }
 
     fn spawn_runtime_with_command(
@@ -528,6 +612,7 @@ impl TerminalManager {
         session: TerminalSession,
         command: CommandBuilder,
         persist_on_shutdown: bool,
+        generation: u64,
     ) -> VibexResult<TerminalSession> {
         let terminal_id = session.id.clone();
         let rows = session.rows;
@@ -559,7 +644,7 @@ impl TerminalManager {
                     .with_diagnostic("error", err.to_string())
             })?;
 
-        let child = pair.slave.spawn_command(command).map_err(|err| {
+        let mut child = pair.slave.spawn_command(command).map_err(|err| {
             let reason = err.to_string();
             let lower_reason = reason.to_ascii_lowercase();
             let mut has_not_found_source = false;
@@ -595,24 +680,31 @@ impl TerminalManager {
                 .with_diagnostic("cwd", cwd.display().to_string())
                 .with_diagnostic("error", reason)
         })?;
-        let reader = pair.master.try_clone_reader().map_err(|err| {
-            VibexError::process("pty_reader_failed", "failed to clone PTY reader")
-                .with_diagnostic("error", err.to_string())
-        })?;
-        let writer = pair.master.take_writer().map_err(|err| {
-            VibexError::process("pty_writer_failed", "failed to take PTY writer")
-                .with_diagnostic("error", err.to_string())
-        })?;
+        let reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(err) => {
+                let _ = child.kill();
+                reap_killed_child(child.as_mut());
+                return Err(
+                    VibexError::process("pty_reader_failed", "failed to clone PTY reader")
+                        .with_diagnostic("error", err.to_string()),
+                );
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(err) => {
+                let _ = child.kill();
+                reap_killed_child(child.as_mut());
+                return Err(
+                    VibexError::process("pty_writer_failed", "failed to take PTY writer")
+                        .with_diagnostic("error", err.to_string()),
+                );
+            }
+        };
         let writer = Arc::new(Mutex::new(writer));
-        spawn_reader_thread(
-            terminal_id.clone(),
-            session.workspace_id.clone(),
-            reader,
-            Arc::downgrade(&writer),
-            buffer.clone(),
-            Arc::clone(&self.output_observer),
-            Arc::clone(&self.output_taps),
-        );
+        let writer_weak = Arc::downgrade(&writer);
+        let reader_buffer = Arc::clone(&buffer);
         let runtime = TerminalRuntime {
             session: session.clone(),
             writer,
@@ -622,8 +714,24 @@ impl TerminalManager {
             exit_status: None,
             persist_on_shutdown,
         };
-        self.lock_sessions()?
-            .insert(terminal_id, Arc::new(Mutex::new(runtime)));
+        self.lock_sessions()?.insert(
+            terminal_id.clone(),
+            RegisteredTerminal {
+                generation,
+                handle: Arc::new(Mutex::new(runtime)),
+            },
+        );
+        self.advance_output_tap_generation(&terminal_id, generation);
+        spawn_reader_thread(
+            terminal_id,
+            session.workspace_id.clone(),
+            generation,
+            reader,
+            writer_weak,
+            reader_buffer,
+            Arc::clone(&self.output_observer),
+            Arc::clone(&self.output_taps),
+        );
         Ok(session)
     }
 
@@ -751,82 +859,112 @@ impl TerminalManager {
             ));
         }
 
-        let handle = {
+        let entry = {
             let mut sessions = self.lock_sessions()?;
-            let handle = sessions.get(&request.terminal_id).cloned().ok_or_else(|| {
+            let entry = sessions.get(&request.terminal_id).cloned().ok_or_else(|| {
                 VibexError::validation("terminal_not_found", "terminal session was not found")
             })?;
-            if !lock_runtime(&handle)?.persist_on_shutdown {
+            if !lock_runtime(&entry.handle)?.persist_on_shutdown {
                 return Err(VibexError::capability(
                     "terminal_shell_switch_unsupported",
                     "explicit command terminals do not support shell switching",
                 ));
             }
             sessions.remove(&request.terminal_id);
-            handle
+            entry
+        };
+        let old_generation = entry.generation;
+        let new_generation = self.allocate_generation();
+        // Claim any active tap for the replacement runtime before killing the
+        // previous child so the exiting PTY reader thread does not drop it.
+        self.advance_output_tap_generation(&request.terminal_id, new_generation);
+
+        let mut runtime = lock_runtime(&entry.handle)?;
+        refresh_exit_status(&mut runtime)?;
+        if runtime.session.status == TerminalStatus::Running {
+            if let Err(err) = runtime.child.kill() {
+                drop(runtime);
+                self.lock_sessions()?
+                    .insert(request.terminal_id.clone(), entry);
+                self.restore_output_tap_generation(
+                    &request.terminal_id,
+                    new_generation,
+                    old_generation,
+                );
+                return Err(VibexError::process(
+                    "terminal_shell_switch_kill_failed",
+                    "failed to stop existing terminal process",
+                )
+                .with_diagnostic("error", err.to_string()));
+            }
+            reap_killed_child(runtime.child.as_mut());
+        }
+
+        let cwd = match PathBuf::from(&runtime.session.cwd).canonicalize() {
+            Ok(cwd) if cwd.is_dir() => cwd,
+            Ok(_) => {
+                drop(runtime);
+                self.clear_output_tap_for_generation(&request.terminal_id, new_generation);
+                return Err(VibexError::validation(
+                    "terminal_cwd_not_directory",
+                    "terminal cwd must be a directory",
+                ));
+            }
+            Err(err) => {
+                let cwd_str = runtime.session.cwd.clone();
+                drop(runtime);
+                self.clear_output_tap_for_generation(&request.terminal_id, new_generation);
+                return Err(VibexError::validation(
+                    "terminal_cwd_missing",
+                    "terminal cwd does not exist",
+                )
+                .with_diagnostic("path", cwd_str)
+                .with_diagnostic("error", err.to_string()));
+            }
         };
 
-        let mut runtime = lock_runtime(&handle)?;
-        refresh_exit_status(&mut runtime)?;
-        if runtime.session.status == TerminalStatus::Running
-            && let Err(err) = runtime.child.kill()
-        {
-            drop(runtime);
-            self.lock_sessions()?
-                .insert(request.terminal_id.clone(), handle);
-            return Err(VibexError::process(
-                "terminal_shell_switch_kill_failed",
-                "failed to stop existing terminal process",
-            )
-            .with_diagnostic("error", err.to_string()));
-        }
-
-        let cwd = PathBuf::from(&runtime.session.cwd)
-            .canonicalize()
-            .map_err(|err| {
-                VibexError::validation("terminal_cwd_missing", "terminal cwd does not exist")
-                    .with_diagnostic("path", runtime.session.cwd.clone())
-                    .with_diagnostic("error", err.to_string())
-            })?;
-        if !cwd.is_dir() {
-            return Err(VibexError::validation(
-                "terminal_cwd_not_directory",
-                "terminal cwd must be a directory",
-            ));
-        }
-
         let mut session = runtime.session.clone();
+        drop(runtime);
+        drop(entry);
         session.shell = shell;
         session.status = TerminalStatus::Running;
         session.updated_at_ms = unix_timestamp_ms();
         session.closed_at_ms = None;
-        self.spawn_runtime(cwd, session)
+        let result = self.spawn_runtime_with_generation(cwd, session, new_generation);
+        if result.is_err() {
+            self.clear_output_tap_for_generation(&request.terminal_id, new_generation);
+        }
+        result
     }
 
     pub fn kill(&self, terminal_id: &TerminalId) -> VibexResult<TerminalSession> {
         // Remove the runtime before touching the child. Windows ConPTY cleanup
         // can block while the reader thread is unwinding, and the registry
         // lock must remain available to that thread and to UI polling.
-        let handle = self.lock_sessions()?.remove(terminal_id).ok_or_else(|| {
+        let entry = self.lock_sessions()?.remove(terminal_id).ok_or_else(|| {
             VibexError::validation("terminal_not_found", "terminal session was not found")
         })?;
-        let mut runtime = lock_runtime(&handle)?;
+        let mut runtime = lock_runtime(&entry.handle)?;
         refresh_exit_status(&mut runtime)?;
-        if runtime.session.status == TerminalStatus::Running
-            && let Err(err) = runtime.child.kill()
-        {
-            drop(runtime);
-            self.lock_sessions()?.insert(terminal_id.clone(), handle);
-            return Err(VibexError::process(
-                "terminal_kill_failed",
-                "failed to kill terminal process",
-            )
-            .with_diagnostic("error", err.to_string()));
+        if runtime.session.status == TerminalStatus::Running {
+            if let Err(err) = runtime.child.kill() {
+                drop(runtime);
+                self.lock_sessions()?.insert(terminal_id.clone(), entry);
+                return Err(VibexError::process(
+                    "terminal_kill_failed",
+                    "failed to kill terminal process",
+                )
+                .with_diagnostic("error", err.to_string()));
+            }
+            reap_killed_child(runtime.child.as_mut());
         }
         runtime.session.status = TerminalStatus::Killed;
         runtime.session.updated_at_ms = unix_timestamp_ms();
         runtime.session.closed_at_ms = Some(runtime.session.updated_at_ms);
-        Ok(runtime.session.clone())
+        let session = runtime.session.clone();
+        drop(runtime);
+        self.clear_output_tap(terminal_id);
+        Ok(session)
     }
 
     /// Kills the child process while keeping the terminal registered.
@@ -953,12 +1091,20 @@ impl TerminalManager {
         }
         let session = runtime.session.clone();
         drop(runtime);
-        let mut sessions = self.lock_sessions()?;
-        if sessions
-            .get(terminal_id)
-            .is_some_and(|candidate| Arc::ptr_eq(candidate, &handle))
-        {
-            sessions.remove(terminal_id);
+        let removed = {
+            let mut sessions = self.lock_sessions()?;
+            if sessions
+                .get(terminal_id)
+                .is_some_and(|candidate| Arc::ptr_eq(&candidate.handle, &handle))
+            {
+                sessions.remove(terminal_id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.clear_output_tap(terminal_id);
         }
         Ok(session)
     }
@@ -971,29 +1117,38 @@ impl TerminalManager {
             std::mem::take(&mut *sessions)
         };
         let mut stopped = Vec::with_capacity(runtimes.len());
+        let mut stopped_ids = Vec::with_capacity(runtimes.len());
         let mut failures = Vec::new();
-        for (terminal_id, handle) in runtimes {
-            let mut runtime = lock_runtime(&handle)?;
-            if runtime.session.status == TerminalStatus::Running
-                && let Err(error) = runtime.child.kill()
-            {
-                failures.push(
-                    VibexError::process(
-                        "terminal_shutdown_failed",
-                        "failed to stop a terminal during desktop shutdown",
-                    )
-                    .with_diagnostic("terminalId", terminal_id.to_string())
-                    .with_diagnostic("error", error.to_string()),
-                );
-                drop(runtime);
-                self.lock_sessions()?.insert(terminal_id, handle);
-                continue;
+        for (terminal_id, entry) in runtimes {
+            let mut runtime = lock_runtime(&entry.handle)?;
+            let _ = refresh_exit_status(&mut runtime);
+            if runtime.session.status == TerminalStatus::Running {
+                if let Err(error) = runtime.child.kill() {
+                    failures.push(
+                        VibexError::process(
+                            "terminal_shutdown_failed",
+                            "failed to stop a terminal during desktop shutdown",
+                        )
+                        .with_diagnostic("terminalId", terminal_id.to_string())
+                        .with_diagnostic("error", error.to_string()),
+                    );
+                    drop(runtime);
+                    self.lock_sessions()?.insert(terminal_id, entry);
+                    continue;
+                }
+                reap_killed_child(runtime.child.as_mut());
             }
             runtime.session.status = TerminalStatus::Killed;
             runtime.session.updated_at_ms = unix_timestamp_ms();
             runtime.session.closed_at_ms = Some(runtime.session.updated_at_ms);
             if runtime.persist_on_shutdown {
                 stopped.push(runtime.session.clone());
+            }
+            stopped_ids.push(terminal_id);
+        }
+        if let Ok(mut taps) = self.output_taps.lock() {
+            for terminal_id in stopped_ids {
+                taps.remove(&terminal_id);
             }
         }
         stopped.sort_by(|left, right| left.id.cmp(&right.id));
@@ -1005,7 +1160,7 @@ impl TerminalManager {
 
     fn lock_sessions(
         &self,
-    ) -> VibexResult<std::sync::MutexGuard<'_, HashMap<TerminalId, TerminalRuntimeHandle>>> {
+    ) -> VibexResult<std::sync::MutexGuard<'_, HashMap<TerminalId, RegisteredTerminal>>> {
         self.sessions.lock().map_err(|_| {
             VibexError::process("terminal_manager_poisoned", "terminal manager lock failed")
         })
@@ -1014,7 +1169,7 @@ impl TerminalManager {
     fn runtime_handle(&self, terminal_id: &TerminalId) -> VibexResult<TerminalRuntimeHandle> {
         self.lock_sessions()?
             .get(terminal_id)
-            .cloned()
+            .map(|entry| Arc::clone(&entry.handle))
             .ok_or_else(|| {
                 VibexError::validation("terminal_not_found", "terminal session was not found")
             })
@@ -1054,14 +1209,16 @@ impl Default for TerminalManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_reader_thread(
     terminal_id: TerminalId,
     workspace_id: WorkspaceId,
+    generation: u64,
     mut reader: Box<dyn Read + Send>,
     writer: Weak<Mutex<PtyWriter>>,
     buffer: Arc<Mutex<TerminalBuffer>>,
     output_observer: Arc<Mutex<Option<TerminalOutputObserver>>>,
-    output_taps: Arc<Mutex<HashMap<TerminalId, TerminalOutputTap>>>,
+    output_taps: Arc<Mutex<HashMap<TerminalId, OutputTapEntry>>>,
 ) {
     thread::spawn(move || {
         let mut bytes = [0_u8; 4096];
@@ -1071,15 +1228,22 @@ fn spawn_reader_thread(
                 Ok(0) => break,
                 Ok(count) => {
                     push_raw_output(&buffer, &bytes[..count]);
-                    if let Ok(slot) = output_observer.lock()
-                        && let Some(observer) = slot.as_ref()
-                    {
+                    let observer = output_observer
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.as_ref().map(Arc::clone));
+                    if let Some(observer) = observer {
                         observer(&terminal_id, &workspace_id, &bytes[..count]);
                     }
                     // A tap must only enqueue: this is the PTY reader thread.
-                    if let Ok(taps) = output_taps.lock()
-                        && let Some(tap) = taps.get(&terminal_id)
-                    {
+                    let tap = output_taps.lock().ok().and_then(|taps| {
+                        taps.get(&terminal_id)
+                            .filter(|entry| {
+                                entry.generation.is_none_or(|tap_gen| tap_gen == generation)
+                            })
+                            .map(|entry| Arc::clone(&entry.tap))
+                    });
+                    if let Some(tap) = tap {
                         tap(&terminal_id, &bytes[..count]);
                     }
                     let Some(writer) = writer.upgrade() else {
@@ -1097,7 +1261,31 @@ fn spawn_reader_thread(
             }
         }
         push_output_chunk(&terminal_id, &buffer, compatibility_responder.flush());
+        if let Ok(mut taps) = output_taps.lock()
+            && taps
+                .get(&terminal_id)
+                .is_some_and(|entry| entry.generation == Some(generation))
+        {
+            taps.remove(&terminal_id);
+        }
     });
+}
+
+/// Reaps a child after `kill()` using bounded `try_wait` polling so killed
+/// terminals do not leave `<defunct>` zombie processes behind.
+fn reap_killed_child(child: &mut dyn Child) {
+    let deadline = Instant::now() + TERMINAL_KILL_REAP_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                thread::sleep(TERMINAL_KILL_POLL_INTERVAL);
+            }
+        }
+    }
 }
 
 fn push_raw_output(buffer: &Arc<Mutex<TerminalBuffer>>, output: &[u8]) {
@@ -2442,6 +2630,7 @@ mod tests {
         spawn_reader_thread(
             terminal_id.clone(),
             workspace_id.clone(),
+            1,
             Box::new(std::io::Cursor::new(
                 b"\x1b[32m  Local:   http://127.0.0.1:5173/\x1b[0m\n".to_vec(),
             )),
@@ -2576,6 +2765,291 @@ mod tests {
             let (rebuild, rebuild_bytes) = raw_chunks_from(&raw, missing_or_restarted);
             assert_eq!(rebuild.len(), 2);
             assert_eq!(rebuild_bytes, raw.retained_bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_cleans_up_output_tap_and_reaps_killed_child() {
+        let manager = TerminalManager::new();
+        let session = manager
+            .create_command(
+                std::env::temp_dir(),
+                TerminalCommandRequest {
+                    workspace_id: WorkspaceId::new(),
+                    title: None,
+                    command: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        "trap '' HUP; printf ready; read dummy".to_string(),
+                    ],
+                    cwd: Some(std::env::temp_dir().display().to_string()),
+                    env: Vec::new(),
+                    rows: 24,
+                    cols: 80,
+                },
+            )
+            .unwrap();
+
+        for _ in 0..300 {
+            let ready = manager
+                .snapshot(&session.id)
+                .map(|snap| snap.chunks.iter().any(|chunk| chunk.data.contains("ready")))
+                .unwrap_or(false);
+            if ready {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        manager.set_output_tap(&session.id, Arc::new(|_, _| {}));
+        assert!(
+            manager
+                .output_taps
+                .lock()
+                .unwrap()
+                .contains_key(&session.id)
+        );
+
+        let pid = {
+            let handle = manager.runtime_handle(&session.id).unwrap();
+            let runtime = lock_runtime(&handle).unwrap();
+            runtime.child.process_id().expect("child pid") as i32
+        };
+
+        let killed = manager.kill(&session.id).unwrap();
+        assert_eq!(killed.status, TerminalStatus::Killed);
+        assert!(
+            !manager
+                .output_taps
+                .lock()
+                .unwrap()
+                .contains_key(&session.id),
+            "kill must remove the terminal's output_taps entry"
+        );
+
+        // Once reaped by waitpid, the PID no longer exists even as a zombie.
+        // SAFETY: signal 0 only probes process existence.
+        let probe = unsafe { libc::kill(pid, 0) };
+        assert_eq!(
+            probe, -1,
+            "killed child pid {pid} should be reaped with no zombie lingering"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_eof_cleans_up_tap_while_switch_shell_preserves_active_tap() {
+        let manager = TerminalManager::new();
+
+        // 1. Natural process exit / EOF must clean up the terminal's tap.
+        let short_lived = manager
+            .create_command(
+                std::env::temp_dir(),
+                TerminalCommandRequest {
+                    workspace_id: WorkspaceId::new(),
+                    title: None,
+                    command: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), "sleep 0.1; printf bye".to_string()],
+                    cwd: Some(std::env::temp_dir().display().to_string()),
+                    env: Vec::new(),
+                    rows: 24,
+                    cols: 80,
+                },
+            )
+            .unwrap();
+        manager.set_output_tap(&short_lived.id, Arc::new(|_, _| {}));
+        assert!(
+            manager
+                .output_taps
+                .lock()
+                .unwrap()
+                .contains_key(&short_lived.id)
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager
+            .output_taps
+            .lock()
+            .unwrap()
+            .contains_key(&short_lived.id)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "output_taps entry should be cleaned up after PTY reader EOF"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = manager.release(&short_lived.id);
+
+        // 2. switch_shell respawns the same TerminalId and must preserve its active tap.
+        let interactive = manager
+            .create(
+                std::env::temp_dir(),
+                TerminalCreateRequest {
+                    workspace_id: WorkspaceId::new(),
+                    title: Some("switch-test".to_string()),
+                    shell: Some("/bin/sh".to_string()),
+                    cwd: None,
+                    rows: 24,
+                    cols: 80,
+                },
+            )
+            .unwrap();
+        let seen_after_switch = Arc::new(Mutex::new(String::new()));
+        let tap_sink = Arc::clone(&seen_after_switch);
+        manager.set_output_tap(
+            &interactive.id,
+            Arc::new(move |_, bytes| {
+                tap_sink
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(bytes));
+            }),
+        );
+
+        manager
+            .switch_shell(&TerminalSwitchShellRequest {
+                terminal_id: interactive.id.clone(),
+                shell: "/bin/sh".to_string(),
+            })
+            .unwrap();
+        assert!(
+            manager
+                .output_taps
+                .lock()
+                .unwrap()
+                .contains_key(&interactive.id),
+            "switch_shell must keep the active output tap registered"
+        );
+
+        manager
+            .write(&TerminalWriteRequest {
+                terminal_id: interactive.id.clone(),
+                data: "printf post-switch-marker\n".to_string(),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !seen_after_switch
+            .lock()
+            .unwrap()
+            .contains("post-switch-marker")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "preserved tap should still receive output after switch_shell"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        manager.kill(&interactive.id).unwrap();
+        assert!(
+            !manager
+                .output_taps
+                .lock()
+                .unwrap()
+                .contains_key(&interactive.id)
+        );
+    }
+
+    #[test]
+    fn output_callbacks_run_without_holding_observer_or_tap_locks() {
+        let buffer = Arc::new(Mutex::new(TerminalBuffer {
+            chunks: VecDeque::new(),
+            next_sequence: 1,
+            capacity: 4,
+            raw: None,
+        }));
+        let writer: Arc<Mutex<PtyWriter>> = Arc::new(Mutex::new(Box::new(std::io::sink())));
+        let terminal_id = TerminalId::new();
+        let other_terminal_id = TerminalId::new();
+        let workspace_id = WorkspaceId::new();
+
+        let output_observer: Arc<Mutex<Option<TerminalOutputObserver>>> =
+            Arc::new(Mutex::new(None));
+        let output_taps: Arc<Mutex<HashMap<TerminalId, OutputTapEntry>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let (obs_entered_tx, obs_entered_rx) = mpsc::channel();
+        let (obs_release_tx, obs_release_rx) = mpsc::channel();
+        let obs_release_rx = Arc::new(Mutex::new(obs_release_rx));
+        *output_observer.lock().unwrap() = Some(Arc::new(move |_, _, _| {
+            let _ = obs_entered_tx.send(());
+            let _ = obs_release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }));
+
+        let (tap_entered_tx, tap_entered_rx) = mpsc::channel();
+        let (tap_release_tx, tap_release_rx) = mpsc::channel();
+        let tap_release_rx = Arc::new(Mutex::new(tap_release_rx));
+        output_taps.lock().unwrap().insert(
+            terminal_id.clone(),
+            OutputTapEntry {
+                tap: Arc::new(move |_, _| {
+                    let _ = tap_entered_tx.send(());
+                    let _ = tap_release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                }),
+                generation: Some(1),
+            },
+        );
+
+        spawn_reader_thread(
+            terminal_id.clone(),
+            workspace_id,
+            1,
+            Box::new(std::io::Cursor::new(b"hello world\n".to_vec())),
+            Arc::downgrade(&writer),
+            buffer,
+            Arc::clone(&output_observer),
+            Arc::clone(&output_taps),
+        );
+
+        // While the observer callback is blocked, the global observer lock must be free.
+        obs_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("observer entered");
+        assert!(
+            output_observer.try_lock().is_ok(),
+            "output_observer lock must not be held while observer callback runs"
+        );
+        let _ = obs_release_tx.send(());
+
+        // While the tap callback is blocked, the global output_taps lock must be free.
+        tap_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("tap entered");
+        {
+            let mut taps = output_taps
+                .try_lock()
+                .expect("output_taps lock must not be held while tap callback runs");
+            taps.insert(
+                other_terminal_id.clone(),
+                OutputTapEntry {
+                    tap: Arc::new(|_, _| {}),
+                    generation: Some(2),
+                },
+            );
+            taps.remove(&other_terminal_id);
+        }
+        let _ = tap_release_tx.send(());
+
+        // Reader finishes on Cursor EOF and removes this generation's tap entry.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while output_taps.lock().unwrap().contains_key(&terminal_id) {
+            assert!(
+                Instant::now() < deadline,
+                "reader EOF should remove its generation's tap entry"
+            );
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }

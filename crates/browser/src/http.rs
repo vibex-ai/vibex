@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -80,6 +80,7 @@ impl BrowserMcpEndpoint {
         })?;
         let router = Router::new()
             .route("/mcp", post(handle_post))
+            .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
             .with_state(EndpointState { handler, host });
         let task = tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
@@ -177,19 +178,39 @@ fn validate_perimeter(headers: &HeaderMap) -> Result<(), Response> {
     if let Some(origin) = headers
         .get(axum::http::header::ORIGIN)
         .and_then(|value| value.to_str().ok())
+        && !is_loopback_origin(origin)
     {
-        let origin = origin.to_ascii_lowercase();
-        let allowed = origin.starts_with("http://127.0.0.1")
-            || origin.starts_with("http://localhost")
-            || origin.starts_with("http://[::1]");
-        if !allowed {
-            return Err(json_error(
-                StatusCode::FORBIDDEN,
-                "browser_mcp_origin_rejected",
-            ));
-        }
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "browser_mcp_origin_rejected",
+        ));
     }
     Ok(())
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let origin = origin.trim().to_ascii_lowercase();
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+        match after_bracket {
+            "" => ("[::1]", None),
+            rest => match rest.strip_prefix(':') {
+                Some(p) => ("[::1]", Some(p)),
+                None => return false,
+            },
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    let port_ok = port.is_none_or(|p| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+    });
+    port_ok && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -309,14 +330,51 @@ mod tests {
     }
 
     #[test]
+    fn loopback_origin_accepts_only_exact_loopback_authorities() {
+        for origin in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:4321",
+            "http://localhost",
+            "http://localhost:3000",
+            "HTTP://LOCALHOST:3000",
+            "http://[::1]",
+            "http://[::1]:8080",
+        ] {
+            assert!(is_loopback_origin(origin), "{origin} should be accepted");
+        }
+        for origin in [
+            "http://localhost.attacker.com",
+            "http://localhost.evil.com:3000",
+            "http://127.0.0.1.evil.tld",
+            "http://[::1].evil.com",
+            "http://localhost:notaport",
+            "http://localhost:",
+            "http://[::1]:",
+            "http://localhost/path",
+            "http://localhost:3000/path",
+            "http://localhost@evil.com",
+            "http://127.0.0.1:99999",
+            "https://localhost",
+            "https://127.0.0.1:3000",
+        ] {
+            assert!(!is_loopback_origin(origin), "{origin} should be rejected");
+        }
+    }
+
+    #[test]
     fn non_loopback_origins_are_rejected() {
-        assert!(
-            validate_perimeter(&headers(&[
-                ("host", "127.0.0.1:8080"),
-                ("origin", "https://evil.test"),
-            ]))
-            .is_err()
-        );
+        for origin in [
+            "https://evil.test",
+            "http://localhost.attacker.com",
+            "http://127.0.0.1.evil.tld",
+            "http://[::1].evil.com",
+            "http://localhost:3000/path",
+        ] {
+            let response =
+                validate_perimeter(&headers(&[("host", "127.0.0.1:8080"), ("origin", origin)]))
+                    .expect_err("spoofed or non-loopback origin must be rejected");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
         assert!(
             validate_perimeter(&headers(&[
                 ("host", "127.0.0.1:8080"),
@@ -324,6 +382,96 @@ mod tests {
             ]))
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn endpoint_enforces_origin_and_max_mcp_body_limit() {
+        struct AcceptingHost;
+
+        #[async_trait::async_trait]
+        impl BrowserMcpHost for AcceptingHost {
+            async fn resolve_token(&self, token: &str) -> Option<crate::mcp::BrowserMcpSession> {
+                (token == "valid-token").then(|| crate::mcp::BrowserMcpSession {
+                    session_id: vibex_core::BrowserSessionId::new(),
+                    agent_session_id: None,
+                    workspace_id: None,
+                    authorized_roots: Vec::new(),
+                    tier: vibex_core::BrowserToolTier::Coarse,
+                    agent_label: "test".to_string(),
+                })
+            }
+
+            async fn request_permission(
+                &self,
+                _session: &crate::mcp::BrowserMcpSession,
+                _error: &crate::error::BrowserError,
+            ) -> crate::mcp::BrowserPermissionDecision {
+                crate::mcp::BrowserPermissionDecision::Deny
+            }
+        }
+
+        let service = crate::service::BrowserService::new(
+            crate::service::BrowserServiceConfig::new(std::env::temp_dir()),
+        );
+        let host: Arc<dyn BrowserMcpHost> = Arc::new(AcceptingHost);
+        let handler = Arc::new(BrowserMcpHandler::new(service));
+        let endpoint = BrowserMcpEndpoint::start(handler, host)
+            .await
+            .expect("bind browser MCP endpoint");
+        let client = reqwest::Client::new();
+
+        // A payload above Axum's 2 MiB default limit but within MAX_MCP_BODY_BYTES must succeed.
+        let large_pad = "a".repeat(2 * 1024 * 1024 + 64 * 1024);
+        let large_notification = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": { "pad": large_pad },
+        }))
+        .expect("serialize notification");
+        assert!(large_notification.len() > 2 * 1024 * 1024);
+        assert!(large_notification.len() <= MAX_MCP_BODY_BYTES);
+
+        let accepted = client
+            .post(endpoint.url())
+            .header(
+                axum::http::header::AUTHORIZATION,
+                BrowserMcpEndpoint::authorization_header("valid-token"),
+            )
+            .header(axum::http::header::ORIGIN, "http://localhost:3000")
+            .body(large_notification)
+            .send()
+            .await
+            .expect("send large payload");
+        assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
+
+        // Payloads exceeding MAX_MCP_BODY_BYTES must be rejected with 413.
+        let oversized = client
+            .post(endpoint.url())
+            .header(
+                axum::http::header::AUTHORIZATION,
+                BrowserMcpEndpoint::authorization_header("valid-token"),
+            )
+            .body(vec![b' '; MAX_MCP_BODY_BYTES + 1])
+            .send()
+            .await
+            .expect("send oversized payload");
+        assert_eq!(oversized.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Prefix-spoofed Origin headers must be rejected with 403.
+        let spoofed = client
+            .post(endpoint.url())
+            .header(
+                axum::http::header::AUTHORIZATION,
+                BrowserMcpEndpoint::authorization_header("valid-token"),
+            )
+            .header(axum::http::header::ORIGIN, "http://localhost.attacker.com")
+            .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .send()
+            .await
+            .expect("send spoofed origin");
+        assert_eq!(spoofed.status(), reqwest::StatusCode::FORBIDDEN);
+
+        endpoint.stop();
     }
 
     #[test]
