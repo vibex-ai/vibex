@@ -2874,18 +2874,11 @@ fn parse_swatch_color(raw: &str) -> Option<Hsla> {
     Some(rgba(packed).into())
 }
 
-fn render_theme_palette_swatch(swatch: &PluginThemeSwatch, theme: NshTheme) -> Option<View> {
-    let raw_stops = if theme.dark {
-        if !swatch.dark.is_empty() {
-            &swatch.dark
-        } else {
-            &swatch.light
-        }
-    } else if !swatch.light.is_empty() {
-        &swatch.light
-    } else {
-        &swatch.dark
-    };
+pub(super) fn render_theme_palette_swatch_stops(
+    raw_stops: &[String],
+    height_px: f32,
+    theme: NshTheme,
+) -> Option<View> {
     let colors: Vec<Hsla> = raw_stops
         .iter()
         .filter_map(|hex| parse_swatch_color(hex))
@@ -2897,7 +2890,7 @@ fn render_theme_palette_swatch(swatch: &PluginThemeSwatch, theme: NshTheme) -> O
 
     let mut strip = view()
         .w_full()
-        .h(px(20.0))
+        .h(px(height_px))
         .rounded(px(6.0))
         .border_1()
         .border_color(theme.card_border)
@@ -2914,4 +2907,19 @@ fn render_theme_palette_swatch(swatch: &PluginThemeSwatch, theme: NshTheme) -> O
         strip = strip.child(stop);
     }
     Some(strip)
+}
+
+fn render_theme_palette_swatch(swatch: &PluginThemeSwatch, theme: NshTheme) -> Option<View> {
+    let raw_stops = if theme.dark {
+        if !swatch.dark.is_empty() {
+            &swatch.dark
+        } else {
+            &swatch.light
+        }
+    } else if !swatch.light.is_empty() {
+        &swatch.light
+    } else {
+        &swatch.dark
+    };
+    render_theme_palette_swatch_stops(raw_stops, 20.0, theme)
 }

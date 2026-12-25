@@ -599,41 +599,93 @@ fn render_overview_tab(
                 },
             ));
         }
-        col = col.child(
-            tonal_tile(theme).p(px(14.0)).child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        view()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                text(locale.tr(
-                                    "Zero-restart Theme Pack",
-                                    "零重启热插拔主题包",
-                                    "零重啟熱插拔主題包",
-                                ))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                            )
-                            .child(
-                                text(locale.tr(
-                                    "Validated against WCAG 4.5:1 foreground contrast floor. Try live before committing.",
-                                    "已通过 WCAG 4.5:1 文本对比度校验，支持安装前实时试穿。",
-                                    "已通過 WCAG 4.5:1 文字對比度驗證，支援安裝前即時試套。",
-                                ))
-                                .text_size(px(12.0))
+        let resolved_swatch = market_detail
+            .and_then(|d| d.entry.theme_swatch.as_ref())
+            .or_else(|| {
+                plugins
+                    .market_entries
+                    .iter()
+                    .find(|e| e.plugin_id == manifest.id)
+                    .and_then(|e| e.theme_swatch.as_ref())
+            });
+        let mut swatch_row_items: Vec<View> = Vec::new();
+        if let Some(swatch) = resolved_swatch {
+            if let Some(dark_bar) =
+                super::render_theme_palette_swatch_stops(&swatch.dark, 18.0, theme)
+            {
+                swatch_row_items.push(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            text(locale.tr("Dark palette", "深色配色", "深色配色"))
+                                .text_size(px(11.0))
                                 .text_color(theme.fg_muted),
-                            ),
-                    )
-                    .child(theme_btns),
-            ),
+                        )
+                        .child(dark_bar),
+                );
+            }
+            if let Some(light_bar) =
+                super::render_theme_palette_swatch_stops(&swatch.light, 18.0, theme)
+            {
+                swatch_row_items.push(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            text(locale.tr("Light palette", "浅色配色", "淺色配色"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(light_bar),
+                );
+            }
+        }
+        let mut theme_card_body = view().w_full().flex_col().gap(px(12.0)).child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            text(locale.tr(
+                                "Zero-restart Theme Pack",
+                                "零重启热插拔主题包",
+                                "零重啟熱插拔主題包",
+                            ))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Validated against WCAG 4.5:1 foreground contrast floor. Try live before committing.",
+                                "已通过 WCAG 4.5:1 文本对比度校验，支持安装前实时试穿。",
+                                "已通過 WCAG 4.5:1 文字對比度驗證，支援安裝前即時試套。",
+                            ))
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(theme_btns),
         );
+        if !swatch_row_items.is_empty() {
+            let mut row = view().w_full().flex_row().gap(px(12.0));
+            for item in swatch_row_items {
+                row = row.child(item);
+            }
+            theme_card_body = theme_card_body.child(row);
+        }
+        col = col.child(tonal_tile(theme).p(px(14.0)).child(theme_card_body));
     }
 
     // Included assets summary strip.

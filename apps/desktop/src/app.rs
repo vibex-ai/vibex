@@ -123483,6 +123483,7 @@ impl VibexWorkbench {
                                 action_id: action.to_string(),
                                 label: command_palette_action_label(action, strings).to_string(),
                                 icon_kind: command_palette_action_icon_kind(action).to_string(),
+                                icon_data_uri: None,
                                 shortcut,
                                 enabled,
                             }
@@ -123497,6 +123498,10 @@ impl VibexWorkbench {
                             ),
                             label: format!("{} · {}", cmd.plugin_name, cmd.title),
                             icon_kind: "puzzle".to_string(),
+                            icon_data_uri: self
+                                .plugin_slots
+                                .icon_data_uri_for_plugin(&cmd.plugin_id)
+                                .map(str::to_owned),
                             shortcut: cmd.shortcut,
                             enabled: true,
                         },

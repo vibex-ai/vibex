@@ -118,6 +118,7 @@ pub enum GlobalSearchEntry {
         action_id: String,
         label: String,
         icon_kind: String,
+        icon_data_uri: Option<String>,
         shortcut: Option<String>,
         enabled: bool,
     },
@@ -1116,30 +1117,43 @@ fn render_search_row(
         GlobalSearchEntry::Action {
             label,
             icon_kind,
+            icon_data_uri,
             shortcut,
             ..
         } => {
-            content = content
-                .child(search_row_icon(
-                    icons::action_icon(icon_kind),
-                    20.0,
-                    move || {
-                        if selected_coord.get() == Some(coords) {
-                            theme.primary
-                        } else {
-                            theme.fg_secondary
-                        }
-                    },
-                ))
-                .child(
-                    text(label.clone())
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg)
-                        .truncate(),
-                );
+            let leading_icon = if let Some(uri) = icon_data_uri.as_deref().filter(|s| !s.is_empty())
+            {
+                view()
+                    .size(px(20.0))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        image(ImageSrc::from(uri.to_string()))
+                            .size(px(16.0))
+                            .rounded(px(4.0)),
+                    )
+                    .into_element()
+            } else {
+                search_row_icon(icons::action_icon(icon_kind), 20.0, move || {
+                    if selected_coord.get() == Some(coords) {
+                        theme.primary
+                    } else {
+                        theme.fg_secondary
+                    }
+                })
+                .into_element()
+            };
+            content = content.child(leading_icon).child(
+                text(label.clone())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg)
+                    .truncate(),
+            );
             if let Some(sc) = shortcut.as_deref().filter(|s| !s.is_empty()) {
                 content = content.child(keycap(sc.to_string(), theme));
             }

@@ -689,9 +689,12 @@ impl ManagementCenter {
                 this.plugins.loading = false;
                 match result {
                     Ok(resp) => {
+                        let installed_ids: Vec<PluginId> =
+                            resp.plugins.iter().map(|p| p.plugin_id.clone()).collect();
                         this.plugins.installed = resp.plugins;
                         this.plugins.advisories = resp.advisories;
                         this.plugins.idle_plugin_ids = resp.idle_plugin_ids;
+                        this.fetch_plugin_market_icons(installed_ids, cx);
                     }
                     Err(err) => {
                         this.plugins.error = Some(err.message);
@@ -859,7 +862,8 @@ impl ManagementCenter {
         let Ok(plugin_id) = PluginId::parse(plugin_id_str.clone()) else {
             return;
         };
-        let same_plugin = self.plugins.selected_detail_id.as_deref() == Some(plugin_id_str.as_str());
+        let same_plugin =
+            self.plugins.selected_detail_id.as_deref() == Some(plugin_id_str.as_str());
         let has_existing_data =
             self.plugins.installed_detail.is_some() || self.plugins.market_detail.is_some();
         self.plugins.selected_detail_id = Some(plugin_id_str.clone());
@@ -869,6 +873,7 @@ impl ManagementCenter {
             self.plugins.market_detail = None;
         }
         self.plugins.error = None;
+        self.fetch_plugin_market_icons(vec![plugin_id.clone()], cx);
         cx.notify();
 
         let preferred_locale = Some(crate::locale::current_locale().tag().to_owned());

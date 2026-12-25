@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_channel::mpsc::{self, UnboundedReceiver};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, InteractiveElement,
@@ -112,12 +114,13 @@ pub struct PluginCustomEditorMatch {
     pub priority: PluginCustomEditorPriority,
 }
 
-/// Cached decoded HiDPI icon (`64px` max edge) for one plugin view slot so
+/// Cached decoded HiDPI icon (`64px` max edge) for one plugin or view slot so
 /// `render` never touches the filesystem or runs SVG/image decoding.
 #[derive(Clone)]
 struct CachedPluginSlotIcon {
     fingerprint: String,
     image: Option<Arc<RenderImage>>,
+    data_uri: Option<String>,
 }
 
 /// Standalone bounded GPUI window hosting one `FloatingWindow` plugin view.
@@ -196,6 +199,7 @@ pub struct PluginSlotManager {
     pub mounts: HashMap<PluginSlotKey, Entity<PluginViewMount>>,
     pub mount_subs: HashMap<PluginSlotKey, Subscription>,
     slot_icons: HashMap<PluginSlotKey, CachedPluginSlotIcon>,
+    plugin_icons: HashMap<PluginId, CachedPluginSlotIcon>,
     pub active_right_rail: Option<PluginSlotKey>,
     pub closing_right_rail: Option<PluginSlotKey>,
     pub closing_dispose_right_rail: bool,
@@ -229,6 +233,7 @@ impl PluginSlotManager {
             mounts: HashMap::new(),
             mount_subs: HashMap::new(),
             slot_icons: HashMap::new(),
+            plugin_icons: HashMap::new(),
             active_right_rail: None,
             closing_right_rail: None,
             closing_dispose_right_rail: false,
@@ -554,11 +559,38 @@ impl PluginSlotManager {
         }
 
         let mut next_icons: HashMap<PluginSlotKey, CachedPluginSlotIcon> = HashMap::new();
+        let mut next_plugin_icons: HashMap<PluginId, CachedPluginSlotIcon> = HashMap::new();
         for plugin in &installed {
             if plugin.lifecycle_state != PluginLifecycleState::Enabled {
                 continue;
             }
             let asset_dir = self.host.resolve_asset_dir(plugin);
+            if let Some(dir) = asset_dir.as_deref()
+                && let Some(manifest_icon) = plugin
+                    .manifest
+                    .icon
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let fingerprint = icon_cache_fingerprint(plugin, dir, manifest_icon);
+                if let Some(prev) = self.plugin_icons.get(&plugin.plugin_id)
+                    && prev.fingerprint == fingerprint
+                {
+                    next_plugin_icons.insert(plugin.plugin_id.clone(), prev.clone());
+                } else {
+                    let (image, data_uri) =
+                        load_confined_plugin_slot_icon_and_uri(dir, manifest_icon);
+                    next_plugin_icons.insert(
+                        plugin.plugin_id.clone(),
+                        CachedPluginSlotIcon {
+                            fingerprint,
+                            image,
+                            data_uri,
+                        },
+                    );
+                }
+            }
             for view in &plugin.manifest.contributes.views {
                 let key = PluginSlotKey::new(plugin.plugin_id.clone(), view.id.clone());
                 let icon_rel = view
@@ -573,33 +605,32 @@ impl PluginSlotManager {
                 let Some(dir) = asset_dir.as_deref() else {
                     continue;
                 };
-                let mtime_tag = fs::symlink_metadata(dir.join(icon_rel))
-                    .ok()
-                    .map(|m| {
-                        let secs = m
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        format!("{}:{secs}", m.len())
-                    })
-                    .unwrap_or_default();
-                let fingerprint = format!(
-                    "{}|{}|{}|{}",
-                    plugin.installed_version, plugin.active_content_sha256, icon_rel, mtime_tag,
-                );
+                let fingerprint = icon_cache_fingerprint(plugin, dir, icon_rel);
                 if let Some(prev) = self.slot_icons.get(&key)
                     && prev.fingerprint == fingerprint
                 {
                     next_icons.insert(key, prev.clone());
                     continue;
                 }
-                let image = load_confined_plugin_slot_icon(dir, icon_rel);
-                next_icons.insert(key, CachedPluginSlotIcon { fingerprint, image });
+                if let Some(manifest_cached) = next_plugin_icons.get(&plugin.plugin_id)
+                    && manifest_cached.fingerprint == fingerprint
+                {
+                    next_icons.insert(key, manifest_cached.clone());
+                    continue;
+                }
+                let (image, data_uri) = load_confined_plugin_slot_icon_and_uri(dir, icon_rel);
+                next_icons.insert(
+                    key,
+                    CachedPluginSlotIcon {
+                        fingerprint,
+                        image,
+                        data_uri,
+                    },
+                );
             }
         }
         self.slot_icons = next_icons;
+        self.plugin_icons = next_plugin_icons;
 
         self.host.sync_dev_watchers(&installed);
         self.installed = installed;
@@ -613,6 +644,22 @@ impl PluginSlotManager {
         self.slot_icons
             .get(key)
             .and_then(|cached| cached.image.clone())
+            .or_else(|| self.icon_for_plugin(&key.plugin_id))
+    }
+
+    /// Returns the cached decoded custom icon for a plugin's manifest icon.
+    pub fn icon_for_plugin(&self, plugin_id: &PluginId) -> Option<Arc<RenderImage>> {
+        self.plugin_icons
+            .get(plugin_id)
+            .and_then(|cached| cached.image.clone())
+    }
+
+    /// Returns a `data:<mime>;base64,...` URI for a plugin's local icon, used
+    /// by `nsh` surfaces such as Command Palette (`GlobalSearch`).
+    pub fn icon_data_uri_for_plugin(&self, plugin_id: &PluginId) -> Option<&str> {
+        self.plugin_icons
+            .get(plugin_id)
+            .and_then(|cached| cached.data_uri.as_deref())
     }
 
     /// Returns all command palette entries contributed by enabled plugins
@@ -1417,12 +1464,19 @@ impl PluginSlotManager {
                         .map(|v| v.id.clone())
                 })
                 .unwrap_or_else(|| entry.key.view_id.clone());
+            let widget_icon = self.icon_for_slot(&entry.key);
             pills.push(
                 Button::new(("plugin-statusbar-widget", idx))
                     .ghost()
                     .xsmall()
                     .tooltip(tooltip_text)
-                    .label(label)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(render_slot_icon_or_puzzle(widget_icon, 13.0, 3.0, theme))
+                            .child(div().text_xs().child(label)),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_plugin_view_by_id(&click_pid, &preferred_view, window, cx);
                     }))
@@ -1435,19 +1489,27 @@ impl PluginSlotManager {
                 continue;
             }
             let click_pid = pid_str.clone();
-            let first_view = self
+            let badge_plugin = self
                 .installed
                 .iter()
-                .find(|p| p.plugin_id.as_str() == pid_str)
+                .find(|p| p.plugin_id.as_str() == pid_str);
+            let first_view = badge_plugin
                 .and_then(|p| p.manifest.contributes.views.first().map(|v| v.id.clone()));
             let Some(view_id) = first_view else {
                 continue;
             };
+            let badge_icon = badge_plugin.and_then(|p| self.icon_for_plugin(&p.plugin_id));
             pills.push(
                 Button::new(("plugin-statusbar-badge", idx))
                     .ghost()
                     .xsmall()
-                    .label(badge.clone())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(render_slot_icon_or_puzzle(badge_icon, 13.0, 3.0, theme))
+                            .child(div().text_xs().child(badge.clone())),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_plugin_view_by_id(&click_pid, &view_id, window, cx);
                     }))
@@ -1492,6 +1554,7 @@ impl PluginSlotManager {
                 .unwrap_or_else(|| tab_key.view_id.clone());
             let select_key = tab_key.clone();
             let close_key = tab_key.clone();
+            let tab_icon = self.icon_for_slot(tab_key);
             tab_strip = tab_strip.child(
                 h_flex()
                     .id(("plugin-wb-tab", idx))
@@ -1505,7 +1568,13 @@ impl PluginSlotManager {
                         Button::new(("plugin-wb-tab-btn", idx))
                             .ghost()
                             .xsmall()
-                            .label(label)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(render_slot_icon_or_puzzle(tab_icon, 14.0, 3.5, theme))
+                                    .child(div().text_xs().child(label)),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.activate_workbench_plugin_tab(select_key.clone(), cx);
                             })),
@@ -1542,6 +1611,7 @@ impl PluginSlotManager {
         let mount = self.mounts.get(key)?.clone();
         let title = mount.read(cx).view_title.clone();
         let close_key = key.clone();
+        let header_icon = self.icon_for_slot(key);
         let theme = cx.theme();
 
         Some(
@@ -1562,11 +1632,19 @@ impl PluginSlotManager {
                         .border_b_1()
                         .border_color(theme.border)
                         .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme.foreground)
-                                .child(title),
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(render_slot_icon_or_puzzle(header_icon, 15.0, 3.5, theme))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(title),
+                                ),
                         )
                         .child(
                             Button::new("plugin-bot-slot-close")
@@ -2823,46 +2901,148 @@ impl VibexWorkbench {
                     .insert((plugin_id, command_id), title);
                 cx.notify();
             }
+            PluginUiHostAction::TriggerHook {
+                event_name,
+                payload,
+            } => {
+                self.dispatch_plugin_hook_event(&event_name, payload, window, cx);
+            }
         }
+    }
+}
+
+fn render_slot_icon_or_puzzle(
+    custom_icon: Option<Arc<RenderImage>>,
+    size_px: f32,
+    radius_px: f32,
+    theme: &gpui_component::Theme,
+) -> AnyElement {
+    if let Some(icon_img) = custom_icon {
+        img(icon_img)
+            .size(px(size_px))
+            .rounded(px(radius_px))
+            .object_fit(ObjectFit::Contain)
+            .flex_none()
+            .into_any_element()
+    } else {
+        Icon::default()
+            .path("icons/vibex/puzzle.svg")
+            .size(px((size_px - 1.0).max(11.0)))
+            .text_color(theme.muted_foreground)
+            .into_any_element()
+    }
+}
+
+fn icon_cache_fingerprint(plugin: &InstalledPlugin, dir: &Path, icon_rel: &str) -> String {
+    let mtime_tag = fs::symlink_metadata(dir.join(icon_rel))
+        .ok()
+        .map(|m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}:{secs}", m.len())
+        })
+        .unwrap_or_default();
+    format!(
+        "{}|{}|{}|{}",
+        plugin.installed_version, plugin.active_content_sha256, icon_rel, mtime_tag,
+    )
+}
+
+fn sniff_plugin_icon_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if let Ok(text) = std::str::from_utf8(bytes)
+        && text.trim_start().contains("<svg")
+    {
+        Some("image/svg+xml")
+    } else {
+        None
     }
 }
 
 const PLUGIN_SLOT_ICON_MAX_EDGE_PX: u32 = 64;
 
 /// Loads and rasterizes a plugin view's local icon asset (`svg` or raster
-/// image) strictly confined inside `install_dir`.
-fn load_confined_plugin_slot_icon(install_dir: &Path, rel_path: &str) -> Option<Arc<RenderImage>> {
+/// image) strictly confined inside `install_dir`, also returning a base64 data
+/// URI for `nsh` surfaces such as Command Palette.
+fn load_confined_plugin_slot_icon_and_uri(
+    install_dir: &Path,
+    rel_path: &str,
+) -> (Option<Arc<RenderImage>>, Option<String>) {
     if !is_safe_plugin_relative_path(rel_path) {
-        return None;
+        return (None, None);
     }
     let candidate = install_dir.join(rel_path);
-    let meta = fs::symlink_metadata(&candidate).ok()?;
+    let Ok(meta) = fs::symlink_metadata(&candidate) else {
+        return (None, None);
+    };
     if meta.file_type().is_symlink()
         || !meta.is_file()
         || meta.len() == 0
         || meta.len() > PLUGIN_MAX_ICON_BYTES
     {
-        return None;
+        return (None, None);
     }
-    let canonical_root = fs::canonicalize(install_dir).ok()?;
-    let canonical_file = fs::canonicalize(&candidate).ok()?;
+    let Ok(canonical_root) = fs::canonicalize(install_dir) else {
+        return (None, None);
+    };
+    let Ok(canonical_file) = fs::canonicalize(&candidate) else {
+        return (None, None);
+    };
     if !canonical_file.starts_with(&canonical_root) {
-        return None;
+        return (None, None);
     }
-    let bytes = fs::read(&canonical_file).ok()?;
+    let Ok(bytes) = fs::read(&canonical_file) else {
+        return (None, None);
+    };
     if bytes.is_empty() || (bytes.len() as u64) > PLUGIN_MAX_ICON_BYTES {
-        return None;
+        return (None, None);
     }
 
     let lower = rel_path.to_ascii_lowercase();
     if lower.ends_with(".svg") {
         if !is_safe_plugin_svg_bytes(&bytes) {
-            return None;
+            return (None, None);
         }
-        return rasterize_svg_plugin_icon(&bytes, PLUGIN_SLOT_ICON_MAX_EDGE_PX);
+        let img = rasterize_svg_plugin_icon(&bytes, PLUGIN_SLOT_ICON_MAX_EDGE_PX);
+        let uri = img.as_ref().map(|_| {
+            format!(
+                "data:image/svg+xml;base64,{}",
+                BASE64_STANDARD.encode(&bytes)
+            )
+        });
+        return (img, uri);
     }
 
-    let mut reader = image::ImageReader::new(Cursor::new(&bytes))
+    let mime = sniff_plugin_icon_mime(&bytes);
+    let img = decode_raster_plugin_icon(&bytes);
+    let uri = match (&img, mime) {
+        (Some(_), Some(m)) => Some(format!(
+            "data:{m};base64,{}",
+            BASE64_STANDARD.encode(&bytes)
+        )),
+        _ => None,
+    };
+    (img, uri)
+}
+
+#[cfg(test)]
+fn load_confined_plugin_slot_icon(install_dir: &Path, rel_path: &str) -> Option<Arc<RenderImage>> {
+    load_confined_plugin_slot_icon_and_uri(install_dir, rel_path).0
+}
+
+fn decode_raster_plugin_icon(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
@@ -2932,12 +3112,6 @@ fn rasterize_svg_plugin_icon(bytes: &[u8], max_edge: u32) -> Option<Arc<RenderIm
                 {
                     *channel = unpremultiplied.min(255) as u8;
                 }
-            }
-            PluginUiHostAction::TriggerHook {
-                event_name,
-                payload,
-            } => {
-                self.dispatch_plugin_hook_event(&event_name, payload, window, cx);
             }
         }
         pixel.swap(0, 2);

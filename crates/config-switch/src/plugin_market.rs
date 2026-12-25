@@ -30,8 +30,8 @@ use vibex_core::{
     PluginSwitchVersionRequest, PluginThemePreviewPayload, PluginThemePreviewRequest,
     PluginThemeSwatch, PluginTrustTier, PluginUpdateCandidate, PluginUpdateCheckResponse,
     PluginUpdateRequest, PluginVersionRecord, VibexError, VibexResult, compute_plugin_update_delta,
-    extract_plugin_theme_swatch, is_safe_plugin_relative_path, is_valid_plugin_public_https_url,
-    unix_timestamp_ms,
+    extract_plugin_theme_swatch, is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
+    is_valid_plugin_public_https_url, unix_timestamp_ms,
 };
 use vibex_db::PluginRepository;
 
@@ -543,7 +543,50 @@ impl PluginConfigService {
         extract_plugin_theme_swatch(&doc)
     }
 
+    fn load_installed_plugin_icon(&self, plugin_id: &PluginId) -> Option<MarketIcon> {
+        let conn = self.open_migrated_db().ok()?;
+        let plugin = PluginRepository::get_plugin(&conn, plugin_id).ok()??;
+        let icon_rel = plugin.manifest.icon.as_deref()?.trim();
+        if icon_rel.is_empty() || !is_safe_plugin_relative_path(icon_rel) {
+            return None;
+        }
+        let install_dir = self.resolve_plugin_install_dir(plugin_id).ok()??;
+        let candidate = install_dir.join(icon_rel);
+        let meta = fs::symlink_metadata(&candidate).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > PLUGIN_MAX_ICON_BYTES
+        {
+            return None;
+        }
+        let canonical_root = fs::canonicalize(&install_dir).ok()?;
+        let canonical_file = fs::canonicalize(&candidate).ok()?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return None;
+        }
+        let bytes = fs::read(&canonical_file).ok()?;
+        if bytes.is_empty() || (bytes.len() as u64) > PLUGIN_MAX_ICON_BYTES {
+            return None;
+        }
+        let mime = sniff_icon_mime(&bytes)?;
+        if mime == "image/svg+xml" && !is_safe_plugin_svg_bytes(&bytes) {
+            return None;
+        }
+        Some(MarketIcon {
+            mime: Some(mime.to_owned()),
+            bytes,
+        })
+    }
+
     pub fn get_plugin_market_icon(&self, plugin_id: &PluginId) -> VibexResult<MarketIcon> {
+        // Prefer the locally installed package icon when present so Installed
+        // cards, Detail headers, offline installs, and LocalDev / AI-authored
+        // plugins render their own icon immediately without hitting the network.
+        if let Some(local_icon) = self.load_installed_plugin_icon(plugin_id) {
+            return Ok(local_icon);
+        }
+
         let loaded = self.load_verified_catalog()?;
         let item = loaded
             .doc
