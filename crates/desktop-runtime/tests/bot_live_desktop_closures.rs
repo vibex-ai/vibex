@@ -9,11 +9,13 @@ use std::time::Duration;
 
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::sync::broadcast;
 use vibex_computer::fixture::FixtureEngine;
 use vibex_core::{
-    BotAutonomyPreset, BotLiveCaptureScope, BotLiveCoPilotEventKind, BotLiveCoPilotMode,
-    BotLiveCoPilotPhase, BotLiveConfirmSource, BotLiveOverlayShape, ComputerRect, CreateBotRequest,
-    StartBotLiveCoPilotRequest, TimelinePayload, bot_live_codes, parse_live_summary_notice,
+    BotAutonomyPreset, BotLiveCaptureScope, BotLiveCoPilotEvent, BotLiveCoPilotEventKind,
+    BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveConfirmSource, BotLiveOverlayShape,
+    BotLiveSessionId, ComputerRect, CreateBotRequest, StartBotLiveCoPilotRequest, TimelinePayload,
+    bot_live_codes, parse_live_summary_notice, unix_timestamp_ms,
 };
 use vibex_db::{TimelineRepository, open_database};
 use vibex_desktop_runtime::{DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade};
@@ -21,6 +23,23 @@ use vibex_realtime::{
     HostInputSignal, LiveCortexEvent, LiveToolCall, MockLiveCortexBackend, MockScriptedStep,
     NullAudioBackend, SimulatedInputMonitor,
 };
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn recv_session_event(
+    events: &mut broadcast::Receiver<BotLiveCoPilotEvent>,
+    session_id: &BotLiveSessionId,
+) -> BotLiveCoPilotEvent {
+    loop {
+        match events.recv().await {
+            Ok(ev) if ev.session_id == *session_id => return ev,
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => {
+                panic!("BotLiveCoPilotEvent stream closed unexpectedly");
+            }
+        }
+    }
+}
 
 async fn boot_test_runtime() -> (TempDir, Arc<DesktopRuntime>, vibex_core::BotRecord) {
     let dir = TempDir::new().unwrap();
@@ -102,21 +121,22 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
     ]);
     let recorder = mock.recorder();
 
-    live.start_session_with_backend(
-        StartBotLiveCoPilotRequest {
-            bot_id: bot.id.clone(),
-            mode: Some(BotLiveCoPilotMode::CoOp),
-            capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
-            backend: None,
-            idle_timeout_secs: None,
-            speak_replies: None,
-            pointer_copilot_enabled: None,
-            force_handover: false,
-        },
-        Box::new(mock),
-    )
-    .await
-    .unwrap();
+    let started = live
+        .start_session_with_backend(
+            StartBotLiveCoPilotRequest {
+                bot_id: bot.id.clone(),
+                mode: Some(BotLiveCoPilotMode::CoOp),
+                capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
+                backend: None,
+                idle_timeout_secs: None,
+                speak_replies: None,
+                pointer_copilot_enabled: None,
+                force_handover: false,
+            },
+            Box::new(mock),
+        )
+        .await
+        .unwrap();
     live.set_preview_lead_ms(20).await.unwrap();
 
     let mut events = live.subscribe_events();
@@ -126,11 +146,10 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
         .await
         .unwrap();
 
-    let pending_req_id = tokio::time::timeout(Duration::from_secs(5), async {
+    let pending_req_id = tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
-            if let Ok(ev) = events.recv().await
-                && let BotLiveCoPilotEventKind::ConfirmRequested { request } = ev.kind
-            {
+            let ev = recv_session_event(&mut events, &started.session_id).await;
+            if let BotLiveCoPilotEventKind::ConfirmRequested { request } = ev.kind {
                 break request.request_id;
             }
         }
@@ -166,7 +185,7 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
     // 3. Spoken owner approval ("允许") resolves ConfirmGate and completes the tool call!
     live.send_user_text("允许".to_string()).await.unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
             if !recorder.lock().unwrap().received_tool_results.is_empty() {
                 break;
@@ -189,11 +208,10 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
         .await
         .unwrap();
 
-    let deny_req_id = tokio::time::timeout(Duration::from_secs(5), async {
+    let deny_req_id = tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
-            if let Ok(ev) = events.recv().await
-                && let BotLiveCoPilotEventKind::ConfirmRequested { request } = ev.kind
-            {
+            let ev = recv_session_event(&mut events, &started.session_id).await;
+            if let BotLiveCoPilotEventKind::ConfirmRequested { request } = ev.kind {
                 break request.request_id;
             }
         }
@@ -210,7 +228,7 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
     .await
     .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
             if recorder.lock().unwrap().received_tool_results.len() >= 2 {
                 break;
@@ -252,7 +270,7 @@ async fn instant_local_commands_preview_yield_and_idle_watchdog_close_cleanly() 
                 }]
             }),
         }])]),
-        // Turn 2: foreground pointer click that previews for 200 ms before clicking.
+        // Turn 2: foreground pointer click that previews before clicking.
         MockScriptedStep::OnText(vec![LiveCortexEvent::ToolCalls(vec![LiveToolCall {
             call_id: "click_preview_yield".to_string(),
             name: "live_act".to_string(),
@@ -270,39 +288,43 @@ async fn instant_local_commands_preview_yield_and_idle_watchdog_close_cleanly() 
     let recorder = mock.recorder();
     let (sim_monitor, sim_handle) = SimulatedInputMonitor::new();
 
-    live.start_session_with_parts(
-        StartBotLiveCoPilotRequest {
-            bot_id: bot.id.clone(),
-            mode: Some(BotLiveCoPilotMode::CoOp),
-            capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
-            backend: None,
-            idle_timeout_secs: Some(60),
-            speak_replies: None,
-            pointer_copilot_enabled: None,
-            force_handover: false,
-        },
-        Box::new(mock),
-        Box::new(NullAudioBackend::default()),
-        Box::new(sim_monitor),
-    )
-    .await
-    .unwrap();
+    let started = live
+        .start_session_with_parts(
+            StartBotLiveCoPilotRequest {
+                bot_id: bot.id.clone(),
+                mode: Some(BotLiveCoPilotMode::CoOp),
+                capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
+                backend: None,
+                idle_timeout_secs: Some(60),
+                speak_replies: None,
+                pointer_copilot_enabled: None,
+                force_handover: false,
+            },
+            Box::new(mock),
+            Box::new(NullAudioBackend::default()),
+            Box::new(sim_monitor),
+        )
+        .await
+        .unwrap();
     let mut events = live.subscribe_events();
 
-    // 1. Draw an overlay shape via Turn 1.
+    // 1. Draw an overlay shape via Turn 1 and wait for its tool result to settle so
+    //    Turn 2 cannot preempt `active_tool_task` before Turn 1 records its result.
     live.send_user_text("Point at the save label".to_string())
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
-            if !live.snapshot().await.unwrap().overlay_shapes.is_empty() {
+            let overlay_drawn = !live.snapshot().await.unwrap().overlay_shapes.is_empty();
+            let result_recorded = !recorder.lock().unwrap().received_tool_results.is_empty();
+            if overlay_drawn && result_recorded {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })
     .await
-    .expect("overlay drawn");
+    .expect("overlay drawn and Turn 1 tool result recorded");
 
     let texts_before_instant = recorder.lock().unwrap().received_texts.len();
 
@@ -323,15 +345,18 @@ async fn instant_local_commands_preview_yield_and_idle_watchdog_close_cleanly() 
         "instant scroll must not hit Live Cortex"
     );
 
-    // 4. 200 ms target preview emits a preview Box; human mouse move during preview cancels click!
+    // 4. Pre-action target preview emits a preview Box; human mouse move during preview cancels click!
+    //    Give generous preview headroom (800 ms) so CI scheduler contention cannot expire
+    //    the preview sleep before the simulated physical pointer move reaches FloorController.
+    live.set_preview_lead_ms(800).await.unwrap();
     live.send_user_text("Click the primary button".to_string())
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
-            if let Ok(ev) = events.recv().await
-                && let BotLiveCoPilotEventKind::OverlayShapesUpdated { shapes } = ev.kind
+            let ev = recv_session_event(&mut events, &started.session_id).await;
+            if let BotLiveCoPilotEventKind::OverlayShapesUpdated { shapes } = ev.kind
                 && shapes
                     .iter()
                     .any(|s| matches!(s, BotLiveOverlayShape::Box { .. }))
@@ -341,9 +366,9 @@ async fn instant_local_commands_preview_yield_and_idle_watchdog_close_cleanly() 
         }
     })
     .await
-    .expect("200 ms target preview Box emitted");
+    .expect("target preview Box emitted");
 
-    // Human moves physical cursor > 12 px during the 200 ms preview lead -> yields floor!
+    // Human moves physical cursor > 12 px during the preview lead -> yields floor!
     assert!(sim_handle.send_signal(HostInputSignal::PointerMove {
         point: (100.0, 100.0),
         timestamp_ms: 9_000,
@@ -355,7 +380,7 @@ async fn instant_local_commands_preview_yield_and_idle_watchdog_close_cleanly() 
         is_synthetic: false,
     }));
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
             if recorder.lock().unwrap().received_tool_results.len() >= 2 {
                 break;
@@ -373,17 +398,16 @@ async fn instant_local_commands_preview_yield_and_idle_watchdog_close_cleanly() 
             .output
             .to_string()
             .contains(bot_live_codes::SCENE_DRIFTED),
-        "human takeover during 200 ms preview must fail closed with SCENE_DRIFTED, got: {}",
+        "human takeover during preview must fail closed with SCENE_DRIFTED, got: {}",
         click_result.output
     );
 
     // 5. Idle timeout watchdog closes session automatically and archives parseable JSON summary.
     live.set_idle_timeout_ms(80).await.unwrap();
-    let ended_summary = tokio::time::timeout(Duration::from_secs(2), async {
+    let ended_summary = tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
-            if let Ok(ev) = events.recv().await
-                && let BotLiveCoPilotEventKind::SessionEnded { summary } = ev.kind
-            {
+            let ev = recv_session_event(&mut events, &started.session_id).await;
+            if let BotLiveCoPilotEventKind::SessionEnded { summary } = ev.kind {
                 break summary;
             }
         }
@@ -423,6 +447,7 @@ async fn p1_config_flags_confirm_hover_pause_and_circle_drag_preview_end_to_end(
     let mock_silent = MockLiveCortexBackend::new(Vec::new());
     let silent_rec = mock_silent.recorder();
     let (sim_disabled, sim_disabled_handle) = SimulatedInputMonitor::new();
+    let mut part1_events = live.subscribe_events();
     let snap = live
         .start_session_with_parts(
             StartBotLiveCoPilotRequest {
@@ -454,6 +479,8 @@ async fn p1_config_flags_confirm_hover_pause_and_circle_drag_preview_end_to_end(
 
     // Physical click must NOT ground pointer anchor when `pointer_copilot_enabled == false`,
     // while Esc x 2 hard stop MUST remain unconditionally active!
+    // Sending Esc x 2 after PointerClick on the same FIFO monitor channel deterministically
+    // guarantees PointerClick has already been processed once PhaseChanged(Stopped) arrives.
     assert!(
         sim_disabled_handle.send_signal(HostInputSignal::PointerClick {
             point: (150.0, 150.0),
@@ -461,9 +488,6 @@ async fn p1_config_flags_confirm_hover_pause_and_circle_drag_preview_end_to_end(
             is_synthetic: false,
         })
     );
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(live.snapshot().await.unwrap().latest_pointer.is_none());
-
     assert!(sim_disabled_handle.send_signal(HostInputSignal::KeyPress {
         is_escape: true,
         timestamp_ms: 2_000,
@@ -474,21 +498,38 @@ async fn p1_config_flags_confirm_hover_pause_and_circle_drag_preview_end_to_end(
         timestamp_ms: 2_200,
         is_synthetic: false,
     }));
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
-            if live.snapshot().await.unwrap().phase == BotLiveCoPilotPhase::Stopped {
+            let ev = recv_session_event(&mut part1_events, &snap.session_id).await;
+            if matches!(
+                ev.kind,
+                BotLiveCoPilotEventKind::PhaseChanged {
+                    phase: BotLiveCoPilotPhase::Stopped,
+                    ..
+                }
+            ) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })
     .await
     .expect("Esc x 2 hard stop still works when pointer co-pilot is disabled");
-    let _ = live.stop_session("part1_done").await;
+
+    let stopped_snap = live.snapshot().await.unwrap();
+    assert_eq!(stopped_snap.phase, BotLiveCoPilotPhase::Stopped);
+    assert!(
+        stopped_snap.latest_pointer.is_none(),
+        "physical click must not ground pointer anchor when pointer_copilot_enabled is false"
+    );
+    live.stop_session("part1_done").await.unwrap();
 
     // 2. Verify live Alt circle modifier + drag preview + ConfirmGate hover-pause sync.
-    let mock_live = MockLiveCortexBackend::new(vec![MockScriptedStep::OnText(vec![
-        LiveCortexEvent::ToolCalls(vec![LiveToolCall {
+    //    `CircleDragFinished` injects a `[DeicticPointerContext · circle_region ...]` text
+    //    turn into the backend before the user's explicit `"Send the report"` prompt, so
+    //    script Turn 1 as a no-op ack and Turn 2 as the risky `live_act` confirm gate.
+    let mock_live = MockLiveCortexBackend::new(vec![
+        MockScriptedStep::OnText(vec![LiveCortexEvent::TurnComplete]),
+        MockScriptedStep::OnText(vec![LiveCortexEvent::ToolCalls(vec![LiveToolCall {
             call_id: "hover_confirm".to_string(),
             name: "live_act".to_string(),
             arguments: json!({
@@ -502,27 +543,30 @@ async fn p1_config_flags_confirm_hover_pause_and_circle_drag_preview_end_to_end(
                     "confirm_summary": "Send report"
                 }]
             }),
-        }]),
-    ])]);
+        }])]),
+    ]);
+    let live_rec = mock_live.recorder();
     let (sim_mon, sim_handle) = SimulatedInputMonitor::new();
     let mut events = live.subscribe_events();
-    live.start_session_with_parts(
-        StartBotLiveCoPilotRequest {
-            bot_id: bot.id.clone(),
-            mode: Some(BotLiveCoPilotMode::CoOp),
-            capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
-            backend: None,
-            idle_timeout_secs: None,
-            speak_replies: Some(true),
-            pointer_copilot_enabled: Some(true),
-            force_handover: false,
-        },
-        Box::new(mock_live),
-        Box::new(NullAudioBackend::default()),
-        Box::new(sim_mon),
-    )
-    .await
-    .unwrap();
+    let part2_snap = live
+        .start_session_with_parts(
+            StartBotLiveCoPilotRequest {
+                bot_id: bot.id.clone(),
+                mode: Some(BotLiveCoPilotMode::CoOp),
+                capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
+                backend: None,
+                idle_timeout_secs: None,
+                speak_replies: Some(true),
+                pointer_copilot_enabled: Some(true),
+                force_handover: false,
+            },
+            Box::new(mock_live),
+            Box::new(NullAudioBackend::default()),
+            Box::new(sim_mon),
+        )
+        .await
+        .unwrap();
+    live.set_preview_lead_ms(20).await.unwrap();
 
     // Alt held -> CircleModifierChanged(true) -> CircleDragProgress -> CircleDragPreview(Some)
     // -> CircleDragFinished -> CircleDragPreview(None) + PointerAnchorUpdated -> Alt release.
@@ -540,45 +584,66 @@ async fn p1_config_flags_confirm_hover_pause_and_circle_drag_preview_end_to_end(
     let mut saw_mod_on = false;
     let mut saw_preview_some = false;
     let mut saw_preview_none = false;
+    let mut saw_pointer_anchor = false;
     let mut saw_mod_off = false;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
-            if let Ok(ev) = events.recv().await {
-                match ev.kind {
-                    BotLiveCoPilotEventKind::CircleModifierChanged { active: true } => {
-                        saw_mod_on = true;
-                    }
-                    BotLiveCoPilotEventKind::CircleDragPreview { rect: Some(r) }
-                        if r == preview_rect =>
-                    {
-                        saw_preview_some = true;
-                    }
-                    BotLiveCoPilotEventKind::CircleDragPreview { rect: None } => {
-                        saw_preview_none = true;
-                    }
-                    BotLiveCoPilotEventKind::CircleModifierChanged { active: false } => {
-                        saw_mod_off = true;
-                    }
-                    _ => {}
+            let ev = recv_session_event(&mut events, &part2_snap.session_id).await;
+            match ev.kind {
+                BotLiveCoPilotEventKind::CircleModifierChanged { active: true } => {
+                    saw_mod_on = true;
                 }
-                if saw_mod_on && saw_preview_some && saw_preview_none && saw_mod_off {
-                    break;
+                BotLiveCoPilotEventKind::CircleDragPreview { rect: Some(r) }
+                    if r == preview_rect =>
+                {
+                    saw_preview_some = true;
                 }
+                BotLiveCoPilotEventKind::CircleDragPreview { rect: None } => {
+                    saw_preview_none = true;
+                }
+                BotLiveCoPilotEventKind::PointerAnchorUpdated { .. } => {
+                    saw_pointer_anchor = true;
+                }
+                BotLiveCoPilotEventKind::CircleModifierChanged { active: false } => {
+                    saw_mod_off = true;
+                }
+                _ => {}
+            }
+            if saw_mod_on
+                && saw_preview_some
+                && saw_preview_none
+                && saw_pointer_anchor
+                && saw_mod_off
+            {
+                break;
             }
         }
     })
     .await
     .expect("circle modifier & live drag preview events received in full");
 
+    assert!(
+        live_rec
+            .lock()
+            .unwrap()
+            .received_texts
+            .iter()
+            .any(|t| t.contains("circle_region")),
+        "CircleDragFinished must forward deictic circle_region context to backend"
+    );
+    assert!(
+        live.snapshot().await.unwrap().pending_confirm.is_none(),
+        "circle drag must not prematurely trigger the ConfirmGate turn"
+    );
+
     // Trigger ConfirmGate and verify hover-pause RPC keeps it cleanly pending and extends TTL.
     live.send_user_text("Send the report".to_string())
         .await
         .unwrap();
-    let initial_req = tokio::time::timeout(Duration::from_secs(2), async {
+    let initial_req = tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
-            if let Ok(ev) = events.recv().await
-                && let BotLiveCoPilotEventKind::ConfirmRequested { request } = ev.kind
-            {
+            let ev = recv_session_event(&mut events, &part2_snap.session_id).await;
+            if let BotLiveCoPilotEventKind::ConfirmRequested { request } = ev.kind {
                 break request;
             }
         }
@@ -587,7 +652,11 @@ async fn p1_config_flags_confirm_hover_pause_and_circle_drag_preview_end_to_end(
     .expect("ConfirmRequested emitted");
 
     live.set_confirm_hover_paused(true).await.unwrap();
+    let paused_at_ms = unix_timestamp_ms();
     tokio::time::sleep(Duration::from_millis(60)).await;
+    while unix_timestamp_ms() <= paused_at_ms {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     live.set_confirm_hover_paused(false).await.unwrap();
     let extended_req = live
         .snapshot()
@@ -611,6 +680,17 @@ async fn p1_config_flags_confirm_hover_pause_and_circle_drag_preview_end_to_end(
     .await
     .unwrap();
 
-    let _ = live.stop_session("p1_done").await;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            if !live_rec.lock().unwrap().received_tool_results.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("denied confirm tool result delivered");
+
+    live.stop_session("p1_done").await.unwrap();
     let _ = runtime.shutdown().await;
 }

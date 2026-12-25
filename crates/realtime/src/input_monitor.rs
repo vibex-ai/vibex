@@ -339,24 +339,54 @@ impl InputMonitor for NullInputMonitor {
     fn stop(&mut self) {}
 }
 
+#[derive(Default)]
+struct SimulatedInputInner {
+    pending: VecDeque<InputMonitorEvent>,
+    out_tx: Option<mpsc::UnboundedSender<InputMonitorEvent>>,
+    synthetic: Option<Arc<SyntheticActionTracker>>,
+    stopped: bool,
+}
+
+fn classify_simulated_event(
+    event: InputMonitorEvent,
+    synthetic: &SyntheticActionTracker,
+) -> InputMonitorEvent {
+    match event {
+        InputMonitorEvent::HostSignal(sig) => {
+            InputMonitorEvent::HostSignal(synthetic.classify_signal(sig))
+        }
+        other => other,
+    }
+}
+
 /// Deterministic channel-backed input monitor for automated integration tests.
 ///
 /// Reuses the exact [`SyntheticActionTracker`] classification path as the
-/// production host monitor when injecting [`InputMonitorEvent::HostSignal`].
+/// production host monitor when injecting [`InputMonitorEvent::HostSignal`],
+/// classifying and forwarding synchronously on send without an extra async
+/// relay task hop.
 pub struct SimulatedInputMonitor {
-    rx: Option<mpsc::UnboundedReceiver<InputMonitorEvent>>,
-    forward_stop: Arc<AtomicBool>,
+    inner: Arc<Mutex<SimulatedInputInner>>,
 }
 
 /// Sender half paired with [`SimulatedInputMonitor`].
 #[derive(Clone)]
 pub struct SimulatedInputHandle {
-    tx: mpsc::UnboundedSender<InputMonitorEvent>,
+    inner: Arc<Mutex<SimulatedInputInner>>,
 }
 
 impl SimulatedInputHandle {
     pub fn send(&self, event: InputMonitorEvent) -> bool {
-        self.tx.send(event).is_ok()
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopped {
+            return false;
+        }
+        if let (Some(tx), Some(synthetic)) = (&guard.out_tx, &guard.synthetic) {
+            tx.send(classify_simulated_event(event, synthetic)).is_ok()
+        } else {
+            guard.pending.push_back(event);
+            true
+        }
     }
 
     pub fn send_signal(&self, signal: HostInputSignal) -> bool {
@@ -381,13 +411,12 @@ impl SimulatedInputHandle {
 
 impl SimulatedInputMonitor {
     pub fn new() -> (Self, SimulatedInputHandle) {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let inner = Arc::new(Mutex::new(SimulatedInputInner::default()));
         (
             Self {
-                rx: Some(rx),
-                forward_stop: Arc::new(AtomicBool::new(false)),
+                inner: Arc::clone(&inner),
             },
-            SimulatedInputHandle { tx },
+            SimulatedInputHandle { inner },
         )
     }
 }
@@ -398,30 +427,27 @@ impl InputMonitor for SimulatedInputMonitor {
         synthetic: Arc<SyntheticActionTracker>,
     ) -> RealtimeResult<mpsc::UnboundedReceiver<InputMonitorEvent>> {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
-        if let Some(mut raw_rx) = self.rx.take() {
-            let stop = Arc::clone(&self.forward_stop);
-            tokio::spawn(async move {
-                while let Some(ev) = raw_rx.recv().await {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let classified = match ev {
-                        InputMonitorEvent::HostSignal(sig) => {
-                            InputMonitorEvent::HostSignal(synthetic.classify_signal(sig))
-                        }
-                        other => other,
-                    };
-                    if out_tx.send(classified).is_err() {
-                        break;
-                    }
-                }
-            });
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stopped = false;
+        while let Some(ev) = guard.pending.pop_front() {
+            if out_tx
+                .send(classify_simulated_event(ev, &synthetic))
+                .is_err()
+            {
+                break;
+            }
         }
+        guard.out_tx = Some(out_tx);
+        guard.synthetic = Some(synthetic);
         Ok(out_rx)
     }
 
     fn stop(&mut self) {
-        self.forward_stop.store(true, Ordering::Release);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stopped = true;
+        guard.out_tx = None;
+        guard.synthetic = None;
+        guard.pending.clear();
     }
 }
 
@@ -1964,5 +1990,54 @@ mod tests {
                 ..
             })]
         ));
+    }
+
+    #[test]
+    fn simulated_input_monitor_classifies_synchronously_and_stops_cleanly() {
+        let tracker = Arc::new(SyntheticActionTracker::new());
+        tracker.record_pointer_action(Some((100.0, 200.0)), 1_000);
+
+        let (mut monitor, handle) = SimulatedInputMonitor::new();
+        // Events queued prior to start() are flushed in FIFO order upon start().
+        assert!(handle.send_circle_modifier(true, 990));
+
+        let mut rx = monitor.start(Arc::clone(&tracker)).unwrap();
+        assert!(handle.send_signal(HostInputSignal::PointerMove {
+            point: (102.0, 201.0),
+            timestamp_ms: 1_020,
+            is_synthetic: false,
+        }));
+        assert!(handle.send_signal(HostInputSignal::KeyPress {
+            is_escape: true,
+            timestamp_ms: 1_030,
+            is_synthetic: false,
+        }));
+
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            InputMonitorEvent::CircleModifierChanged {
+                alt_held: true,
+                timestamp_ms: 990,
+            }
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            InputMonitorEvent::HostSignal(HostInputSignal::PointerMove {
+                point: (102.0, 201.0),
+                timestamp_ms: 1_020,
+                is_synthetic: true,
+            })
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            InputMonitorEvent::HostSignal(HostInputSignal::KeyPress {
+                is_escape: true,
+                timestamp_ms: 1_030,
+                is_synthetic: false,
+            })
+        );
+
+        monitor.stop();
+        assert!(!handle.send_circle_modifier(false, 1_040));
     }
 }

@@ -220,7 +220,7 @@ impl ConfirmGate {
                 pending.hover_paused_since_ms = Some(now_ms);
             }
         } else if let Some(since) = pending.hover_paused_since_ms.take() {
-            let paused_ms = now_ms.saturating_sub(since);
+            let paused_ms = now_ms.saturating_sub(since).max(0);
             pending.request.expires_at_ms = pending.request.expires_at_ms.saturating_add(paused_ms);
         }
     }
