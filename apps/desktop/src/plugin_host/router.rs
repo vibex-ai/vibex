@@ -7,9 +7,11 @@
 //! engine thread: they dispatch onto the provided Tokio runtime handle and
 //! resolve/reject [`nsh_engine::HostCall`] asynchronously.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -180,6 +182,118 @@ pub enum PluginUiHostAction {
     },
 }
 
+static KV_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn canonicalize_kv_home_dir(home_dir: Option<&Path>) -> Option<PathBuf> {
+    home_dir.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+}
+
+fn unique_kv_temp_path(path: &Path) -> PathBuf {
+    let seq = KV_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("plugin-kv.json");
+    path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn persist_kv_atomic(path: &Path, serialized: &[u8]) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Err("plugin KV storage path has no parent directory".to_owned());
+    };
+    fs::create_dir_all(parent).map_err(|err| format!("failed to create plugin KV dir: {err}"))?;
+    let temp_path = unique_kv_temp_path(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> std::io::Result<()> {
+        {
+            let mut file = options.open(&temp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(serialized)?;
+            file.sync_all()?;
+        }
+        fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("failed to persist plugin KV store: {err}"));
+    }
+    Ok(())
+}
+
+/// Shared registry ensuring all mounted plugin views and headless agent tool
+/// workers for the same `(home_dir, plugin_id)` share one authoritative
+/// [`Arc<PluginKvStore>`] instead of disconnected copies.
+#[derive(Clone, Default)]
+pub struct PluginKvStoreRegistry {
+    stores: Arc<Mutex<HashMap<(Option<PathBuf>, PluginId), Arc<PluginKvStore>>>>,
+}
+
+impl PluginKvStoreRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the shared [`Arc<PluginKvStore>`] for `(home_dir, plugin_id)`,
+    /// opening and caching it on first access.
+    pub fn get_or_open(&self, home_dir: Option<&Path>, plugin_id: &PluginId) -> Arc<PluginKvStore> {
+        let key = (canonicalize_kv_home_dir(home_dir), plugin_id.clone());
+        let mut guard = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        let store = Arc::new(PluginKvStore::open(home_dir, plugin_id));
+        guard.insert(key, Arc::clone(&store));
+        store
+    }
+
+    /// Evicts the cached store for a specific `(home_dir, plugin_id)` entry.
+    pub fn evict(&self, home_dir: Option<&Path>, plugin_id: &PluginId) {
+        let key = (canonicalize_kv_home_dir(home_dir), plugin_id.clone());
+        self.stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    /// Evicts all cached stores for `plugin_id` (e.g. on disable or uninstall).
+    pub fn evict_plugin(&self, plugin_id: &PluginId) {
+        self.stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, pid), _| pid != plugin_id);
+    }
+
+    /// Retains only cached stores whose `plugin_id` satisfies `predicate`.
+    pub fn retain_plugins<F>(&self, mut predicate: F)
+    where
+        F: FnMut(&PluginId) -> bool,
+    {
+        self.stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, pid), _| predicate(pid));
+    }
+
+    /// Clears all cached stores (e.g. when switching runtime authorities).
+    pub fn clear(&self) {
+        self.stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
 /// Namespaced, bounded JSON KV storage strictly isolated per `plugin_id`.
 pub struct PluginKvStore {
     storage_path: Option<PathBuf>,
@@ -187,7 +301,7 @@ pub struct PluginKvStore {
 }
 
 impl PluginKvStore {
-    pub fn open(home_dir: Option<&std::path::Path>, plugin_id: &PluginId) -> Self {
+    pub fn open(home_dir: Option<&Path>, plugin_id: &PluginId) -> Self {
         let storage_path = home_dir.map(|dir| {
             dir.join("plugins")
                 .join("kv")
@@ -236,12 +350,7 @@ impl PluginKvStore {
             ));
         }
         if let Some(path) = &self.storage_path {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|err| format!("failed to create plugin KV dir: {err}"))?;
-            }
-            fs::write(path, &serialized)
-                .map_err(|err| format!("failed to persist plugin KV store: {err}"))?;
+            persist_kv_atomic(path, &serialized)?;
         }
         *guard = candidate;
         Ok(())
@@ -249,14 +358,18 @@ impl PluginKvStore {
 
     pub fn delete(&self, key: &str) -> Result<bool, String> {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = guard.remove(key).is_some();
-        if removed
-            && let Some(path) = &self.storage_path
-            && let Ok(serialized) = serde_json::to_vec(&*guard)
-        {
-            let _ = fs::write(path, serialized);
+        if !guard.contains_key(key) {
+            return Ok(false);
         }
-        Ok(removed)
+        let mut candidate = guard.clone();
+        candidate.remove(key);
+        if let Some(path) = &self.storage_path {
+            let serialized = serde_json::to_vec(&candidate)
+                .map_err(|err| format!("failed to serialize KV store: {err}"))?;
+            persist_kv_atomic(path, &serialized)?;
+        }
+        *guard = candidate;
+        Ok(true)
     }
 
     pub fn list_keys(&self, prefix: Option<&str>) -> Vec<String> {
@@ -1721,6 +1834,151 @@ mod tests {
         // Local authority still runs local disk canonicalize and fails if root is absent.
         assert!(
             validate_workspace_relative_path(true, true, Some(&remote_ws), "src/main.rs").is_err()
+        );
+    }
+
+    #[test]
+    fn shared_kv_registry_eliminates_split_brain_across_concurrent_handles() {
+        let home_a = tempfile::tempdir().expect("kv home a");
+        let home_b = tempfile::tempdir().expect("kv home b");
+        let plugin_a = PluginId::parse("acme.shared-kv").expect("valid id");
+        let plugin_b = PluginId::parse("acme.other-kv").expect("valid id");
+
+        let registry = PluginKvStoreRegistry::new();
+        let view_handle = registry.get_or_open(Some(home_a.path()), &plugin_a);
+        // Non-canonical spelling of the same home_dir must return the exact same Arc.
+        let tool_handle = registry.get_or_open(Some(&home_a.path().join(".")), &plugin_a);
+        assert!(
+            Arc::ptr_eq(&view_handle, &tool_handle),
+            "mounted views and headless tools for the same (home_dir, plugin_id) must share one Arc<PluginKvStore>"
+        );
+
+        let other_plugin_handle = registry.get_or_open(Some(home_a.path()), &plugin_b);
+        let other_home_handle = registry.get_or_open(Some(home_b.path()), &plugin_a);
+        assert!(!Arc::ptr_eq(&view_handle, &other_plugin_handle));
+        assert!(!Arc::ptr_eq(&view_handle, &other_home_handle));
+
+        // Concurrent interleaved writes across the two handles must never clobber each other.
+        let h1 = Arc::clone(&view_handle);
+        let h2 = Arc::clone(&tool_handle);
+        let t1 = std::thread::spawn(move || {
+            for idx in 0..25 {
+                h1.set(format!("view:{idx}"), json!(idx))
+                    .expect("view handle set");
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for idx in 0..25 {
+                h2.set(format!("tool:{idx}"), json!(idx * 10))
+                    .expect("tool handle set");
+            }
+        });
+        t1.join().expect("view thread");
+        t2.join().expect("tool thread");
+
+        for idx in 0..25 {
+            assert_eq!(tool_handle.get(&format!("view:{idx}")), Some(json!(idx)));
+            assert_eq!(
+                view_handle.get(&format!("tool:{idx}")),
+                Some(json!(idx * 10))
+            );
+        }
+
+        // Delete on one handle is immediately observed on the other and persisted.
+        assert_eq!(view_handle.delete("tool:0"), Ok(true));
+        assert_eq!(tool_handle.get("tool:0"), None);
+
+        // Fresh reload from disk observes all 49 remaining entries without loss.
+        let reloaded = PluginKvStore::open(Some(home_a.path()), &plugin_a);
+        assert_eq!(reloaded.list_keys(None).len(), 49);
+        assert_eq!(reloaded.get("view:24"), Some(json!(24)));
+        assert_eq!(reloaded.get("tool:24"), Some(json!(240)));
+        assert_eq!(reloaded.get("tool:0"), None);
+
+        // Eviction drops cached Arc while preserving on-disk state for future opens.
+        registry.evict_plugin(&plugin_a);
+        let reopened = registry.get_or_open(Some(home_a.path()), &plugin_a);
+        assert!(!Arc::ptr_eq(&view_handle, &reopened));
+        assert_eq!(reopened.get("view:24"), Some(json!(24)));
+
+        registry.clear();
+        let after_clear = registry.get_or_open(Some(home_a.path()), &plugin_a);
+        assert!(!Arc::ptr_eq(&reopened, &after_clear));
+    }
+
+    #[test]
+    fn kv_store_persists_atomically_with_private_mode_and_propagates_errors() {
+        let home = tempfile::tempdir().expect("kv atomic home");
+        let plugin_id = PluginId::parse("acme.atomic-kv").expect("valid id");
+        let kv_dir = home.path().join("plugins").join("kv");
+        let target_path = kv_dir.join(format!("{}.json", plugin_id.as_str()));
+
+        let store = PluginKvStore::open(Some(home.path()), &plugin_id);
+        store
+            .set("alpha".to_owned(), json!({"nested": [1, 2, 3]}))
+            .expect("atomic set");
+        store
+            .set("beta".to_owned(), json!("second"))
+            .expect("atomic overwrite");
+        assert_eq!(store.delete("beta"), Ok(true));
+        assert_eq!(store.delete("nonexistent"), Ok(false));
+
+        // Target file is valid JSON and no sibling temp files remain.
+        let dir_entries: Vec<String> = fs::read_dir(&kv_dir)
+            .expect("read kv dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec![format!("{}.json", plugin_id.as_str())]);
+
+        let disk_json: BTreeMap<String, Value> =
+            serde_json::from_str(&fs::read_to_string(&target_path).expect("read kv file"))
+                .expect("valid json on disk");
+        assert_eq!(disk_json.len(), 1);
+        assert_eq!(disk_json.get("alpha"), Some(&json!({"nested": [1, 2, 3]})));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&target_path)
+                .expect("kv metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "KV store file must have 0o600 permissions");
+        }
+
+        // Replace target file with a non-empty directory so atomic rename fails,
+        // verifying both set() and delete() propagate errors, keep in-memory state
+        // transactionally consistent, and clean up sibling temp files.
+        fs::remove_file(&target_path).expect("remove kv file");
+        fs::create_dir_all(&target_path).expect("create blocking dir");
+        fs::write(target_path.join("blocker"), b"busy").expect("populate blocking dir");
+
+        assert!(
+            store.delete("alpha").is_err(),
+            "delete must propagate persistence failure instead of swallowing it"
+        );
+        assert_eq!(
+            store.get("alpha"),
+            Some(json!({"nested": [1, 2, 3]})),
+            "failed delete must not desync in-memory state from disk"
+        );
+        assert!(
+            store.set("gamma".to_owned(), json!(true)).is_err(),
+            "set must propagate persistence failure"
+        );
+        assert_eq!(store.get("gamma"), None);
+
+        let remaining_entries: Vec<String> = fs::read_dir(&kv_dir)
+            .expect("read kv dir after failed writes")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            remaining_entries,
+            vec![format!("{}.json", plugin_id.as_str())],
+            "failed atomic writes must not leave orphan temp files behind"
         );
     }
 }

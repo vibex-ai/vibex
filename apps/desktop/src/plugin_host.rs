@@ -31,8 +31,9 @@ pub use diagnostics::{
     PluginDiagnosticsSnapshot, PluginRuntimeMetrics,
 };
 pub use router::{
-    PluginHostContext, PluginKvStore, PluginSessionSnapshot, PluginSharedRuntimeState,
-    PluginThemeSnapshot, PluginUiHostAction, PluginWorkspaceSnapshot, attach_vibex_host_channel,
+    PluginHostContext, PluginKvStore, PluginKvStoreRegistry, PluginSessionSnapshot,
+    PluginSharedRuntimeState, PluginThemeSnapshot, PluginUiHostAction, PluginWorkspaceSnapshot,
+    attach_vibex_host_channel,
 };
 pub use sandbox::{
     ALL_VIBEX_HOST_METHODS, EffectivePluginGrants, HostPolicyCeiling,
@@ -50,6 +51,7 @@ pub struct PluginHost {
     pub home_dir: Option<PathBuf>,
     pub policy_ceiling: HostPolicyCeiling,
     pub shared: Arc<PluginSharedRuntimeState>,
+    pub kv_stores: PluginKvStoreRegistry,
     pub diagnostics: PluginDiagnosticsRegistry,
     pub ui_tx: UnboundedSender<PluginUiHostAction>,
     pub dev_watcher: PluginDevWatcher,
@@ -64,10 +66,12 @@ impl PluginHost {
     ) -> Self {
         let policy_ceiling = HostPolicyCeiling::default();
         let shared = Arc::new(PluginSharedRuntimeState::default());
+        let kv_stores = PluginKvStoreRegistry::new();
         let diagnostics = PluginDiagnosticsRegistry::new();
         let tool_bridge = PluginAgentToolBridge::new(
             home_dir.clone(),
             shared.clone(),
+            kv_stores.clone(),
             diagnostics.clone(),
             policy_ceiling.clone(),
         );
@@ -75,6 +79,7 @@ impl PluginHost {
             home_dir,
             policy_ceiling,
             shared,
+            kv_stores,
             diagnostics,
             ui_tx,
             dev_watcher: PluginDevWatcher::start(watch_tx),
@@ -83,8 +88,19 @@ impl PluginHost {
     }
 
     pub fn set_home_dir(&mut self, home_dir: Option<PathBuf>) {
+        if self.home_dir != home_dir {
+            self.kv_stores.clear();
+        }
         self.home_dir = home_dir.clone();
         self.tool_bridge.set_home_dir(home_dir);
+    }
+
+    pub fn evict_kv_store(&self, plugin_id: &PluginId) {
+        self.kv_stores.evict_plugin(plugin_id);
+    }
+
+    pub fn clear_kv_stores(&self) {
+        self.kv_stores.clear();
     }
 
     /// Computes effective grants and constructs a [`PluginHostContext`] for a
@@ -106,10 +122,9 @@ impl PluginHost {
             plugin.source_kind,
             &self.policy_ceiling,
         );
-        let kv_store = Arc::new(PluginKvStore::open(
-            self.home_dir.as_deref(),
-            &plugin.plugin_id,
-        ));
+        let kv_store = self
+            .kv_stores
+            .get_or_open(self.home_dir.as_deref(), &plugin.plugin_id);
         let mut ctx = PluginHostContext::new(
             plugin.plugin_id.clone(),
             plugin.installed_version.clone(),
@@ -190,5 +205,126 @@ impl PluginHost {
 
     pub fn diagnostics_snapshot(&self, plugin_id: &PluginId) -> PluginDiagnosticsSnapshot {
         self.diagnostics.snapshot(plugin_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use vibex_core::{
+        PLUGIN_MANIFEST_SCHEMA_VERSION, PluginAutoUpdatePolicy, PluginCapabilities, PluginCategory,
+        PluginContributes, PluginLifecycleState, PluginManifest, PluginTrustTier,
+    };
+
+    fn sample_installed_plugin(plugin_id: &str) -> InstalledPlugin {
+        let id = PluginId::parse(plugin_id).expect("valid plugin id");
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            id: id.clone(),
+            slug: id.slug().to_owned(),
+            name: "Host KV Test".to_owned(),
+            name_locales: BTreeMap::new(),
+            version: "1.0.0".to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: Some("0.11.0".to_owned()),
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "Host KV sharing test".to_owned(),
+            description_locales: BTreeMap::new(),
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
+            category: PluginCategory::NativeUi,
+            tags: Vec::new(),
+            icon: None,
+            homepage: None,
+            repository: None,
+            contributes: PluginContributes::default(),
+            capabilities: PluginCapabilities {
+                storage: true,
+                ..Default::default()
+            },
+        };
+        InstalledPlugin {
+            plugin_id: id,
+            slug: manifest.slug.clone(),
+            display_name: manifest.name.clone(),
+            source_kind: PluginSourceKind::LocalDirectory,
+            trust_tier: PluginTrustTier::LocalDev,
+            category: PluginCategory::NativeUi,
+            lifecycle_state: PluginLifecycleState::Enabled,
+            installed_version: manifest.version.clone(),
+            pinned_version: None,
+            auto_update_policy: PluginAutoUpdatePolicy::Manual,
+            expose_tools_to_agents: false,
+            idle_keep_forever: false,
+            source_uri: None,
+            created_by_session_id: None,
+            active_content_sha256: "0".repeat(64),
+            manifest,
+            last_used_at_ms: None,
+            last_error_code: None,
+            last_error_message: None,
+            installed_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn plugin_host_shares_kv_store_across_views_and_tool_bridge_and_clears_on_home_switch() {
+        let home_a = tempfile::tempdir().expect("home a");
+        let home_b = tempfile::tempdir().expect("home b");
+        let (ui_tx, _ui_rx) = futures_channel::mpsc::unbounded();
+        let (watch_tx, _watch_rx) = futures_channel::mpsc::unbounded();
+        let mut host = PluginHost::new(Some(home_a.path().to_path_buf()), ui_tx, watch_tx);
+        let plugin = sample_installed_plugin("acme.host-kv");
+        let grants = BTreeMap::from([("storage".to_owned(), true)]);
+
+        let (_g1, ctx_rail) = host.build_context(
+            &plugin,
+            &grants,
+            PluginSlotKind::RightRail,
+            "rail".to_owned(),
+            None,
+            None,
+        );
+        let (_g2, ctx_tab) = host.build_context(
+            &plugin,
+            &grants,
+            PluginSlotKind::WorkbenchTab,
+            "tab".to_owned(),
+            None,
+            None,
+        );
+        let bridge_kv = host
+            .tool_bridge
+            .kv_stores()
+            .get_or_open(Some(home_a.path()), &plugin.plugin_id);
+
+        assert!(Arc::ptr_eq(&ctx_rail.kv_store, &ctx_tab.kv_store));
+        assert!(Arc::ptr_eq(&ctx_rail.kv_store, &bridge_kv));
+
+        ctx_rail
+            .kv_store
+            .set("shared_key".to_owned(), json!("from-rail"))
+            .expect("set from rail");
+        assert_eq!(bridge_kv.get("shared_key"), Some(json!("from-rail")));
+        bridge_kv
+            .set("tool_key".to_owned(), json!("from-tool"))
+            .expect("set from tool");
+        assert_eq!(ctx_tab.kv_store.get("tool_key"), Some(json!("from-tool")));
+
+        // Switching authorities (home_dir) clears the registry so state cannot bleed.
+        host.set_home_dir(Some(home_b.path().to_path_buf()));
+        let (_g3, ctx_home_b) = host.build_context(
+            &plugin,
+            &grants,
+            PluginSlotKind::RightRail,
+            "rail".to_owned(),
+            None,
+            None,
+        );
+        assert!(!Arc::ptr_eq(&ctx_rail.kv_store, &ctx_home_b.kv_store));
+        assert_eq!(ctx_home_b.kv_store.get("shared_key"), None);
     }
 }

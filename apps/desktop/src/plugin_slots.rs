@@ -480,6 +480,7 @@ impl PluginSlotManager {
             self.registered_commands.clear();
             self.timeline_subscribers.clear();
             self.status_badges.clear();
+            self.host.clear_kv_stores();
             self.host.sync_dev_watchers(&[]);
             self.installed = installed;
             self.grants_by_plugin = grants;
@@ -508,6 +509,9 @@ impl PluginSlotManager {
             .retain(|key| enabled_ids.contains_key(key.plugin_id.as_str()));
         self.status_badges
             .retain(|pid, _| enabled_ids.contains_key(pid));
+        self.host
+            .kv_stores
+            .retain_plugins(|pid| enabled_ids.contains_key(pid.as_str()));
 
         let mut next_hooks: HashMap<String, Vec<PluginHookRule>> = HashMap::new();
         for plugin in &installed {
@@ -1039,6 +1043,7 @@ impl PluginSlotManager {
         self.timeline_subscribers
             .retain(|k| &k.plugin_id != plugin_id);
         self.host.tool_bridge.unregister_live_channel(plugin_id);
+        self.host.evict_kv_store(plugin_id);
     }
 
     /// Tears down all mounted plugin views, floating windows, cached grants,
@@ -1071,6 +1076,7 @@ impl PluginSlotManager {
         self.registered_commands.clear();
         self.loaded_hooks.clear();
         self.timeline_subscribers.clear();
+        self.host.clear_kv_stores();
         self.host.set_home_dir(None);
         self.host.sync_dev_watchers(&[]);
     }

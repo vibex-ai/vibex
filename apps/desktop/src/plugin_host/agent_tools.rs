@@ -37,7 +37,7 @@ use vibex_desktop_runtime::PluginAgentToolRuntime;
 
 use super::diagnostics::PluginDiagnosticsRegistry;
 use super::router::{
-    PluginHostContext, PluginKvStore, PluginSharedRuntimeState, attach_vibex_host_channel,
+    PluginHostContext, PluginKvStoreRegistry, PluginSharedRuntimeState, attach_vibex_host_channel,
 };
 use super::sandbox::{
     EffectivePluginGrants, HostPolicyCeiling, build_sandboxed_bundle, plugin_sandbox_limits,
@@ -92,6 +92,7 @@ impl PendingAgentToolCalls {
 pub struct PluginAgentToolBridge {
     home_dir: RwLock<Option<PathBuf>>,
     shared: Arc<PluginSharedRuntimeState>,
+    kv_stores: PluginKvStoreRegistry,
     diagnostics: PluginDiagnosticsRegistry,
     policy_ceiling: HostPolicyCeiling,
     pending: Arc<PendingAgentToolCalls>,
@@ -105,12 +106,14 @@ impl PluginAgentToolBridge {
     pub fn new(
         home_dir: Option<PathBuf>,
         shared: Arc<PluginSharedRuntimeState>,
+        kv_stores: PluginKvStoreRegistry,
         diagnostics: PluginDiagnosticsRegistry,
         policy_ceiling: HostPolicyCeiling,
     ) -> Arc<Self> {
         Arc::new(Self {
             home_dir: RwLock::new(home_dir),
             shared,
+            kv_stores,
             diagnostics,
             policy_ceiling,
             pending: Arc::new(PendingAgentToolCalls::default()),
@@ -121,7 +124,15 @@ impl PluginAgentToolBridge {
     }
 
     pub fn set_home_dir(&self, home_dir: Option<PathBuf>) {
-        *self.home_dir.write().unwrap_or_else(|e| e.into_inner()) = home_dir;
+        let mut guard = self.home_dir.write().unwrap_or_else(|e| e.into_inner());
+        if *guard != home_dir {
+            self.kv_stores.clear();
+        }
+        *guard = home_dir;
+    }
+
+    pub fn kv_stores(&self) -> &PluginKvStoreRegistry {
+        &self.kv_stores
     }
 
     pub fn set_runtime_handles(
@@ -310,7 +321,7 @@ impl PluginAgentToolBridge {
         )?;
 
         let host_channel = HostChannel::new();
-        let kv_store = Arc::new(PluginKvStore::open(Some(&home), plugin_id));
+        let kv_store = self.kv_stores.get_or_open(Some(&home), plugin_id);
         let backend = self
             .backend
             .read()
@@ -432,6 +443,7 @@ impl PluginAgentToolRuntime for PluginAgentToolBridge {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let shared = self.shared.clone();
+        let kv_stores = self.kv_stores.clone();
         let diagnostics = self.diagnostics.clone();
         let policy_ceiling = self.policy_ceiling.clone();
         let pending = self.pending.clone();
@@ -456,6 +468,7 @@ impl PluginAgentToolRuntime for PluginAgentToolBridge {
             let helper = Arc::new(PluginAgentToolBridge {
                 home_dir: RwLock::new(home_dir),
                 shared,
+                kv_stores,
                 diagnostics,
                 policy_ceiling,
                 pending,

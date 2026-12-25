@@ -29,6 +29,68 @@ const MAX_PROXY_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const MAX_TIMEOUT_MS: u64 = 30_000;
 
+/// Errors returned when reading an HTTP response body under a strict byte cap.
+#[derive(Debug)]
+pub(crate) enum BoundedBodyError {
+    TooLarge { max_bytes: usize },
+    Read(reqwest::Error),
+}
+
+/// Reads a `reqwest::Response` body in streaming chunks while strictly
+/// enforcing `max_bytes`.
+///
+/// Rejects responses upfront if `Content-Length` exceeds `max_bytes`, and
+/// streams via `response.chunk().await` aborting immediately as soon as
+/// `buf.len() + chunk.len() > max_bytes` without ever buffering past the cap.
+pub(crate) async fn read_bounded_response_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedBodyError> {
+    if let Some(content_length) = response.content_length()
+        && content_length > max_bytes as u64
+    {
+        return Err(BoundedBodyError::TooLarge { max_bytes });
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response.chunk().await.map_err(BoundedBodyError::Read)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BoundedBodyError::TooLarge { max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Reads a `reqwest::Response` body as UTF-8 text (lossy) under a strict
+/// streaming byte cap.
+pub(crate) async fn read_bounded_response_text(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, BoundedBodyError> {
+    let bytes = read_bounded_response_bytes(response, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn read_proxy_response_bytes(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    read_bounded_response_bytes(response, max_bytes)
+        .await
+        .map_err(|err| match err {
+            BoundedBodyError::TooLarge { max_bytes } => {
+                format!("network/response_too_large: response exceeded {max_bytes} bytes")
+            }
+            BoundedBodyError::Read(read_err) => {
+                format!("network/read_body_failed: {read_err}")
+            }
+        })
+}
+
 /// Matches `host` against an exact host or leading-wildcard pattern (`*.example.com`).
 ///
 /// Security guards:
@@ -274,15 +336,7 @@ pub async fn execute_plugin_http_request(
         }
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| format!("network/read_body_failed: {err}"))?;
-    if bytes.len() > MAX_PROXY_RESPONSE_BYTES {
-        return Err(format!(
-            "network/response_too_large: response exceeded {MAX_PROXY_RESPONSE_BYTES} bytes"
-        ));
-    }
+    let bytes = read_proxy_response_bytes(resp, MAX_PROXY_RESPONSE_BYTES).await?;
 
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let parsed_json = serde_json::from_str::<Value>(&text).ok();
@@ -368,5 +422,169 @@ mod tests {
             "GET",
             "/user"
         ));
+    }
+
+    async fn spawn_raw_http_server<F, Fut>(handler: F) -> String
+    where
+        F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                handler(stream).await;
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    async fn write_chunk(stream: &mut tokio::net::TcpStream, data: &[u8]) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let header = format!("{:x}\r\n", data.len());
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(data).await?;
+        stream.write_all(b"\r\n").await?;
+        stream.flush().await
+    }
+
+    #[tokio::test]
+    async fn bounded_proxy_reader_aborts_oversized_chunked_stream_immediately() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let hold = std::sync::Arc::new(tokio::sync::Notify::new());
+        let hold_server = hold.clone();
+        let url = spawn_raw_http_server(move |mut stream| async move {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n",
+                )
+                .await;
+            // Stream past the 2 MiB proxy cap in 16 KiB chunks and NEVER send
+            // the terminating `0\r\n\r\n` chunk; a buffering reader would hang
+            // waiting for EOF, whereas the streaming reader must abort immediately.
+            let chunk = vec![b'a'; 16 * 1024];
+            let chunks_needed = (MAX_PROXY_RESPONSE_BYTES / chunk.len()) + 2;
+            for _ in 0..chunks_needed {
+                if write_chunk(&mut stream, &chunk).await.is_err() {
+                    break;
+                }
+            }
+            hold_server.notified().await;
+        })
+        .await;
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .expect("connect to test server");
+        assert_eq!(resp.content_length(), None);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_proxy_response_bytes(resp, MAX_PROXY_RESPONSE_BYTES),
+        )
+        .await
+        .expect("streaming cap must abort before server closes stream")
+        .expect_err("oversized chunked response must be rejected");
+        hold.notify_one();
+        assert!(
+            err.starts_with("network/response_too_large:"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_proxy_reader_rejects_oversized_content_length_upfront() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let hold = std::sync::Arc::new(tokio::sync::Notify::new());
+        let hold_server = hold.clone();
+        let oversized_len = MAX_PROXY_RESPONSE_BYTES + 1;
+        let url = spawn_raw_http_server(move |mut stream| async move {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nContent-Type: text/plain\r\n\r\n"
+            );
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = stream.flush().await;
+            // Send zero body bytes and hold open: upfront Content-Length check must fail immediately.
+            hold_server.notified().await;
+        })
+        .await;
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .expect("connect to test server");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_proxy_response_bytes(resp, MAX_PROXY_RESPONSE_BYTES),
+        )
+        .await
+        .expect("upfront Content-Length check must abort immediately")
+        .expect_err("oversized Content-Length must be rejected");
+        hold.notify_one();
+        assert!(
+            err.starts_with("network/response_too_large:"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_proxy_reader_allows_exact_cap_and_rejects_one_byte_over() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let cap = 4096usize;
+        let url_exact = spawn_raw_http_server(move |mut stream| async move {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            let _ = write_chunk(&mut stream, &[b'x'; 2048]).await;
+            let _ = write_chunk(&mut stream, &[b'y'; 2048]).await;
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+            let _ = stream.flush().await;
+        })
+        .await;
+
+        let client = reqwest::Client::new();
+        let resp = client.get(&url_exact).send().await.expect("exact response");
+        let bytes = read_proxy_response_bytes(resp, cap)
+            .await
+            .expect("exact cap should succeed");
+        assert_eq!(bytes.len(), cap);
+
+        let url_over = spawn_raw_http_server(move |mut stream| async move {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            let _ = write_chunk(&mut stream, &[b'x'; 2048]).await;
+            let _ = write_chunk(&mut stream, &[b'y'; 2049]).await;
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+            let _ = stream.flush().await;
+        })
+        .await;
+
+        let resp_over = client.get(&url_over).send().await.expect("over response");
+        let err = read_proxy_response_bytes(resp_over, cap)
+            .await
+            .expect_err("cap + 1 must fail");
+        assert!(
+            err.starts_with("network/response_too_large:"),
+            "unexpected error: {err}"
+        );
     }
 }

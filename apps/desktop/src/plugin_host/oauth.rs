@@ -7,8 +7,9 @@
 //! S256 PKCE), and persists tokens exclusively inside the OS Keychain / host
 //! secret store via [`PluginConfigService::store_plugin_oauth_tokens`].
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -25,9 +26,52 @@ use vibex_core::{
     unix_timestamp_ms,
 };
 
+use super::http_proxy::{BoundedBodyError, read_bounded_response_text};
+
 const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 const OAUTH_MAX_HTTP_REQUEST_BYTES: usize = 8 * 1024;
 const OAUTH_REFRESH_SKEW_MS: i64 = 60_000;
+const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
+
+type OAuthRefreshLockKey = (PathBuf, String);
+
+fn canonical_home_dir(home_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf())
+}
+
+/// Returns the process-wide per-`(canonical home_dir, plugin_id)` async mutex
+/// serializing concurrent OAuth token refreshes.
+///
+/// Entries are held via [`Weak`] references so idle plugins do not retain memory
+/// after all in-flight refreshes complete.
+fn oauth_refresh_lock_for(home_dir: &Path, plugin_id: &PluginId) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<OAuthRefreshLockKey, Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let key = (canonical_home_dir(home_dir), plugin_id.as_str().to_owned());
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+async fn read_oauth_token_response_text(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    read_bounded_response_text(response, max_bytes)
+        .await
+        .map_err(|err| match err {
+            BoundedBodyError::TooLarge { max_bytes } => {
+                format!("auth/token_read_failed: OAuth token response exceeded {max_bytes} bytes")
+            }
+            BoundedBodyError::Read(read_err) => format!("auth/token_read_failed: {read_err}"),
+        })
+}
 
 /// Returns `true` when an OAuth access token with `expires_at_ms` is expired
 /// or will expire within the safety skew window (`60 s`).
@@ -46,14 +90,37 @@ pub async fn ensure_fresh_plugin_oauth_access_token(
     plugin_id: &PluginId,
     oauth: &PluginOAuthContribution,
 ) -> Result<bool, String> {
+    ensure_fresh_plugin_oauth_access_token_inner(home_dir, plugin_id, oauth, true).await
+}
+
+async fn ensure_fresh_plugin_oauth_access_token_inner(
+    home_dir: &Path,
+    plugin_id: &PluginId,
+    oauth: &PluginOAuthContribution,
+    require_public_https: bool,
+) -> Result<bool, String> {
     let service = PluginConfigService::new(home_dir, home_dir.join("vibex.db"));
+    // Fast-path check: skip locking when disconnected or clearly still fresh.
+    let initial_status = service
+        .plugin_oauth_status(plugin_id)
+        .map_err(|e| format!("auth/status_lookup_failed: {}", e.message))?;
+    if !initial_status.connected
+        || !oauth_token_needs_refresh(initial_status.expires_at_ms, unix_timestamp_ms())
+    {
+        return Ok(false);
+    }
+
+    // Single-flight synchronization per (canonical home_dir, plugin_id) to prevent
+    // concurrent requests from racing on rotating refresh tokens.
+    let refresh_lock = oauth_refresh_lock_for(home_dir, plugin_id);
+    let _refresh_guard = refresh_lock.lock().await;
+
+    // Re-check freshness after acquiring the lock: if a concurrent caller
+    // already completed the refresh while we waited, return Ok(false) immediately.
     let status = service
         .plugin_oauth_status(plugin_id)
         .map_err(|e| format!("auth/status_lookup_failed: {}", e.message))?;
-    if !status.connected {
-        return Ok(false);
-    }
-    if !oauth_token_needs_refresh(status.expires_at_ms, unix_timestamp_ms()) {
+    if !status.connected || !oauth_token_needs_refresh(status.expires_at_ms, unix_timestamp_ms()) {
         return Ok(false);
     }
     let Some(refresh_token) = service
@@ -68,7 +135,7 @@ pub async fn ensure_fresh_plugin_oauth_access_token(
         );
     };
 
-    if !is_valid_plugin_public_https_url(&oauth.token_url) {
+    if require_public_https && !is_valid_plugin_public_https_url(&oauth.token_url) {
         return Err(
             "validation/oauth_url_invalid: OAuth token endpoint must be a public https:// URL"
                 .to_owned(),
@@ -141,16 +208,14 @@ pub async fn ensure_fresh_plugin_oauth_access_token(
         .await
         .map_err(|err| format!("auth/token_refresh_failed: {err}"))?;
     let status_code = response.status();
-    let payload_text = response
-        .text()
-        .await
-        .map_err(|err| format!("auth/token_read_failed: {err}"))?;
     if !status_code.is_success() {
         return Err(format!(
             "auth/token_refresh_rejected: provider returned HTTP {}",
             status_code.as_u16()
         ));
     }
+    let payload_text =
+        read_oauth_token_response_text(response, MAX_OAUTH_TOKEN_RESPONSE_BYTES).await?;
 
     let token_json: Value = serde_json::from_str(&payload_text)
         .map_err(|err| format!("auth/token_parse_failed: {err}"))?;
@@ -337,16 +402,14 @@ pub async fn run_plugin_oauth_connect(
         .await
         .map_err(|err| format!("auth/token_exchange_failed: {err}"))?;
     let status = response.status();
-    let payload_text = response
-        .text()
-        .await
-        .map_err(|err| format!("auth/token_read_failed: {err}"))?;
     if !status.is_success() {
         return Err(format!(
             "auth/token_exchange_rejected: provider returned HTTP {}",
             status.as_u16()
         ));
     }
+    let payload_text =
+        read_oauth_token_response_text(response, MAX_OAUTH_TOKEN_RESPONSE_BYTES).await?;
 
     let token_json: Value = serde_json::from_str(&payload_text)
         .map_err(|err| format!("auth/token_parse_failed: {err}"))?;
@@ -547,6 +610,83 @@ async fn write_http_html(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vibex_core::{
+        InstalledPlugin, PLUGIN_MANIFEST_SCHEMA_VERSION, PluginAutoUpdatePolicy,
+        PluginCapabilities, PluginCategory, PluginContributes, PluginLifecycleState,
+        PluginManifest, PluginSourceKind, PluginTrustTier,
+    };
+
+    fn ensure_test_host_secret_store() {
+        static SECRET_ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+        let dir = SECRET_ROOT.get_or_init(|| tempfile::tempdir().expect("oauth test secret dir"));
+        vibex_config_switch::secrets::configure_provider_secret_store(
+            vibex_config_switch::secrets::ProviderSecretStoreConfig::host_file(dir.path()),
+        );
+    }
+
+    fn seed_oauth_plugin(
+        home_dir: &Path,
+        plugin_id: &PluginId,
+        oauth: &PluginOAuthContribution,
+    ) -> PluginConfigService {
+        ensure_test_host_secret_store();
+        let db_path = home_dir.join("vibex.db");
+        let mut conn = vibex_db::open_database(&db_path).expect("open test db");
+        vibex_db::apply_migrations(&mut conn).expect("migrate test db");
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            id: plugin_id.clone(),
+            slug: plugin_id.slug().to_owned(),
+            name: "OAuth Test Plugin".to_owned(),
+            name_locales: BTreeMap::new(),
+            version: "1.0.0".to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: Some("0.11.0".to_owned()),
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "OAuth refresh test plugin".to_owned(),
+            description_locales: BTreeMap::new(),
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
+            category: PluginCategory::NativeUi,
+            tags: Vec::new(),
+            icon: None,
+            homepage: None,
+            repository: None,
+            contributes: PluginContributes {
+                oauth: Some(oauth.clone()),
+                ..Default::default()
+            },
+            capabilities: PluginCapabilities::default(),
+        };
+        let installed = InstalledPlugin {
+            plugin_id: plugin_id.clone(),
+            slug: manifest.slug.clone(),
+            display_name: manifest.name.clone(),
+            source_kind: PluginSourceKind::LocalDirectory,
+            trust_tier: PluginTrustTier::LocalDev,
+            category: PluginCategory::NativeUi,
+            lifecycle_state: PluginLifecycleState::Enabled,
+            installed_version: manifest.version.clone(),
+            pinned_version: None,
+            auto_update_policy: PluginAutoUpdatePolicy::Manual,
+            expose_tools_to_agents: false,
+            idle_keep_forever: false,
+            source_uri: None,
+            created_by_session_id: None,
+            active_content_sha256: "0".repeat(64),
+            manifest,
+            last_used_at_ms: None,
+            last_error_code: None,
+            last_error_message: None,
+            installed_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        vibex_db::PluginRepository::upsert_plugin(&conn, &installed).expect("seed plugin");
+        drop(conn);
+        PluginConfigService::new(home_dir, db_path)
+    }
 
     #[test]
     fn oauth_token_needs_refresh_respects_expiry_and_skew_window() {
@@ -556,5 +696,329 @@ mod tests {
         assert!(oauth_token_needs_refresh(Some(now + 60_000), now));
         assert!(oauth_token_needs_refresh(Some(now + 10_000), now));
         assert!(oauth_token_needs_refresh(Some(now - 5_000), now));
+    }
+
+    #[tokio::test]
+    async fn oauth_token_response_aborts_oversized_chunked_stream_immediately() {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let hold_server = hold.clone();
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind test oauth server");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b' '; 16 * 1024];
+            let chunks_needed = (MAX_OAUTH_TOKEN_RESPONSE_BYTES / chunk.len()) + 2;
+            for _ in 0..chunks_needed {
+                let header = format!("{:x}\r\n", chunk.len());
+                if stream.write_all(header.as_bytes()).await.is_err()
+                    || stream.write_all(&chunk).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+            // Hold stream open without terminating chunk to prove we abort without waiting for EOF.
+            hold_server.notified().await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/oauth/token"))
+            .send()
+            .await
+            .expect("send request");
+        assert_eq!(resp.content_length(), None);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_oauth_token_response_text(resp, MAX_OAUTH_TOKEN_RESPONSE_BYTES),
+        )
+        .await
+        .expect("oversized OAuth response must abort immediately")
+        .expect_err("oversized OAuth response must be rejected");
+        hold.notify_one();
+        assert!(
+            err.starts_with("auth/token_read_failed:"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_oauth_refresh_single_flight_performs_only_one_exchange() {
+        let dir = tempfile::tempdir().expect("oauth home tempdir");
+        let plugin_id = PluginId::parse("acme.oauth-singleflight").expect("valid plugin id");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind oauth token server");
+        let addr = listener.local_addr().expect("addr");
+
+        let hits_srv = hits.clone();
+        let in_flight_srv = in_flight.clone();
+        let max_concurrent_srv = max_concurrent.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits_srv.clone();
+                let in_flight = in_flight_srv.clone();
+                let max_concurrent = max_concurrent_srv.clone();
+                tokio::spawn(async move {
+                    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_concurrent.fetch_max(current, Ordering::SeqCst);
+                    let call_no = hits.fetch_add(1, Ordering::SeqCst) + 1;
+
+                    // Read full HTTP request (headers + Content-Length body) to avoid
+                    // flakiness if TCP splits headers and POST body across packets.
+                    let mut raw_req = Vec::with_capacity(2048);
+                    let mut tmp = [0u8; 1024];
+                    let mut expected_total: Option<usize> = None;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw_req.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none()
+                            && let Some(header_end) =
+                                raw_req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let body_start = header_end + 4;
+                            let headers_str = String::from_utf8_lossy(&raw_req[..header_end]);
+                            let content_len = headers_str
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(body_start + content_len);
+                        }
+                        if expected_total.is_some_and(|total| raw_req.len() >= total)
+                            || raw_req.len() >= 16 * 1024
+                        {
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&raw_req);
+
+                    // Keep the refresh in-flight long enough for all concurrent
+                    // callers to block on the per-plugin mutex.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+
+                    let (status, body) = if call_no == 1
+                        && req_text.contains("refresh_token=refresh-v1")
+                    {
+                        (
+                            "200 OK",
+                            r#"{"access_token":"access-v2","refresh_token":"refresh-v2","expires_in":3600,"scope":"read write"}"#,
+                        )
+                    } else {
+                        // Simulate strict OAuth refresh-token rotation replay rejection.
+                        ("400 Bad Request", r#"{"error":"invalid_grant"}"#)
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let oauth = PluginOAuthContribution {
+            provider_name: "TestOAuth".to_owned(),
+            authorize_url: "https://auth.example.com/authorize".to_owned(),
+            token_url: format!("http://{addr}/oauth/token"),
+            scopes: vec!["read".to_owned()],
+            pkce: true,
+            client_id_setting: None,
+            client_secret_setting: None,
+            default_client_id: Some("test-client-id".to_owned()),
+            token_auth_method: None,
+            extra_authorize_params: BTreeMap::new(),
+        };
+
+        let service = seed_oauth_plugin(dir.path(), &plugin_id, &oauth);
+        service
+            .store_plugin_oauth_tokens(
+                &plugin_id,
+                "access-v1",
+                Some("refresh-v1"),
+                Some(unix_timestamp_ms() - 30_000),
+                Some("test@example.com"),
+                vec!["read".to_owned()],
+            )
+            .expect("store expired initial tokens");
+
+        let caller_count = 8usize;
+        let barrier = Arc::new(tokio::sync::Barrier::new(caller_count));
+        let mut handles = Vec::with_capacity(caller_count);
+        for idx in 0..caller_count {
+            let home = if idx % 2 == 0 {
+                dir.path().to_path_buf()
+            } else {
+                // Verify non-canonical spelling resolves to the same single-flight lock.
+                dir.path().join(".")
+            };
+            let pid = plugin_id.clone();
+            let oauth_cfg = oauth.clone();
+            let b = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                ensure_fresh_plugin_oauth_access_token_inner(&home, &pid, &oauth_cfg, false).await
+            }));
+        }
+
+        let mut refreshed_count = 0usize;
+        let mut skipped_count = 0usize;
+        for handle in handles {
+            let outcome = handle.await.expect("task join").expect("refresh succeeds");
+            if outcome {
+                refreshed_count += 1;
+            } else {
+                skipped_count += 1;
+            }
+        }
+        server_task.abort();
+
+        assert_eq!(
+            refreshed_count, 1,
+            "exactly one concurrent caller should execute the token refresh"
+        );
+        assert_eq!(
+            skipped_count,
+            caller_count - 1,
+            "all waiting callers should observe the refreshed token and return Ok(false)"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "tokenUrl must only be hit once across concurrent callers"
+        );
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            service
+                .resolve_plugin_oauth_access_token(&plugin_id)
+                .expect("read access token")
+                .as_deref(),
+            Some("access-v2")
+        );
+        assert_eq!(
+            service
+                .resolve_plugin_oauth_refresh_token(&plugin_id)
+                .expect("read refresh token")
+                .as_deref(),
+            Some("refresh-v2")
+        );
+        let status = service
+            .plugin_oauth_status(&plugin_id)
+            .expect("oauth status");
+        assert!(status.connected);
+        assert!(!oauth_token_needs_refresh(
+            status.expires_at_ms,
+            unix_timestamp_ms()
+        ));
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_aborts_on_oversized_chunked_token_response() {
+        let dir = tempfile::tempdir().expect("oauth oversized home tempdir");
+        let plugin_id = PluginId::parse("acme.oauth-oversized").expect("valid plugin id");
+
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let hold_server = hold.clone();
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind oversized oauth server");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'x'; 16 * 1024];
+            let chunks_needed = (MAX_OAUTH_TOKEN_RESPONSE_BYTES / chunk.len()) + 2;
+            for _ in 0..chunks_needed {
+                let header = format!("{:x}\r\n", chunk.len());
+                if stream.write_all(header.as_bytes()).await.is_err()
+                    || stream.write_all(&chunk).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+            hold_server.notified().await;
+        });
+
+        let oauth = PluginOAuthContribution {
+            provider_name: "TestOAuth".to_owned(),
+            authorize_url: "https://auth.example.com/authorize".to_owned(),
+            token_url: format!("http://{addr}/oauth/token"),
+            scopes: vec!["read".to_owned()],
+            pkce: true,
+            client_id_setting: None,
+            client_secret_setting: None,
+            default_client_id: Some("test-client-id".to_owned()),
+            token_auth_method: None,
+            extra_authorize_params: BTreeMap::new(),
+        };
+
+        let service = seed_oauth_plugin(dir.path(), &plugin_id, &oauth);
+        service
+            .store_plugin_oauth_tokens(
+                &plugin_id,
+                "access-v1",
+                Some("refresh-v1"),
+                Some(unix_timestamp_ms() - 30_000),
+                None,
+                vec!["read".to_owned()],
+            )
+            .expect("store expired tokens");
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            ensure_fresh_plugin_oauth_access_token_inner(dir.path(), &plugin_id, &oauth, false),
+        )
+        .await
+        .expect("oversized refresh response must abort immediately")
+        .expect_err("oversized refresh response must fail");
+        hold.notify_one();
+        assert!(
+            err.starts_with("auth/token_read_failed:"),
+            "unexpected error: {err}"
+        );
     }
 }
