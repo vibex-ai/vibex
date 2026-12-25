@@ -7,7 +7,7 @@ import {
   statSync,
   writeFileSync
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 
@@ -26,6 +26,7 @@ const AR_NAME_BYTES = 16;
 const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
 const XZ_PRESET = "-9";
 const XZ_TIMEOUT_MS = 600_000;
+let tempSeq = 0;
 
 function isDeb(path) {
   return path.toLowerCase().endsWith(".deb");
@@ -231,12 +232,21 @@ export function compressDebPackage(path) {
   }
   if (!changed) return null;
   const compressed = writeAr(members);
-  const temporary = `${path}.${process.pid}.tmp`;
+  const seq = (tempSeq += 1);
+  const temporary = join(
+    dirname(path),
+    `.${basename(path)}.tmp-${process.pid}-${Date.now()}-${seq}`
+  );
   try {
-    writeFileSync(temporary, compressed);
+    writeFileSync(temporary, compressed, { flag: "wx" });
+    if (statSync(temporary).size <= 0) {
+      throw new Error(`compressed archive written to ${temporary} is empty`);
+    }
     renameSync(temporary, path);
   } catch (error) {
-    rmSync(temporary, { force: true });
+    if (error?.code !== "EEXIST") {
+      rmSync(temporary, { force: true });
+    }
     throw error;
   }
   return { before: original.length, after: compressed.length };

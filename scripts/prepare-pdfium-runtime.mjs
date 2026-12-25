@@ -4,6 +4,7 @@ import console from "node:console";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -12,8 +13,8 @@ import {
   statSync,
   writeFileSync
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -22,6 +23,18 @@ const REVIEW_PATH = "docs/licenses/pdfium-7881-review.json";
 const RELEASE_URL =
   "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7881";
 const OUTPUT_ROOT = resolve(ROOT, "target/native/pdfium");
+
+let stageSeq = 0;
+
+function resolveTempBaseDir() {
+  try {
+    const preferred = process.env.TMPDIR?.trim() || join(homedir(), "tmp");
+    mkdirSync(preferred, { recursive: true, mode: 0o700 });
+    return preferred;
+  } catch {
+    return tmpdir();
+  }
+}
 
 function fail(message) {
   throw new Error(message);
@@ -163,7 +176,7 @@ async function download(url, destination, expectedBytes) {
   if (content.length > Math.max(expectedBytes, 16 * 1024 * 1024)) {
     fail("PDFium download exceeded the bounded archive size");
   }
-  writeFileSync(destination, content);
+  writeFileSync(destination, content, { flag: "wx" });
 }
 
 function extractArchive(archive, output) {
@@ -191,7 +204,47 @@ The complete, unmodified license texts are included in this directory under
 \`LICENSE\` and \`licenses/\`. Names of upstream projects or contributors may not be
 used to endorse Vibex. PDFium and its bundled components are provided without warranty.
 `;
-  writeFileSync(join(output, "PDFIUM-NOTICE.md"), notice);
+  writeFileSync(join(output, "PDFIUM-NOTICE.md"), notice, { flag: "wx" });
+}
+
+export function stagePreparedOutput(output, manifest, populateStage) {
+  const parent = dirname(output);
+  const name = basename(output);
+  mkdirSync(parent, { recursive: true });
+  const seq = (stageSeq += 1);
+  const token = `${name}-${process.pid}-${Date.now()}-${seq}`;
+  const stagedOutput = join(parent, `.stage-${token}`);
+  const backupOutput = join(parent, `.prev-${token}`);
+  let movedOldToBackup = false;
+  try {
+    mkdirSync(stagedOutput, { recursive: false });
+    populateStage(stagedOutput);
+    if (!verifyPrepared(stagedOutput, manifest)) {
+      fail("prepared PDFium runtime failed verification");
+    }
+    if (lstatSync(output, { throwIfNoEntry: false })) {
+      renameSync(output, backupOutput);
+      movedOldToBackup = true;
+    }
+    renameSync(stagedOutput, output);
+    if (movedOldToBackup) {
+      rmSync(backupOutput, { recursive: true, force: true });
+    }
+  } catch (error) {
+    rmSync(stagedOutput, { recursive: true, force: true });
+    if (
+      movedOldToBackup &&
+      !lstatSync(output, { throwIfNoEntry: false }) &&
+      lstatSync(backupOutput, { throwIfNoEntry: false })
+    ) {
+      try {
+        renameSync(backupOutput, output);
+      } catch {
+        // Preserve the original failure if restoring the previous directory also fails.
+      }
+    }
+    throw error;
+  }
 }
 
 async function main() {
@@ -216,8 +269,7 @@ async function main() {
   }
   if (offline) fail(`prepared PDFium runtime is stale or missing at ${repositoryPath(output)}`);
 
-  const tempRoot = process.env.TMPDIR || tmpdir();
-  mkdirSync(tempRoot, { recursive: true });
+  const tempRoot = resolveTempBaseDir();
   const temporary = mkdtempSync(join(tempRoot, "vibex-pdfium-runtime-"));
   try {
     const archivePath = join(temporary, archive.asset);
@@ -242,26 +294,21 @@ async function main() {
       if (sha256(content) !== license.sha256) fail(`PDFium license changed: ${license.path}`);
     }
 
-    rmSync(output, { recursive: true, force: true });
-    mkdirSync(output, { recursive: true });
-    mkdirSync(join(output, dirname(archive.libraryPath)), { recursive: true });
-    copyFileSync(join(extracted, archive.libraryPath), join(output, archive.libraryPath));
-    for (const license of review.licenseFiles) {
-      const destination = join(output, license.path);
-      mkdirSync(dirname(destination), { recursive: true });
-      copyFileSync(join(extracted, license.path), destination);
-    }
-    writeNotice(output, review);
-    const manifestPath = join(output, "manifest.json");
-    const manifestTmp = `${manifestPath}.${process.pid}.tmp`;
-    try {
-      writeFileSync(manifestTmp, `${JSON.stringify(manifest, null, 2)}\n`);
-      renameSync(manifestTmp, manifestPath);
-    } catch (error) {
-      rmSync(manifestTmp, { force: true });
-      throw error;
-    }
-    if (!verifyPrepared(output, manifest)) fail("prepared PDFium runtime failed verification");
+    stagePreparedOutput(output, manifest, (stagedOutput) => {
+      mkdirSync(join(stagedOutput, dirname(archive.libraryPath)), { recursive: true });
+      copyFileSync(join(extracted, archive.libraryPath), join(stagedOutput, archive.libraryPath));
+      for (const license of review.licenseFiles) {
+        const destination = join(stagedOutput, license.path);
+        mkdirSync(dirname(destination), { recursive: true });
+        copyFileSync(join(extracted, license.path), destination);
+      }
+      writeNotice(stagedOutput, review);
+      writeFileSync(
+        join(stagedOutput, "manifest.json"),
+        `${JSON.stringify(manifest, null, 2)}\n`,
+        { flag: "wx" }
+      );
+    });
     console.log(`PDFium runtime prepared at ${repositoryPath(output)}`);
   } finally {
     rmSync(temporary, { recursive: true, force: true });

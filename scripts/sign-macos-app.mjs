@@ -20,6 +20,8 @@ import { spawnSync } from "node:child_process";
 import {
   closeSync,
   existsSync,
+  lstatSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
@@ -29,7 +31,7 @@ import {
   rmdirSync,
   statSync
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -40,6 +42,18 @@ const MACH_O_MAGICS = new Set([0xfeedface, 0xfeedfacf, 0xcafebabe, 0xcefaedfe, 0
 // one means this script has to learn how before it signs anything.
 const NESTED_BUNDLE_EXTENSIONS = [".app", ".appex", ".bundle", ".framework", ".plugin", ".xpc"];
 
+let dmgTempSeq = 0;
+
+function resolveTempBaseDir() {
+  try {
+    const preferred = process.env.TMPDIR?.trim() || join(homedir(), "tmp");
+    mkdirSync(preferred, { recursive: true, mode: 0o700 });
+    return preferred;
+  } catch {
+    return tmpdir();
+  }
+}
+
 function fail(message) {
   throw new Error(message);
 }
@@ -48,16 +62,26 @@ function exitDescription(result) {
   return result.signal ? `signal ${result.signal}` : `status ${result.status}`;
 }
 
-function run(command, args) {
+function run(command, args, timeoutMs = 300_000) {
   console.log(`> ${command} ${args.join(" ")}`);
-  const result = spawnSync(command, args, { stdio: "inherit" });
-  if (result.error) fail(`${command} failed to start: ${result.error.message}`);
+  const result = spawnSync(command, args, { stdio: "inherit", timeout: timeoutMs });
+  if (result.error) {
+    if (result.error.code === "ETIMEDOUT") {
+      fail(`${command} timed out after ${timeoutMs}ms`);
+    }
+    fail(`${command} failed to start: ${result.error.message}`);
+  }
   if (result.status !== 0) fail(`${command} exited with ${exitDescription(result)}`);
 }
 
-function capture(command, args) {
-  const result = spawnSync(command, args, { encoding: "utf8" });
-  if (result.error) fail(`${command} failed to start: ${result.error.message}`);
+function capture(command, args, timeoutMs = 60_000) {
+  const result = spawnSync(command, args, { encoding: "utf8", timeout: timeoutMs });
+  if (result.error) {
+    if (result.error.code === "ETIMEDOUT") {
+      fail(`${command} timed out after ${timeoutMs}ms`);
+    }
+    fail(`${command} failed to start: ${result.error.message}`);
+  }
   const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
   if (result.status !== 0) {
     fail(`${command} ${args.join(" ")} exited with ${exitDescription(result)}:\n${output}`);
@@ -134,17 +158,21 @@ export function verifyMacosApp(appPath) {
 export function compressMacosDmg(dmgPath) {
   const source = resolve(dmgPath);
   const before = statSync(source).size;
-  const converted = `${source}.${process.pid}.ulmo.dmg`;
-  rmSync(converted, { force: true });
+  const seq = (dmgTempSeq += 1);
+  const converted = `${source}.${process.pid}.${Date.now()}.${seq}.ulmo.dmg`;
+  if (existsSync(converted) || lstatSync(converted, { throwIfNoEntry: false })) {
+    fail(`refusing to overwrite existing temporary dmg path ${converted}`);
+  }
   try {
     // cargo-packager emits UDZO (zlib) disk images; repacking the UDIF
     // container to ULMO (LZMA, macOS 10.15+) shrinks the published dmg without
     // modifying a byte inside the signed app bundle.
     run("hdiutil", ["convert", source, "-format", "ULMO", "-ov", "-o", converted]);
-    if (!existsSync(converted)) {
-      fail(`hdiutil convert did not produce ${converted}`);
+    const convertedStat = lstatSync(converted, { throwIfNoEntry: false });
+    if (!convertedStat || !convertedStat.isFile()) {
+      fail(`hdiutil convert did not produce a regular dmg at ${converted}`);
     }
-    const after = statSync(converted).size;
+    const after = convertedStat.size;
     if (after === 0) {
       fail(`hdiutil convert produced an empty dmg at ${converted}`);
     }
@@ -158,13 +186,21 @@ export function compressMacosDmg(dmgPath) {
 }
 
 export function verifyMacosDmg(dmgPath, bundleName) {
-  const mountpoint = mkdtempSync(join(tmpdir(), "vibex-dmg-"));
+  const mountpoint = mkdtempSync(join(resolveTempBaseDir(), "vibex-dmg-"));
   run("hdiutil", ["attach", "-nobrowse", "-noautoopen", "-readonly", "-mountpoint", mountpoint, dmgPath]);
   try {
     verifyMacosApp(join(mountpoint, bundleName));
   } finally {
-    const detached = spawnSync("hdiutil", ["detach", mountpoint], { stdio: "inherit" });
-    if (detached.status !== 0) spawnSync("hdiutil", ["detach", "-force", mountpoint], { stdio: "inherit" });
+    const detached = spawnSync("hdiutil", ["detach", mountpoint], {
+      stdio: "inherit",
+      timeout: 60_000
+    });
+    if (detached.status !== 0) {
+      spawnSync("hdiutil", ["detach", "-force", mountpoint], {
+        stdio: "inherit",
+        timeout: 60_000
+      });
+    }
     try {
       rmdirSync(mountpoint);
     } catch {

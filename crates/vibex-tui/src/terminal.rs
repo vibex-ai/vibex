@@ -398,6 +398,130 @@ pub fn edit_in_editor(title: &str, body: &str) -> BackendResult<Option<String>> 
     Ok(edited)
 }
 
+/// Ensures `dir` exists as a real non-symlink directory restricted to `0700`
+/// on Unix.
+fn ensure_private_dir(dir: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-directory or symlink scratch directory: {}",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(dir)?;
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-directory or symlink scratch directory: {}",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+
+    Ok(dir.to_path_buf())
+}
+
+/// Ensures a fallback scratch directory exists without following a symlink at
+/// the leaf path, tightening permissions when newly created (or best-effort if
+/// already existing, such as a shared system temp directory).
+fn ensure_fallback_scratch_dir(dir: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-directory or symlink scratch directory: {}",
+                        dir.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(dir)?;
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-directory or symlink scratch directory: {}",
+                        dir.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Err(error) => return Err(error),
+    }
+
+    Ok(dir.to_path_buf())
+}
+
+fn ensure_private_scratch_dir_from(
+    vibex_tmp: Option<std::path::PathBuf>,
+    tmpdir_env: Option<std::ffi::OsString>,
+    user_home_dir: Option<std::path::PathBuf>,
+    fallback_temp: std::path::PathBuf,
+) -> io::Result<std::path::PathBuf> {
+    if let Some(dir) = vibex_tmp {
+        return ensure_private_dir(&dir);
+    }
+    if let Some(dir) = tmpdir_env.and_then(crate::user_home::non_empty_env_path) {
+        return ensure_fallback_scratch_dir(&dir);
+    }
+    if let Some(home) = user_home_dir {
+        return ensure_private_dir(&home.join("tmp"));
+    }
+    ensure_fallback_scratch_dir(&fallback_temp)
+}
+
+/// Resolves and ensures the user-private scratch directory for editor drafts
+/// and clipboard temporary files.
+///
+/// Prefers `crate::user_home::vibex_tmp_dir()` (`0700` on Unix, rejecting
+/// symlinks), falling back to `TMPDIR` -> `~/tmp` -> `std::env::temp_dir()`.
+fn ensure_private_scratch_dir() -> io::Result<std::path::PathBuf> {
+    ensure_private_scratch_dir_from(
+        crate::user_home::vibex_tmp_dir(),
+        std::env::var_os("TMPDIR"),
+        crate::user_home::user_home(),
+        std::env::temp_dir(),
+    )
+}
+
 /// Each editor invocation owns its scratch file, even when sessions use the
 /// same title. Cleanup follows that invocation on success and failure alike.
 struct EditorScratch {
@@ -406,7 +530,8 @@ struct EditorScratch {
 
 impl EditorScratch {
     fn create(title: &str, body: &str) -> io::Result<Self> {
-        let path = std::env::temp_dir().join(format!(
+        let scratch_dir = ensure_private_scratch_dir()?;
+        let path = scratch_dir.join(format!(
             "vibex-tui-{}-{}-{}.md",
             sanitize(title),
             std::process::id(),
@@ -421,10 +546,18 @@ impl EditorScratch {
         }
         let mut file = options.open(&path)?;
         let scratch = Self { path };
-        let written = file.write_all(body.as_bytes());
+        let result = (|| -> io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(body.as_bytes())?;
+            file.sync_all()
+        })();
         // Close before cleanup on a failed write, including on Windows.
         drop(file);
-        written?;
+        result?;
         Ok(scratch)
     }
 }
@@ -492,6 +625,13 @@ pub fn write_control(bytes: &[u8]) -> BackendResult<()> {
 /// never waits for it.
 const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_000);
 
+/// Maximum bytes captured from a clipboard helper process (16 MiB).
+///
+/// Intentionally larger than [`crate::composer::IMAGE_MAX_BYTES`] (5 MiB) so
+/// oversized user screenshots still reach the composer's explicit "image
+/// exceeds 5 MiB" diagnostic while capping runaway clipboard streams.
+const CLIPBOARD_CAPTURE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 /// Image types the composer can attach, in the order a clipboard is asked for
 /// them. PNG first: a screenshot is always one.
 const IMAGE_TYPES: [&str; 5] = [
@@ -555,18 +695,23 @@ pub fn read_clipboard_image() -> Option<(String, Vec<u8>)> {
     if let Some(bytes) = run_clipboard_command("pngpaste", &["-".to_string()]) {
         return Some(("image/png".to_string(), bytes));
     }
-    if let Some(bytes) = read_clipboard_image_via_file(&macos_clipboard_script()) {
+    if cfg!(target_os = "macos")
+        && let Some(bytes) =
+            read_clipboard_image_via_file(|path| Some(macos_clipboard_script(path)))
+    {
         return Some(("image/png".to_string(), bytes));
     }
     // Windows.
-    let script = windows_clipboard_script(&clipboard_temp_path())?;
-    read_clipboard_image_via_file(&[
-        "powershell".to_string(),
-        "-NoProfile".to_string(),
-        "-NonInteractive".to_string(),
-        "-Command".to_string(),
-        script,
-    ])
+    read_clipboard_image_via_file(|path| {
+        let script = windows_clipboard_script(path)?;
+        Some(vec![
+            "powershell".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            script,
+        ])
+    })
     .map(|bytes| ("image/png".to_string(), bytes))
 }
 
@@ -591,11 +736,15 @@ pub fn read_clipboard_text() -> Option<String> {
     None
 }
 
-/// A path in the temp directory for a clipboard helper to write into.
+/// A unique path in the user-private scratch directory for a clipboard helper
+/// to write into.
 fn clipboard_temp_path() -> std::path::PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!("vibex-clipboard-{}.png", std::process::id()));
-    path
+    let dir = ensure_private_scratch_dir().unwrap_or_else(|_| std::env::temp_dir());
+    dir.join(format!(
+        "vibex-clipboard-{}-{}.png",
+        std::process::id(),
+        vibex_core::RequestId::new()
+    ))
 }
 
 /// The first image type a clipboard offers, in [`IMAGE_TYPES`] order.
@@ -623,77 +772,145 @@ fn list_clipboard_types(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Run a helper that writes the clipboard image to
-/// [`clipboard_temp_path`], then read and remove that file.
-fn read_clipboard_image_via_file(args: &[String]) -> Option<Vec<u8>> {
-    let path = clipboard_temp_path();
-    let _ = std::fs::remove_file(&path);
-    // `args` is built here, never by the reader, so the path in the script
-    // cannot carry a quote out of it.
-    let args = args
-        .iter()
-        .map(|arg| arg.replace("{path}", &path.display().to_string()))
-        .collect::<Vec<_>>();
-    let ran = run_clipboard_command(&args[0], &args[1..]);
-    let bytes = std::fs::read(&path).ok();
-    let _ = std::fs::remove_file(&path);
-    ran?;
-    bytes.filter(|bytes| !bytes.is_empty())
+struct RemoveTempFileGuard {
+    path: std::path::PathBuf,
 }
 
-/// AppleScript that writes the clipboard's PNG to `{path}`.
-fn macos_clipboard_script() -> Vec<String> {
+impl Drop for RemoveTempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn read_bounded_regular_file(path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.is_file() || opened_meta.len() > max_bytes as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Run a helper that writes the clipboard image to a unique temporary file,
+/// then verify, read, and remove that file.
+fn read_clipboard_image_via_file(
+    build_command: impl FnOnce(&std::path::Path) -> Option<Vec<String>>,
+) -> Option<Vec<u8>> {
+    let path = clipboard_temp_path();
+    read_clipboard_image_via_path(path, build_command)
+}
+
+fn read_clipboard_image_via_path(
+    path: std::path::PathBuf,
+    build_command: impl FnOnce(&std::path::Path) -> Option<Vec<String>>,
+) -> Option<Vec<u8>> {
+    let args = build_command(&path)?;
+    let (program, rest) = args.split_first()?;
+    let _cleanup = RemoveTempFileGuard { path: path.clone() };
+    let _ = std::fs::remove_file(&path);
+    run_clipboard_command_inner(program, rest, CLIPBOARD_CAPTURE_MAX_BYTES, false)?;
+    read_bounded_regular_file(&path, CLIPBOARD_CAPTURE_MAX_BYTES)
+}
+
+/// AppleScript command that writes the clipboard's PNG to `path`, passed as a
+/// positional `argv` entry rather than interpolated into AppleScript source.
+fn macos_clipboard_script(path: &std::path::Path) -> Vec<String> {
     vec![
         "osascript".to_string(),
         "-e".to_string(),
-        "set outFile to POSIX file \"{path}\"".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set outFile to POSIX file (item 1 of argv)".to_string(),
         "-e".to_string(),
         "set theImage to (the clipboard as «class PNGf»)".to_string(),
         "-e".to_string(),
         "set fh to open for access outFile with write permission".to_string(),
+        "-e".to_string(),
+        "try".to_string(),
         "-e".to_string(),
         "set eof fh to 0".to_string(),
         "-e".to_string(),
         "write theImage to fh".to_string(),
         "-e".to_string(),
         "close access fh".to_string(),
+        "-e".to_string(),
+        "on error errMsg number errNum".to_string(),
+        "-e".to_string(),
+        "close access fh".to_string(),
+        "-e".to_string(),
+        "error errMsg number errNum".to_string(),
+        "-e".to_string(),
+        "end try".to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        path.to_string_lossy().into_owned(),
     ]
 }
 
-/// PowerShell that saves the clipboard image to `{path}`.
+fn windows_clipboard_script_body(path: &std::path::Path) -> String {
+    let escaped_path = path.to_string_lossy().replace('\'', "''");
+    format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $image = [System.Windows.Forms.Clipboard]::GetImage(); \
+         if ($image) {{ $image.Save('{escaped_path}', [System.Drawing.Imaging.ImageFormat]::Png) }}"
+    )
+}
+
+/// PowerShell that saves the clipboard image to `path`.
 fn windows_clipboard_script(path: &std::path::Path) -> Option<String> {
     if !cfg!(windows) {
         return None;
     }
-    Some(format!(
-        "Add-Type -AssemblyName System.Windows.Forms;          $image = [System.Windows.Forms.Clipboard]::GetImage();          if ($image) {{ $image.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png) }}",
-        path.display()
-    ))
+    Some(windows_clipboard_script_body(path))
 }
 
-/// Run one clipboard helper, with a deadline and a size cap.
-fn run_clipboard_command(program: &str, args: &[String]) -> Option<Vec<u8>> {
+fn run_clipboard_command_inner(
+    program: &str,
+    args: &[String],
+    max_bytes: usize,
+    require_non_empty: bool,
+) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::process::{Command, Stdio};
 
     let mut command = Command::new(program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    vibex_core::process_environment::apply_windows_no_window(&mut command);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(0x0800_0000);
-    }
     let mut child = command.spawn().ok()?;
     // The pipe fills long before an image is done, so a reader thread drains it
     // while the parent watches the clock.
     let mut stdout = child.stdout.take()?;
+    let cap = (max_bytes as u64).saturating_add(1);
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
+        let _ = (&mut stdout).take(cap).read_to_end(&mut bytes);
+        let _ = io::copy(&mut stdout, &mut io::sink());
         bytes
     });
     let deadline = std::time::Instant::now() + CLIPBOARD_TIMEOUT;
@@ -701,7 +918,10 @@ fn run_clipboard_command(program: &str, args: &[String]) -> Option<Vec<u8>> {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let bytes = reader.join().unwrap_or_default();
-                if !status.success() || bytes.is_empty() {
+                if !status.success()
+                    || bytes.len() > max_bytes
+                    || (require_non_empty && bytes.is_empty())
+                {
                     return None;
                 }
                 return Some(bytes);
@@ -719,6 +939,11 @@ fn run_clipboard_command(program: &str, args: &[String]) -> Option<Vec<u8>> {
             }
         }
     }
+}
+
+/// Run one clipboard helper, with a deadline and a size cap.
+fn run_clipboard_command(program: &str, args: &[String]) -> Option<Vec<u8>> {
+    run_clipboard_command_inner(program, args, CLIPBOARD_CAPTURE_MAX_BYTES, true)
 }
 
 /// Base64 for a data URL, exposed so attachments do not grow a second copy.
@@ -839,15 +1064,174 @@ mod clipboard_tests {
     }
 
     #[test]
-    fn the_clipboard_scripts_name_the_file_they_write() {
-        let macos = macos_clipboard_script();
+    fn the_clipboard_scripts_pass_paths_safely_without_injection() {
+        let tricky_path = std::path::Path::new("/tmp/o'neil \"quote\"/vibex-clipboard.png");
+        let macos = macos_clipboard_script(tricky_path);
         assert_eq!(macos[0], "osascript");
-        assert!(macos.iter().any(|part| part.contains("{path}")));
+        assert!(macos.iter().any(|part| part == "on run argv"));
+        assert!(
+            macos
+                .iter()
+                .any(|part| part.contains("POSIX file (item 1 of argv)"))
+        );
         assert!(macos.iter().any(|part| part.contains("PNGf")));
-        // The Windows script only exists on Windows, where it can be run.
+        assert_eq!(macos.get(macos.len() - 2).map(String::as_str), Some("--"));
+        assert_eq!(
+            macos.last().map(String::as_str),
+            Some(tricky_path.to_str().unwrap())
+        );
+        // Path must never be interpolated into any `-e` AppleScript expression.
+        let mut iter = macos.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "-e" {
+                let expr = iter.next().expect("expression after -e");
+                assert!(
+                    !expr.contains("o'neil") && !expr.contains("{path}"),
+                    "path must not be interpolated into AppleScript expression: {expr}"
+                );
+            }
+        }
+
+        // The Windows script body escapes single quotes by doubling them.
+        let win_path = std::path::Path::new("C:\\Users\\O'Neil\\tmp\\clip's.png");
+        let win_body = windows_clipboard_script_body(win_path);
+        assert!(
+            win_body.contains("$image.Save('C:\\Users\\O''Neil\\tmp\\clip''s.png'"),
+            "Windows clipboard script must double single quotes: {win_body}"
+        );
+        // The Windows script helper only enables on Windows.
         assert_eq!(
             windows_clipboard_script(std::path::Path::new("x.png")).is_some(),
             cfg!(windows)
+        );
+    }
+
+    #[test]
+    fn clipboard_temp_path_lives_in_private_vibex_tmp_and_is_unpredictable() {
+        let home = tempfile::tempdir().expect("temp VIBEX_HOME");
+        let _vibex_home = crate::user_home::ScopedTestVibexHome::set(home.path());
+
+        let first = clipboard_temp_path();
+        let second = clipboard_temp_path();
+        let expected_dir = home.path().join("tmp");
+        assert_eq!(first.parent(), Some(expected_dir.as_path()));
+        assert_eq!(second.parent(), Some(expected_dir.as_path()));
+        assert_ne!(first, second, "clipboard temp paths must be unique");
+
+        let name = first.file_name().unwrap().to_string_lossy();
+        let pid_prefix = format!("vibex-clipboard-{}-", std::process::id());
+        assert!(
+            name.starts_with(&pid_prefix) && name.ends_with(".png"),
+            "unexpected clipboard temp name: {name}"
+        );
+        assert!(
+            name.len() > pid_prefix.len() + ".png".len(),
+            "clipboard temp name must include RequestId suffix: {name}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&expected_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "vibex tmp dir must be 0700");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_clipboard_command_enforces_16_mib_capture_cap() {
+        // Small payload succeeds.
+        let small = run_clipboard_command(
+            "/bin/sh",
+            &["-c".to_string(), "printf 'clipboard-ok'".to_string()],
+        );
+        assert_eq!(small.as_deref(), Some(&b"clipboard-ok"[..]));
+
+        // Exact boundary succeeds; cap + 1 returns None and still drains cleanly.
+        let exact = run_clipboard_command_inner(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "dd if=/dev/zero bs=1024 count=4 2>/dev/null".to_string(),
+            ],
+            4096,
+            true,
+        );
+        assert_eq!(exact.as_ref().map(Vec::len), Some(4096));
+
+        let one_over = run_clipboard_command_inner(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "dd if=/dev/zero bs=1 count=4097 2>/dev/null".to_string(),
+            ],
+            4096,
+            true,
+        );
+        assert!(one_over.is_none(), "payload exceeding cap must return None");
+
+        // Exceeding the real 16 MiB CLIPBOARD_CAPTURE_MAX_BYTES cap returns None.
+        let oversized = run_clipboard_command(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "dd if=/dev/zero bs=65536 count=257 2>/dev/null".to_string(),
+            ],
+        );
+        assert!(
+            oversized.is_none(),
+            "payload > 16 MiB must be rejected by run_clipboard_command"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_clipboard_image_via_path_rejects_symlinks_and_cleans_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret = dir.path().join("secret.png");
+        std::fs::write(&secret, b"sensitive-bytes").expect("write secret");
+        let target = dir.path().join("vibex-clipboard-symlink.png");
+
+        let result = read_clipboard_image_via_path(target.clone(), |path| {
+            Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "ln -s \"$1\" \"$2\"".to_string(),
+                "sh".to_string(),
+                secret.to_string_lossy().into_owned(),
+                path.to_string_lossy().into_owned(),
+            ])
+        });
+        assert!(
+            result.is_none(),
+            "symlink clipboard output file must be rejected"
+        );
+        assert!(
+            !target.exists() && std::fs::symlink_metadata(&target).is_err(),
+            "RAII guard must remove the temporary path"
+        );
+        assert!(secret.exists(), "symlink target file must remain untouched");
+
+        // Regular file written by helper is returned and cleaned up.
+        let regular_target = dir.path().join("vibex-clipboard-regular.png");
+        let regular = read_clipboard_image_via_path(regular_target.clone(), |path| {
+            Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "cp \"$1\" \"$2\"".to_string(),
+                "sh".to_string(),
+                secret.to_string_lossy().into_owned(),
+                path.to_string_lossy().into_owned(),
+            ])
+        });
+        assert_eq!(regular.as_deref(), Some(&b"sensitive-bytes"[..]));
+        assert!(
+            !regular_target.exists(),
+            "RAII guard must remove regular clipboard file after reading"
         );
     }
 }
@@ -905,20 +1289,49 @@ mod tests {
 
     #[test]
     fn simultaneous_editors_with_the_same_title_own_separate_scratch_files() {
+        let home = tempfile::tempdir().expect("temp VIBEX_HOME");
+        let home_path = home.path();
         let (first, second) = std::thread::scope(|scope| {
-            let first = scope.spawn(|| EditorScratch::create("New session", "first draft"));
-            let second = scope.spawn(|| EditorScratch::create("New session", "second draft"));
+            let first = scope.spawn(|| {
+                let _vibex_home = crate::user_home::ScopedTestVibexHome::set(home_path);
+                EditorScratch::create("New session", "first draft")
+            });
+            let second = scope.spawn(|| {
+                let _vibex_home = crate::user_home::ScopedTestVibexHome::set(home_path);
+                EditorScratch::create("New session", "second draft")
+            });
             (
                 first.join().unwrap().unwrap(),
                 second.join().unwrap().unwrap(),
             )
         });
+        let expected_dir = home_path.join("tmp");
+        assert_eq!(first.path.parent(), Some(expected_dir.as_path()));
+        assert_eq!(second.path.parent(), Some(expected_dir.as_path()));
         assert_ne!(first.path, second.path);
         assert_eq!(std::fs::read_to_string(&first.path).unwrap(), "first draft");
         assert_eq!(
             std::fs::read_to_string(&second.path).unwrap(),
             "second draft"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::symlink_metadata(&expected_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "vibex tmp dir must be 0700");
+            for scratch in [&first, &second] {
+                let file_mode = std::fs::symlink_metadata(&scratch.path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(file_mode, 0o600, "editor scratch file must be 0600");
+            }
+        }
 
         std::fs::write(&first.path, "edited first draft").unwrap();
         let first_path = first.path.clone();
@@ -932,6 +1345,62 @@ mod tests {
         let second_path = second.path.clone();
         drop(second);
         assert!(!second_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_scratch_dir_rejects_symlinks_and_follows_fallback_order() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let real_target = root.path().join("real-target");
+        std::fs::create_dir(&real_target).expect("create target dir");
+        let symlink_tmp = root.path().join("tmp");
+        symlink(&real_target, &symlink_tmp).expect("create symlink tmp");
+
+        let _vibex_home = crate::user_home::ScopedTestVibexHome::set(root.path());
+        let err = ensure_private_scratch_dir().expect_err("symlink vibex_tmp_dir must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let editor_err = EditorScratch::create("Draft", "hello")
+            .err()
+            .expect("EditorScratch must fail on symlink tmp dir");
+        assert_eq!(editor_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Verify fallback precedence: vibex_tmp -> TMPDIR -> ~/tmp -> temp_dir.
+        let tmpdir_candidate = root.path().join("custom-tmpdir");
+        let home_candidate = root.path().join("custom-home");
+        let fallback_candidate = root.path().join("fallback-temp");
+
+        let chosen_tmpdir = ensure_private_scratch_dir_from(
+            None,
+            Some(tmpdir_candidate.clone().into_os_string()),
+            Some(home_candidate.clone()),
+            fallback_candidate.clone(),
+        )
+        .expect("TMPDIR fallback");
+        assert_eq!(chosen_tmpdir, tmpdir_candidate);
+
+        let chosen_home_tmp = ensure_private_scratch_dir_from(
+            None,
+            Some(std::ffi::OsString::from("   ")),
+            Some(home_candidate.clone()),
+            fallback_candidate.clone(),
+        )
+        .expect("home/tmp fallback");
+        assert_eq!(chosen_home_tmp, home_candidate.join("tmp"));
+        assert_eq!(
+            std::fs::symlink_metadata(&chosen_home_tmp)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let chosen_fallback =
+            ensure_private_scratch_dir_from(None, None, None, fallback_candidate.clone())
+                .expect("temp_dir fallback");
+        assert_eq!(chosen_fallback, fallback_candidate);
     }
 
     #[test]
@@ -1062,6 +1531,13 @@ mod tests {
             .expect("open_url body");
         assert!(open_url_body.contains("sanitize_inherited_appimage_environment"));
         assert!(open_url_body.contains("reap_detached_child"));
+
+        let clipboard_body = source
+            .split("fn run_clipboard_command_inner(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n/// Run one clipboard helper").next())
+            .expect("run_clipboard_command_inner body");
+        assert!(clipboard_body.contains("sanitize_inherited_appimage_environment"));
     }
 
     #[cfg(unix)]

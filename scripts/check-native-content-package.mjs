@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import console from "node:console";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,16 @@ function fail(message) {
 
 function assert(condition, message) {
   if (!condition) fail(message);
+}
+
+function resolveTempBaseDir() {
+  try {
+    const preferred = process.env.TMPDIR?.trim() || join(homedir(), "tmp");
+    mkdirSync(preferred, { recursive: true, mode: 0o700 });
+    return preferred;
+  } catch {
+    return tmpdir();
+  }
 }
 
 function sha256(path) {
@@ -104,7 +114,7 @@ function validate() {
 
   assert(existsSync(DEB), "native-content .deb is missing");
   assert(existsSync(APPIMAGE), "native-content AppImage is missing");
-  const temporary = mkdtempSync(join(tmpdir(), "vibex-native-content-package-"));
+  const temporary = mkdtempSync(join(resolveTempBaseDir(), "vibex-native-content-package-"));
   try {
     const debRoot = join(temporary, "deb");
     run("dpkg-deb", ["-x", DEB, debRoot]);

@@ -5,26 +5,29 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
 import test from "node:test";
 
-import { verifyPrepared } from "./prepare-pdfium-runtime.mjs";
+import { stagePreparedOutput, verifyPrepared } from "./prepare-pdfium-runtime.mjs";
 
 function sha256(content) {
   return createHash("sha256").update(content).digest("hex");
 }
 
-function createPreparedDir(t) {
-  const tempRoot = process.env.TMPDIR || tmpdir();
-  mkdirSync(tempRoot, { recursive: true });
-  const dir = mkdtempSync(join(tempRoot, "vibex-pdfium-verify-test-"));
-  t.after(() => {
-    rmSync(dir, { recursive: true, force: true });
-  });
+function resolveTestTempRoot() {
+  try {
+    const preferred = process.env.TMPDIR?.trim() || join(homedir(), "tmp");
+    mkdirSync(preferred, { recursive: true, mode: 0o700 });
+    return preferred;
+  } catch {
+    return tmpdir();
+  }
+}
 
+function buildPreparedFixture(dir) {
   const libraryBytes = Buffer.from("fake-pdfium-shared-library-bytes");
   const licenseRootBytes = Buffer.from("BSD-3-Clause PDFium license text\n");
   const licenseNestedBytes = Buffer.from("FreeType license text\n");
@@ -50,13 +53,26 @@ function createPreparedDir(t) {
   };
 
   mkdirSync(join(dir, dirname(manifest.library.path)), { recursive: true });
-  writeFileSync(join(dir, manifest.library.path), libraryBytes);
-  writeFileSync(join(dir, "LICENSE"), licenseRootBytes);
+  writeFileSync(join(dir, manifest.library.path), libraryBytes, { flag: "wx" });
+  writeFileSync(join(dir, "LICENSE"), licenseRootBytes, { flag: "wx" });
   mkdirSync(join(dir, "licenses"), { recursive: true });
-  writeFileSync(join(dir, "licenses/freetype.txt"), licenseNestedBytes);
-  writeFileSync(join(dir, "PDFIUM-NOTICE.md"), "# Notice\n");
-  writeFileSync(join(dir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  writeFileSync(join(dir, "licenses/freetype.txt"), licenseNestedBytes, { flag: "wx" });
+  writeFileSync(join(dir, "PDFIUM-NOTICE.md"), "# Notice\n", { flag: "wx" });
+  writeFileSync(join(dir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, {
+    flag: "wx"
+  });
 
+  return { manifest, libraryBytes };
+}
+
+function createPreparedDir(t) {
+  const tempRoot = resolveTestTempRoot();
+  const dir = mkdtempSync(join(tempRoot, "vibex-pdfium-verify-test-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const { manifest, libraryBytes } = buildPreparedFixture(dir);
   return { dir, manifest, libraryBytes };
 }
 
@@ -125,4 +141,44 @@ test("verifyPrepared returns false without throwing when manifest.json is missin
 
   rmSync(manifestPath);
   assert.equal(verifyPrepared(dir, manifest), false);
+});
+
+test("stagePreparedOutput swaps verified stage atomically and preserves existing output on failure", (t) => {
+  const root = mkdtempSync(join(resolveTestTempRoot(), "vibex-pdfium-stage-test-"));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const output = join(root, "linux-x86_64");
+  const sampleDir = join(root, "sample");
+  mkdirSync(sampleDir);
+  const { manifest } = buildPreparedFixture(sampleDir);
+  rmSync(sampleDir, { recursive: true, force: true });
+
+  // 1. Fresh atomic staging succeeds and leaves no .stage-/.prev- directories.
+  stagePreparedOutput(output, manifest, (stagedDir) => {
+    buildPreparedFixture(stagedDir);
+  });
+  assert.equal(verifyPrepared(output, manifest), true);
+  assert.deepEqual(readdirSync(root).sort(), ["linux-x86_64"]);
+
+  // 2. Failed verification must keep the previous output intact and clean up staging dir.
+  writeFileSync(join(output, "sentinel.txt"), "previous-good-output");
+  assert.throws(
+    () => {
+      stagePreparedOutput(output, manifest, (stagedDir) => {
+        writeFileSync(join(stagedDir, "PDFIUM-NOTICE.md"), "# Incomplete\n", { flag: "wx" });
+      });
+    },
+    /failed verification/
+  );
+  assert.equal(readFileSync(join(output, "sentinel.txt"), "utf8"), "previous-good-output");
+  assert.deepEqual(readdirSync(root).sort(), ["linux-x86_64"]);
+
+  // 3. Successful replacement swaps in fresh output and deletes .prev- backup.
+  stagePreparedOutput(output, manifest, (stagedDir) => {
+    buildPreparedFixture(stagedDir);
+  });
+  assert.equal(verifyPrepared(output, manifest), true);
+  assert.deepEqual(readdirSync(root).sort(), ["linux-x86_64"]);
 });

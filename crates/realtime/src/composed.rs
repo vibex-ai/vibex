@@ -951,12 +951,123 @@ impl Drop for RemoveFileGuard<'_> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-async fn read_file_bytes_bounded(path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
-    let mut file = tokio::fs::File::open(path).await.ok()?;
-    if let Ok(meta) = file.metadata().await
-        && meta.len() > max_bytes as u64
+fn non_empty_env_dir(value: std::ffi::OsString) -> Option<PathBuf> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str()
+        && text.trim().is_empty()
     {
         return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn resolve_native_tts_temp_base(
+    tmpdir_env: Option<std::ffi::OsString>,
+    home_env: Option<std::ffi::OsString>,
+    fallback_temp: PathBuf,
+) -> PathBuf {
+    if let Some(dir) = tmpdir_env.and_then(non_empty_env_dir) {
+        return dir;
+    }
+    if let Some(home) = home_env.and_then(non_empty_env_dir) {
+        return home.join("tmp");
+    }
+    fallback_temp
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn private_native_tts_wav_path_from(
+    tmpdir_env: Option<std::ffi::OsString>,
+    home_env: Option<std::ffi::OsString>,
+    fallback_temp: PathBuf,
+) -> Option<PathBuf> {
+    let base = resolve_native_tts_temp_base(tmpdir_env, home_env, fallback_temp);
+
+    #[cfg(unix)]
+    let subdir = {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+        // SAFETY: `geteuid` has no preconditions and returns the effective UID of the process.
+        let euid = unsafe { libc::geteuid() };
+        let dir = base.join(format!("vibex-realtime-tts-{euid}"));
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(&dir).ok()?;
+                let meta = std::fs::symlink_metadata(&dir).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+        dir
+    };
+
+    #[cfg(not(unix))]
+    let subdir = {
+        let dir = base.join("vibex-realtime-tts");
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&dir).ok()?;
+                let meta = std::fs::symlink_metadata(&dir).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+        dir
+    };
+
+    Some(subdir.join(format!(
+        "vibex-native-tts-{}.wav",
+        uuid::Uuid::new_v4().simple()
+    )))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn private_native_tts_wav_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home_env = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home_env = std::env::var_os("HOME");
+
+    private_native_tts_wav_path_from(std::env::var_os("TMPDIR"), home_env, std::env::temp_dir())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+async fn read_file_bytes_bounded(path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let opened_meta = file.metadata().await.ok()?;
+    if !opened_meta.is_file() || opened_meta.len() > max_bytes as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
+            return None;
+        }
     }
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; STREAM_READ_CHUNK_BYTES];
@@ -1057,10 +1168,7 @@ pub async fn synthesize_system_native_tts_24k(
     #[cfg(target_os = "macos")]
     {
         let say_bin = find_tts_binary("say")?;
-        let out_path = std::env::temp_dir().join(format!(
-            "vibex-native-tts-{}.wav",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let out_path = private_native_tts_wav_path()?;
         let mut args = vec![
             "-o".to_string(),
             out_path.to_string_lossy().into_owned(),
@@ -1087,10 +1195,7 @@ pub async fn synthesize_system_native_tts_24k(
             return run_wav_stdout_command(&bin, &args, timeout).await;
         }
         if let Some(bin) = find_tts_binary("pico2wave") {
-            let out_path = std::env::temp_dir().join(format!(
-                "vibex-native-tts-{}.wav",
-                uuid::Uuid::new_v4().simple()
-            ));
+            let out_path = private_native_tts_wav_path()?;
             let args = vec![
                 "-w".to_string(),
                 out_path.to_string_lossy().into_owned(),
@@ -1105,10 +1210,7 @@ pub async fn synthesize_system_native_tts_24k(
     #[cfg(target_os = "windows")]
     {
         let ps_bin = find_tts_binary("powershell.exe").or_else(|| find_tts_binary("pwsh.exe"))?;
-        let out_path = std::env::temp_dir().join(format!(
-            "vibex-native-tts-{}.wav",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let out_path = private_native_tts_wav_path()?;
         let escaped_text = trimmed.replace('\'', "''");
         let escaped_path = out_path.to_string_lossy().replace('\'', "''");
         let voice_stmt = clean_voice
@@ -1535,6 +1637,126 @@ mod tests {
         assert!(
             !timeout_out.exists(),
             "out_path must still be removed after timeout"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_native_tts_wav_path_creates_0700_user_owned_dir_and_rejects_symlinks() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        let root = std::env::temp_dir().join(format!(
+            "vibex-realtime-private-tts-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let tmpdir_dir = root.join("explicit-tmpdir");
+        let home_dir = root.join("fake-home");
+        let fallback_dir = root.join("fallback-tmp");
+        let euid = unsafe { libc::geteuid() };
+        let expected_subdir_name = format!("vibex-realtime-tts-{euid}");
+
+        // 1. Prefers TMPDIR when non-empty and enforces 0700 user-owned subdir.
+        let p1 = private_native_tts_wav_path_from(
+            Some(tmpdir_dir.clone().into_os_string()),
+            Some(home_dir.clone().into_os_string()),
+            fallback_dir.clone(),
+        )
+        .expect("TMPDIR path");
+        let p2 = private_native_tts_wav_path_from(
+            Some(tmpdir_dir.clone().into_os_string()),
+            Some(home_dir.clone().into_os_string()),
+            fallback_dir.clone(),
+        )
+        .expect("second TMPDIR path");
+        assert_ne!(p1, p2, "WAV paths must be unique");
+        assert_eq!(
+            p1.parent(),
+            Some(tmpdir_dir.join(&expected_subdir_name).as_path())
+        );
+        let fname = p1.file_name().unwrap().to_string_lossy();
+        assert!(fname.starts_with("vibex-native-tts-") && fname.ends_with(".wav"));
+        let meta = std::fs::symlink_metadata(p1.parent().unwrap()).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.uid(), euid);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+
+        // 2. Falls back to $HOME/tmp when TMPDIR is absent/blank, tightening 0755 -> 0700.
+        let home_tts_dir = home_dir.join("tmp").join(&expected_subdir_name);
+        std::fs::create_dir_all(&home_tts_dir).unwrap();
+        std::fs::set_permissions(&home_tts_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let p_home = private_native_tts_wav_path_from(
+            Some(std::ffi::OsString::from("   ")),
+            Some(home_dir.clone().into_os_string()),
+            fallback_dir.clone(),
+        )
+        .expect("HOME/tmp path");
+        assert_eq!(p_home.parent(), Some(home_tts_dir.as_path()));
+        let home_meta = std::fs::symlink_metadata(&home_tts_dir).unwrap();
+        assert_eq!(home_meta.permissions().mode() & 0o777, 0o700);
+
+        // 3. Rejects a pre-existing symlink at vibex-realtime-tts-<uid>.
+        let symlink_base = root.join("symlink-base");
+        std::fs::create_dir_all(&symlink_base).unwrap();
+        let real_target = root.join("outside-target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        symlink(&real_target, symlink_base.join(&expected_subdir_name)).unwrap();
+        let rejected = private_native_tts_wav_path_from(
+            Some(symlink_base.into_os_string()),
+            None,
+            fallback_dir.clone(),
+        );
+        assert!(rejected.is_none(), "symlink TTS dir must be rejected");
+
+        // 4. Falls back to temp_dir when neither TMPDIR nor HOME is set.
+        let p_fallback = private_native_tts_wav_path_from(None, None, fallback_dir.clone())
+            .expect("fallback temp_dir path");
+        assert_eq!(
+            p_fallback.parent(),
+            Some(fallback_dir.join(&expected_subdir_name).as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_bytes_bounded_rejects_symlinks_directories_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-realtime-bounded-read-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let regular = dir.join("audio.wav");
+        std::fs::write(&regular, b"12345678").unwrap();
+
+        assert_eq!(
+            read_file_bytes_bounded(&regular, 8).await.as_deref(),
+            Some(&b"12345678"[..])
+        );
+        assert!(
+            read_file_bytes_bounded(&regular, 7).await.is_none(),
+            "file larger than max_bytes must return None"
+        );
+
+        let link = dir.join("link.wav");
+        symlink(&regular, &link).unwrap();
+        assert!(
+            read_file_bytes_bounded(&link, 64).await.is_none(),
+            "symlink file must be rejected"
+        );
+
+        let subdir = dir.join("nested-dir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(
+            read_file_bytes_bounded(&subdir, 64).await.is_none(),
+            "directory must be rejected"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -99,6 +99,66 @@ fn parse_spill_pid(file_name: &str) -> Option<u32> {
 }
 
 #[cfg(unix)]
+const KILL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+#[cfg(unix)]
+const KILL_PROBE_STDERR_MAX_BYTES: usize = 4096;
+
+#[cfg(unix)]
+fn proc_stat_is_dead(stat: &str) -> bool {
+    let Some((_, after_comm)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    matches!(after_comm.split_whitespace().next(), Some("Z" | "X" | "x"))
+}
+
+#[cfg(unix)]
+fn run_bounded_kill_probe(
+    program: &str,
+    pid_arg: &str,
+    timeout: std::time::Duration,
+) -> io::Result<Option<(std::process::ExitStatus, Vec<u8>)>> {
+    use std::io::Read as _;
+
+    let mut command = std::process::Command::new(program);
+    command
+        .args(["-0", pid_arg])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stderr.take() {
+            let _ = (&mut pipe)
+                .take(KILL_PROBE_STDERR_MAX_BYTES as u64)
+                .read_to_end(&mut bytes);
+            let _ = io::copy(&mut pipe, &mut io::sink());
+        }
+        bytes
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr_bytes = reader.join().unwrap_or_default();
+                return Ok(Some((status, stderr_bytes)));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Ok(None);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 fn pid_is_dead(pid: u32) -> bool {
     if pid == 0 || pid == std::process::id() {
         return false;
@@ -108,29 +168,27 @@ fn pid_is_dead(pid: u32) -> bool {
     }
     #[cfg(target_os = "linux")]
     if std::path::Path::new("/proc").is_dir() {
-        return match std::fs::metadata(format!("/proc/{pid}")) {
-            Ok(_) => false,
+        let stat_path = format!("/proc/{pid}/stat");
+        return match std::fs::read_to_string(&stat_path) {
+            Ok(stat) => proc_stat_is_dead(&stat),
             Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-            Err(_) => false,
+            Err(_) => match std::fs::metadata(format!("/proc/{pid}")) {
+                Ok(_) => false,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            },
         };
     }
     let pid_arg = pid.to_string();
-    let probe = |program: &str| {
-        std::process::Command::new(program)
-            .args(["-0", &pid_arg])
-            .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output()
-    };
-    let Ok(output) = probe("/bin/kill").or_else(|_| probe("kill")) else {
+    let probe_result = run_bounded_kill_probe("/bin/kill", &pid_arg, KILL_PROBE_TIMEOUT)
+        .or_else(|_| run_bounded_kill_probe("kill", &pid_arg, KILL_PROBE_TIMEOUT));
+    let Ok(Some((status, stderr))) = probe_result else {
         return false;
     };
-    if output.status.success() {
+    if status.success() {
         return false;
     }
-    String::from_utf8_lossy(&output.stderr)
+    String::from_utf8_lossy(&stderr)
         .to_ascii_lowercase()
         .contains("no such process")
 }
@@ -165,12 +223,24 @@ fn open_spill_file(
     path: &std::path::Path,
     private_dir: Option<&std::path::Path>,
 ) -> io::Result<std::fs::File> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
     if let Some(dir) = private_dir {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)?;
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing non-directory or symlink spill directory",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(dir)?;
+            }
+            Err(err) => return Err(err),
+        }
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         cleanup_stale_spill_logs(dir);
     } else if let Some(parent) = path.parent()
@@ -181,12 +251,52 @@ fn open_spill_file(
         builder.create(parent)?;
     }
 
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)?;
+    let existing_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing non-regular spill log path",
+                ));
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+
+    let file = if let Some(pre_meta) = existing_meta {
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        let opened_meta = opened.metadata()?;
+        if !opened_meta.is_file()
+            || opened_meta.dev() != pre_meta.dev()
+            || opened_meta.ino() != pre_meta.ino()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing non-regular spill log path",
+            ));
+        }
+        opened.set_len(0)?;
+        opened
+    } else {
+        let opened = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        let opened_meta = opened.metadata()?;
+        if !opened_meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing non-regular spill log path",
+            ));
+        }
+        opened
+    };
     let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     Ok(file)
 }
@@ -357,5 +467,95 @@ mod tests {
         assert!(!dead_log.exists(), "dead-PID spill log should be removed");
         assert!(live_log.exists(), "live-PID spill log should be preserved");
         assert!(unrelated.exists(), "non-PID log files should be preserved");
+    }
+
+    #[test]
+    fn open_spill_file_rejects_symlinks_and_non_regular_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim.log");
+        std::fs::write(&victim, b"preserve-me").expect("seed victim");
+
+        // Symlink to an existing regular file must be rejected without touching victim.
+        let link_to_victim = dir.path().join("vibex-tui-symlink.log");
+        symlink(&victim, &link_to_victim).expect("create symlink");
+        let err = open_spill_file(&link_to_victim, None)
+            .expect_err("symlink spill path must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"preserve-me",
+            "victim file must not be truncated or modified"
+        );
+
+        // Dangling symlink must also be rejected.
+        let dangling_target = dir.path().join("does-not-exist.log");
+        let dangling_link = dir.path().join("vibex-tui-dangling.log");
+        symlink(&dangling_target, &dangling_link).expect("create dangling symlink");
+        let err = open_spill_file(&dangling_link, None)
+            .expect_err("dangling symlink spill path must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!dangling_target.exists());
+
+        // Existing directory at spill path must be rejected.
+        let subdir = dir.path().join("spill-dir.log");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        let err =
+            open_spill_file(&subdir, None).expect_err("directory spill path must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Symlinked private_dir must also be rejected.
+        let real_tmp = dir.path().join("real-tmp");
+        std::fs::create_dir(&real_tmp).expect("create real tmp");
+        let symlink_private = dir.path().join("tmp-link");
+        symlink(&real_tmp, &symlink_private).expect("create symlink private dir");
+        let err = open_spill_file(
+            &symlink_private.join("vibex-tui-1.log"),
+            Some(&symlink_private),
+        )
+        .expect_err("symlink private_dir must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn proc_stat_is_dead_detects_zombie_and_dead_states() {
+        // Normal running/sleeping processes are alive.
+        assert!(!proc_stat_is_dead("1234 (vibex) S 1 1234 1234 0 -1 0"));
+        assert!(!proc_stat_is_dead("1234 (vibex) R 1 1234 1234 0 -1 0"));
+        // Process names containing parentheses and spaces must use rsplit_once(") ").
+        assert!(!proc_stat_is_dead("42 (weird (Z) name) S 1 42 42 0 -1 0"));
+        assert!(proc_stat_is_dead("42 (weird (S) name) Z 1 42 42 0 -1 0"));
+        assert!(proc_stat_is_dead("42 (dead-proc) X 1 42 42 0 -1 0"));
+        assert!(proc_stat_is_dead("42 (dead-proc) x 1 42 42 0 -1 0"));
+        // Malformed lines fail closed (treat as alive so we don't delete logs).
+        assert!(!proc_stat_is_dead(""));
+        assert!(!proc_stat_is_dead("1234 no-parens Z 1"));
+    }
+
+    #[test]
+    fn bounded_kill_probe_times_out_promptly_on_wedged_helper() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let slow_helper = dir.path().join("slow-kill");
+        std::fs::write(&slow_helper, b"#!/bin/sh\nexec sleep 10\n").expect("write helper");
+        std::fs::set_permissions(&slow_helper, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod helper");
+
+        let start = std::time::Instant::now();
+        let result = run_bounded_kill_probe(
+            slow_helper.to_str().unwrap(),
+            "999999",
+            std::time::Duration::from_millis(80),
+        )
+        .expect("helper should spawn");
+        assert!(
+            result.is_none(),
+            "wedged kill probe must time out and return None"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "bounded kill probe took too long: {:?}",
+            start.elapsed()
+        );
     }
 }

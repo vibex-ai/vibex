@@ -1,4 +1,6 @@
-use std::fs;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use vibex_core::{RequestId, VibexError, VibexResult};
@@ -67,6 +69,42 @@ pub fn resolve_agent_smoke_workspace(provider: &str, smoke_kind: &str) -> VibexR
     prepare_agent_smoke_workspace(raw)
 }
 
+fn ensure_private_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink or non-directory path: {}", path.display()),
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(path)?;
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink or non-directory path: {}", path.display()),
+                ));
+            }
+        }
+        Err(err) => return Err(err),
+    }
+
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+
+    Ok(())
+}
+
 fn prepare_agent_smoke_workspace(raw: PathBuf) -> VibexResult<PathBuf> {
     if !raw.is_absolute() {
         return Err(VibexError::validation(
@@ -77,7 +115,31 @@ fn prepare_agent_smoke_workspace(raw: PathBuf) -> VibexResult<PathBuf> {
     }
 
     reject_forbidden_agent_smoke_workspace(&raw)?;
-    fs::create_dir_all(&raw).map_err(|err| {
+
+    if let Ok(meta) = fs::symlink_metadata(&raw)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(VibexError::storage(
+            "agent_smoke_workspace_create_failed",
+            "refusing symlink or non-directory agent smoke workspace",
+        )
+        .with_diagnostic("path", raw.display().to_string()));
+    }
+
+    if let Some(parent) = raw.parent()
+        && parent.file_name().and_then(|name| name.to_str()) == Some("vibex-agent-smoke-workspaces")
+    {
+        ensure_private_directory(parent).map_err(|err| {
+            VibexError::storage(
+                "agent_smoke_workspace_create_failed",
+                "failed to create agent smoke workspace root",
+            )
+            .with_diagnostic("path", parent.display().to_string())
+            .with_diagnostic("error", err.to_string())
+        })?;
+    }
+
+    ensure_private_directory(&raw).map_err(|err| {
         VibexError::storage(
             "agent_smoke_workspace_create_failed",
             "failed to create agent smoke workspace",
@@ -94,13 +156,29 @@ fn prepare_agent_smoke_workspace(raw: PathBuf) -> VibexResult<PathBuf> {
         .with_diagnostic("error", err.to_string())
     })?;
     reject_forbidden_agent_smoke_workspace(&canonical)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&canonical, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            VibexError::storage(
+                "agent_smoke_workspace_create_failed",
+                "failed to restrict agent smoke workspace permissions",
+            )
+            .with_diagnostic("path", canonical.display().to_string())
+            .with_diagnostic("error", err.to_string())
+        })?;
+    }
     write_fixture(&canonical)?;
     Ok(canonical)
 }
 
+fn is_inside_forbidden_root(path: &Path, forbidden: &Path) -> bool {
+    path == forbidden || path.starts_with(forbidden)
+}
+
 pub fn reject_forbidden_agent_smoke_workspace(path: &Path) -> VibexResult<()> {
     let forbidden = forbidden_agent_smoke_root();
-    if path == forbidden || path.starts_with(&forbidden) {
+    if is_inside_forbidden_root(path, &forbidden) {
         return Err(VibexError::validation(
             "agent_smoke_workspace_forbidden",
             "real Agent smoke workspaces must stay outside the Vibex development root",
@@ -111,8 +189,55 @@ pub fn reject_forbidden_agent_smoke_workspace(path: &Path) -> VibexResult<()> {
     Ok(())
 }
 
+fn non_empty_absolute_path(value: OsString) -> Option<PathBuf> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str()
+        && text.trim().is_empty()
+    {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
+fn default_smoke_temp_base_from(
+    tmpdir_env: Option<OsString>,
+    home_env: Option<OsString>,
+    fallback_temp: PathBuf,
+    forbidden_root: &Path,
+) -> PathBuf {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(dir) = tmpdir_env.and_then(non_empty_absolute_path) {
+        candidates.push(dir);
+    }
+    if let Some(home) = home_env.and_then(non_empty_absolute_path) {
+        candidates.push(home.join("tmp"));
+    }
+    candidates.push(fallback_temp.clone());
+
+    for candidate in candidates {
+        let workspaces_root = candidate.join("vibex-agent-smoke-workspaces");
+        if !is_inside_forbidden_root(&workspaces_root, forbidden_root) {
+            return candidate;
+        }
+    }
+    fallback_temp
+}
+
+fn default_smoke_temp_base() -> PathBuf {
+    let forbidden = forbidden_agent_smoke_root();
+    default_smoke_temp_base_from(
+        std::env::var_os("TMPDIR"),
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+        std::env::temp_dir(),
+        &forbidden,
+    )
+}
+
 fn default_agent_smoke_workspace(provider: &str, smoke_kind: &str) -> PathBuf {
-    std::env::temp_dir()
+    default_smoke_temp_base()
         .join("vibex-agent-smoke-workspaces")
         .join(format!(
             "{}-{}-{}",
@@ -122,9 +247,108 @@ fn default_agent_smoke_workspace(provider: &str, smoke_kind: &str) -> PathBuf {
         ))
 }
 
+fn reject_symlink_or_non_regular_target(target: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing symlink or non-regular fixture path: {}",
+                target.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn rename_replacing_regular(from: &Path, to: &Path) -> io::Result<()> {
+    reject_symlink_or_non_regular_target(to)?;
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn write_fixture_file_atomic(target: &Path, content: &[u8]) -> io::Result<()> {
+    let Some(file_name) = target.file_name().filter(|name| !name.is_empty()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fixture path must include a file name",
+        ));
+    };
+    reject_symlink_or_non_regular_target(target)?;
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..16 {
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{}", RequestId::new().as_str()));
+        let tmp_path = target.with_file_name(tmp_name);
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err);
+                    }
+                }
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary file for fixture write",
+        ));
+    };
+
+    let write_result = file.write_all(content).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = rename_replacing_regular(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 fn write_fixture(path: &Path) -> VibexResult<()> {
     let src = path.join("src");
-    fs::create_dir_all(&src).map_err(|err| {
+    ensure_private_directory(&src).map_err(|err| {
         VibexError::storage(
             "agent_smoke_fixture_create_failed",
             "failed to create agent smoke fixture directory",
@@ -132,9 +356,9 @@ fn write_fixture(path: &Path) -> VibexResult<()> {
         .with_diagnostic("path", src.display().to_string())
         .with_diagnostic("error", err.to_string())
     })?;
-    fs::write(
-        path.join("README.md"),
-        "# Vibex Agent Smoke Fixture\n\nThis disposable workspace is safe for real provider smoke tests.\n",
+    write_fixture_file_atomic(
+        &path.join("README.md"),
+        b"# Vibex Agent Smoke Fixture\n\nThis disposable workspace is safe for real provider smoke tests.\n",
     )
     .map_err(|err| {
         VibexError::storage(
@@ -144,9 +368,9 @@ fn write_fixture(path: &Path) -> VibexResult<()> {
         .with_diagnostic("path", path.display().to_string())
         .with_diagnostic("error", err.to_string())
     })?;
-    fs::write(
-        src.join("main.txt"),
-        "vibex agent smoke fixture\nNo production repository files live here.\n",
+    write_fixture_file_atomic(
+        &src.join("main.txt"),
+        b"vibex agent smoke fixture\nNo production repository files live here.\n",
     )
     .map_err(|err| {
         VibexError::storage(
@@ -228,5 +452,139 @@ mod tests {
         let path = default_agent_smoke_workspace("", "");
         let value = path.to_string_lossy();
         assert!(value.contains("smoke-smoke-request_"));
+    }
+
+    #[test]
+    fn default_smoke_temp_base_prefers_tmpdir_then_home_tmp_outside_forbidden_root() {
+        let forbidden = PathBuf::from("/dev-tree/vibex-root");
+        let fallback = PathBuf::from("/system-tmp");
+
+        // 1. Prefers TMPDIR when non-empty, absolute, and outside forbidden root.
+        let chosen_tmpdir = default_smoke_temp_base_from(
+            Some(OsString::from("/custom/tmpdir")),
+            Some(OsString::from("/home/alice")),
+            fallback.clone(),
+            &forbidden,
+        );
+        assert_eq!(chosen_tmpdir, PathBuf::from("/custom/tmpdir"));
+
+        // 2. Falls back to $HOME/tmp when TMPDIR is absent, blank, or relative.
+        let chosen_home = default_smoke_temp_base_from(
+            Some(OsString::from("relative/tmp")),
+            Some(OsString::from("/home/alice")),
+            fallback.clone(),
+            &forbidden,
+        );
+        assert_eq!(chosen_home, PathBuf::from("/home/alice/tmp"));
+
+        // 3. Skips $HOME/tmp when it falls inside forbidden_root and falls back to temp_dir.
+        let home_forbidden = PathBuf::from("/home/alice");
+        let chosen_fallback = default_smoke_temp_base_from(
+            None,
+            Some(OsString::from("/home/alice")),
+            fallback.clone(),
+            &home_forbidden,
+        );
+        assert_eq!(chosen_fallback, fallback);
+
+        // 4. Skips TMPDIR inside forbidden_root and picks $HOME/tmp outside it.
+        let chosen_home_when_tmpdir_forbidden = default_smoke_temp_base_from(
+            Some(OsString::from("/dev-tree/vibex-root/tmp")),
+            Some(OsString::from("/home/alice")),
+            fallback,
+            &forbidden,
+        );
+        assert_eq!(
+            chosen_home_when_tmpdir_forbidden,
+            PathBuf::from("/home/alice/tmp")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepares_workspace_with_0700_dirs_and_0600_fixtures_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let workspaces_root = base.path().join("vibex-agent-smoke-workspaces");
+        let ws = workspaces_root.join("codex-unit-1");
+
+        let prepared = prepare_agent_smoke_workspace(ws.clone()).expect("prepare workspace");
+        assert_eq!(
+            fs::symlink_metadata(&workspaces_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "vibex-agent-smoke-workspaces parent must be 0700"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&prepared)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "workspace dir must be 0700"
+        );
+        assert_eq!(
+            fs::symlink_metadata(prepared.join("src"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "workspace src dir must be 0700"
+        );
+        for file in [prepared.join("README.md"), prepared.join("src/main.txt")] {
+            let mode = fs::symlink_metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "fixture {} must be 0600", file.display());
+        }
+        // Verify no stray .tmp. files were left behind.
+        for dir in [&prepared, &prepared.join("src")] {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.contains(".tmp."), "stray temp file left: {name}");
+            }
+        }
+
+        // Symlink at workspace path must be rejected.
+        let outside = base.path().join("outside-dir");
+        fs::create_dir(&outside).unwrap();
+        let ws_link = base.path().join("ws-symlink");
+        symlink(&outside, &ws_link).unwrap();
+        let err = prepare_agent_smoke_workspace(ws_link).unwrap_err();
+        assert_eq!(err.code, "agent_smoke_workspace_create_failed");
+
+        // Symlink at README.md must fail with agent_smoke_fixture_write_failed
+        // and leave the symlink target untouched.
+        let victim = base.path().join("victim.txt");
+        fs::write(&victim, b"do-not-overwrite").unwrap();
+        let ws2 = base.path().join("ws-fixture-symlink");
+        fs::create_dir(&ws2).unwrap();
+        symlink(&victim, ws2.join("README.md")).unwrap();
+        let err = write_fixture(&ws2).unwrap_err();
+        assert_eq!(err.code, "agent_smoke_fixture_write_failed");
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"do-not-overwrite",
+            "victim file must not be modified through symlink"
+        );
+
+        // Symlink at src/ must fail with agent_smoke_fixture_create_failed.
+        let ws3 = base.path().join("ws-src-symlink");
+        fs::create_dir(&ws3).unwrap();
+        symlink(&outside, ws3.join("src")).unwrap();
+        let err = write_fixture(&ws3).unwrap_err();
+        assert_eq!(err.code, "agent_smoke_fixture_create_failed");
+
+        // Symlink at src/main.txt must fail with agent_smoke_fixture_write_failed.
+        let ws4 = base.path().join("ws-main-symlink");
+        fs::create_dir_all(ws4.join("src")).unwrap();
+        symlink(&victim, ws4.join("src/main.txt")).unwrap();
+        let err = write_fixture(&ws4).unwrap_err();
+        assert_eq!(err.code, "agent_smoke_fixture_write_failed");
+        assert_eq!(fs::read(&victim).unwrap(), b"do-not-overwrite");
     }
 }
