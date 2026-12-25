@@ -14,8 +14,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use chrono::DateTime;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
-use ring::rand::SystemRandom;
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use vibex_core::{ForgeRepoRef, unix_timestamp_ms};
@@ -84,7 +84,7 @@ pub fn github_api_base_url(host: &str) -> String {
 }
 
 /// Decodes a PKCS#1 (`BEGIN RSA PRIVATE KEY`) or PKCS#8 (`BEGIN PRIVATE KEY`)
-/// PEM private key into a `ring::signature::RsaKeyPair`.
+/// PEM private key into an `aws_lc_rs::signature::RsaKeyPair`.
 pub fn decode_pem_rsa_key_pair(pem: &str) -> ForgeResult<RsaKeyPair> {
     let (label, der) = extract_pem_der(pem)?;
     match label.as_str() {
@@ -164,7 +164,7 @@ pub fn sign_github_app_jwt(app_id: u64, pem: &str, now_secs: i64) -> ForgeResult
     let signing_input = format!("{header_b64}.{payload_b64}");
 
     let rng = SystemRandom::new();
-    let mut signature = vec![0u8; key_pair.public().modulus_len()];
+    let mut signature = vec![0u8; key_pair.public_key().modulus_len()];
     key_pair
         .sign(
             &RSA_PKCS1_SHA256,
@@ -833,7 +833,7 @@ pub fn build_steward_git_identity_env(spec: &StewardGitEnvSpec) -> Vec<(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::signature::{KeyPair as _, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+    use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 
     /// Generates an ephemeral 2048-bit PKCS#1 RSA PEM via `openssl` when available
     /// so no static key material is checked into the repository.
