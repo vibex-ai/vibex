@@ -16,26 +16,72 @@
 //     --output target/server-artifacts
 
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
+  lstatSync,
   mkdirSync,
-  readFileSync,
+  mkdtempSync,
+  openSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const ARCHES = new Set(["x86_64", "aarch64"]);
 const SYSTEMS = new Set(["linux", "macos"]);
 const TAR_TIMEOUT_MS = 120_000;
+const HASH_CHUNK_BYTES = 64 * 1024;
 
 function fail(message) {
   throw new Error(message);
+}
+
+function assertNotDirectory(targetPath) {
+  let existingStat = null;
+  try {
+    existingStat = lstatSync(targetPath);
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      throw error;
+    }
+  }
+  if (existingStat?.isDirectory()) {
+    fail(`refusing to overwrite directory: ${targetPath}`);
+  }
+}
+
+export function resolveStageBaseDir(env = process.env) {
+  const preferred =
+    env.TMPDIR?.trim() ||
+    (env.HOME?.trim() ? join(env.HOME.trim(), "tmp") : tmpdir());
+  mkdirSync(preferred, { recursive: true });
+  return preferred;
+}
+
+export function hashFileSha256(filePath) {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+  const fd = openSync(filePath, "r");
+  try {
+    while (true) {
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      hash.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
 }
 
 function validateReleaseOptions(values) {
@@ -102,17 +148,20 @@ export function packageServerRelease({
   const name = `vibex-server-${version}-${os}-${arch}.tar.gz`;
   const tarball = join(outputDir, name);
   const sha256Path = join(outputDir, `${name}.sha256`);
-  const stage = join(outputDir, `.stage-server-${arch}-${process.pid}`);
-  const tempTarball = `${tarball}.${process.pid}.tmp`;
-  const tempSha256 = `${sha256Path}.${process.pid}.tmp`;
-  rmSync(stage, { recursive: true, force: true });
-  rmSync(tempTarball, { force: true });
-  rmSync(tempSha256, { force: true });
-  mkdirSync(stage, { recursive: true });
+  assertNotDirectory(tarball);
+  assertNotDirectory(sha256Path);
 
+  const nonce = `${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}`;
+  const tempTarball = `${tarball}.${nonce}.tmp`;
+  const tempSha256 = `${sha256Path}.${nonce}.tmp`;
+
+  let stage;
   let digest;
   let size;
   try {
+    stage = mkdtempSync(join(resolveStageBaseDir(), `vibex-stage-server-${arch}-`));
+    closeSync(openSync(tempTarball, "wx"));
+
     const stagedBinary = join(stage, "vibex-server");
     copyFileSync(binaryPath, stagedBinary);
     chmodSync(stagedBinary, 0o755);
@@ -136,17 +185,22 @@ export function packageServerRelease({
       timeout: timeoutMs
     });
 
-    const tarballStat = statSync(tempTarball);
+    const tarballStat = lstatSync(tempTarball);
     if (!tarballStat.isFile() || tarballStat.size <= 0) {
       fail(`packaged archive is empty: ${tempTarball}`);
     }
     size = tarballStat.size;
-    digest = createHash("sha256").update(readFileSync(tempTarball)).digest("hex");
-    writeFileSync(tempSha256, `${digest}  ${basename(tarball)}\n`);
+    digest = hashFileSha256(tempTarball);
+    writeFileSync(tempSha256, `${digest}  ${basename(tarball)}\n`, {
+      encoding: "utf8",
+      flag: "wx"
+    });
     renameSync(tempTarball, tarball);
     renameSync(tempSha256, sha256Path);
   } finally {
-    rmSync(stage, { recursive: true, force: true });
+    if (stage) {
+      rmSync(stage, { recursive: true, force: true });
+    }
     rmSync(tempTarball, { force: true });
     rmSync(tempSha256, { force: true });
   }

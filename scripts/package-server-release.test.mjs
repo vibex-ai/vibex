@@ -22,7 +22,11 @@ import process from "node:process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { packageServerRelease } from "./package-server-release.mjs";
+import {
+  hashFileSha256,
+  packageServerRelease,
+  resolveStageBaseDir
+} from "./package-server-release.mjs";
 
 const SCRIPT_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "package-server-release.mjs");
 
@@ -177,4 +181,85 @@ setTimeout(() => {}, 10_000);
   );
 
   assert.deepEqual(readdirSync(outputDir), []);
+});
+
+test("resolveStageBaseDir prefers TMPDIR, falls back to HOME/tmp, and hashFileSha256 streams multi-chunk files", (t) => {
+  const workDir = makeTempDir(t);
+  const explicitTmp = join(workDir, "explicit-tmp");
+  const fakeHome = join(workDir, "fake-home");
+
+  assert.equal(resolveStageBaseDir({ TMPDIR: explicitTmp, HOME: fakeHome }), explicitTmp);
+  assert.equal(statSync(explicitTmp).isDirectory(), true);
+
+  const homeTmp = resolveStageBaseDir({ TMPDIR: "", HOME: fakeHome });
+  assert.equal(homeTmp, join(fakeHome, "tmp"));
+  assert.equal(statSync(homeTmp).isDirectory(), true);
+
+  // Hash a 200 KiB file (> 3x the 64 KiB streaming chunk size) and verify digest parity.
+  const largeFile = join(workDir, "large-artifact.bin");
+  const payload = Buffer.alloc(200 * 1024);
+  for (let i = 0; i < payload.length; i += 1) {
+    payload[i] = (i * 31) & 0xff;
+  }
+  writeFileSync(largeFile, payload);
+  const expected = createHash("sha256").update(payload).digest("hex");
+  assert.equal(hashFileSha256(largeFile), expected);
+});
+
+test("packageServerRelease stages outside outputDir and refuses to overwrite directory targets", (t) => {
+  const workDir = makeTempDir(t);
+  const inputBinary = join(workDir, "server-bin");
+  const outputDir = join(workDir, "out");
+  const inspectingTar = join(workDir, "inspecting-tar.mjs");
+  const recordedStageFile = join(workDir, "recorded-stage.txt");
+  writeFileSync(inputBinary, "binary-content");
+
+  // Record the -C staging directory passed to tar, then fail so cleanup is verified.
+  writeFileSync(
+    inspectingTar,
+    `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+const idx = process.argv.indexOf("-C");
+if (idx !== -1 && process.argv[idx + 1]) {
+  writeFileSync(${JSON.stringify(recordedStageFile)}, process.argv[idx + 1], "utf8");
+}
+process.exit(1);
+`
+  );
+  chmodSync(inspectingTar, 0o755);
+
+  assert.throws(() =>
+    packageServerRelease({
+      version: "0.2.0",
+      arch: "x86_64",
+      os: "linux",
+      binary: inputBinary,
+      output: outputDir,
+      tarBin: inspectingTar
+    })
+  );
+
+  const recordedStage = readFileSync(recordedStageFile, "utf8");
+  assert.ok(
+    !recordedStage.startsWith(outputDir),
+    `stage dir must live outside outputDir: ${recordedStage}`
+  );
+  assert.throws(() => statSync(recordedStage), { code: "ENOENT" });
+  assert.deepEqual(readdirSync(outputDir), []);
+
+  // Refuse to overwrite an existing directory at tarball or sha256 destination.
+  const tarballDir = join(outputDir, "vibex-server-0.2.0-linux-x86_64.tar.gz");
+  mkdirSync(tarballDir, { recursive: true });
+  assert.throws(
+    () =>
+      packageServerRelease({
+        version: "0.2.0",
+        arch: "x86_64",
+        os: "linux",
+        binary: inputBinary,
+        output: outputDir
+      }),
+    /refusing to overwrite directory/
+  );
+  assert.deepEqual(readdirSync(outputDir), ["vibex-server-0.2.0-linux-x86_64.tar.gz"]);
 });

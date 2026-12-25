@@ -27,39 +27,41 @@ fn host_shell_env_vars_lock() -> &'static RwLock<BTreeMap<String, String>> {
 /// login shell environment (for example when a desktop GUI app launches with a
 /// minimal system `PATH`).
 pub fn set_host_shell_search_paths(paths: Vec<PathBuf>) {
-    if let Ok(mut guard) = host_shell_paths_lock().write() {
-        *guard = paths;
-    }
+    *host_shell_paths_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = paths;
 }
 
 /// Returns the currently registered login-shell search directories.
 pub fn host_shell_search_paths() -> Vec<PathBuf> {
     host_shell_paths_lock()
         .read()
-        .map(|guard| guard.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// Registers sanitized environment variables captured from the user's login
 /// shell so GUI-launched Agent subprocesses inherit native CLI settings such as
 /// `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, gateway base URLs, and proxy settings.
 pub fn set_host_shell_env_vars(vars: BTreeMap<String, String>) {
-    if let Ok(mut guard) = host_shell_env_vars_lock().write() {
-        *guard = vars;
-    }
+    *host_shell_env_vars_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = vars;
 }
 
 /// Returns the currently registered login-shell environment variables.
 pub fn host_shell_env_vars() -> BTreeMap<String, String> {
     host_shell_env_vars_lock()
         .read()
-        .map(|guard| guard.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// Looks up one variable from the registered login-shell environment.
 pub fn host_shell_env_var(key: &str) -> Option<String> {
-    let guard = host_shell_env_vars_lock().read().ok()?;
+    let guard = host_shell_env_vars_lock()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(value) = guard.get(key) {
         return Some(value.clone());
     }
@@ -1334,5 +1336,44 @@ mod tests {
             fallback.origin,
             ResolvedAgentProgramOrigin::ManagedCopy { .. }
         ));
+    }
+
+    #[test]
+    fn host_shell_rwlocks_recover_from_poison() {
+        let prev_paths = host_shell_search_paths();
+        let prev_env = host_shell_env_vars();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = host_shell_paths_lock().write().unwrap();
+            panic!("poison host_shell_paths_lock");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = host_shell_env_vars_lock().write().unwrap();
+            panic!("poison host_shell_env_vars_lock");
+        }));
+        assert!(host_shell_paths_lock().is_poisoned());
+        assert!(host_shell_env_vars_lock().is_poisoned());
+
+        let expected_paths = vec![PathBuf::from("/opt/vibex-recovered/bin")];
+        set_host_shell_search_paths(expected_paths.clone());
+        assert_eq!(host_shell_search_paths(), expected_paths);
+
+        let mut expected_env = BTreeMap::new();
+        expected_env.insert(
+            "VIBEX_POISON_TEST_KEY".to_string(),
+            "recovered-value".to_string(),
+        );
+        set_host_shell_env_vars(expected_env.clone());
+        assert_eq!(host_shell_env_vars(), expected_env);
+        assert_eq!(
+            host_shell_env_var("VIBEX_POISON_TEST_KEY").as_deref(),
+            Some("recovered-value")
+        );
+
+        // Restore previous state and clear poison so sibling tests see clean globals.
+        set_host_shell_search_paths(prev_paths);
+        set_host_shell_env_vars(prev_env);
+        host_shell_paths_lock().clear_poison();
+        host_shell_env_vars_lock().clear_poison();
     }
 }

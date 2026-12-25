@@ -325,25 +325,24 @@ impl RuntimeObservability {
     }
 
     pub fn snapshot(&self) -> RuntimeMetricSnapshot {
-        let series = self
+        let metrics = self
             .metrics
             .lock()
-            .map(|metrics| {
-                metrics
-                    .iter()
-                    .map(|(key, aggregate)| RuntimeMetricSeries {
-                        name: key.name,
-                        operation: key.operation,
-                        result: key.result,
-                        count: aggregate.count,
-                        duration_total_ms: aggregate.duration_total_ms,
-                        duration_min_ms: aggregate.duration_min_ms,
-                        duration_max_ms: aggregate.duration_max_ms,
-                        duration_last_ms: aggregate.duration_last_ms,
-                    })
-                    .collect()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let series = metrics
+            .iter()
+            .map(|(key, aggregate)| RuntimeMetricSeries {
+                name: key.name,
+                operation: key.operation,
+                result: key.result,
+                count: aggregate.count,
+                duration_total_ms: aggregate.duration_total_ms,
+                duration_min_ms: aggregate.duration_min_ms,
+                duration_max_ms: aggregate.duration_max_ms,
+                duration_last_ms: aggregate.duration_last_ms,
             })
-            .unwrap_or_default();
+            .collect();
+        drop(metrics);
         RuntimeMetricSnapshot {
             process_started_at_ms: self.process_started_at_ms,
             snapshot_at_ms: unix_timestamp_ms(),
@@ -364,9 +363,10 @@ impl RuntimeObservability {
             operation,
             result,
         };
-        let Ok(mut metrics) = self.metrics.lock() else {
-            return;
-        };
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !metrics.contains_key(&key) && metrics.len() >= RUNTIME_METRIC_SERIES_LIMIT {
             return;
         }
@@ -849,5 +849,36 @@ mod tests {
                 "tracing leaked {forbidden}: {output}"
             );
         }
+    }
+
+    #[test]
+    fn metrics_recording_and_snapshot_recover_from_poisoned_mutex() {
+        let observability = RuntimeObservability::new();
+        observability.increment(
+            RuntimeMetricName::Acquire,
+            Some(RuntimeMetricOperation::Process),
+            RuntimeMetricResult::Created,
+        );
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = observability.metrics.lock().unwrap();
+            panic!("simulate panic while holding metrics mutex");
+        }));
+        assert!(observability.metrics.is_poisoned());
+
+        observability.observe_duration_ms(
+            RuntimeMetricName::PromptLatency,
+            None,
+            RuntimeMetricResult::Success,
+            19,
+        );
+        let snapshot = observability.snapshot();
+        assert_eq!(snapshot.series.len(), 2);
+        let latency = snapshot
+            .series
+            .iter()
+            .find(|series| series.name == RuntimeMetricName::PromptLatency)
+            .expect("post-poison metric must be recorded and snapshotted");
+        assert_eq!(latency.count, 1);
+        assert_eq!(latency.duration_last_ms, Some(19));
     }
 }

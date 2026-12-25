@@ -71,6 +71,7 @@ const ANTIGRAVITY_CONVERSATIONS_DIR_NAME: &str = "conversations";
 /// zstd matching.
 const MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ANTIGRAVITY_SIDECAR_META_BYTES: usize = 64 * 1024;
+const MAX_CODEX_SESSION_INDEX_BYTES: usize = 16 * 1024 * 1024;
 const ANTIGRAVITY_ZSTD_COMPRESSION_LEVEL: i32 = 6;
 /// 128 MiB zstd window log (`1 << 27`) so repeated file snapshots spaced > 4 MiB
 /// apart across `steps` rows deduplicate cleanly.
@@ -966,21 +967,21 @@ fn export_claude_transcript(
         };
         for entry in projects.flatten() {
             let candidate = entry.path().join(&file_name);
-            if candidate.is_file() {
-                let Ok(metadata) = fs::metadata(&candidate) else {
-                    return NativeArtifactExport::Missing;
-                };
-                if metadata.len() as usize > MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION {
+            match read_non_symlink_regular_file_utf8_bounded(
+                &candidate,
+                MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION,
+            ) {
+                Ok(jsonl_utf8) => {
+                    if !jsonl_utf8.trim().is_empty() {
+                        return NativeArtifactExport::Exported(
+                            NativeSessionCloneArtifact::ClaudeTranscript { jsonl_utf8 },
+                        );
+                    }
+                }
+                Err(BoundedFileReadError::TooLarge) => {
                     return NativeArtifactExport::OmittedTooLarge;
                 }
-                let Ok(jsonl_utf8) = fs::read_to_string(&candidate) else {
-                    return NativeArtifactExport::Missing;
-                };
-                if !jsonl_utf8.trim().is_empty() {
-                    return NativeArtifactExport::Exported(
-                        NativeSessionCloneArtifact::ClaudeTranscript { jsonl_utf8 },
-                    );
-                }
+                Err(BoundedFileReadError::Io) => {}
             }
         }
     }
@@ -1083,7 +1084,9 @@ fn find_codex_rollout_in_home(
 
 fn lookup_codex_thread_title(codex_home: &Path, native_session_id: &str) -> Option<String> {
     let index_path = codex_home.join("session_index.jsonl");
-    let content = fs::read_to_string(index_path).ok()?;
+    let content =
+        read_non_symlink_regular_file_utf8_bounded(&index_path, MAX_CODEX_SESSION_INDEX_BYTES)
+            .ok()?;
     let mut found = None;
     for line in content.lines() {
         let Ok(val) = serde_json::from_str::<Value>(line) else {
@@ -1115,14 +1118,13 @@ fn export_codex_rollout(
         else {
             continue;
         };
-        let Ok(metadata) = fs::metadata(&rollout_path) else {
-            return NativeArtifactExport::Missing;
-        };
-        if metadata.len() as usize > MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION {
-            return NativeArtifactExport::OmittedTooLarge;
-        }
-        let Ok(rollout_jsonl_utf8) = fs::read_to_string(&rollout_path) else {
-            return NativeArtifactExport::Missing;
+        let rollout_jsonl_utf8 = match read_non_symlink_regular_file_utf8_bounded(
+            &rollout_path,
+            MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION,
+        ) {
+            Ok(content) => content,
+            Err(BoundedFileReadError::TooLarge) => return NativeArtifactExport::OmittedTooLarge,
+            Err(BoundedFileReadError::Io) => continue,
         };
         if rollout_jsonl_utf8.trim().is_empty() {
             continue;
@@ -1456,15 +1458,13 @@ fn export_antigravity_conversation_from_home(
         }
     }
 
-    let Ok(snapshot_meta) = fs::metadata(&snapshot_path) else {
-        return NativeArtifactExport::Missing;
-    };
-    let snapshot_len = snapshot_meta.len() as usize;
-    if snapshot_len > MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES {
-        return NativeArtifactExport::OmittedTooLarge;
-    }
-    let Ok(raw_bytes) = fs::read(&snapshot_path) else {
-        return NativeArtifactExport::Missing;
+    let raw_bytes = match read_non_symlink_regular_file_bytes_bounded(
+        &snapshot_path,
+        MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(BoundedFileReadError::TooLarge) => return NativeArtifactExport::OmittedTooLarge,
+        Err(BoundedFileReadError::Io) => return NativeArtifactExport::Missing,
     };
     if raw_bytes.len() < SQLITE_HEADER_MAGIC.len()
         || &raw_bytes[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC
@@ -1478,17 +1478,16 @@ fn export_antigravity_conversation_from_home(
     let sqlite_zstd_base64 = base64::engine::general_purpose::STANDARD.encode(&compressed);
 
     let sidecar_meta_path = conversations_dir.join(format!("{native_session_id}.meta"));
-    let sidecar_meta_json = fs::metadata(&sidecar_meta_path)
-        .ok()
-        .filter(|meta| {
-            meta.is_file() && (meta.len() as usize) <= MAX_ANTIGRAVITY_SIDECAR_META_BYTES
-        })
-        .and_then(|_| fs::read_to_string(&sidecar_meta_path).ok())
-        .filter(|raw| {
-            serde_json::from_str::<Value>(raw)
-                .map(|val| val.is_object())
-                .unwrap_or(false)
-        });
+    let sidecar_meta_json = read_non_symlink_regular_file_utf8_bounded(
+        &sidecar_meta_path,
+        MAX_ANTIGRAVITY_SIDECAR_META_BYTES,
+    )
+    .ok()
+    .filter(|raw| {
+        serde_json::from_str::<Value>(raw)
+            .map(|val| val.is_object())
+            .unwrap_or(false)
+    });
 
     NativeArtifactExport::Exported(NativeSessionCloneArtifact::AntigravityConversation {
         sqlite_zstd_base64,
@@ -2861,6 +2860,40 @@ fn open_non_symlink_regular_file(path: &Path) -> std::io::Result<(File, fs::Meta
         }
     }
     Ok((file, fstat))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedFileReadError {
+    TooLarge,
+    Io,
+}
+
+fn read_non_symlink_regular_file_bytes_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedFileReadError> {
+    let (file, fstat) =
+        open_non_symlink_regular_file(path).map_err(|_| BoundedFileReadError::Io)?;
+    if fstat.len() > max_bytes as u64 {
+        return Err(BoundedFileReadError::TooLarge);
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| BoundedFileReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedFileReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+fn read_non_symlink_regular_file_utf8_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, BoundedFileReadError> {
+    let bytes = read_non_symlink_regular_file_bytes_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| BoundedFileReadError::Io)
 }
 
 fn download_artifact_chunk_blocking(
@@ -4395,6 +4428,235 @@ mod tests {
             let part_err =
                 resolve_staged_native_artifact(&db_path, &upload_link_transfer, 1).unwrap_err();
             assert_eq!(part_err.code, "session_clone_staged_chunk_missing");
+        }
+    }
+
+    #[test]
+    fn bounded_non_symlink_export_readers_enforce_caps_and_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Direct bounded reader tests: exact limit succeeds, limit+1 fails TooLarge,
+        // directory fails Io, and symlink fails Io.
+        let exact_path = dir.path().join("exact.txt");
+        fs::write(&exact_path, "12345").unwrap();
+        assert_eq!(
+            read_non_symlink_regular_file_utf8_bounded(&exact_path, 5),
+            Ok("12345".to_string())
+        );
+        assert_eq!(
+            read_non_symlink_regular_file_utf8_bounded(&exact_path, 4),
+            Err(BoundedFileReadError::TooLarge)
+        );
+        let sub_dir = dir.path().join("subdir");
+        fs::create_dir(&sub_dir).unwrap();
+        assert_eq!(
+            read_non_symlink_regular_file_bytes_bounded(&sub_dir, 1024),
+            Err(BoundedFileReadError::Io)
+        );
+
+        let profile_with_env = |agent_id: &str, key: &str, value: &Path| {
+            let acp_config = json!({"env": [{
+                "key": key,
+                "value": value.to_string_lossy(),
+            }]});
+            ProviderProfileRepository::from_create_request(ProviderProfileCreateRequest {
+                agent_id: Some(AgentId::parse(agent_id).unwrap()),
+                kind: ProviderKind::Acp,
+                display_name: "Test Profile".to_string(),
+                account_alias: None,
+                base_url: None,
+                default_model: None,
+                small_model: None,
+                large_model: None,
+                configured_models: Vec::new(),
+                reasoning_effort: None,
+                sandbox_defaults: None,
+                network_defaults: None,
+                permission_defaults: None,
+                provider_options: Some(vibex_core::ProviderOptions {
+                    schema_version: 1,
+                    entries: vec![vibex_core::ProviderBindingMetadata {
+                        key: "acp_config_json".to_string(),
+                        value: acp_config.to_string(),
+                    }],
+                }),
+                secret_references: Vec::new(),
+            })
+        };
+
+        // 1. export_claude_transcript: oversized file maps to OmittedTooLarge.
+        let claude_home = dir.path().join("claude-home");
+        let claude_proj = claude_home.join("projects").join("proj-a");
+        fs::create_dir_all(&claude_proj).unwrap();
+        let claude_profile = profile_with_env("claude", "CLAUDE_CONFIG_DIR", &claude_home);
+        let huge_claude_id = "claude-huge-session";
+        let huge_claude_file =
+            File::create(claude_proj.join(format!("{huge_claude_id}.jsonl"))).unwrap();
+        huge_claude_file
+            .set_len((MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION as u64) + 1)
+            .unwrap();
+        drop(huge_claude_file);
+        assert!(matches!(
+            export_claude_transcript(huge_claude_id, Some(&claude_profile)),
+            NativeArtifactExport::OmittedTooLarge
+        ));
+
+        // 2. lookup_codex_thread_title: valid file returns title; oversized (>16 MiB) returns None.
+        let codex_home = dir.path().join("codex-home");
+        fs::create_dir_all(&codex_home).unwrap();
+        let codex_id = "codex-thread-1";
+        fs::write(
+            codex_home.join("session_index.jsonl"),
+            format!("{{\"id\":\"{codex_id}\",\"thread_name\":\"Bounded Title\"}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            lookup_codex_thread_title(&codex_home, codex_id).as_deref(),
+            Some("Bounded Title")
+        );
+        let huge_index = File::create(codex_home.join("session_index.jsonl")).unwrap();
+        huge_index
+            .set_len((MAX_CODEX_SESSION_INDEX_BYTES as u64) + 1)
+            .unwrap();
+        drop(huge_index);
+        assert_eq!(lookup_codex_thread_title(&codex_home, codex_id), None);
+
+        // 3. export_codex_rollout: oversized rollout maps to OmittedTooLarge.
+        let codex_sessions_dir = codex_home.join("sessions").join("2026").join("01");
+        fs::create_dir_all(&codex_sessions_dir).unwrap();
+        let codex_profile = profile_with_env("codex", "CODEX_HOME", &codex_home);
+        let huge_codex_id = "codex-huge-rollout";
+        let huge_rollout =
+            File::create(codex_sessions_dir.join(format!("rollout-2026-{huge_codex_id}.jsonl")))
+                .unwrap();
+        huge_rollout
+            .set_len((MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION as u64) + 1)
+            .unwrap();
+        drop(huge_rollout);
+        let fake_db = dir.path().join("db").join("vibex.db");
+        assert!(matches!(
+            export_codex_rollout(
+                &fake_db,
+                &VibexSessionId::new(),
+                huge_codex_id,
+                dir.path(),
+                Some(&codex_profile),
+            ),
+            NativeArtifactExport::OmittedTooLarge
+        ));
+
+        // 4. export_antigravity_conversation_from_home: oversized sidecar meta is omitted.
+        let agy_home = dir.path().join("agy-home");
+        let agy_conv_dir = agy_home
+            .join(ANTIGRAVITY_CLI_DIR_NAME)
+            .join(ANTIGRAVITY_CONVERSATIONS_DIR_NAME);
+        fs::create_dir_all(&agy_conv_dir).unwrap();
+        let agy_id = "agy-bounded-meta";
+        let agy_db = agy_conv_dir.join(format!("{agy_id}.db"));
+        {
+            let conn = Connection::open(&agy_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps (step_idx INTEGER PRIMARY KEY, step_json TEXT);
+                 INSERT INTO steps (step_idx, step_json) VALUES (0, '{\"kind\":\"user\"}');",
+            )
+            .unwrap();
+        }
+        let oversized_meta = File::create(agy_conv_dir.join(format!("{agy_id}.meta"))).unwrap();
+        oversized_meta
+            .set_len((MAX_ANTIGRAVITY_SIDECAR_META_BYTES as u64) + 1)
+            .unwrap();
+        drop(oversized_meta);
+        match export_antigravity_conversation_from_home(dir.path(), &agy_home, agy_id) {
+            NativeArtifactExport::Exported(
+                NativeSessionCloneArtifact::AntigravityConversation {
+                    sidecar_meta_json, ..
+                },
+            ) => {
+                assert_eq!(
+                    sidecar_meta_json, None,
+                    "oversized sidecar .meta must be omitted"
+                );
+            }
+            _ => panic!("expected Exported AntigravityConversation"),
+        }
+
+        // 5. Unix symlink rejection across Claude transcript, Codex rollout, Codex index,
+        //    and Antigravity sidecar meta.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.path().join("outside-secret.jsonl");
+            fs::write(
+                &outside,
+                "{\"id\":\"sym-codex\",\"thread_name\":\"Leaked\",\"type\":\"user\",\"text\":\"secret\"}\n",
+            )
+            .unwrap();
+
+            assert!(read_non_symlink_regular_file_bytes_bounded(&outside, 1024).is_ok());
+            let direct_link = dir.path().join("direct-link.txt");
+            symlink(&outside, &direct_link).unwrap();
+            assert_eq!(
+                read_non_symlink_regular_file_bytes_bounded(&direct_link, 1024),
+                Err(BoundedFileReadError::Io)
+            );
+
+            // Symlinked Claude transcript is refused.
+            let sym_claude_id = "claude-symlink-session";
+            symlink(&outside, claude_proj.join(format!("{sym_claude_id}.jsonl"))).unwrap();
+            assert!(matches!(
+                export_claude_transcript(sym_claude_id, Some(&claude_profile)),
+                NativeArtifactExport::Missing
+            ));
+
+            // Symlinked Codex session_index.jsonl is refused.
+            let sym_codex_home = dir.path().join("codex-sym-home");
+            let sym_codex_sessions = sym_codex_home.join("sessions").join("2026");
+            fs::create_dir_all(&sym_codex_sessions).unwrap();
+            symlink(&outside, sym_codex_home.join("session_index.jsonl")).unwrap();
+            assert_eq!(
+                lookup_codex_thread_title(&sym_codex_home, "sym-codex"),
+                None
+            );
+
+            // Symlinked Codex rollout is refused.
+            let sym_codex_profile = profile_with_env("codex", "CODEX_HOME", &sym_codex_home);
+            let sym_codex_id = "codex-symlink-rollout";
+            symlink(
+                &outside,
+                sym_codex_sessions.join(format!("rollout-2026-{sym_codex_id}.jsonl")),
+            )
+            .unwrap();
+            assert!(matches!(
+                export_codex_rollout(
+                    &fake_db,
+                    &VibexSessionId::new(),
+                    sym_codex_id,
+                    dir.path(),
+                    Some(&sym_codex_profile),
+                ),
+                NativeArtifactExport::Missing
+            ));
+
+            // Symlinked Antigravity sidecar .meta is ignored.
+            let secret_meta = dir.path().join("secret-meta.json");
+            fs::write(&secret_meta, "{\"cwd\":\"/secret\"}").unwrap();
+            let agy_meta_path = agy_conv_dir.join(format!("{agy_id}.meta"));
+            fs::remove_file(&agy_meta_path).unwrap();
+            symlink(&secret_meta, &agy_meta_path).unwrap();
+            match export_antigravity_conversation_from_home(dir.path(), &agy_home, agy_id) {
+                NativeArtifactExport::Exported(
+                    NativeSessionCloneArtifact::AntigravityConversation {
+                        sidecar_meta_json, ..
+                    },
+                ) => {
+                    assert_eq!(
+                        sidecar_meta_json, None,
+                        "symlinked sidecar .meta must be refused"
+                    );
+                }
+                _ => panic!("expected Exported AntigravityConversation"),
+            }
         }
     }
 }

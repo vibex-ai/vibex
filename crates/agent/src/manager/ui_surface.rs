@@ -1439,12 +1439,10 @@ impl AgentManager {
     }
 
     fn ui_surface_lock(&self, surface_id: &str) -> VibexResult<Arc<AsyncMutex<()>>> {
-        let mut locks = self.ui_surface_locks.lock().map_err(|_| {
-            VibexError::process(
-                "agent_ui_surface_lock_poisoned",
-                "Agent UI surface lock is unavailable",
-            )
-        })?;
+        let mut locks = self
+            .ui_surface_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(surface_id).and_then(Weak::upgrade) {
             return Ok(lock);
@@ -2606,5 +2604,23 @@ mod tests {
             let link_err = manager.load_ui_surface_blob(link_artifact).unwrap_err();
             assert_eq!(link_err.code, "ui_surface_artifact_missing");
         }
+    }
+
+    #[test]
+    fn ui_surface_lock_recovers_from_poisoned_mutex() {
+        let (_dir, manager, _session_id) = setup_manager_with_session();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = manager.ui_surface_locks.lock().unwrap();
+            panic!("simulate panic while holding ui_surface_locks");
+        }));
+        assert!(manager.ui_surface_locks.is_poisoned());
+
+        let first = manager
+            .ui_surface_lock("surface-recovered")
+            .expect("ui_surface_lock must recover poisoned mutex");
+        let second = manager
+            .ui_surface_lock("surface-recovered")
+            .expect("second ui_surface_lock lookup must reuse recovered entry");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

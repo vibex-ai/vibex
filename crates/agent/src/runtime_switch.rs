@@ -1325,12 +1325,11 @@ impl RuntimeSwitchCoordinator {
     }
 
     fn session_driver_lock(&self, session_id: &VibexSessionId) -> VibexResult<Arc<AsyncMutex<()>>> {
-        let mut locks = self.inner.session_driver_locks.lock().map_err(|_| {
-            VibexError::process(
-                "runtime_switch_session_lock_poisoned",
-                "runtime switch session driver lock is unavailable",
-            )
-        })?;
+        let mut locks = self
+            .inner
+            .session_driver_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(session_id.as_str()).and_then(Weak::upgrade) {
             return Ok(lock);
@@ -5017,5 +5016,25 @@ mod tests {
         )
         .unwrap();
         assert!(tip.get("forkCutMessageId").is_none());
+    }
+
+    #[test]
+    fn session_driver_lock_recovers_from_poisoned_mutex() {
+        let env = TestEnvironment::new("poison-recovery");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = env.coordinator.inner.session_driver_locks.lock().unwrap();
+            panic!("simulate panic while holding session_driver_locks");
+        }));
+        assert!(env.coordinator.inner.session_driver_locks.is_poisoned());
+
+        let first = env
+            .coordinator
+            .session_driver_lock(&env.session_id)
+            .expect("session_driver_lock must recover poisoned mutex");
+        let second = env
+            .coordinator
+            .session_driver_lock(&env.session_id)
+            .expect("second lookup must reuse recovered lock");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

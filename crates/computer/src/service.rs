@@ -522,62 +522,78 @@ impl ComputerService {
     /// Installs the engine. Called by the runtime after the helper is spawned,
     /// and by tests with a fixture.
     pub fn install_engine(&self, engine: Arc<dyn ComputerEngine>) {
-        if let Ok(mut slot) = self.inner.engine.write() {
-            *slot = Some(engine);
-        }
+        *self
+            .inner
+            .engine
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(engine);
         self.invalidate_availability_cache();
     }
 
     /// Records the helper process, so lifecycle commands can reach it.
     pub fn install_helper(&self, helper: Arc<crate::helper::HelperEngine>) {
-        if let Ok(mut slot) = self.inner.helper.write() {
-            *slot = Some(helper);
-        }
+        *self
+            .inner
+            .helper
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(helper);
     }
 
     /// Drops the currently installed engine and helper handles.
     pub fn clear_engine(&self) {
-        if let Ok(mut slot) = self.inner.engine.write() {
-            *slot = None;
-        }
-        if let Ok(mut slot) = self.inner.helper.write() {
-            *slot = None;
-        }
+        *self
+            .inner
+            .engine
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .inner
+            .helper
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.invalidate_availability_cache();
     }
 
     /// Seeds the readiness cache from an already-completed probe (e.g. startup).
     pub fn cache_probe(&self, probe: EngineProbe) {
-        if let Ok(mut slot) = self.inner.probe_cache.write() {
-            *slot = Some(CachedProbe::new(probe));
-        }
+        *self
+            .inner
+            .probe_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(CachedProbe::new(probe));
     }
 
     /// Forces the next [`Self::availability`] call to re-probe the engine.
     pub fn invalidate_availability_cache(&self) {
-        if let Ok(mut slot) = self.inner.probe_cache.write() {
-            *slot = None;
-        }
+        *self
+            .inner
+            .probe_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     fn helper(&self) -> Option<Arc<crate::helper::HelperEngine>> {
-        self.inner.helper.read().ok().and_then(|slot| slot.clone())
+        self.inner
+            .helper
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn has_engine(&self) -> bool {
         self.inner
             .engine
             .read()
-            .map(|slot| slot.is_some())
-            .unwrap_or(false)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
     }
 
     fn engine(&self) -> ComputerResult<Arc<dyn ComputerEngine>> {
         self.inner
             .engine
             .read()
-            .ok()
-            .and_then(|slot| slot.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
             .ok_or_else(|| {
                 ComputerError::capability(
                     codes::ENGINE_MISSING,
@@ -595,27 +611,26 @@ impl ComputerService {
 
     /// The user's live decisions.
     pub fn runtime_settings(&self) -> ComputerRuntimeSettings {
-        self.inner
+        *self
+            .inner
             .settings
             .read()
-            .map(|settings| *settings)
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Adopts the user's decisions without restarting anything.
     pub fn apply_runtime_settings(&self, settings: ComputerRuntimeSettings) {
-        let invalidate = self
-            .inner
-            .settings
-            .read()
-            .map(|current| {
-                current.enabled != settings.enabled
-                    || current.wayland_opt_in != settings.wayland_opt_in
-            })
-            .unwrap_or(true);
-        if let Ok(mut slot) = self.inner.settings.write() {
+        let invalidate = {
+            let mut slot = self
+                .inner
+                .settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let invalidate =
+                slot.enabled != settings.enabled || slot.wayland_opt_in != settings.wayland_opt_in;
             *slot = settings;
-        }
+            invalidate
+        };
         if invalidate {
             self.invalidate_availability_cache();
         }
@@ -627,17 +642,19 @@ impl ComputerService {
 
     /// Records the live MCP endpoint URL for the panel.
     pub fn set_endpoint_url(&self, url: Option<String>) {
-        if let Ok(mut slot) = self.inner.endpoint_url.write() {
-            *slot = Some(url).flatten();
-        }
+        *self
+            .inner
+            .endpoint_url
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = url;
     }
 
     pub fn endpoint_url(&self) -> Option<String> {
         self.inner
             .endpoint_url
             .read()
-            .ok()
-            .and_then(|slot| slot.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Marks the runtime host as remote, where the live desktop hop is not
@@ -712,9 +729,10 @@ impl ComputerService {
         self.inner
             .probe_cache
             .read()
-            .ok()
-            .and_then(|slot| slot.as_ref().filter(|entry| entry.is_fresh(now)).cloned())
-            .map(|entry| entry.probe)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|entry| entry.is_fresh(now))
+            .map(|entry| entry.probe.clone())
     }
 
     /// Reads the availability report.
@@ -3786,5 +3804,70 @@ mod tests {
             service.session(&sid).await.unwrap().state,
             ComputerSessionState::StoppedByUser
         );
+    }
+
+    #[tokio::test]
+    async fn service_recovers_from_poisoned_rwlocks() {
+        let service = ComputerService::new(ComputerServiceConfig::new(std::env::temp_dir()));
+
+        let poison = |f: Box<dyn FnOnce() + std::panic::UnwindSafe>| {
+            let _ = std::panic::catch_unwind(f);
+        };
+        poison(Box::new(std::panic::AssertUnwindSafe(|| {
+            let _guard = service.inner.engine.write().unwrap();
+            panic!("poison engine lock");
+        })));
+        poison(Box::new(std::panic::AssertUnwindSafe(|| {
+            let _guard = service.inner.helper.write().unwrap();
+            panic!("poison helper lock");
+        })));
+        poison(Box::new(std::panic::AssertUnwindSafe(|| {
+            let _guard = service.inner.probe_cache.write().unwrap();
+            panic!("poison probe_cache lock");
+        })));
+        poison(Box::new(std::panic::AssertUnwindSafe(|| {
+            let _guard = service.inner.settings.write().unwrap();
+            panic!("poison settings lock");
+        })));
+        poison(Box::new(std::panic::AssertUnwindSafe(|| {
+            let _guard = service.inner.endpoint_url.write().unwrap();
+            panic!("poison endpoint_url lock");
+        })));
+
+        assert!(service.inner.engine.is_poisoned());
+        assert!(service.inner.helper.is_poisoned());
+        assert!(service.inner.probe_cache.is_poisoned());
+        assert!(service.inner.settings.is_poisoned());
+        assert!(service.inner.endpoint_url.is_poisoned());
+
+        // Engine installation, probe cache, and availability must all recover cleanly.
+        service.install_engine(Arc::new(FixtureEngine::default()));
+        assert!(service.has_engine());
+        assert!(service.engine().is_ok());
+        assert!(service.helper().is_none());
+
+        let availability = service.availability().await;
+        assert!(availability.is_usable());
+        assert!(service.cached_probe().is_some());
+        service.invalidate_availability_cache();
+        assert!(service.cached_probe().is_none());
+
+        // Settings updates and reads must recover cleanly.
+        let mut updated = service.runtime_settings();
+        updated.allow_self_target = true;
+        updated.call_timeout_ms = 12_345;
+        service.apply_runtime_settings(updated);
+        assert_eq!(service.runtime_settings(), updated);
+
+        // Endpoint URL updates and reads must recover cleanly.
+        service.set_endpoint_url(Some("http://127.0.0.1:43210/mcp".to_string()));
+        assert_eq!(
+            service.endpoint_url().as_deref(),
+            Some("http://127.0.0.1:43210/mcp")
+        );
+
+        // Clearing engine also recovers cleanly.
+        service.clear_engine();
+        assert!(!service.has_engine());
     }
 }

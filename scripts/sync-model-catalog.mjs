@@ -14,9 +14,10 @@
 //   node scripts/sync-model-catalog.mjs            # write the asset
 //   node scripts/sync-model-catalog.mjs --check    # fail if it is stale
 
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PRESETS_PATH = join(ROOT, "crates/core/src/provider_presets.rs");
@@ -102,6 +103,30 @@ function trimCatalogue(live, wanted) {
   return { trimmed, missing };
 }
 
+export function writeFileAtomic(targetPath, content) {
+  let existingStat = null;
+  try {
+    existingStat = lstatSync(targetPath);
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      throw error;
+    }
+  }
+  if (existingStat?.isDirectory()) {
+    throw new Error(`refusing to overwrite directory: ${targetPath}`);
+  }
+
+  const nonce = `${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}`;
+  const temporary = `${targetPath}.${nonce}.tmp`;
+  try {
+    writeFileSync(temporary, content, { encoding: "utf8", flag: "wx" });
+    renameSync(temporary, targetPath);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
 async function main() {
   const check = process.argv.includes("--check");
   const wanted = presetCatalogIds();
@@ -138,14 +163,7 @@ async function main() {
     return;
   }
 
-  const temporary = `${ASSET_PATH}.${process.pid}.tmp`;
-  try {
-    writeFileSync(temporary, encoded);
-    renameSync(temporary, ASSET_PATH);
-  } catch (error) {
-    rmSync(temporary, { force: true });
-    throw error;
-  }
+  writeFileAtomic(ASSET_PATH, encoded);
   const modelCount = Object.values(trimmed).reduce(
     (total, provider) => total + Object.keys(provider.models).length,
     0,
@@ -155,4 +173,6 @@ async function main() {
   );
 }
 
-await main();
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  await main();
+}

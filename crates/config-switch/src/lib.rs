@@ -4250,6 +4250,27 @@ impl ProviderConfigService {
     }
 }
 
+const MAX_MCP_DISCOVERY_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_mcp_config_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return None;
+    }
+    let capacity = usize::try_from(metadata.len().min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn discover_mcp_sources_for_agent(
     agent: &AgentSnapshotEntry,
     existing: &[McpServer],
@@ -4258,7 +4279,8 @@ fn discover_mcp_sources_for_agent(
     let mut diagnostics = Vec::new();
     for path in mcp_existing_config_paths_for_agent(agent) {
         let source_path = path.to_string_lossy().to_string();
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Some(content) = read_bounded_mcp_config_utf8(&path, MAX_MCP_DISCOVERY_CONFIG_BYTES)
+        else {
             diagnostics.push(diagnostic("mcpSourceUnreadable", source_path));
             continue;
         };
@@ -17203,5 +17225,136 @@ mod shared_provider_probe_tests {
                 && probe.latency_ms.is_none()
                 && probe.message == "the per-Key proxy URL is not usable"
         }));
+    }
+
+    #[test]
+    fn discover_mcp_sources_skips_oversized_and_directories_while_allowing_dotfile_symlinks() {
+        let dir = tempdir().unwrap();
+
+        // Direct bounded reader behavior: rejects directories and >4 MiB files, allows valid symlinks.
+        let sub_dir = dir.path().join("as-dir");
+        fs::create_dir(&sub_dir).unwrap();
+        assert_eq!(
+            read_bounded_mcp_config_utf8(&sub_dir, MAX_MCP_DISCOVERY_CONFIG_BYTES),
+            None
+        );
+
+        let oversized_path = dir.path().join("oversized.toml");
+        let oversized_file = fs::File::create(&oversized_path).unwrap();
+        oversized_file
+            .set_len((MAX_MCP_DISCOVERY_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+        drop(oversized_file);
+        assert_eq!(
+            read_bounded_mcp_config_utf8(&oversized_path, MAX_MCP_DISCOVERY_CONFIG_BYTES),
+            None
+        );
+
+        let valid_target = dir.path().join("real-config.toml");
+        let native_config = r#"
+[mcp_servers.symlinked]
+command = "mcp-symlinked"
+args = ["--ok"]
+"#;
+        fs::write(&valid_target, native_config).unwrap();
+        assert_eq!(
+            read_bounded_mcp_config_utf8(&valid_target, MAX_MCP_DISCOVERY_CONFIG_BYTES).as_deref(),
+            Some(native_config)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dotfile_link = dir.path().join("linked-config.toml");
+            symlink(&valid_target, &dotfile_link).unwrap();
+            assert_eq!(
+                read_bounded_mcp_config_utf8(&dotfile_link, MAX_MCP_DISCOVERY_CONFIG_BYTES)
+                    .as_deref(),
+                Some(native_config)
+            );
+        }
+
+        // End-to-end discover_mcp_sources_for_agent with an oversized config.toml records
+        // mcpSourceUnreadable and yields no discovery for that oversized path.
+        let codex_oversized_home = dir.path().join("codex-oversized");
+        fs::create_dir_all(&codex_oversized_home).unwrap();
+        let huge_codex_cfg = codex_oversized_home.join("config.toml");
+        let huge_f = fs::File::create(&huge_codex_cfg).unwrap();
+        huge_f
+            .set_len((MAX_MCP_DISCOVERY_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+        drop(huge_f);
+
+        let service = ProviderConfigService::new(dir.path().join("vibex.db"));
+        let codex_agent = AgentId::parse("codex").unwrap();
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: codex_agent.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: Some(serde_json::json!({ "mcpConfigDir": codex_oversized_home })),
+                program_preference: None,
+            })
+            .unwrap();
+
+        let response = service
+            .discover_mcp_sources(McpServerDiscoverRequest {
+                source_agent_id: Some(codex_agent.clone()),
+            })
+            .unwrap();
+        let huge_path_str = huge_codex_cfg.to_string_lossy().to_string();
+        assert!(
+            response
+                .discoveries
+                .iter()
+                .all(|d| d.source_path != huge_path_str),
+            "oversized MCP config must not produce discoveries"
+        );
+        assert!(
+            response
+                .diagnostics
+                .iter()
+                .any(|diag| diag.key == "mcpSourceUnreadable" && diag.value == huge_path_str),
+            "oversized MCP config should report mcpSourceUnreadable, got: {:?}",
+            response.diagnostics
+        );
+
+        // End-to-end with a directory at config.toml skips cleanly without panicking.
+        let codex_dir_home = dir.path().join("codex-dir");
+        fs::create_dir_all(codex_dir_home.join("config.toml")).unwrap();
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: codex_agent.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: Some(serde_json::json!({ "mcpConfigDir": codex_dir_home })),
+                program_preference: None,
+            })
+            .unwrap();
+        let dir_response = service
+            .discover_mcp_sources(McpServerDiscoverRequest {
+                source_agent_id: Some(codex_agent),
+            })
+            .unwrap();
+        let dir_cfg_str = codex_dir_home
+            .join("config.toml")
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            dir_response
+                .discoveries
+                .iter()
+                .all(|d| d.source_path != dir_cfg_str)
+        );
     }
 }

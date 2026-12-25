@@ -50,6 +50,27 @@ const E2E_AGENT_PROMPT_SENTINEL: &str = "E2E_AGENT_PROMPT_SENTINEL";
 const E2E_FILE_CONTENT_SENTINEL: &str = "E2E_FILE_CONTENT_SENTINEL";
 const E2E_TERMINAL_OUTPUT_SENTINEL: &str = "E2E_TERMINAL_OUTPUT_SENTINEL";
 const E2E_SCHEDULED_PROMPT_SENTINEL: &str = "E2E_SCHEDULED_PROMPT_SENTINEL";
+const E2E_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const E2E_GIT_COMMAND_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+enum E2eBoundedCommandError {
+    Join(tokio::task::JoinError),
+    Command(super::BoundedCommandError),
+}
+
+async fn run_e2e_bounded_command(
+    mut command: std::process::Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<super::BoundedCommandOutput, E2eBoundedCommandError> {
+    tokio::task::spawn_blocking(move || {
+        super::run_bounded_command(&mut command, timeout, max_output_bytes)
+    })
+    .await
+    .map_err(E2eBoundedCommandError::Join)?
+    .map_err(E2eBoundedCommandError::Command)
+}
 
 /// Hermetic ACP stand-in used only with durable test bindings.
 #[derive(Debug)]
@@ -591,12 +612,19 @@ async fn remote_web_workbench(root: &Path) -> VibexResult<E2eRegressionCheck> {
     let db_path = root.join("remote-workbench.db");
     let workspace_root = root.join("remote-workbench-workspace");
     create_remote_workspace_fixture(&workspace_root)?;
-    let git_available = crate::hidden_git_command()
-        .arg("--version")
-        .output()
-        .is_ok();
+    let mut git_version_command = crate::hidden_git_command();
+    git_version_command.arg("--version");
+    let git_available = matches!(
+        run_e2e_bounded_command(
+            git_version_command,
+            E2E_GIT_COMMAND_TIMEOUT,
+            E2E_GIT_COMMAND_MAX_OUTPUT_BYTES,
+        )
+        .await,
+        Ok(output) if output.status.success()
+    );
     if git_available {
-        create_git_fixture(&workspace_root)?;
+        create_git_fixture(&workspace_root).await?;
     }
 
     let manager = Arc::new(e2e_agent_manager(&db_path)?);
@@ -1071,12 +1099,12 @@ fn create_remote_workspace_fixture(workspace_root: &Path) -> VibexResult<()> {
     Ok(())
 }
 
-fn create_git_fixture(repo: &Path) -> VibexResult<()> {
-    run_e2e_git_command(repo, &["init"])?;
-    run_e2e_git_command(repo, &["config", "user.email", "e2e@example.invalid"])?;
-    run_e2e_git_command(repo, &["config", "user.name", "Vibex E2E"])?;
-    run_e2e_git_command(repo, &["add", "src/main.txt", "docs/notes.md"])?;
-    run_e2e_git_command(repo, &["commit", "-m", "e2e fixture"])?;
+async fn create_git_fixture(repo: &Path) -> VibexResult<()> {
+    run_e2e_git_command(repo, &["init"]).await?;
+    run_e2e_git_command(repo, &["config", "user.email", "e2e@example.invalid"]).await?;
+    run_e2e_git_command(repo, &["config", "user.name", "Vibex E2E"]).await?;
+    run_e2e_git_command(repo, &["add", "src/main.txt", "docs/notes.md"]).await?;
+    run_e2e_git_command(repo, &["commit", "-m", "e2e fixture"]).await?;
     fs::write(
         repo.join("src").join("main.txt"),
         format!("{E2E_FILE_CONTENT_SENTINEL}\nmodified remote workbench fixture\n"),
@@ -1090,16 +1118,42 @@ fn create_git_fixture(repo: &Path) -> VibexResult<()> {
     Ok(())
 }
 
-fn run_e2e_git_command(repo: &Path, args: &[&str]) -> VibexResult<()> {
-    let output = crate::hidden_git_command()
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|err| {
+async fn run_e2e_git_command(repo: &Path, args: &[&str]) -> VibexResult<()> {
+    let mut command = crate::hidden_git_command();
+    command.arg("-C").arg(repo).args(args);
+    let output = run_e2e_bounded_command(
+        command,
+        E2E_GIT_COMMAND_TIMEOUT,
+        E2E_GIT_COMMAND_MAX_OUTPUT_BYTES,
+    )
+    .await
+    .map_err(|err| match err {
+        E2eBoundedCommandError::Join(err) => {
+            VibexError::process("e2e_git_join_failed", "e2e git worker task failed")
+                .with_diagnostic("command", args.join(" "))
+                .with_diagnostic("error", err.to_string())
+        }
+        E2eBoundedCommandError::Command(super::BoundedCommandError::Spawn(err)) => {
             VibexError::process("e2e_git_spawn_failed", "failed to spawn git")
                 .with_diagnostic("error", err.to_string())
-        })?;
+        }
+        E2eBoundedCommandError::Command(super::BoundedCommandError::Wait(err)) => {
+            VibexError::process(
+                "e2e_git_wait_failed",
+                "failed waiting for git fixture command",
+            )
+            .with_diagnostic("command", args.join(" "))
+            .with_diagnostic("error", err.to_string())
+        }
+        E2eBoundedCommandError::Command(super::BoundedCommandError::Timeout(timeout)) => {
+            VibexError::process(
+                "e2e_git_fixture_command_timed_out",
+                "git fixture command timed out",
+            )
+            .with_diagnostic("command", args.join(" "))
+            .with_diagnostic("timeout_ms", timeout.as_millis().to_string())
+        }
+    })?;
     if output.status.success() {
         return Ok(());
     }
@@ -1238,5 +1292,45 @@ mod tests {
         assert!(!json.contains(".db"));
         assert!(!json.contains("nativeThreadId"));
         assert!(!json.contains("nativeSessionId"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn e2e_bounded_command_caps_stdout_stderr_and_kills_reaps_on_timeout() {
+        let mut noisy = std::process::Command::new("/bin/sh");
+        noisy.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=96 2>/dev/null; dd if=/dev/zero bs=1024 count=96 1>&2 2>/dev/null",
+        ]);
+        let output = run_e2e_bounded_command(
+            noisy,
+            Duration::from_secs(5),
+            E2E_GIT_COMMAND_MAX_OUTPUT_BYTES,
+        )
+        .await
+        .expect("noisy stdout+stderr command must drain concurrently and exit cleanly");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), E2E_GIT_COMMAND_MAX_OUTPUT_BYTES);
+        assert_eq!(output.stderr.len(), E2E_GIT_COMMAND_MAX_OUTPUT_BYTES);
+
+        let mut hung = std::process::Command::new("/bin/sh");
+        hung.args(["-c", "exec sleep 30"]);
+        let started = Instant::now();
+        let err = run_e2e_bounded_command(
+            hung,
+            Duration::from_millis(150),
+            E2E_GIT_COMMAND_MAX_OUTPUT_BYTES,
+        )
+        .await
+        .expect_err("hung command must time out and be killed + reaped");
+        assert!(matches!(
+            err,
+            E2eBoundedCommandError::Command(crate::BoundedCommandError::Timeout(_))
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed-out command took too long to kill and reap: {:?}",
+            started.elapsed()
+        );
     }
 }
