@@ -21,6 +21,7 @@ const DEFAULT_NIGHTLY_REPO = "vibex-ai/vibex-nightly";
 const DEFAULT_BRANCH = "main";
 const DEFAULT_WORKFLOW = "ci.yml";
 const MAX_NIGHTLY_SEQUENCE = 99;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const SOURCE_SHA_MARKER = /<!--\s*vibex-source-sha:\s*([0-9a-f]{7,40})\s*-->/iu;
 
 function fail(message) {
@@ -219,14 +220,25 @@ function parseArguments(argv) {
   return options;
 }
 
-async function githubJson(path, { token = "", allowNotFound = false } = {}) {
+export async function githubJson(
+  path,
+  {
+    token = "",
+    allowNotFound = false,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    fetchImpl = fetch
+  } = {}
+) {
   const headers = {
     Accept: "application/vnd.github+json",
     "User-Agent": "vibex-nightly-plan",
     "X-GitHub-Api-Version": "2022-11-28"
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`https://api.github.com${path}`, { headers });
+  const response = await fetchImpl(`https://api.github.com${path}`, {
+    headers,
+    signal: AbortSignal.timeout(timeoutMs)
+  });
   if (allowNotFound && response.status === 404) return null;
   if (!response.ok) {
     const body = await response.text().catch(() => "");
@@ -375,7 +387,7 @@ function assert(condition, message) {
   if (!condition) fail(`self-test failed: ${message}`);
 }
 
-function runSelfTest() {
+async function runSelfTest() {
   assert(nextNightlyBaseVersion("0.1.14") === "0.1.15", "next patch base version");
   assert(nextNightlyBaseVersion("0.1.14-rc.1") === "0.1.15", "prerelease base still increments patch");
   assert(
@@ -574,6 +586,99 @@ function runSelfTest() {
     "commit ahead of branch must be rejected"
   );
   assert(!isCommitOnBranchComparison(null), "missing comparison must be rejected");
+
+  // githubJson attaches AbortSignal.timeout, returns JSON on 200, tolerates 404
+  // when allowNotFound is true, and throws on non-OK HTTP responses.
+  let capturedUrl = "";
+  let capturedInit = null;
+  const okPayload = await githubJson("/repos/vibex-ai/vibex/releases/latest", {
+    token: "test-token",
+    fetchImpl: async (url, init) => {
+      capturedUrl = url;
+      capturedInit = init;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ tag_name: "v0.2.0" })
+      };
+    }
+  });
+  assert(
+    capturedUrl === "https://api.github.com/repos/vibex-ai/vibex/releases/latest",
+    `unexpected githubJson URL: ${capturedUrl}`
+  );
+  assert(capturedInit?.signal instanceof AbortSignal, "githubJson must pass an AbortSignal timeout");
+  assert(
+    capturedInit?.headers?.Authorization === "Bearer test-token",
+    "githubJson must forward Bearer token"
+  );
+  assert(okPayload?.tag_name === "v0.2.0", "githubJson must return parsed JSON on 200");
+
+  let notFoundSawSignal = false;
+  const notFound = await githubJson("/repos/vibex-ai/vibex-nightly/releases/latest", {
+    allowNotFound: true,
+    fetchImpl: async (_url, init) => {
+      notFoundSawSignal = init?.signal instanceof AbortSignal;
+      return {
+        ok: false,
+        status: 404,
+        text: async () => "Not Found"
+      };
+    }
+  });
+  assert(notFoundSawSignal, "githubJson allowNotFound request must pass an AbortSignal timeout");
+  assert(notFound === null, "githubJson with allowNotFound: true must return null on 404");
+
+  for (const [status, allowNotFound] of [
+    [404, false],
+    [500, true]
+  ]) {
+    let sawSignal = false;
+    let threw = false;
+    try {
+      await githubJson("/repos/vibex-ai/vibex/tags", {
+        allowNotFound,
+        fetchImpl: async (_url, init) => {
+          sawSignal = init?.signal instanceof AbortSignal;
+          return {
+            ok: false,
+            status,
+            text: async () => `HTTP ${status}`
+          };
+        }
+      });
+    } catch (error) {
+      threw = error instanceof Error && error.message.includes(`(${status})`);
+    }
+    assert(sawSignal, `githubJson (${status}) must pass an AbortSignal timeout`);
+    assert(threw, `githubJson must throw on HTTP ${status} (allowNotFound=${allowNotFound})`);
+  }
+
+  let timedOut = false;
+  try {
+    await githubJson("/repos/vibex-ai/vibex/tags", {
+      timeoutMs: 25,
+      fetchImpl: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          const keepAlive = setTimeout(
+            () => reject(new Error("expected AbortSignal timeout")),
+            5_000
+          );
+          init.signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(keepAlive);
+              reject(init.signal.reason);
+            },
+            { once: true }
+          );
+        })
+    });
+  } catch (error) {
+    timedOut = Boolean(error && typeof error === "object" && error.name === "TimeoutError");
+  }
+  assert(timedOut, "githubJson must abort when timeoutMs elapses");
+
   console.log("nightly-plan self-test passed");
 }
 
@@ -594,7 +699,7 @@ async function main() {
     return;
   }
   if (options.selfTest) {
-    runSelfTest();
+    await runSelfTest();
     return;
   }
 

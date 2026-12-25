@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use base64::Engine as _;
@@ -36,6 +36,8 @@ pub const MIN_UI_SURFACE_WAIT_TIMEOUT_MS: u64 = 1000;
 pub const UI_SURFACE_DEFAULT_HTML_HEIGHT_PX: u32 = 420;
 /// Strict offline Content-Security-Policy enforced for Tier-2 sandboxed HTML documents.
 pub const UI_SURFACE_STRICT_CSP_HEADER: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+
+static NEXT_UI_BLOB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl AgentManager {
     /// Set the runtime-wide Intelligent UI mode.
@@ -694,6 +696,12 @@ impl AgentManager {
     }
 
     fn store_ui_surface_blob(&self, ext: &str, bytes: &[u8]) -> VibexResult<String> {
+        if ext.is_empty() || ext.len() > 16 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(VibexError::validation(
+                "ui_surface_invalid_blob_extension",
+                "UI surface blob extension must be 1-16 ASCII alphanumeric characters",
+            ));
+        }
         let dir = self.ui_surface_blob_dir();
         std::fs::create_dir_all(&dir).map_err(|err| {
             VibexError::storage(
@@ -705,21 +713,25 @@ impl AgentManager {
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let artifact_id = format!("{hex}.{ext}");
         let target = dir.join(&artifact_id);
-        if !target.exists() {
-            let tmp = dir.join(format!(".{artifact_id}.tmp-{}", std::process::id()));
-            std::fs::write(&tmp, bytes).map_err(|err| {
-                VibexError::storage(
+        if !target.is_file() {
+            let seq = NEXT_UI_BLOB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".{artifact_id}.tmp-{}-{seq}", std::process::id()));
+            if let Err(err) = std::fs::write(&tmp, bytes) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(VibexError::storage(
                     "ui_surface_blob_write_failed",
                     format!("failed to write ui-surface artifact: {err}"),
-                )
-            })?;
-            std::fs::rename(&tmp, &target).map_err(|err| {
+                ));
+            }
+            if let Err(err) = std::fs::rename(&tmp, &target) {
                 let _ = std::fs::remove_file(&tmp);
-                VibexError::storage(
-                    "ui_surface_blob_commit_failed",
-                    format!("failed to commit ui-surface artifact: {err}"),
-                )
-            })?;
+                if !target.is_file() {
+                    return Err(VibexError::storage(
+                        "ui_surface_blob_commit_failed",
+                        format!("failed to commit ui-surface artifact: {err}"),
+                    ));
+                }
+            }
         }
         Ok(artifact_id)
     }
@@ -2181,5 +2193,124 @@ mod tests {
         let parsed: BTreeMap<String, serde_json::Value> =
             serde_json::from_str(values_line).expect("values payload must be valid JSON");
         assert_eq!(parsed, values);
+    }
+
+    #[test]
+    fn store_ui_surface_blob_rejects_invalid_extensions() {
+        let (_dir, manager, _session_id) = setup_manager_with_session();
+        let payload = b"\x89PNG\r\n\x1a\nvalid-bytes";
+
+        for invalid in [
+            "",
+            "../png",
+            "png/evil",
+            "a.b",
+            ".png",
+            "png\\evil",
+            "0123456789abcdef0",
+        ] {
+            let err = manager
+                .store_ui_surface_blob(invalid, payload)
+                .expect_err(&format!("expected extension `{invalid}` to be rejected"));
+            assert_eq!(
+                err.code, "ui_surface_invalid_blob_extension",
+                "unexpected error code for extension `{invalid}`"
+            );
+        }
+
+        assert!(
+            !manager.ui_surface_blob_dir().exists(),
+            "rejected extensions must not create blob directory or files"
+        );
+    }
+
+    #[test]
+    fn store_ui_surface_blob_concurrent_identical_writes_never_collide() {
+        use std::sync::Barrier;
+
+        let (_dir, manager, _session_id) = setup_manager_with_session();
+        let manager = Arc::new(manager);
+        let thread_count = 16usize;
+        let rounds = 4usize;
+
+        for round in 0..rounds {
+            let mut raw = b"\x89PNG\r\n\x1a\nconcurrent-ui-surface-payload-round-".to_vec();
+            raw.extend_from_slice(round.to_string().as_bytes());
+            let payload = Arc::new(raw);
+            let barrier = Arc::new(Barrier::new(thread_count));
+            let mut handles = Vec::with_capacity(thread_count);
+
+            for _ in 0..thread_count {
+                let manager = Arc::clone(&manager);
+                let payload = Arc::clone(&payload);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    manager.store_ui_surface_blob("png", &payload)
+                }));
+            }
+
+            let mut artifact_ids = Vec::with_capacity(thread_count);
+            for handle in handles {
+                let id = handle
+                    .join()
+                    .expect("worker thread panicked")
+                    .expect("concurrent store_ui_surface_blob should succeed");
+                artifact_ids.push(id);
+            }
+
+            let expected_id = &artifact_ids[0];
+            assert!(
+                artifact_ids.iter().all(|id| id == expected_id),
+                "all concurrent writers must return the identical content-addressed artifact_id"
+            );
+            let loaded = manager
+                .load_ui_surface_blob(expected_id)
+                .expect("stored blob should round-trip through load_ui_surface_blob");
+            assert_eq!(loaded.as_slice(), payload.as_slice());
+        }
+
+        let entries: Vec<String> = std::fs::read_dir(manager.ui_surface_blob_dir())
+            .expect("blob dir should exist")
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries
+                .iter()
+                .any(|name| name.contains(".tmp-") || name.starts_with('.')),
+            "no temporary files may remain in ui_surface_blob_dir: {entries:?}"
+        );
+        assert_eq!(
+            entries.len(),
+            rounds,
+            "expected exactly one committed blob per distinct payload: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn store_ui_surface_blob_cleans_up_temp_file_on_rename_error() {
+        use sha2::{Digest, Sha256};
+
+        let (_dir, manager, _session_id) = setup_manager_with_session();
+        let payload = b"\x89PNG\r\n\x1a\nrename-failure-payload";
+        let digest = Sha256::digest(payload);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let blocking_dir = manager.ui_surface_blob_dir().join(format!("{hex}.png"));
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+
+        let err = manager
+            .store_ui_surface_blob("png", payload)
+            .expect_err("renaming blob over an existing directory must fail");
+        assert_eq!(err.code, "ui_surface_blob_commit_failed");
+
+        let leftover_temps: Vec<String> = std::fs::read_dir(manager.ui_surface_blob_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-") || name.starts_with('.'))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "failed rename must clean up temp files: {leftover_temps:?}"
+        );
     }
 }

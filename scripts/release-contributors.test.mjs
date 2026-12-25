@@ -8,8 +8,15 @@
 // Usage: node scripts/release-contributors.test.mjs
 
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import { collectContributors, uniqueAuthors } from "./release-contributors.mjs";
+import {
+  collectContributors,
+  uniqueAuthors,
+  writeOutputAtomically
+} from "./release-contributors.mjs";
 
 // One commit per email is enough to resolve the account, and the range order is
 // restored later by the composer. Newest-first output must keep the newest
@@ -64,5 +71,52 @@ assert.equal(warned.length, 3, "a lookup failure, a bot and an unattributed comm
 assert.ok(warned.some((message) => message.includes("github-actions[bot]")), "the bot was not reported");
 assert.ok(warned.some((message) => message.includes("missing@example.com")), "the unattributed author was not reported");
 assert.ok(warned.some((message) => message.includes("broken@example.com")), "the failed lookup was not reported");
+
+// writeOutputAtomically creates missing parent directories, replaces existing
+// content atomically, and never leaves `.tmp` files behind (including on error).
+const tempRoot = process.env.TMPDIR || tmpdir();
+mkdirSync(tempRoot, { recursive: true });
+const workDir = mkdtempSync(join(tempRoot, "vibex-release-contributors-test-"));
+try {
+  const nestedDir = join(workDir, "nested", "release-body");
+  const outputPath = join(nestedDir, "contributors.txt");
+
+  writeOutputAtomically(outputPath, "peatboy@outlook.com\tPeatBoy\n");
+  assert.equal(
+    readFileSync(outputPath, "utf8"),
+    "peatboy@outlook.com\tPeatBoy\n",
+    "writeOutputAtomically did not write initial content"
+  );
+  assert.deepEqual(
+    readdirSync(nestedDir),
+    ["contributors.txt"],
+    "writeOutputAtomically left temporary files behind after initial write"
+  );
+
+  writeOutputAtomically(outputPath, "bet4@example.com\tbet4\n");
+  assert.equal(
+    readFileSync(outputPath, "utf8"),
+    "bet4@example.com\tbet4\n",
+    "writeOutputAtomically did not atomically replace existing content"
+  );
+  assert.deepEqual(
+    readdirSync(nestedDir),
+    ["contributors.txt"],
+    "writeOutputAtomically left temporary files behind after overwrite"
+  );
+
+  const blockingDir = join(nestedDir, "blocking-dir");
+  mkdirSync(blockingDir, { recursive: true });
+  assert.throws(
+    () => writeOutputAtomically(blockingDir, "should-fail\n"),
+    "writeOutputAtomically must fail when target path is a directory"
+  );
+  assert.ok(
+    !readdirSync(nestedDir).some((entry) => entry.endsWith(".tmp")),
+    "writeOutputAtomically must remove its temporary file when rename fails"
+  );
+} finally {
+  rmSync(workDir, { recursive: true, force: true });
+}
 
 console.log("release-contributors self-test passed");
