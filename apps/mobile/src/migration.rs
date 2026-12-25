@@ -18,6 +18,7 @@ use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use nsh_core::storage::Storage;
@@ -435,6 +436,8 @@ struct LegacyIdentityFile {
     private_key: String,
 }
 
+static IDENTITY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Keeps the identity a completed pairing used, so a re-pair updates the entry
 /// the runtime already has for this phone.
 pub fn save_identity(data_dir: &Path, bundle: &MobileCredentialBundle) {
@@ -445,26 +448,37 @@ pub fn save_identity(data_dir: &Path, bundle: &MobileCredentialBundle) {
     let Ok(encoded) = serde_json::to_vec(&file) else {
         return;
     };
-    let path: PathBuf = data_dir.join(LEGACY_IDENTITY);
-    let temporary = data_dir.join(format!("{LEGACY_IDENTITY}.tmp"));
-    let _ = fs::remove_file(&temporary);
-    let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+    if fs::create_dir_all(data_dir).is_err() {
+        return;
     }
-    let Ok(mut handle) = options.open(&temporary) else {
+    let path: PathBuf = data_dir.join(LEGACY_IDENTITY);
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..16 {
+        let seq = IDENTITY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = data_dir.join(format!(".{LEGACY_IDENTITY}.tmp.{pid}.{seq}"));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(handle) => {
+                opened = Some((candidate, handle));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
+    }
+    let Some((temporary, mut handle)) = opened else {
         return;
     };
-    if handle
-        .write_all(&encoded)
-        .and_then(|_| handle.sync_all())
-        .is_ok()
-    {
-        let _ = fs::rename(&temporary, &path);
-    } else {
+    let write_result = handle.write_all(&encoded).and_then(|_| handle.sync_all());
+    drop(handle);
+    if write_result.is_err() || fs::rename(&temporary, &path).is_err() {
         let _ = fs::remove_file(&temporary);
     }
 }
@@ -708,5 +722,111 @@ mod tests {
         assert!(import_drafts(directory.path()).is_empty());
         assert!(import_hosts(directory.path()).is_none());
         assert!(import_identity(directory.path(), &[]).is_none());
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn save_identity_creates_missing_data_dir_with_0600_and_round_trips() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("missing").join("nested");
+        assert!(!data_dir.exists());
+
+        let bundle = valid_bundle("server-first-pair");
+        save_identity(&data_dir, &bundle);
+
+        let identity_path = data_dir.join(LEGACY_IDENTITY);
+        assert!(identity_path.is_file());
+        assert!(
+            tmp_entries(&data_dir).is_empty(),
+            "leftover tmp files found: {:?}",
+            tmp_entries(&data_dir)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&identity_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let imported = import_identity(&data_dir, std::slice::from_ref(&bundle))
+            .expect("saved identity must round-trip via import_identity");
+        assert_eq!(
+            imported.public_key_base64(),
+            bundle.record.device_identity_public_key
+        );
+        assert_eq!(imported.private_key_base64(), bundle.identity_private_key);
+
+        // If rename fails (target path is a directory), the temp file is cleaned up.
+        let blocked = root.path().join("blocked");
+        fs::create_dir_all(blocked.join(LEGACY_IDENTITY)).unwrap();
+        save_identity(&blocked, &bundle);
+        assert!(
+            tmp_entries(&blocked).is_empty(),
+            "rename failure must not leave tmp files: {:?}",
+            tmp_entries(&blocked)
+        );
+    }
+
+    #[test]
+    fn save_identity_concurrent_writes_leave_valid_identity_and_no_tmp_files() {
+        use std::sync::{Arc, Barrier};
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("concurrent");
+        let thread_count = 8;
+        let bundles = Arc::new(
+            (0..thread_count)
+                .map(|i| valid_bundle(&format!("server-{i}")))
+                .collect::<Vec<_>>(),
+        );
+        let barrier = Arc::new(Barrier::new(thread_count));
+
+        let handles = (0..thread_count)
+            .map(|i| {
+                let data_dir = data_dir.clone();
+                let bundles = Arc::clone(&bundles);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..15 {
+                        save_identity(&data_dir, &bundles[i]);
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let identity_path = data_dir.join(LEGACY_IDENTITY);
+        let raw = fs::read_to_string(&identity_path).expect("identity file must exist");
+        let parsed: LegacyIdentityFile =
+            serde_json::from_str(&raw).expect("identity file must always contain valid JSON");
+        assert_eq!(parsed.schema_version, LEGACY_IDENTITY_SCHEMA);
+        assert!(
+            bundles
+                .iter()
+                .any(|bundle| bundle.identity_private_key == parsed.private_key),
+            "persisted key must match one of the concurrently written bundles"
+        );
+
+        let imported = import_identity(&data_dir, &bundles)
+            .expect("import_identity must succeed after concurrent save_identity calls");
+        assert_eq!(imported.private_key_base64(), parsed.private_key);
+        assert!(
+            tmp_entries(&data_dir).is_empty(),
+            "concurrent writes must not leave tmp files: {:?}",
+            tmp_entries(&data_dir)
+        );
     }
 }

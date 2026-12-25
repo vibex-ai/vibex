@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::error::{ForgeError, ForgeResult};
 use crate::redaction::redact_text;
@@ -20,6 +20,8 @@ pub const DEFAULT_CLI_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_MAX_STDOUT_BYTES: usize = 10 * 1024 * 1024;
 pub const DEFAULT_MAX_STDERR_BYTES: usize = 1024 * 1024;
 pub const MAX_CONCURRENT_PER_HOST: usize = 3;
+const POST_EXIT_PIPE_IDLE_TIMEOUT: Duration = Duration::from_millis(200);
+const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(2_000);
 
 /// Parameterized Forge CLI invocation.
 #[derive(Clone)]
@@ -143,7 +145,7 @@ impl TokioCliRunner {
         let mut guard = self
             .host_semaphores
             .lock()
-            .expect("host semaphores lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         guard
             .entry(key)
             .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PER_HOST)))
@@ -188,6 +190,9 @@ impl TokioCliRunner {
             cmd.env(k, v);
         }
 
+        #[cfg(unix)]
+        cmd.process_group(0);
+
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -205,13 +210,13 @@ impl TokioCliRunner {
         })?;
 
         let stdin_payload = request.stdin.clone();
-        let stdin_task = child.stdin.take().map(|mut stdin| {
-            tokio::spawn(async move {
+        let mut stdin_task = child.stdin.take().map(|mut stdin| {
+            AbortHandleGuard::new(tokio::spawn(async move {
                 if let Some(bytes) = stdin_payload {
                     let _ = stdin.write_all(&bytes).await;
                 }
                 let _ = stdin.shutdown().await;
-            })
+            }))
         });
 
         let stdout_pipe = child
@@ -223,10 +228,19 @@ impl TokioCliRunner {
             .take()
             .ok_or_else(|| ForgeError::Io("failed to capture stderr".to_string()))?;
 
+        let (parent_exited_tx, parent_exited_rx) = watch::channel(false);
         let max_stdout = request.max_stdout_bytes;
         let max_stderr = request.max_stderr_bytes;
-        let stdout_task = tokio::spawn(read_capped(stdout_pipe, max_stdout));
-        let stderr_task = tokio::spawn(read_capped(stderr_pipe, max_stderr));
+        let mut stdout_task = AbortHandleGuard::new(tokio::spawn(read_capped(
+            stdout_pipe,
+            max_stdout,
+            parent_exited_rx.clone(),
+        )));
+        let mut stderr_task = AbortHandleGuard::new(tokio::spawn(read_capped(
+            stderr_pipe,
+            max_stderr,
+            parent_exited_rx,
+        )));
 
         let wait_result = tokio::time::timeout(
             Duration::from_millis(request.timeout_ms.max(100)),
@@ -237,12 +251,26 @@ impl TokioCliRunner {
         let status = match wait_result {
             Ok(Ok(status)) => status,
             Ok(Err(err)) => {
+                if let Some(mut task) = stdin_task.take() {
+                    task.abort();
+                }
+                stdout_task.abort();
+                stderr_task.abort();
                 drop(permit);
                 return Err(ForgeError::Io(redact_text(&err.to_string())));
             }
             Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    kill_process_group(pid);
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                if let Some(mut task) = stdin_task.take() {
+                    task.abort();
+                }
+                stdout_task.abort();
+                stderr_task.abort();
                 drop(permit);
                 return Err(ForgeError::Timeout {
                     program: request.program,
@@ -251,14 +279,27 @@ impl TokioCliRunner {
             }
         };
 
-        if let Some(task) = stdin_task {
-            let _ = task.await;
+        let _ = parent_exited_tx.send(true);
+
+        if let Some(mut guard) = stdin_task.take()
+            && let Some(task) = guard.handle.as_mut()
+        {
+            if tokio::time::timeout(POST_EXIT_PIPE_IDLE_TIMEOUT, task)
+                .await
+                .is_ok()
+            {
+                guard.handle = None;
+            } else {
+                guard.abort();
+            }
         }
         let (stdout_bytes, stdout_truncated) = stdout_task
+            .join()
             .await
             .map_err(|e| ForgeError::Io(format!("stdout join error: {e}")))?
             .map_err(|e| ForgeError::Io(redact_text(&e.to_string())))?;
         let (stderr_bytes, stderr_truncated) = stderr_task
+            .join()
             .await
             .map_err(|e| ForgeError::Io(format!("stderr join error: {e}")))?
             .map_err(|e| ForgeError::Io(redact_text(&e.to_string())))?;
@@ -275,15 +316,99 @@ impl TokioCliRunner {
     }
 }
 
+struct AbortHandleGuard<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> AbortHandleGuard<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        let res = self
+            .handle
+            .as_mut()
+            .expect("abort guard handle present")
+            .await;
+        self.handle = None;
+        res
+    }
+}
+
+impl<T> Drop for AbortHandleGuard<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(leader: u32) {
+    let Ok(group) = std::ffi::c_int::try_from(leader) else {
+        return;
+    };
+    if group <= 0 {
+        return;
+    }
+    unsafe extern "C" {
+        fn killpg(pgrp: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    // SAFETY: `killpg` only sends a signal. `group` belongs to the unreaped
+    // leader of a process group this runner created with `process_group(0)`,
+    // so the pgid cannot have been reused for another process.
+    unsafe {
+        let _ = killpg(group, SIGKILL);
+    }
+}
+
 async fn read_capped<R: AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
+    mut parent_exited: watch::Receiver<bool>,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     let mut truncated = false;
+    let mut post_exit_deadline: Option<tokio::time::Instant> = None;
+
     loop {
-        let n = reader.read(&mut buf).await?;
+        if post_exit_deadline.is_none() && *parent_exited.borrow_and_update() {
+            post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_TIMEOUT);
+        }
+
+        let n = if let Some(deadline) = post_exit_deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let step_timeout = remaining.min(POST_EXIT_PIPE_IDLE_TIMEOUT);
+            match tokio::time::timeout(step_timeout, reader.read(&mut buf)).await {
+                Ok(res) => res?,
+                Err(_) => break,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                res = reader.read(&mut buf) => res?,
+                changed = parent_exited.changed() => {
+                    if changed.is_err() || *parent_exited.borrow_and_update() {
+                        post_exit_deadline =
+                            Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_TIMEOUT);
+                    }
+                    continue;
+                }
+            }
+        };
+
         if n == 0 {
             break;
         }
@@ -793,5 +918,190 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn semaphore_for_host_recovers_from_poisoned_mutex() {
+        let runner = Arc::new(TokioCliRunner::new());
+        let poisoned = Arc::clone(&runner);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.host_semaphores.lock().unwrap();
+            panic!("poison host_semaphores");
+        })
+        .join();
+
+        let sem = runner.semaphore_for_host("GitHub.com");
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_PER_HOST);
+    }
+
+    #[cfg(unix)]
+    fn unix_process_exists(pid: u32) -> bool {
+        let Ok(pid) = std::ffi::c_int::try_from(pid) else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        unsafe extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: signal 0 checks process existence without sending a signal.
+        unsafe { kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn unix_kill_pid(pid: u32) {
+        let Ok(pid) = std::ffi::c_int::try_from(pid) else {
+            return;
+        };
+        if pid <= 0 {
+            return;
+        }
+        unsafe extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const SIGKILL: std::ffi::c_int = 9;
+        // SAFETY: test cleanup for spawned background helper process.
+        unsafe {
+            let _ = kill(pid, SIGKILL);
+        }
+    }
+
+    #[cfg(unix)]
+    struct TestPidFileGuard {
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl TestPidFileGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "vibex-forge-cli-test-{label}-{}-{seq}.pid",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self { path }
+        }
+
+        fn read_pid(&self) -> Option<u32> {
+            std::fs::read_to_string(&self.path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestPidFileGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.read_pid() {
+                unix_kill_pid(pid);
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_exit_grandchild_holding_pipes_returns_promptly_and_releases_permit() {
+        let runner = TokioCliRunner::new();
+        let pid_file = TestPidFileGuard::new("post-exit");
+        let host = "post-exit-drain.example";
+
+        let started = std::time::Instant::now();
+        let req = CliRequest::new(
+            "sh",
+            vec![
+                "-c".into(),
+                "printf 'hello-from-parent\\n'; printf 'warn-from-parent\\n' >&2; sleep 30 & printf '%s' \"$!\" > \"$PID_FILE\"; exit 0"
+                    .into(),
+            ],
+        )
+        .with_host(host)
+        .with_timeout_ms(10_000)
+        .with_env("PID_FILE", pid_file.path.to_string_lossy().into_owned());
+
+        let out = runner
+            .run(req)
+            .await
+            .expect("command with background grandchild should still complete");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected bounded post-exit drain (< 2s), took {elapsed:?}"
+        );
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "hello-from-parent\n");
+        assert_eq!(out.stderr, "warn-from-parent\n");
+
+        // Verify the per-host semaphore permit was released cleanly.
+        let sem = runner.semaphore_for_host(host);
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_PER_HOST);
+        let _permits: Vec<_> = (0..MAX_CONCURRENT_PER_HOST)
+            .map(|_| {
+                sem.try_acquire()
+                    .expect("all per-host permits must be released")
+            })
+            .collect();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_process_group_aborts_pipe_tasks_and_releases_permit() {
+        let runner = TokioCliRunner::new();
+        let pid_file = TestPidFileGuard::new("timeout-pg");
+        let host = "timeout-pg.example";
+
+        let started = std::time::Instant::now();
+        let req = CliRequest::new(
+            "sh",
+            vec![
+                "-c".into(),
+                "sleep 30 & printf '%s' \"$!\" > \"$PID_FILE\"; wait".into(),
+            ],
+        )
+        .with_host(host)
+        .with_stdin(vec![b'x'; 256 * 1024])
+        .with_timeout_ms(250)
+        .with_env("PID_FILE", pid_file.path.to_string_lossy().into_owned());
+
+        let err = runner
+            .run(req)
+            .await
+            .expect_err("stalled command must time out");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt timeout return (< 2s), took {elapsed:?}"
+        );
+        match err {
+            ForgeError::Timeout {
+                program,
+                timeout_ms,
+            } => {
+                assert_eq!(program, "sh");
+                assert_eq!(timeout_ms, 250);
+            }
+            other => panic!("expected ForgeError::Timeout, got {other:?}"),
+        }
+
+        // Per-host semaphore permit must be released after timeout.
+        let sem = runner.semaphore_for_host(host);
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_PER_HOST);
+
+        // Grandchild in the child's process group must have been killed on timeout.
+        if let Some(grandchild_pid) = pid_file.read_pid() {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while unix_process_exists(grandchild_pid) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                !unix_process_exists(grandchild_pid),
+                "grandchild pid {grandchild_pid} should be killed with its process group on timeout"
+            );
+        }
     }
 }

@@ -46,6 +46,78 @@ const META_FILE: &str = "hosts.json";
 /// straight back to it instead of asking which one to open.
 const LAST_HOST_FILE: &str = "last-runtime.txt";
 
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Persists `bytes` to `path` via a unique sibling `0600` temp file, `sync_all`,
+/// and atomic rename, cleaning up the temp file on any error.
+fn write_atomic_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .map(|name| name.to_string_lossy())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "atomic write path must include a file name",
+            )
+        })?;
+    let pid = std::process::id();
+
+    let mut opened = None;
+    let mut last_err = None;
+    for _ in 0..16 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(handle) => {
+                opened = Some((candidate, handle));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let (temporary, mut handle) = opened.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate unique temp file",
+            )
+        })
+    })?;
+
+    let write_result = handle.write_all(bytes).and_then(|_| handle.sync_all());
+    drop(handle);
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct HostMeta {
     #[serde(default)]
@@ -176,13 +248,13 @@ impl PairingService {
                 bundles.push(bundle);
             }
             if let Some(last) = imported.last_host.as_deref() {
-                let _ = std::fs::write(data_dir.join(LAST_HOST_FILE), last);
+                let _ = write_atomic_file(&data_dir.join(LAST_HOST_FILE), last.as_bytes());
             }
             if let Err(save_error) = store.save(&bundles) {
                 error = Some(error_text(&save_error));
             }
             if let Ok(text) = serde_json::to_string(&meta) {
-                let _ = std::fs::write(data_dir.join(META_FILE), text);
+                let _ = write_atomic_file(&data_dir.join(META_FILE), text.as_bytes());
             }
         }
         // A build before the kind was persisted may have imported the hosts
@@ -1323,7 +1395,7 @@ impl PairingService {
         remember: bool,
     ) {
         if remember {
-            let _ = std::fs::write(&self.last_host_path, bundle.host_id());
+            let _ = write_atomic_file(&self.last_host_path, bundle.host_id().as_bytes());
         }
         self.switcher.set(false);
         let id = bundle.host_id().to_owned();
@@ -1471,7 +1543,7 @@ impl PairingService {
 
     fn save_meta(&self) {
         if let Ok(text) = serde_json::to_string(&*self.meta.borrow()) {
-            let _ = std::fs::write(&self.meta_path, text);
+            let _ = write_atomic_file(&self.meta_path, text.as_bytes());
         }
     }
 
@@ -2375,5 +2447,117 @@ mod tests {
             nsh_engine::EngineConfig::new(nsh_engine::Root::of::<RemoteRpcTimeoutErrorTextProbe>());
         let mut app = nsh_testing::Headless::start(config).unwrap();
         app.wait_for("remote-rpc-timeout-error-text-ok").unwrap();
+    }
+
+    fn leftover_tmp_files(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn write_atomic_file_creates_parent_overwrites_and_sets_0600() {
+        let root = tempfile::TempDir::new().unwrap();
+        let nested_dir = root.path().join("deep").join("pairing");
+        let meta_path = nested_dir.join(META_FILE);
+
+        write_atomic_file(&meta_path, br#"{"machine-1":{"added_at_ms":1}}"#).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&meta_path).unwrap(),
+            r#"{"machine-1":{"added_at_ms":1}}"#
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(leftover_tmp_files(&nested_dir).is_empty());
+
+        // Overwriting with shorter payload replaces atomically without trailing garbage.
+        write_atomic_file(&meta_path, b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&meta_path).unwrap(), "{}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(leftover_tmp_files(&nested_dir).is_empty());
+    }
+
+    #[test]
+    fn write_atomic_file_cleans_up_temp_file_on_rename_error() {
+        let root = tempfile::TempDir::new().unwrap();
+        let blocked_path = root.path().join(LAST_HOST_FILE);
+        // Pre-creating the target path as a directory forces `rename` to fail.
+        std::fs::create_dir_all(&blocked_path).unwrap();
+
+        let err = write_atomic_file(&blocked_path, b"machine-1")
+            .expect_err("renaming a file over an existing directory must fail");
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            leftover_tmp_files(root.path()).is_empty(),
+            "error path must remove temp file: {:?}",
+            leftover_tmp_files(root.path())
+        );
+    }
+
+    #[test]
+    fn write_atomic_file_concurrent_writes_leave_valid_content_and_no_tmp_files() {
+        use std::sync::{Arc, Barrier};
+
+        let root = tempfile::TempDir::new().unwrap();
+        let meta_path = root.path().join("concurrent").join(META_FILE);
+        let thread_count = 8;
+        let payloads = Arc::new(
+            (0..thread_count)
+                .map(|i| {
+                    let mut map = BTreeMap::new();
+                    map.insert(
+                        format!("host-{i}"),
+                        HostMeta {
+                            added_at_ms: i as i64 + 1,
+                            custom_name: Some(format!("Studio {i}")),
+                            ..HostMeta::default()
+                        },
+                    );
+                    serde_json::to_string(&map).unwrap()
+                })
+                .collect::<Vec<_>>(),
+        );
+        let barrier = Arc::new(Barrier::new(thread_count));
+
+        let handles = (0..thread_count)
+            .map(|i| {
+                let meta_path = meta_path.clone();
+                let payloads = Arc::clone(&payloads);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..20 {
+                        write_atomic_file(&meta_path, payloads[i].as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let raw = std::fs::read_to_string(&meta_path).unwrap();
+        let parsed: BTreeMap<String, HostMeta> =
+            serde_json::from_str(&raw).expect("final meta file must always be valid JSON");
+        assert_eq!(parsed.len(), 1);
+        assert!(payloads.contains(&raw));
+        assert!(
+            leftover_tmp_files(meta_path.parent().unwrap()).is_empty(),
+            "concurrent atomic writes must not leave tmp files: {:?}",
+            leftover_tmp_files(meta_path.parent().unwrap())
+        );
     }
 }
