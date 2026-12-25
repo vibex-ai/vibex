@@ -411,28 +411,10 @@ pub async fn run_mcp_stdio_http_bridge(endpoint_base: &str, bearer_token: &str) 
             return;
         }
         let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        let mut decoder = SseEventStreamBuffer::new(MAX_MCP_HTTP_RESPONSE_BYTES);
         while let Some(Ok(chunk)) = stream.next().await {
-            let Ok(text) = std::str::from_utf8(&chunk) else {
-                continue;
-            };
-            buffer.push_str(text);
-            while let Some(idx) = buffer.find("\n\n") {
-                let block = buffer[..idx].to_string();
-                buffer.drain(..idx + 2);
-                for line in block.lines() {
-                    if let Some(data) = line.strip_prefix("data:") {
-                        let payload = data.trim();
-                        if !payload.is_empty()
-                            && serde_json::from_str::<serde_json::Value>(payload).is_ok()
-                        {
-                            let mut out = sse_stdout.lock().await;
-                            let _ = out.write_all(payload.as_bytes()).await;
-                            let _ = out.write_all(b"\n").await;
-                            let _ = out.flush().await;
-                        }
-                    }
-                }
+            for payload in decoder.push_chunk(&chunk) {
+                let _ = write_json_line(&sse_stdout, &payload).await;
             }
         }
     });
@@ -536,6 +518,161 @@ async fn write_json_line<T: Serialize>(
         .await
         .map_err(|err| VibexError::process("operator_stdio_write_failed", err.to_string()))?;
     Ok(())
+}
+
+/// Bounded, chunk-safe streaming SSE byte frame decoder.
+///
+/// Accumulates raw bytes so multi-byte UTF-8 characters split across network
+/// packets are never dropped, recognizes both LF and CRLF blank-line event
+/// boundaries, joins multi-line `data:` fields with `\n`, ignores comment lines
+/// (`:`), and caps buffered memory at `max_bytes` by discarding oversized
+/// un-delimited frames until the next blank-line boundary.
+#[derive(Debug)]
+struct SseEventStreamBuffer {
+    buffer: Vec<u8>,
+    max_bytes: usize,
+    discarding_oversized: bool,
+    discard_tail: [u8; 3],
+    discard_tail_len: usize,
+}
+
+impl SseEventStreamBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buffer: Vec::new(),
+            max_bytes,
+            discarding_oversized: false,
+            discard_tail: [0; 3],
+            discard_tail_len: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn buffered_len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    fn push_chunk(&mut self, mut chunk: &[u8]) -> Vec<serde_json::Value> {
+        let mut emitted = Vec::new();
+        while !chunk.is_empty() {
+            if self.discarding_oversized {
+                let mut probe = [0u8; 6];
+                probe[..self.discard_tail_len]
+                    .copy_from_slice(&self.discard_tail[..self.discard_tail_len]);
+                let chunk_prefix = chunk.len().min(3);
+                probe[self.discard_tail_len..self.discard_tail_len + chunk_prefix]
+                    .copy_from_slice(&chunk[..chunk_prefix]);
+                let probe_len = self.discard_tail_len + chunk_prefix;
+                if let Some((pos, delim_len)) = find_sse_event_boundary(&probe[..probe_len]) {
+                    let consumed = (pos + delim_len).saturating_sub(self.discard_tail_len);
+                    chunk = &chunk[consumed..];
+                    self.discarding_oversized = false;
+                    self.discard_tail_len = 0;
+                    continue;
+                }
+                if let Some((pos, delim_len)) = find_sse_event_boundary(chunk) {
+                    chunk = &chunk[pos + delim_len..];
+                    self.discarding_oversized = false;
+                    self.discard_tail_len = 0;
+                    continue;
+                }
+                self.update_discard_tail(chunk);
+                break;
+            }
+
+            let take = self
+                .max_bytes
+                .saturating_sub(self.buffer.len())
+                .min(chunk.len());
+            if take > 0 {
+                self.buffer.extend_from_slice(&chunk[..take]);
+                chunk = &chunk[take..];
+            }
+            self.drain_complete_events(&mut emitted);
+            if !chunk.is_empty() && self.buffer.len() >= self.max_bytes {
+                self.enter_discard_mode();
+            }
+        }
+        emitted
+    }
+
+    fn drain_complete_events(&mut self, emitted: &mut Vec<serde_json::Value>) {
+        while let Some((idx, delim_len)) = find_sse_event_boundary(&self.buffer) {
+            if let Some(payload) = parse_sse_event_block(&self.buffer[..idx]) {
+                emitted.push(payload);
+            }
+            self.buffer.drain(..idx + delim_len);
+        }
+    }
+
+    fn enter_discard_mode(&mut self) {
+        let keep = self.buffer.len().min(self.discard_tail.len());
+        let start = self.buffer.len() - keep;
+        self.discard_tail[..keep].copy_from_slice(&self.buffer[start..]);
+        self.discard_tail_len = keep;
+        self.buffer.clear();
+        self.discarding_oversized = true;
+    }
+
+    fn update_discard_tail(&mut self, chunk: &[u8]) {
+        if chunk.len() >= self.discard_tail.len() {
+            let start = chunk.len() - self.discard_tail.len();
+            self.discard_tail.copy_from_slice(&chunk[start..]);
+            self.discard_tail_len = self.discard_tail.len();
+        } else if !chunk.is_empty() {
+            let mut combined = [0u8; 6];
+            combined[..self.discard_tail_len]
+                .copy_from_slice(&self.discard_tail[..self.discard_tail_len]);
+            combined[self.discard_tail_len..self.discard_tail_len + chunk.len()]
+                .copy_from_slice(chunk);
+            let total = self.discard_tail_len + chunk.len();
+            let keep = total.min(self.discard_tail.len());
+            self.discard_tail[..keep].copy_from_slice(&combined[total - keep..total]);
+            self.discard_tail_len = keep;
+        }
+    }
+}
+
+fn find_sse_event_boundary(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"\r\n\r\n") {
+            return Some((i, 4));
+        }
+        if rest.starts_with(b"\r\n\n") || rest.starts_with(b"\n\r\n") {
+            return Some((i, 3));
+        }
+        if rest.starts_with(b"\n\n") {
+            return Some((i, 2));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_sse_event_block(block: &[u8]) -> Option<serde_json::Value> {
+    let text = String::from_utf8_lossy(block);
+    let mut data_lines = Vec::new();
+    for line in text.lines() {
+        if line.starts_with(':') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let value = rest.strip_prefix(' ').unwrap_or(rest);
+        data_lines.push(value);
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    let payload = data_lines.join("\n");
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed).ok()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -977,5 +1114,87 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn sse_event_stream_buffer_decodes_split_utf8_crlf_and_multiline_data() {
+        let mut decoder = SseEventStreamBuffer::new(MAX_MCP_HTTP_RESPONSE_BYTES);
+
+        // 1. Multi-byte UTF-8 (3-byte CJK + 4-byte emoji) split mid-codepoint across chunks.
+        let utf8_frame =
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/vibex/event\",\"params\":{\"text\":\"你好🚀世界\"}}\n\n"
+                .as_bytes();
+        let cjk_offset = utf8_frame
+            .windows("你好".len())
+            .position(|w| w == "你好".as_bytes())
+            .expect("utf8 bytes present");
+        let split1 = cjk_offset + 1; // inside first CJK char
+        let split2 = cjk_offset + "你好".len() + 2; // inside 4-byte emoji
+
+        assert!(decoder.push_chunk(&utf8_frame[..split1]).is_empty());
+        assert!(decoder.push_chunk(&utf8_frame[split1..split2]).is_empty());
+        let events = decoder.push_chunk(&utf8_frame[split2..]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["params"]["text"], "你好🚀世界");
+        assert_eq!(decoder.buffered_len(), 0);
+
+        // 2. CRLF boundaries, comment lines, non-data fields, and multi-line data joining,
+        // delivered 1 byte at a time so even \r\n\r\n splits across chunks.
+        let crlf_multiline = concat!(
+            ": keep-alive\r\n",
+            "\r\n",
+            "event: message\r\n",
+            "id: 99\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\r\n",
+            "data:  \"method\":\"notifications/vibex/event\",\r\n",
+            "data:\"params\":{\"ok\":true}}\r\n",
+            "\r\n",
+            "data: [DONE]\r\n",
+            "\r\n"
+        );
+        let mut collected = Vec::new();
+        for byte in crlf_multiline.as_bytes() {
+            collected.extend(decoder.push_chunk(std::slice::from_ref(byte)));
+        }
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0]["method"], "notifications/vibex/event");
+        assert_eq!(collected[0]["params"]["ok"], true);
+        assert_eq!(decoder.buffered_len(), 0);
+    }
+
+    #[test]
+    fn sse_event_stream_buffer_caps_memory_and_recovers_after_oversized_frame() {
+        let cap = 64;
+        let mut decoder = SseEventStreamBuffer::new(cap);
+
+        // Feed oversized frame across multiple chunks without a delimiter.
+        for _ in 0..8 {
+            let chunk = vec![b'x'; 30];
+            assert!(decoder.push_chunk(&chunk).is_empty());
+            assert!(
+                decoder.buffered_len() <= cap,
+                "buffered len {} exceeded cap {}",
+                decoder.buffered_len(),
+                cap
+            );
+        }
+
+        // Split the closing CRLF delimiter of the oversized frame across chunks,
+        // then immediately send a valid event.
+        assert!(decoder.push_chunk(b"\r\n\r").is_empty());
+        assert!(decoder.buffered_len() <= cap);
+        let valid_after = b"\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"recovered\"}\r\n\r\n";
+        let events = decoder.push_chunk(valid_after);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["method"], "recovered");
+        assert_eq!(decoder.buffered_len(), 0);
+
+        // Also test a single oversized chunk containing garbage + LF delimiter + valid event.
+        let mut combined = vec![b'y'; cap * 3];
+        combined.extend_from_slice(b"\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"after_lf\"}\n\n");
+        let events = decoder.push_chunk(&combined);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["method"], "after_lf");
+        assert!(decoder.buffered_len() <= cap);
     }
 }

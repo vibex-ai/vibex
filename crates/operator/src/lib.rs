@@ -8,7 +8,9 @@ pub mod rate_limit;
 pub mod service;
 pub mod webhook;
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use vibex_core::{VibexError, VibexResult, unix_timestamp_ms};
@@ -31,6 +33,7 @@ pub use webhook::{
 };
 
 pub const OPERATOR_ENDPOINT_FILENAME: &str = "operator-endpoint.json";
+static OPERATOR_ENDPOINT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,16 +66,64 @@ pub fn write_operator_endpoint_file(vibex_home: &Path, endpoint: &str) -> VibexR
             format!("failed to encode operator endpoint file: {err}"),
         )
     })?;
-    std::fs::write(&path, bytes).map_err(|err| {
-        VibexError::storage(
-            "operator_endpoint_write_failed",
-            format!("failed to write operator endpoint file: {err}"),
-        )
-    })?;
+    let pid = std::process::id();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let (tmp, mut file) = {
+        let mut last_err = None;
+        let mut opened = None;
+        for _ in 0..16 {
+            let seq = OPERATOR_ENDPOINT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                vibex_home.join(format!(".{OPERATOR_ENDPOINT_FILENAME}.tmp.{pid}.{seq}"));
+            match options.open(&candidate) {
+                Ok(file) => {
+                    opened = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        match opened {
+            Some(pair) => pair,
+            None => {
+                let err = last_err.expect("at least one temp file open attempt");
+                return Err(VibexError::storage(
+                    "operator_endpoint_write_failed",
+                    format!("failed to create operator endpoint temp file: {err}"),
+                ));
+            }
+        }
+    };
+
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(VibexError::storage(
+            "operator_endpoint_write_failed",
+            format!("failed to write operator endpoint file: {err}"),
+        ));
+    }
+    drop(file);
+
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(VibexError::storage(
+            "operator_endpoint_write_failed",
+            format!("failed to rename operator endpoint file: {err}"),
+        ));
     }
     Ok(path)
 }
@@ -5650,5 +5701,95 @@ pub(crate) mod tests {
 
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_operator_endpoint_file_is_atomic_owner_only_and_handles_concurrency() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-operator-endpoint-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = write_operator_endpoint_file(&dir, "http://127.0.0.1:41001")
+            .expect("initial atomic write");
+        assert_eq!(path, operator_endpoint_file_path(&dir));
+        let record = read_operator_endpoint_file(&dir).expect("read initial record");
+        assert_eq!(record.endpoint, "http://127.0.0.1:41001");
+        assert_eq!(record.pid, std::process::id());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "endpoint file must be created with 0600");
+            // Loosen permissions on the old inode and verify overwrite replaces it with a 0600 inode.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        write_operator_endpoint_file(&dir, "http://127.0.0.1:41002").expect("atomic overwrite");
+        let updated = read_operator_endpoint_file(&dir).expect("read overwritten record");
+        assert_eq!(updated.endpoint, "http://127.0.0.1:41002");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "overwritten endpoint file must keep 0600");
+        }
+
+        let assert_no_tmp = |root: &Path| {
+            let leftovers: Vec<String> = std::fs::read_dir(root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".tmp."))
+                .collect();
+            assert!(leftovers.is_empty(), "unexpected temp files: {leftovers:?}");
+        };
+        assert_no_tmp(&dir);
+
+        // Concurrent writers and readers must never observe truncated JSON or leave temp files.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for w in 0..4 {
+            let dir = dir.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..40 {
+                    let url = format!("http://127.0.0.1:{}", 42000 + w * 100 + iter);
+                    write_operator_endpoint_file(&dir, &url).expect("concurrent write");
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let dir = dir.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..80 {
+                    let rec = read_operator_endpoint_file(&dir)
+                        .expect("concurrent reader must always see valid complete JSON");
+                    assert!(
+                        rec.endpoint.starts_with("http://127.0.0.1:"),
+                        "unexpected endpoint value: {}",
+                        rec.endpoint
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread join");
+        }
+        assert_no_tmp(&dir);
+
+        // When rename fails (e.g., target path is a directory), temp file must be cleaned up.
+        let fail_dir = dir.join("rename-fail");
+        std::fs::create_dir_all(operator_endpoint_file_path(&fail_dir)).unwrap();
+        let err = write_operator_endpoint_file(&fail_dir, "http://127.0.0.1:43000")
+            .expect_err("rename over directory must fail");
+        assert_eq!(err.code, "operator_endpoint_write_failed");
+        assert_no_tmp(&fail_dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

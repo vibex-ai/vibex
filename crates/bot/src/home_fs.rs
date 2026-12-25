@@ -15,6 +15,7 @@
 //!   - `scratch/` (ephemeral scratch workspace)
 
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -141,13 +142,28 @@ impl BotHomeFs {
         }
         self.sync_soul_mirror(&paths, soul)?;
         self.write_managed_agents_md(&paths, bot_name)?;
-        if !paths.memory_md_path.exists() {
-            fs::write(&paths.memory_md_path, "# Memory\n").map_err(|err| {
-                VibexError::storage(
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&paths.memory_md_path)
+        {
+            Ok(mut file) => {
+                file.write_all(b"# Memory\n")
+                    .and_then(|()| file.sync_all())
+                    .map_err(|err| {
+                        VibexError::storage(
+                            "bot_memory_init_failed",
+                            format!("failed to initialize MEMORY.md: {err}"),
+                        )
+                    })?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(VibexError::storage(
                     "bot_memory_init_failed",
                     format!("failed to initialize MEMORY.md: {err}"),
-                )
-            })?;
+                ));
+            }
         }
         Ok(paths)
     }
@@ -166,7 +182,7 @@ impl BotHomeFs {
                 format!("failed to create meta dir: {err}"),
             )
         })?;
-        atomic_write(&paths.soul_path, soul.as_bytes())?;
+        atomic_write_with_mode(&paths.soul_path, soul.as_bytes(), true)?;
         set_owner_only_permissions(&paths.soul_path)?;
         Ok(sha256_hex(soul.as_bytes()))
     }
@@ -308,6 +324,14 @@ pub(crate) fn sanitize_filename_component(input: &str) -> String {
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> VibexResult<()> {
+    atomic_write_with_mode(path, bytes, false)
+}
+
+pub(crate) fn atomic_write_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    owner_only: bool,
+) -> VibexResult<()> {
     let parent = path.parent().ok_or_else(|| {
         VibexError::storage("bot_atomic_write_failed", "missing parent directory")
     })?;
@@ -322,12 +346,31 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> VibexResult<()> {
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         uuid::Uuid::new_v4()
     ));
-    fs::write(&tmp, bytes).map_err(|err| {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if owner_only {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = owner_only;
+
+    let mut file = options.open(&tmp).map_err(|err| {
         VibexError::storage(
             "bot_atomic_write_failed",
-            format!("failed to write temp file {}: {err}", tmp.display()),
+            format!("failed to create temp file {}: {err}", tmp.display()),
         )
     })?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(VibexError::storage(
+            "bot_atomic_write_failed",
+            format!("failed to write temp file {}: {err}", tmp.display()),
+        ));
+    }
+    drop(file);
     fs::rename(&tmp, path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         VibexError::storage(
@@ -402,6 +445,138 @@ mod tests {
         let drift = fs_mgr.detect_soul_drift(&paths, &db_hash).unwrap().unwrap();
         assert_ne!(drift.disk_sha256, drift.db_sha256);
         assert!(drift.disk_content.contains("Edited externally"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_soul_mirror_sets_owner_only_permissions_without_tmp_leftovers() {
+        let root = std::env::temp_dir().join(format!("vibex-bot-soul-{}", uuid::Uuid::new_v4()));
+        let fs_mgr = BotHomeFs::new(root.clone());
+        let paths = fs_mgr.paths_for_slug("secure-bot");
+
+        let hash1 = fs_mgr
+            .sync_soul_mirror(&paths, "# Soul v1\n")
+            .expect("initial soul sync");
+        assert_eq!(hash1, sha256_hex(b"# Soul v1\n"));
+        assert_eq!(fs::read_to_string(&paths.soul_path).unwrap(), "# Soul v1\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&paths.soul_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            // Loosen mode on the existing inode and verify replacement still produces 0600.
+            fs::set_permissions(&paths.soul_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let hash2 = fs_mgr
+            .sync_soul_mirror(&paths, "# Soul v2\n")
+            .expect("overwrite soul sync");
+        assert_eq!(hash2, sha256_hex(b"# Soul v2\n"));
+        assert_eq!(fs::read_to_string(&paths.soul_path).unwrap(), "# Soul v2\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&paths.soul_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let leftovers: Vec<String> = fs::read_dir(&paths.meta_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_on_rename_failure() {
+        let root =
+            std::env::temp_dir().join(format!("vibex-bot-atomic-fail-{}", uuid::Uuid::new_v4()));
+        let target_dir = root.join("occupied-target");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let err1 = atomic_write(&target_dir, b"payload").expect_err("rename over dir must fail");
+        assert_eq!(err1.code, "bot_atomic_write_failed");
+        let err2 = atomic_write_with_mode(&target_dir, b"secret", true)
+            .expect_err("owner-only rename over dir must fail");
+        assert_eq!(err2.code, "bot_atomic_write_failed");
+
+        let leftovers: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files must be cleaned up on failure: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_bot_layout_preserves_existing_memory_md_under_concurrent_calls() {
+        let root =
+            std::env::temp_dir().join(format!("vibex-bot-memory-race-{}", uuid::Uuid::new_v4()));
+        let fs_mgr = BotHomeFs::new(root.clone());
+
+        // 1. Existing MEMORY.md content must never be overwritten by concurrent layout ensures.
+        let paths = fs_mgr
+            .ensure_bot_layout("race-bot", "Race Bot", "# Soul\n")
+            .expect("initial layout");
+        let custom_memory = "# Memory\n- Persistent user fact that must survive.\n";
+        fs::write(&paths.memory_md_path, custom_memory).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let mgr = fs_mgr.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..10 {
+                        mgr.ensure_bot_layout("race-bot", "Race Bot", "# Soul\n")
+                            .expect("concurrent ensure_bot_layout");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("thread join");
+        }
+        assert_eq!(
+            fs::read_to_string(&paths.memory_md_path).unwrap(),
+            custom_memory
+        );
+
+        // 2. Concurrent cold initialization of a brand-new slug must all succeed cleanly.
+        let barrier2 = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles2: Vec<_> = (0..8)
+            .map(|_| {
+                let mgr = fs_mgr.clone();
+                let barrier = std::sync::Arc::clone(&barrier2);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    mgr.ensure_bot_layout("cold-bot", "Cold Bot", "# Cold\n")
+                        .expect("concurrent cold ensure_bot_layout");
+                })
+            })
+            .collect();
+        for handle in handles2 {
+            handle.join().expect("thread join");
+        }
+        let cold_paths = fs_mgr.paths_for_slug("cold-bot");
+        assert_eq!(
+            fs::read_to_string(&cold_paths.memory_md_path).unwrap(),
+            "# Memory\n"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

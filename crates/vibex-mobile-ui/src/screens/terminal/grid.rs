@@ -38,9 +38,124 @@ use crate::{screens::session, theme};
 /// before resizing the emulator and notifying the PTY.
 const RESIZE_SETTLE: Duration = Duration::from_millis(60);
 
+/// Maximum number of `(css_font, grapheme)` entries retained in the engine
+/// thread's glyph advance cache.
+const MAX_GLYPH_ADVANCE_ENTRIES: usize = 2048;
+
+/// Bounded two-level LRU glyph advance cache keyed by `(font, grapheme)`.
+///
+/// Cache hits borrow `&str` against nested `HashMap<String, _>` buckets with
+/// zero heap allocations, and capacity overflow evicts only the least-recently-
+/// used entry while pruning emptied outer font buckets.
+struct GlyphAdvanceCache {
+    capacity: usize,
+    next_stamp: u64,
+    total_entries: usize,
+    by_font: HashMap<String, HashMap<String, (f32, u64)>>,
+}
+
+impl GlyphAdvanceCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            next_stamp: 0,
+            total_entries: 0,
+            by_font: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, font: &str, grapheme: &str) -> Option<f32> {
+        let entry = self.by_font.get_mut(font)?.get_mut(grapheme)?;
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        entry.1 = self.next_stamp;
+        Some(entry.0)
+    }
+
+    fn insert(&mut self, font: &str, grapheme: &str, width: f32) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(entry) = self
+            .by_font
+            .get_mut(font)
+            .and_then(|glyphs| glyphs.get_mut(grapheme))
+        {
+            self.next_stamp = self.next_stamp.wrapping_add(1);
+            *entry = (width, self.next_stamp);
+            return;
+        }
+        while self.total_entries >= self.capacity {
+            if !self.evict_lru() {
+                break;
+            }
+        }
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        let stamp = self.next_stamp;
+        if let Some(glyphs) = self.by_font.get_mut(font) {
+            glyphs.insert(grapheme.to_owned(), (width, stamp));
+        } else {
+            let mut glyphs = HashMap::new();
+            glyphs.insert(grapheme.to_owned(), (width, stamp));
+            self.by_font.insert(font.to_owned(), glyphs);
+        }
+        self.total_entries += 1;
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let oldest = self
+            .by_font
+            .iter()
+            .flat_map(|(font, glyphs)| {
+                glyphs
+                    .iter()
+                    .map(move |(grapheme, &(_, stamp))| (stamp, font.as_str(), grapheme.as_str()))
+            })
+            .min_by_key(|&(stamp, _, _)| stamp)
+            .map(|(_, font, grapheme)| (font.to_owned(), grapheme.to_owned()));
+        let Some((font_key, grapheme_key)) = oldest else {
+            return false;
+        };
+        let mut remove_font_bucket = false;
+        if let Some(glyphs) = self.by_font.get_mut(&font_key)
+            && glyphs.remove(&grapheme_key).is_some()
+        {
+            self.total_entries = self.total_entries.saturating_sub(1);
+            remove_font_bucket = glyphs.is_empty();
+        }
+        if remove_font_bucket {
+            self.by_font.remove(&font_key);
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.by_font.clear();
+        self.total_entries = 0;
+        self.next_stamp = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.total_entries
+    }
+
+    #[cfg(test)]
+    fn font_bucket_count(&self) -> usize {
+        self.by_font.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, font: &str, grapheme: &str) -> bool {
+        self.by_font
+            .get(font)
+            .is_some_and(|glyphs| glyphs.contains_key(grapheme))
+    }
+}
+
 thread_local! {
     /// Cached glyph advances per `(css_font, grapheme)` for the engine thread.
-    static ADVANCES: RefCell<HashMap<(String, String), f32>> = RefCell::new(HashMap::new());
+    static ADVANCES: RefCell<GlyphAdvanceCache> =
+        RefCell::new(GlyphAdvanceCache::new(MAX_GLYPH_ADVANCE_ENTRIES));
     /// Live font revision signals for mounted terminal grids, bumped when
     /// bundled fonts finish registering asynchronously at startup.
     static FONT_REVISIONS: RefCell<Vec<Signal<u64>>> = const { RefCell::new(Vec::new()) };
@@ -49,7 +164,7 @@ thread_local! {
 /// Clears cached glyph advances and prompts any mounted terminal grid to
 /// re-measure its cell width (called after bundled fonts register at startup).
 pub fn notify_terminal_fonts_ready() {
-    ADVANCES.with_borrow_mut(HashMap::clear);
+    ADVANCES.with_borrow_mut(GlyphAdvanceCache::clear);
     FONT_REVISIONS.with_borrow(|signals| {
         for &rev in signals {
             rev.update(|v| *v = v.wrapping_add(1));
@@ -830,17 +945,11 @@ fn font_css(family: &str, size: Points) -> String {
 }
 
 fn glyph_advance(font: &str, grapheme: &str) -> f32 {
-    let key = (font.to_owned(), grapheme.to_owned());
-    if let Some(width) = ADVANCES.with_borrow(|cache| cache.get(&key).copied()) {
+    if let Some(width) = ADVANCES.with_borrow_mut(|cache| cache.get(font, grapheme)) {
         return width;
     }
     let width = measure_text(font, grapheme).0;
-    ADVANCES.with_borrow_mut(|cache| {
-        if cache.len() > 2048 {
-            cache.clear();
-        }
-        cache.insert(key, width);
-    });
+    ADVANCES.with_borrow_mut(|cache| cache.insert(font, grapheme, width));
     width
 }
 
@@ -910,5 +1019,61 @@ mod tests {
             cell(12, 1, "o"),
         ];
         assert_eq!(find_match_columns(&cells, "hello"), vec![(0, 5), (8, 5)]);
+    }
+
+    #[test]
+    fn glyph_advance_cache_evicts_lru_incrementally_and_preserves_hot_entries() {
+        let mut cache = GlyphAdvanceCache::new(3);
+        cache.insert("13px monospace", "a", 7.5);
+        cache.insert("13px monospace", "b", 8.0);
+        cache.insert("13px monospace", "中", 15.0);
+        assert_eq!(cache.len(), 3);
+
+        // Touch `"a"` so `"b"` becomes the least-recently-used entry.
+        assert_eq!(cache.get("13px monospace", "a"), Some(7.5));
+
+        cache.insert("13px monospace", "\u{e0b0}", 12.0);
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains("13px monospace", "b"));
+        assert!(cache.contains("13px monospace", "a"));
+        assert!(cache.contains("13px monospace", "中"));
+        assert!(cache.contains("13px monospace", "\u{e0b0}"));
+
+        // Updating an existing key refreshes recency without evicting or growing count.
+        cache.insert("13px monospace", "中", 15.5);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get("13px monospace", "中"), Some(15.5));
+
+        // Sustained overflow keeps a frequently accessed hot glyph cached.
+        for i in 0..32 {
+            assert_eq!(cache.get("13px monospace", "a"), Some(7.5));
+            cache.insert("13px monospace", &format!("g{i}"), 9.0 + i as f32);
+            assert_eq!(cache.len(), 3);
+        }
+        assert!(cache.contains("13px monospace", "a"));
+    }
+
+    #[test]
+    fn glyph_advance_cache_drops_empty_font_buckets_after_eviction() {
+        let mut cache = GlyphAdvanceCache::new(2);
+        cache.insert("12px OldFont", "x", 7.0);
+        cache.insert("13px NewFont", "a", 8.0);
+        assert_eq!(cache.font_bucket_count(), 2);
+
+        // Make `"13px NewFont"`'s entry hotter than `"12px OldFont"`.
+        assert_eq!(cache.get("13px NewFont", "a"), Some(8.0));
+
+        // Inserting another glyph in NewFont evicts `"12px OldFont"`'s only glyph
+        // and must prune the now-empty outer font bucket.
+        cache.insert("13px NewFont", "b", 8.5);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains("12px OldFont", "x"));
+        assert_eq!(cache.font_bucket_count(), 1);
+        assert_eq!(cache.get("13px NewFont", "a"), Some(8.0));
+        assert_eq!(cache.get("13px NewFont", "b"), Some(8.5));
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.font_bucket_count(), 0);
     }
 }

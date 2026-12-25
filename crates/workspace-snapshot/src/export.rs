@@ -10,8 +10,8 @@
 //! (`transfer.json`), so it survives a restart of the source runtime.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -184,7 +184,17 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> VibexResult<()> {
         ".{file_name}.{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
-    fs::write(&temp, bytes).map_err(|error| io_error("snapshot_write_failed", &temp, &error))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| io_error("snapshot_write_failed", &temp, &error))?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(io_error("snapshot_write_failed", &temp, &error));
+    }
+    drop(file);
     if let Err(error) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
         return Err(io_error("snapshot_write_failed", path, &error));
@@ -1136,5 +1146,34 @@ mod tests {
             .collect();
         assert_eq!(left, std::slice::from_ref(&id));
         wait_ready(&restarted, &me, &id);
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_content_and_cleans_up_tmp_on_rename_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("manifest.json");
+
+        write_file_atomic(&target, b"{\"v\":1}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":1}");
+        write_file_atomic(&target, b"{\"v\":2}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":2}");
+
+        // Rename fails when the target path is an existing directory; temp file must be removed.
+        let occupied = temp.path().join("occupied-dir");
+        fs::create_dir_all(&occupied).unwrap();
+        let err = write_file_atomic(&occupied, b"{\"v\":3}")
+            .expect_err("rename over existing directory must fail");
+        assert_eq!(err.code, "snapshot_write_failed");
+
+        let leftovers: Vec<String> = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files must not remain on disk: {leftovers:?}"
+        );
     }
 }

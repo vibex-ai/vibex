@@ -266,8 +266,7 @@ fn pack_into(
         return Err(limit_exceeded("manifest_bytes"));
     }
     let manifest_path = output_dir.join(MANIFEST_FILE_NAME);
-    fs::write(&manifest_path, json)
-        .map_err(|error| io_error("snapshot_write_failed", &manifest_path, &error))?;
+    crate::export::write_file_atomic(&manifest_path, &json)?;
     Ok(PackedSnapshot {
         dir: output_dir.to_path_buf(),
         manifest,
@@ -1129,5 +1128,55 @@ mod tests {
         assert_eq!(parsed[0].branch.as_deref(), Some("main"));
         assert!(parsed[1].detached && parsed[1].locked);
         assert!(parsed[2].prunable);
+    }
+
+    #[test]
+    fn pack_workspace_snapshot_writes_manifest_atomically_without_tmp_leftovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Fixture")
+                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Fixture")
+                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+                .output()
+                .expect("spawn git");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("hello.txt"), b"hello\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+
+        let out_dir = temp.path().join("packed");
+        let packed = pack_workspace_snapshot(
+            &repo,
+            &out_dir,
+            &PackOptions::new(temp.path().join("staging")),
+        )
+        .expect("pack snapshot");
+        let loaded = crate::read_manifest(&out_dir).expect("read packed manifest");
+        assert_eq!(loaded.snapshot_id, packed.manifest.snapshot_id);
+
+        let entries: Vec<String> = fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().all(|name| !name.ends_with(".tmp")),
+            "unexpected temp files alongside manifest.json: {entries:?}"
+        );
+        assert!(entries.iter().any(|name| name == MANIFEST_FILE_NAME));
     }
 }
