@@ -205,7 +205,8 @@ use vibex_core::{
     TimelineTurnStart, UserMessageDelivery, UserMessagePayload, VIBEX_USE_MAX_MENTIONS,
     VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, VibexUseMention,
     VibexUsePresentationCapability, VibexUseUnavailableReason, WorkspaceMode, WorkspaceRecord,
-    agent_session_turn_requires_continuation, latest_timeline_turn_ended_normally,
+    agent_session_turn_requires_continuation, is_auto_continue_terminal_error_code,
+    latest_timeline_turn_blocks_auto_continue, latest_timeline_turn_ended_normally,
     latest_timeline_turn_was_explicitly_cancelled, managed_worktree_name_slug,
     normalize_agent_session_title, unix_timestamp_ms,
 };
@@ -1690,6 +1691,15 @@ const AUTO_CONTINUE_PROBE_MAX_ATTEMPTS: u8 = 3;
 const RUNTIME_CASCADE_PROJECTION_MEMO_LIMIT: usize = 8;
 const AUTO_CONTINUE_COUNTDOWN_SECONDS: u8 = 5;
 const AUTO_CONTINUE_TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum consecutive failed auto-continue attempts with the same error code
+/// before the circuit breaker stops retrying automatically.
+const AUTO_CONTINUE_MAX_CONSECUTIVE_IDENTICAL_FAILURES: u8 = 3;
+/// Maximum total consecutive failed auto-continue attempts across alternating
+/// error codes before the circuit breaker stops retrying automatically.
+const AUTO_CONTINUE_MAX_TOTAL_CONSECUTIVE_FAILURES: u8 = 6;
+/// Backoff countdown durations (seconds) indexed by consecutive failed
+/// auto-continue attempts.
+const AUTO_CONTINUE_FAILURE_BACKOFF_SECONDS: &[u8] = &[AUTO_CONTINUE_COUNTDOWN_SECONDS, 15, 45];
 const SIDEBAR_AUTO_ARCHIVE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Archived sessions one page of the archived-sessions page holds.
 ///
@@ -2194,6 +2204,55 @@ struct AutoContinueTurnStatus {
     /// treat the revision as unjudged rather than auto-dispatching.
     confirmed_no_turn: bool,
     explicitly_cancelled: bool,
+    /// Whether the latest unfinished turn ended in a non-recoverable or
+    /// turn-fence error that automatic continuation must not retry.
+    blocked_by_terminal_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct AutoContinueFailureState {
+    last_error_code: Option<String>,
+    consecutive_same_error: u8,
+    total_consecutive_failures: u8,
+    circuit_broken: bool,
+}
+
+impl AutoContinueFailureState {
+    fn record_failure(&mut self, error_code: Option<&str>) {
+        let normalized = error_code
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .map(str::to_ascii_lowercase);
+        self.total_consecutive_failures = self.total_consecutive_failures.saturating_add(1);
+        if normalized.is_some() && self.last_error_code == normalized {
+            self.consecutive_same_error = self.consecutive_same_error.saturating_add(1);
+        } else {
+            self.last_error_code = normalized;
+            self.consecutive_same_error = 1;
+        }
+        let terminal = self
+            .last_error_code
+            .as_deref()
+            .is_some_and(is_auto_continue_terminal_error_code);
+        if terminal
+            || self.consecutive_same_error >= AUTO_CONTINUE_MAX_CONSECUTIVE_IDENTICAL_FAILURES
+            || self.total_consecutive_failures >= AUTO_CONTINUE_MAX_TOTAL_CONSECUTIVE_FAILURES
+        {
+            self.circuit_broken = true;
+        }
+    }
+
+    fn next_countdown_seconds(&self) -> u8 {
+        let index = usize::from(self.total_consecutive_failures).min(
+            AUTO_CONTINUE_FAILURE_BACKOFF_SECONDS
+                .len()
+                .saturating_sub(1),
+        );
+        AUTO_CONTINUE_FAILURE_BACKOFF_SECONDS
+            .get(index)
+            .copied()
+            .unwrap_or(AUTO_CONTINUE_COUNTDOWN_SECONDS)
+    }
 }
 
 impl AutoContinueTurnStatus {
@@ -17280,6 +17339,9 @@ pub struct VibexWorkbench {
     auto_continue_paused_turn_session_ids: BTreeSet<String>,
     auto_continue_handled_turns: BTreeMap<String, i64>,
     auto_continue_turn_statuses: BTreeMap<String, AutoContinueTurnStatus>,
+    /// Consecutive automatic continuation failures per session, used to back
+    /// off retry countdowns and circuit-break repeated identical failures.
+    auto_continue_failure_states: BTreeMap<String, AutoContinueFailureState>,
     /// The revision each session's last completion probe was issued for, when,
     /// and how many attempts that revision has spent. A probe that cannot
     /// answer for a revision must be retried on a backoff rather than re-issued
@@ -19595,6 +19657,7 @@ impl VibexWorkbench {
             auto_continue_paused_turn_session_ids: auto_continue_stopped_session_ids,
             auto_continue_handled_turns: BTreeMap::new(),
             auto_continue_turn_statuses: BTreeMap::new(),
+            auto_continue_failure_states: BTreeMap::new(),
             auto_continue_probe_attempts: BTreeMap::new(),
             auto_continue_probe_tasks: BTreeMap::new(),
             auto_continue_countdowns: BTreeMap::new(),
@@ -42535,12 +42598,27 @@ impl VibexWorkbench {
         ended_normally: Option<bool>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let (explicitly_cancelled, blocked_by_terminal_error) = if self
+            .timeline
+            .session_id
+            .as_ref()
+            .is_some_and(|timeline_session_id| {
+                timeline_session_id == session_id && !self.timeline.needs_authoritative_refetch
+            }) {
+            (
+                latest_timeline_turn_was_explicitly_cancelled(&self.timeline.items),
+                latest_timeline_turn_blocks_auto_continue(&self.timeline.items),
+            )
+        } else {
+            (false, false)
+        };
         self.cache_auto_continue_turn_status_detailed(
             session_id,
             session_updated_at_ms,
             ended_normally,
             false,
-            false,
+            explicitly_cancelled,
+            blocked_by_terminal_error,
             cx,
         )
     }
@@ -42560,10 +42638,12 @@ impl VibexWorkbench {
             ended_normally,
             false,
             explicitly_cancelled,
+            false,
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cache_auto_continue_turn_status_detailed(
         &mut self,
         session_id: &VibexSessionId,
@@ -42571,6 +42651,7 @@ impl VibexWorkbench {
         ended_normally: Option<bool>,
         confirmed_no_turn: bool,
         explicitly_cancelled: bool,
+        blocked_by_terminal_error: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(session) = self.registered_session(session_id.as_str()) else {
@@ -42595,6 +42676,10 @@ impl VibexWorkbench {
         // because its next load ran before the next probe did.
         let judged_revision = ended_normally.is_some();
         let confirmed_no_turn = !judged_revision && confirmed_no_turn;
+        if ended_normally == Some(true) {
+            self.auto_continue_failure_states
+                .remove(session_id.as_str());
+        }
         let keeps_cached_verdict = !judged_revision
             && !confirmed_no_turn
             && self
@@ -42617,6 +42702,7 @@ impl VibexWorkbench {
                         ended_normally,
                         confirmed_no_turn,
                         explicitly_cancelled,
+                        blocked_by_terminal_error,
                     },
                 )
                 .is_none_or(|previous| {
@@ -42624,6 +42710,7 @@ impl VibexWorkbench {
                         || previous.ended_normally != ended_normally
                         || previous.confirmed_no_turn != confirmed_no_turn
                         || previous.explicitly_cancelled != explicitly_cancelled
+                        || previous.blocked_by_terminal_error != blocked_by_terminal_error
                 })
         };
         if judged_revision
@@ -42820,47 +42907,55 @@ impl VibexWorkbench {
                         }
                         this.auto_continue_probe_tasks.remove(&task_probe_key);
 
-                        let (ended_normally, confirmed_no_turn, explicitly_cancelled) =
-                            match outcome {
-                                Ok(Ok(page)) if page.session_id == probe_session_id => {
-                                    let ended = latest_timeline_turn_ended_normally(&page.items);
-                                    let confirmed_empty = ended.is_none() && !page.has_older;
+                        let (
+                            ended_normally,
+                            confirmed_no_turn,
+                            explicitly_cancelled,
+                            blocked_by_terminal_error,
+                        ) = match outcome {
+                            Ok(Ok(page)) if page.session_id == probe_session_id => {
+                                let ended = latest_timeline_turn_ended_normally(&page.items);
+                                let confirmed_empty = ended.is_none() && !page.has_older;
+                                (
+                                    ended,
+                                    confirmed_empty,
+                                    latest_timeline_turn_was_explicitly_cancelled(&page.items),
+                                    latest_timeline_turn_blocks_auto_continue(&page.items),
+                                )
+                            }
+                            _ => this
+                                .timeline
+                                .session_id
+                                .as_ref()
+                                .filter(|timeline_session_id| {
+                                    *timeline_session_id == &probe_session_id
+                                        && !this.timeline.needs_authoritative_refetch
+                                })
+                                .map(|_| {
+                                    let ended =
+                                        latest_timeline_turn_ended_normally(&this.timeline.items);
+                                    let confirmed_empty =
+                                        ended.is_none() && !this.timeline_has_older;
                                     (
                                         ended,
                                         confirmed_empty,
-                                        latest_timeline_turn_was_explicitly_cancelled(&page.items),
-                                    )
-                                }
-                                _ => this
-                                    .timeline
-                                    .session_id
-                                    .as_ref()
-                                    .filter(|timeline_session_id| {
-                                        *timeline_session_id == &probe_session_id
-                                            && !this.timeline.needs_authoritative_refetch
-                                    })
-                                    .map(|_| {
-                                        let ended = latest_timeline_turn_ended_normally(
+                                        latest_timeline_turn_was_explicitly_cancelled(
                                             &this.timeline.items,
-                                        );
-                                        let confirmed_empty =
-                                            ended.is_none() && !this.timeline_has_older;
-                                        (
-                                            ended,
-                                            confirmed_empty,
-                                            latest_timeline_turn_was_explicitly_cancelled(
-                                                &this.timeline.items,
-                                            ),
-                                        )
-                                    })
-                                    .unwrap_or((None, false, false)),
-                            };
+                                        ),
+                                        latest_timeline_turn_blocks_auto_continue(
+                                            &this.timeline.items,
+                                        ),
+                                    )
+                                })
+                                .unwrap_or((None, false, false, false)),
+                        };
                         let changed = this.cache_auto_continue_turn_status_detailed(
                             &probe_session_id,
                             session_updated_at_ms,
                             ended_normally,
                             confirmed_no_turn,
                             explicitly_cancelled,
+                            blocked_by_terminal_error,
                             cx,
                         );
                         this.schedule_composer_queue_flush(cx);
@@ -43057,6 +43152,8 @@ impl VibexWorkbench {
                 .remove(session_id.as_str());
             self.lift_auto_continue_stop(session_id.as_str());
             self.auto_continue_handled_turns.remove(session_id.as_str());
+            self.auto_continue_failure_states
+                .remove(session_id.as_str());
             self.auto_continue_paused_session_ids
                 .remove(session_id.as_str());
             if newly_enabled {
@@ -43068,6 +43165,8 @@ impl VibexWorkbench {
                 .remove(session_id.as_str());
             self.lift_auto_continue_stop(session_id.as_str());
             self.auto_continue_handled_turns.remove(session_id.as_str());
+            self.auto_continue_failure_states
+                .remove(session_id.as_str());
             self.auto_continue_paused_session_ids
                 .remove(session_id.as_str());
             self.auto_continue_probe_tasks.remove(session_id.as_str());
@@ -43123,8 +43222,15 @@ impl VibexWorkbench {
             .contains_key(session_id.as_str());
         let blocked_by_delegation = self.auto_continue_blocked_by_delegation(session_id);
         let explicitly_cancelled = cached_status.is_some_and(|status| status.explicitly_cancelled);
+        let blocked_by_terminal_error =
+            cached_status.is_some_and(|status| status.blocked_by_terminal_error);
+        let circuit_broken = self
+            .auto_continue_failure_states
+            .get(session_id.as_str())
+            .is_some_and(|state| state.circuit_broken);
         if self.auto_continue_enabled(session_id)
             && !blocked_by_delegation
+            && !circuit_broken
             && matches!(
                 session_state,
                 AgentSessionState::Idle | AgentSessionState::Error
@@ -43150,6 +43256,8 @@ impl VibexWorkbench {
         let should_start = !steering_dispatch_pending
             && !blocked_by_delegation
             && !explicitly_cancelled
+            && !blocked_by_terminal_error
+            && !circuit_broken
             && auto_continue_should_start(
                 self.auto_continue_enabled(session_id),
                 session_state,
@@ -43331,12 +43439,17 @@ impl VibexWorkbench {
     ) {
         self.cancel_auto_continue_countdown(&session_id);
         let session_key = session_id.as_str().to_string();
+        let remaining_seconds = self
+            .auto_continue_failure_states
+            .get(&session_key)
+            .map(AutoContinueFailureState::next_countdown_seconds)
+            .unwrap_or(AUTO_CONTINUE_COUNTDOWN_SECONDS);
         self.auto_continue_countdowns.insert(
             session_key.clone(),
             AutoContinueCountdown {
                 session_id: session_id.clone(),
                 session_updated_at_ms,
-                remaining_seconds: AUTO_CONTINUE_COUNTDOWN_SECONDS,
+                remaining_seconds,
             },
         );
         let timer_session_id = session_id.clone();
@@ -43378,8 +43491,15 @@ impl VibexWorkbench {
         let countdown_is_current = current_session.is_some_and(|session| {
             let cached_status =
                 self.cached_auto_continue_turn_status(session_id, session.updated_at_ms);
+            let circuit_broken = self
+                .auto_continue_failure_states
+                .get(session_id.as_str())
+                .is_some_and(|state| state.circuit_broken);
             !self.auto_continue_blocked_by_delegation(session_id)
-                && !cached_status.is_some_and(|status| status.explicitly_cancelled)
+                && !circuit_broken
+                && !cached_status.is_some_and(|status| {
+                    status.explicitly_cancelled || status.blocked_by_terminal_error
+                })
                 && auto_continue_should_start(
                     self.auto_continue_enabled(session_id),
                     session.state,
@@ -43547,6 +43667,8 @@ impl VibexWorkbench {
         // so the durably recorded hold goes with the in-memory one.
         self.lift_auto_continue_stop(session_id.as_str());
         self.auto_continue_handled_turns.remove(session_id.as_str());
+        self.auto_continue_failure_states
+            .remove(session_id.as_str());
         self.queue_ui_state();
         self.invalidate_sidebar_projection_cache();
         self.publish_sidebar_invalidation();
@@ -59597,6 +59719,8 @@ impl VibexWorkbench {
             provenance: vibex_core::MessageProvenance::HumanInput,
         });
         self.set_session_turn_pending(&session_id, true);
+        self.auto_continue_failure_states
+            .remove(session_id.as_str());
         let turn_generation = self.begin_session_turn_generation(&session_id);
         if delivery == UserMessageDelivery::Resend {
             self.mark_pending_turn_awaits_running_admission(&session_id);
@@ -59927,6 +60051,8 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let session_id = message.session_id.clone();
+        self.auto_continue_failure_states
+            .remove(session_id.as_str());
         if self.try_dispatch_bot_composer_message(
             &session_id,
             &message.text,
@@ -59986,6 +60112,8 @@ impl VibexWorkbench {
             provenance: vibex_core::MessageProvenance::HumanInput,
         });
         self.set_session_turn_pending(&session_id, true);
+        self.auto_continue_failure_states
+            .remove(session_id.as_str());
         let turn_generation = self.begin_session_turn_generation(&session_id);
         if behavior == ComposerQueueDispatchBehavior::AfterInterrupt {
             self.mark_pending_turn_awaits_running_admission(&session_id);
@@ -66097,6 +66225,7 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let is_automatic = expected_turn_updated_at_ms.is_some();
         self.cancel_auto_continue_countdown(&session_id);
         self.auto_continue_handled_turns
             .insert(session_id.as_str().to_string(), turn_updated_at_ms);
@@ -66105,6 +66234,10 @@ impl VibexWorkbench {
         self.set_session_turn_pending(&session_id, true);
         let turn_generation = self.begin_session_turn_generation(&session_id);
         // An explicit manual continuation is also a user reactivation.
+        if !is_automatic {
+            self.auto_continue_failure_states
+                .remove(session_id.as_str());
+        }
         if self.auto_continue_enabled(&session_id) {
             self.resume_auto_continue(&session_id, cx);
         }
@@ -66153,6 +66286,20 @@ impl VibexWorkbench {
                     if let Ok((_, Some(session))) = &outcome {
                         this.upsert_session_snapshot(session.clone());
                         this.reconcile_sidebar_state();
+                    }
+                    if continuation_completed {
+                        this.auto_continue_failure_states
+                            .remove(continued_session_id.as_str());
+                    } else if is_automatic {
+                        let error_code = match &outcome {
+                            Ok((Err(error), _)) => Some(error.code.as_str()),
+                            Err(_) => Some("agent_continue_task_failed"),
+                            _ => None,
+                        };
+                        this.auto_continue_failure_states
+                            .entry(continued_session_id.as_str().to_string())
+                            .or_default()
+                            .record_failure(error_code);
                     }
                     this.set_session_turn_pending(&continued_session_id, false);
                     this.sync_auto_continue_for_session(&continued_session_id, cx);
@@ -163009,6 +163156,72 @@ mod tests {
             auto_continue_countdown_label(locale::ResolvedLocale::ZhTw, 5),
             "繼續（5 秒）"
         );
+    }
+
+    #[test]
+    fn auto_continue_failure_state_backs_off_and_circuit_breaks_identical_and_terminal_errors() {
+        let mut transient = AutoContinueFailureState::default();
+        assert_eq!(
+            transient.next_countdown_seconds(),
+            AUTO_CONTINUE_COUNTDOWN_SECONDS
+        );
+        assert!(!transient.circuit_broken);
+
+        transient.record_failure(Some("acp_rpc_error"));
+        assert!(!transient.circuit_broken);
+        assert_eq!(transient.next_countdown_seconds(), 15);
+
+        transient.record_failure(Some("acp_rpc_error"));
+        assert!(!transient.circuit_broken);
+        assert_eq!(transient.next_countdown_seconds(), 45);
+
+        transient.record_failure(Some("acp_rpc_error"));
+        assert!(
+            transient.circuit_broken,
+            "three identical failures must trip the auto-continue circuit breaker"
+        );
+
+        // Alternating different recoverable errors must also back off and cap.
+        let mut alternating = AutoContinueFailureState::default();
+        for index in 0..(AUTO_CONTINUE_MAX_TOTAL_CONSECUTIVE_FAILURES - 1) {
+            let code = if index % 2 == 0 { "error_a" } else { "error_b" };
+            alternating.record_failure(Some(code));
+            assert!(!alternating.circuit_broken);
+        }
+        alternating.record_failure(Some("error_b"));
+        assert!(alternating.circuit_broken);
+
+        // A turn-fence mismatch must stop immediately without waiting for retries.
+        let mut terminal = AutoContinueFailureState::default();
+        terminal.record_failure(Some("turn_execution_identity_mismatch"));
+        assert!(terminal.circuit_broken);
+    }
+
+    #[test]
+    fn auto_continue_sync_and_countdown_honor_terminal_error_and_circuit_breaker() {
+        let source = include_str!("app.rs");
+        let sync = source
+            .split_once("    fn sync_auto_continue_for_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn start_auto_continue_countdown("))
+            .map(|(body, _)| body)
+            .expect("auto-continue sync should remain inspectable");
+        assert!(sync.contains("blocked_by_terminal_error"));
+        assert!(sync.contains("circuit_broken"));
+
+        let start = source
+            .split_once("    fn start_auto_continue_countdown(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn tick_auto_continue_countdown("))
+            .map(|(body, _)| body)
+            .expect("auto-continue countdown start should remain inspectable");
+        assert!(start.contains("next_countdown_seconds"));
+
+        let tick = source
+            .split_once("    fn tick_auto_continue_countdown(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn pause_next_auto_continue("))
+            .map(|(body, _)| body)
+            .expect("auto-continue countdown tick should remain inspectable");
+        assert!(tick.contains("blocked_by_terminal_error"));
+        assert!(tick.contains("circuit_broken"));
     }
 
     #[test]

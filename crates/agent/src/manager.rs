@@ -8530,7 +8530,7 @@ impl AgentManager {
             TimelinePayload::Error(TimelineErrorPayload {
                 code: err.code.clone(),
                 message: provider_error_timeline_message(err),
-                recoverable: true,
+                recoverable: provider_error_is_recoverable(err),
             }),
             err.correlation_id.as_ref(),
             None,
@@ -9605,6 +9605,51 @@ fn describe_runtime_route(route: &vibex_core::AgentRuntimeRouteKey) -> String {
     )
 }
 
+fn provider_error_is_recoverable(err: &VibexError) -> bool {
+    !vibex_core::is_auto_continue_terminal_error_code(&err.code)
+}
+
+fn safe_fence_mismatch_diagnostic_summary(err: &VibexError) -> Option<String> {
+    if !matches!(
+        err.code.as_str(),
+        "turn_execution_identity_mismatch" | "message_submission_runtime_binding_mismatch"
+    ) {
+        return None;
+    }
+    let lookup = |key: &str| {
+        err.diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.key == key)
+            .map(|diagnostic| diagnostic.value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    // Only project product-level and boolean state diagnostics into the
+    // timeline. Internal binding ids, generation numbers, native session ids,
+    // and credentials must never enter public timeline rows.
+    let mut fields: Vec<String> = Vec::new();
+    for (key, label) in [
+        ("mismatchClauses", "clauses"),
+        ("attachmentState", "attachmentState"),
+        ("bindingState", "bindingState"),
+        ("sourceAvailable", "sourceAvailable"),
+        ("selectionMatches", "selectionMatches"),
+        ("converged", "converged"),
+        ("appliedGenerationMatches", "appliedGenerationMatches"),
+        ("requiredModel", "requiredModel"),
+        ("fencedModel", "fencedModel"),
+        ("effectiveModel", "effectiveModel"),
+        ("requiredMode", "requiredMode"),
+        ("effectiveMode", "effectiveMode"),
+        ("requiredReasoningEffort", "requiredReasoningEffort"),
+        ("effectiveReasoningEffort", "effectiveReasoningEffort"),
+    ] {
+        if let Some(value) = lookup(key) {
+            fields.push(format!("{label}={value}"));
+        }
+    }
+    (!fields.is_empty()).then(|| format!("diagnostics: {}", fields.join(", ")))
+}
+
 /// The timeline body for a provider failure: the runtime's own sentence, then
 /// the Agent's explanation of it.
 ///
@@ -9615,7 +9660,7 @@ fn describe_runtime_route(route: &vibex_core::AgentRuntimeRouteKey) -> String {
 /// relayed failure reads as "ACP agent returned a JSON-RPC error" and nothing
 /// else, which is the one thing that never identifies the fault.
 fn provider_error_timeline_message(err: &VibexError) -> String {
-    let mut details: Vec<&str> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
     for key in ["rpcMessage", "stderrSummary"] {
         let Some(detail) = err
             .diagnostics
@@ -9628,10 +9673,16 @@ fn provider_error_timeline_message(err: &VibexError) -> String {
         };
         // Some codes already carry the relayed text in their sentence; a
         // second copy would only make the row longer.
-        if err.message.contains(detail) || details.contains(&detail) {
+        if err.message.contains(detail) || details.iter().any(|existing| existing == detail) {
             continue;
         }
-        details.push(detail);
+        details.push(detail.to_string());
+    }
+    if let Some(summary) = safe_fence_mismatch_diagnostic_summary(err)
+        && !err.message.contains(&summary)
+        && !details.iter().any(|existing| existing == &summary)
+    {
+        details.push(summary);
     }
     if details.is_empty() {
         return err.message.clone();
@@ -11061,6 +11112,51 @@ mod tests {
             super::provider_error_timeline_message(&bare),
             "Agent authentication is required"
         );
+    }
+
+    #[test]
+    fn fence_mismatch_error_is_non_recoverable_and_persists_redacted_diagnostics() {
+        let fence_error = vibex_core::VibexError::conflict(
+            "turn_execution_identity_mismatch",
+            "ACP current attachment does not match the turn execution fence",
+        )
+        .with_diagnostic("mismatchClauses", "selection_mismatch,config_not_converged")
+        .with_diagnostic("fencedBinding", "binding_secret_123")
+        .with_diagnostic("attachmentBinding", "binding_secret_456")
+        .with_diagnostic("fencedGeneration", "52")
+        .with_diagnostic("attachmentGeneration", "51")
+        .with_diagnostic("appliedGeneration", "51")
+        .with_diagnostic("attachmentState", "Committed")
+        .with_diagnostic("sourceAvailable", "true")
+        .with_diagnostic("selectionMatches", "false")
+        .with_diagnostic("converged", "false")
+        .with_diagnostic("appliedGenerationMatches", "false")
+        .with_diagnostic("requiredModel", "remote-magpie/auto/deepseek-v4.1-flash")
+        .with_diagnostic("effectiveModel", "remote-magpie/auto/deepseek-v4.1-flash")
+        .with_diagnostic("requiredMode", "vibex-auto")
+        .with_diagnostic("effectiveMode", "<none>");
+
+        assert!(!super::provider_error_is_recoverable(&fence_error));
+        assert!(super::provider_error_is_recoverable(
+            &vibex_core::VibexError::provider("acp_rpc_error", "temporary network failure")
+        ));
+
+        let rendered = super::provider_error_timeline_message(&fence_error);
+        assert!(rendered.starts_with(
+            "ACP current attachment does not match the turn execution fence\n\ndiagnostics: "
+        ));
+        assert!(rendered.contains("clauses=selection_mismatch,config_not_converged"));
+        assert!(rendered.contains("converged=false"));
+        assert!(rendered.contains("requiredMode=vibex-auto"));
+        assert!(rendered.contains("effectiveMode=<none>"));
+        // Public timeline messages must never expose internal binding ids or
+        // raw activation generation numbers.
+        assert!(!rendered.contains("binding_secret_123"));
+        assert!(!rendered.contains("binding_secret_456"));
+        assert!(!rendered.contains("fencedBinding"));
+        assert!(!rendered.contains("attachmentBinding"));
+        assert!(!rendered.contains("fencedGeneration"));
+        assert!(!rendered.contains("attachmentGeneration"));
     }
 
     /// Attribution names a route model the way the Provider names it.

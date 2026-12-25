@@ -2435,6 +2435,68 @@ pub fn latest_timeline_turn_was_explicitly_cancelled(items: &[TimelineItem]) -> 
     })
 }
 
+/// Returns whether an error code represents a structural turn-fence or
+/// durable-binding conflict that cannot recover by replaying `continue_turn`.
+pub fn is_auto_continue_terminal_error_code(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_lowercase().as_str(),
+        "turn_execution_identity_mismatch"
+            | "turn_execution_identity_missing"
+            | "turn_execution_runtime_requirement_missing"
+            | "message_submission_runtime_binding_mismatch"
+            | "message_submission_runtime_binding_missing"
+            | "message_submission_runtime_gate_changed"
+    )
+}
+
+/// Returns the error code of the latest unfinished conversational turn when it
+/// terminated in a provider/agent error item.
+pub fn latest_timeline_turn_error_code(items: &[TimelineItem]) -> Option<&str> {
+    if latest_timeline_turn_ended_normally(items) == Some(true) {
+        return None;
+    }
+    let turn_items = latest_timeline_turn_slice(items)?;
+    let latest_item = turn_items.iter().rev().find(|item| {
+        matches!(
+            item.source,
+            TimelineSource::Agent | TimelineSource::Provider
+        ) && item.kind != TimelineItemKind::SystemNotice
+    })?;
+    match &latest_item.payload {
+        TimelinePayload::Error(error) => Some(error.code.as_str()),
+        _ => None,
+    }
+}
+
+/// Returns whether the latest unfinished conversational turn ended in a
+/// non-recoverable or fence-mismatch error that automatic continuation must
+/// not retry.
+///
+/// Manual continuation remains available so the user can retry explicitly
+/// after addressing the underlying runtime issue.
+pub fn latest_timeline_turn_blocks_auto_continue(items: &[TimelineItem]) -> bool {
+    if latest_timeline_turn_ended_normally(items) == Some(true) {
+        return false;
+    }
+    let Some(turn_items) = latest_timeline_turn_slice(items) else {
+        return false;
+    };
+    let Some(latest_item) = turn_items.iter().rev().find(|item| {
+        matches!(
+            item.source,
+            TimelineSource::Agent | TimelineSource::Provider
+        ) && item.kind != TimelineItemKind::SystemNotice
+    }) else {
+        return false;
+    };
+    match &latest_item.payload {
+        TimelinePayload::Error(error) => {
+            !error.recoverable || is_auto_continue_terminal_error_code(&error.code)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelinePage {
@@ -3419,6 +3481,91 @@ mod tests {
             cancelled_notice,
             final_message,
         ]));
+    }
+
+    #[test]
+    fn latest_timeline_turn_blocks_auto_continue_for_terminal_and_non_recoverable_errors() {
+        let session_id = VibexSessionId::new();
+        let user = completion_item(
+            &session_id,
+            1,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "keep going".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+        let fence_error_recoverable_legacy = completion_item(
+            &session_id,
+            2,
+            TimelineSource::Provider,
+            TimelinePayload::Error(TimelineErrorPayload {
+                code: "turn_execution_identity_mismatch".into(),
+                message: "ACP current attachment does not match the turn execution fence".into(),
+                recoverable: true,
+            }),
+        );
+        assert!(latest_timeline_turn_blocks_auto_continue(&[
+            user.clone(),
+            fence_error_recoverable_legacy.clone(),
+        ]));
+        assert_eq!(
+            latest_timeline_turn_error_code(&[user.clone(), fence_error_recoverable_legacy]),
+            Some("turn_execution_identity_mismatch")
+        );
+
+        let non_recoverable_error = completion_item(
+            &session_id,
+            2,
+            TimelineSource::Provider,
+            TimelinePayload::Error(TimelineErrorPayload {
+                code: "custom_terminal_error".into(),
+                message: "fatal".into(),
+                recoverable: false,
+            }),
+        );
+        assert!(latest_timeline_turn_blocks_auto_continue(&[
+            user.clone(),
+            non_recoverable_error,
+        ]));
+
+        let transient_error = completion_item(
+            &session_id,
+            2,
+            TimelineSource::Provider,
+            TimelinePayload::Error(TimelineErrorPayload {
+                code: "provider_disconnected".into(),
+                message: "connection reset".into(),
+                recoverable: true,
+            }),
+        );
+        assert!(!latest_timeline_turn_blocks_auto_continue(&[
+            user.clone(),
+            transient_error.clone(),
+        ]));
+        assert_eq!(
+            latest_timeline_turn_error_code(&[user.clone(), transient_error]),
+            Some("provider_disconnected")
+        );
+
+        let final_message = completion_item(
+            &session_id,
+            3,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: "done".into(),
+                is_final: true,
+            }),
+        );
+        assert!(!latest_timeline_turn_blocks_auto_continue(&[
+            user.clone(),
+            final_message.clone(),
+        ]));
+        assert_eq!(
+            latest_timeline_turn_error_code(&[user, final_message]),
+            None
+        );
     }
 
     #[test]

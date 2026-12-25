@@ -1269,6 +1269,7 @@ fn team_worker_revision_rearms_its_queue_and_keeps_its_lifecycle_state(cx: &mut 
                 ended_normally: Some(true),
                 confirmed_no_turn: false,
                 explicitly_cancelled: false,
+                blocked_by_terminal_error: false,
             },
         );
         let mut worker = session(1);
@@ -1444,6 +1445,7 @@ async fn auto_continue_does_not_settle_a_revision_without_a_verdict(cx: &mut Tes
                 ended_normally: None,
                 confirmed_no_turn: false,
                 explicitly_cancelled: false,
+                blocked_by_terminal_error: false,
             },
         );
         workbench.sync_auto_continue_for_session(&unfinished.id, cx);
@@ -4572,6 +4574,7 @@ fn an_authoritative_overview_read_wakes_a_waiting_auto_send(cx: &mut TestAppCont
                     ended_normally: Some(false),
                     confirmed_no_turn: false,
                     explicitly_cancelled: false,
+                    blocked_by_terminal_error: false,
                 },
             );
             workbench.composer_queue = vec![head_queue_message(1, &session_id, None)];
