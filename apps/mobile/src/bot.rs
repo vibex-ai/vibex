@@ -1321,11 +1321,13 @@ impl BotController {
             || (is_working && !has_active_streaming && !has_pending_approval);
         let next = if show {
             let is_working_indicator = is_working && !has_active_streaming;
+            let is_turn_active = is_working || summary.running_count > 0 || has_pending_approval;
             let headline = summary.latest_headline(is_working_indicator, locale);
             Some(BotTurnActivityView {
                 session_id: target_session_id,
                 summary,
                 is_working_indicator,
+                is_turn_active,
                 headline,
             })
         } else {

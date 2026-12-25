@@ -2003,16 +2003,6 @@ fn render_bot_capsule_activity_pill(
     let headline = activity.latest_headline(is_working, locale.shared());
     let count_badge = activity.count_badge_text();
 
-    let pill_border = if is_running {
-        with_alpha(pal.accent, 0.36)
-    } else if latest_failed {
-        with_alpha(theme.danger, 0.36)
-    } else {
-        theme.border_subtle
-    };
-    let pill_bg = with_alpha(theme.surface_elevated, 0.96);
-    let pill_hover = theme.surface_hover;
-
     let leading_indicator: AnyElement = if is_running {
         render_live_status_dot_canvas(pal.accent, true, avatar_clock).into_element()
     } else if latest_failed {
@@ -2059,9 +2049,7 @@ fn render_bot_capsule_activity_pill(
         .min_w(px(0.0))
         .px(px(11.0))
         .rounded_full()
-        .bg(pill_bg)
-        .border(px(1.0))
-        .border_color(pill_border)
+        .bg(theme.surface_elevated)
         .shadow_md()
         .flex_row()
         .items_center()
@@ -2071,7 +2059,6 @@ fn render_bot_capsule_activity_pill(
         .transition_all()
         .duration(130.0)
         .ease_out()
-        .hover(move |s| s.bg(pill_hover))
         .active(|s| s.scale(0.97))
         .child(leading_indicator)
         .child(headline_el);
@@ -3586,6 +3573,10 @@ const CAPSULE_ACTIVITY_POPOVER_TOP_PX: f32 = 95.0;
 /// Grace period (ms) before closing the top-capsule activity hover popover
 /// when the pointer travels between the capsule and the detail card.
 const CAPSULE_ACTIVITY_HOVER_LEAVE_GRACE_MS: u64 = 160;
+/// Delay (ms) after the Bot finishes replying with no ongoing tool calls,
+/// background workers, or pending approvals before the top capsule restores to
+/// displaying the Bot's name.
+const CAPSULE_ACTIVITY_SETTLE_RESTORE_MS: u64 = 4_000;
 /// Inset below `composer`'s top edge (`composer` has `pt(6.0)`) so the sticky
 /// Needs-You tray sits `4.0px` above the composer card.
 const NEEDS_YOU_TRAY_COMPOSER_INSET_PX: f32 = 2.0;
@@ -4764,6 +4755,7 @@ struct DirectActivityPillMemo {
     tile_color: BotAvatarColor,
     activity: TurnToolActivitySummary,
     is_working_indicator: bool,
+    is_turn_active: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
 }
@@ -4802,11 +4794,13 @@ fn direct_activity_pill_memo(
         return None;
     }
 
+    let is_turn_active = is_working || activity.running_count > 0 || has_pending_approval;
     Some(DirectActivityPillMemo {
         bot_name: status.bot.name.clone(),
         tile_color: status.bot.avatar.tile_color,
         activity,
         is_working_indicator: is_working && !has_active_streaming,
+        is_turn_active,
         locale,
         theme,
     })
@@ -6914,6 +6908,8 @@ pub fn render_direct_chat_stage(
     let capsule_pill_hovered = signal(false);
     let activity_popover_hovered = signal(false);
     let activity_hover_leave_seq = signal(0u64);
+    let activity_restored_to_name = signal(false);
+    let activity_settle_seq = signal(0u64);
     let last_user_send_ms = signal(0i64);
     let plan_collapsed_override = signal(Option::<(String, bool)>::None);
     let live_summary_collapsed = signal(HashSet::<String>::new());
@@ -7003,6 +6999,8 @@ pub fn render_direct_chat_stage(
                 renaming_topic.set(false);
                 tool_drawer_open.set(false);
                 activity_hover_open.set(false);
+                activity_restored_to_name.set(false);
+                activity_settle_seq.set(activity_settle_seq.get_untracked().wrapping_add(1));
                 auto_scroll.scroll_to_end_immediate();
             }
         });
@@ -7674,6 +7672,83 @@ pub fn render_direct_chat_stage(
             activity_popover_hovered.set(false);
         }
     });
+    // Auto-restore the top capsule back to the Bot name a few seconds after
+    // the Bot finishes replying with no ongoing tool calls, background workers,
+    // or pending approvals. While the user is hovering or inspecting the detail
+    // popover, defer restoration until interaction ends.
+    {
+        let last_settled_sig =
+            stored(Option::<(i64, usize, Option<(String, BotToolActivityState)>)>::None);
+        effect(move || {
+            let state = direct_activity_pill_memo_sig.with(|m| {
+                m.as_ref().map(|pill| {
+                    let latest = pill
+                        .activity
+                        .latest_row()
+                        .map(|row| (row.label.clone(), row.state));
+                    (
+                        pill.activity.turn_key,
+                        pill.activity.items.len(),
+                        latest,
+                        pill.is_turn_active,
+                    )
+                })
+            });
+            let inspecting = capsule_pill_hovered.get()
+                || activity_popover_hovered.get()
+                || tool_drawer_open.get();
+
+            let seq = activity_settle_seq.get_untracked().wrapping_add(1);
+            activity_settle_seq.set(seq);
+
+            let Some((turn_key, items_len, latest, is_turn_active)) = state else {
+                last_settled_sig.with(|slot| *slot = None);
+                if activity_restored_to_name.get_untracked() {
+                    activity_restored_to_name.set(false);
+                }
+                return;
+            };
+
+            if is_turn_active {
+                last_settled_sig.with(|slot| *slot = None);
+                if activity_restored_to_name.get_untracked() {
+                    activity_restored_to_name.set(false);
+                }
+                return;
+            }
+
+            let sig = (turn_key, items_len, latest);
+            let sig_changed = last_settled_sig.with(|slot| {
+                if slot.as_ref() != Some(&sig) {
+                    *slot = Some(sig);
+                    true
+                } else {
+                    false
+                }
+            });
+            if sig_changed && activity_restored_to_name.get_untracked() {
+                activity_restored_to_name.set(false);
+            }
+            if activity_restored_to_name.get_untracked() || inspecting {
+                return;
+            }
+
+            set_timeout(
+                Duration::from_millis(CAPSULE_ACTIVITY_SETTLE_RESTORE_MS),
+                move || {
+                    if activity_settle_seq.get_untracked() == seq
+                        && !capsule_pill_hovered.get_untracked()
+                        && !activity_popover_hovered.get_untracked()
+                        && !tool_drawer_open.get_untracked()
+                        && direct_activity_pill_memo_sig
+                            .with_untracked(|m| m.as_ref().is_some_and(|p| !p.is_turn_active))
+                    {
+                        activity_restored_to_name.set(true);
+                    }
+                },
+            );
+        });
+    }
 
     let floating_capsule = view()
         .absolute()
@@ -7817,7 +7892,9 @@ pub fn render_direct_chat_stage(
                             );
                         })
                         .child(dynamic(move || {
-                            if let Some(memo) = direct_activity_pill_memo_sig.get() {
+                            if !activity_restored_to_name.get()
+                                && let Some(memo) = direct_activity_pill_memo_sig.get()
+                            {
                                 let has_items = !memo.activity.items.is_empty();
                                 let pal = bot_palette(memo.tile_color, memo.theme.dark);
                                 return render_bot_capsule_activity_pill(
@@ -7858,6 +7935,8 @@ pub fn render_direct_chat_stage(
                                         && !is_initial_empty_memo.get()
                                         && !live_detached_here_memo.get()
                                     {
+                                        tool_drawer_open.set(false);
+                                        activity_hover_open.set(false);
                                         avatar_clock.trigger_happy();
                                         inspector_open.set(true);
                                     }
@@ -7866,7 +7945,7 @@ pub fn render_direct_chat_stage(
                                 .max_w(px(240.0))
                                 .px(px(13.0))
                                 .rounded_full()
-                                .bg(with_alpha(surface_elevated, 0.96))
+                                .bg(surface_elevated)
                                 .shadow_md()
                                 .flex_row()
                                 .items_center()

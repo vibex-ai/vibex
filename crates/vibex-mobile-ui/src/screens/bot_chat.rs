@@ -33,6 +33,11 @@ use crate::{
     },
 };
 
+/// Delay (ms) after the Bot finishes replying with no ongoing tool calls,
+/// background workers, or pending approvals before the docked mobile header
+/// capsule restores to displaying the Bot's name.
+const BOT_TURN_ACTIVITY_SETTLE_RESTORE_MS: u64 = 4_000;
+
 /// Height of the dedicated floating Bot chat header (excluding safe-area inset).
 /// Gives breathing room for the centered live animated Bot avatar and its tucked
 /// name pill while timeline messages scroll underneath.
@@ -213,6 +218,7 @@ pub struct BotTurnActivityView {
     pub session_id: String,
     pub summary: TurnToolActivitySummary,
     pub is_working_indicator: bool,
+    pub is_turn_active: bool,
     pub headline: String,
 }
 
@@ -1461,6 +1467,83 @@ pub(crate) fn bot_chat_identity_overlay(
     let turn_activity = host.turn_activity;
     let render_avatar = host.render_avatar.clone();
     let on_open_activity = host.on_open_activity.clone();
+    let activity_restored_to_name = signal(false);
+    let activity_settle_seq = signal(0u64);
+
+    // Auto-restore the docked mobile capsule back to the Bot name a few
+    // seconds after the Bot finishes replying with no ongoing tool calls,
+    // background workers, or pending approvals. Defer while the detail sheet
+    // is open so the capsule never changes out from under the user.
+    {
+        let last_settled_sig =
+            stored(Option::<(String, i64, usize, Option<(String, BotToolActivityState)>)>::None);
+        effect(move || {
+            let state = turn_activity.with(|act| {
+                act.as_ref().map(|v| {
+                    let latest = v
+                        .summary
+                        .latest_row()
+                        .map(|row| (row.label.clone(), row.state));
+                    (
+                        v.session_id.clone(),
+                        v.summary.turn_key,
+                        v.summary.items.len(),
+                        latest,
+                        v.is_turn_active,
+                    )
+                })
+            });
+            let sheet_open = turn_activity_open.get();
+
+            let seq = activity_settle_seq.get_untracked().wrapping_add(1);
+            activity_settle_seq.set(seq);
+
+            let Some((session_id, turn_key, items_len, latest, is_turn_active)) = state else {
+                last_settled_sig.with(|slot| *slot = None);
+                if activity_restored_to_name.get_untracked() {
+                    activity_restored_to_name.set(false);
+                }
+                return;
+            };
+
+            if is_turn_active {
+                last_settled_sig.with(|slot| *slot = None);
+                if activity_restored_to_name.get_untracked() {
+                    activity_restored_to_name.set(false);
+                }
+                return;
+            }
+
+            let sig = (session_id, turn_key, items_len, latest);
+            let sig_changed = last_settled_sig.with(|slot| {
+                if slot.as_ref() != Some(&sig) {
+                    *slot = Some(sig);
+                    true
+                } else {
+                    false
+                }
+            });
+            if sig_changed && activity_restored_to_name.get_untracked() {
+                activity_restored_to_name.set(false);
+            }
+            if activity_restored_to_name.get_untracked() || sheet_open {
+                return;
+            }
+
+            set_timeout(
+                std::time::Duration::from_millis(BOT_TURN_ACTIVITY_SETTLE_RESTORE_MS),
+                move || {
+                    if activity_settle_seq.get_untracked() == seq
+                        && !turn_activity_open.get_untracked()
+                        && turn_activity
+                            .with_untracked(|a| a.as_ref().is_some_and(|v| !v.is_turn_active))
+                    {
+                        activity_restored_to_name.set(true);
+                    }
+                },
+            );
+        });
+    }
 
     let avatar_identity = computed(move || {
         banner.with(|b| {
@@ -1645,57 +1728,39 @@ pub(crate) fn bot_chat_identity_overlay(
                                             .gap(px(5.0))
                                             .rounded_full()
                                             .bg(theme::header_pane)
-                                            .border(move || {
-                                                if turn_activity.with(Option::is_some) {
-                                                    px(1.0)
-                                                } else {
-                                                    px(0.0)
-                                                }
-                                            })
-                                            .border_color(move || {
-                                                turn_activity.with(|act| match act.as_ref() {
-                                                    Some(v)
-                                                        if v.summary.running_count > 0
-                                                            || v.is_working_indicator =>
-                                                    {
-                                                        theme::primary().opacity(0.36)
-                                                    }
-                                                    Some(v)
-                                                        if v.summary.latest_row().is_some_and(
-                                                            |row| {
-                                                                row.state
-                                                                    == BotToolActivityState::Failed
-                                                            },
-                                                        ) =>
-                                                    {
-                                                        theme::accent_red().opacity(0.36)
-                                                    }
-                                                    Some(_) => theme::border_subtle(),
-                                                    None => theme::border_subtle(),
-                                                })
-                                            })
                                             .shadow(theme::floating_pane_shadow())
                                             .active(|style| style.opacity(0.76))
                                             .bind_opacity(&pill_opacity)
                                             .accessibility_label(move || {
-                                                SharedString::from(turn_activity.with(|act| {
-                                                    if let Some(v) = act.as_ref()
-                                                        && !v.headline.trim().is_empty()
-                                                    {
-                                                        return v.headline.clone();
-                                                    }
+                                                SharedString::from(if !activity_restored_to_name.get() {
+                                                    turn_activity.with(|act| {
+                                                        if let Some(v) = act.as_ref()
+                                                            && !v.headline.trim().is_empty()
+                                                        {
+                                                            return v.headline.clone();
+                                                        }
+                                                        banner.with(|b| {
+                                                            b.as_ref()
+                                                                .map(|v| v.bot_name.clone())
+                                                                .unwrap_or_else(|| "Bot".to_owned())
+                                                        })
+                                                    })
+                                                } else {
                                                     banner.with(|b| {
                                                         b.as_ref()
                                                             .map(|v| v.bot_name.clone())
                                                             .unwrap_or_else(|| "Bot".to_owned())
                                                     })
-                                                }))
+                                                })
                                             })
                                             .on_press(move || {
-                                                let has_items = turn_activity.with_untracked(|a| {
-                                                    a.as_ref()
-                                                        .is_some_and(|v| !v.summary.items.is_empty())
-                                                });
+                                                let has_items = !activity_restored_to_name
+                                                    .get_untracked()
+                                                    && turn_activity.with_untracked(|a| {
+                                                        a.as_ref().is_some_and(|v| {
+                                                            !v.summary.items.is_empty()
+                                                        })
+                                                    });
                                                 if has_items {
                                                     crate::motion::tick();
                                                     turn_activity_open.set(true);
@@ -1709,7 +1774,9 @@ pub(crate) fn bot_chat_identity_overlay(
                                                 }
                                             })
                                             .child(dynamic(move || {
-                                                if let Some(act) = turn_activity.get() {
+                                                if !activity_restored_to_name.get()
+                                                    && let Some(act) = turn_activity.get()
+                                                {
                                                     let is_running = act.summary.running_count > 0
                                                         || act.is_working_indicator;
                                                     let latest_failed = !is_running
