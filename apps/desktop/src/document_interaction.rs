@@ -1,4 +1,11 @@
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    ffi::OsString,
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use gpui::{
     Context, Entity, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription, Task,
@@ -72,6 +79,72 @@ pub struct DocumentInteractionWorkbench {
     _subscriptions: Vec<Subscription>,
 }
 
+static DOCUMENT_JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn progress_path_for_output(output: &Path) -> PathBuf {
+    let candidate = output.with_extension("progress.json");
+    if candidate != output {
+        return candidate;
+    }
+    if let Some(name) = output.file_name() {
+        let mut file_name = name.to_os_string();
+        file_name.push(".progress.json");
+        output.with_file_name(file_name)
+    } else {
+        output.join("document-interaction.progress.json")
+    }
+}
+
+fn write_json_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("document-interaction.json"));
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = DOCUMENT_JSON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for document interaction JSON",
+        ));
+    };
+    let write_result = file.write_all(bytes);
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl DocumentInteractionWorkbench {
     pub fn new(
         library: PathBuf,
@@ -81,7 +154,7 @@ impl DocumentInteractionWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let progress = output.with_extension("progress.json");
+        let progress = progress_path_for_output(&output);
         let pdf = cx.new(|cx| PdfSurface::new(Ok(library), Some(pdf_path), None, window, cx));
         let office = cx.new(|cx| OfficeSurface::new(Some(office_path), cx));
         let command = cx.new(|cx| {
@@ -212,11 +285,8 @@ impl DocumentInteractionWorkbench {
             "zoomCommandObserved": self.zoom_command_observed,
             "officeCloseCommandObserved": self.close_command_observed,
         });
-        if let Some(parent) = self.progress.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
-            let _ = fs::write(&self.progress, bytes);
+            let _ = write_json_atomic(&self.progress, &bytes);
         }
     }
 
@@ -256,11 +326,8 @@ impl DocumentInteractionWorkbench {
                 office_content_stored: false,
             },
         };
-        if let Some(parent) = self.output.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
-            let _ = fs::write(&self.output, bytes);
+            let _ = write_json_atomic(&self.output, &bytes);
         }
     }
 }
@@ -312,5 +379,79 @@ impl Render for DocumentInteractionWorkbench {
                     )
                     .child(div().flex_1().h_full().min_w_0().child(self.office.clone())),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn progress_path_preserves_standard_json_mapping_and_avoids_self_collision() {
+        assert_eq!(
+            progress_path_for_output(Path::new("/tmp/runs/report.json")),
+            PathBuf::from("/tmp/runs/report.progress.json")
+        );
+        assert_eq!(
+            progress_path_for_output(Path::new("report.json")),
+            PathBuf::from("report.progress.json")
+        );
+        assert_eq!(
+            progress_path_for_output(Path::new("/tmp/runs/report")),
+            PathBuf::from("/tmp/runs/report.progress.json")
+        );
+
+        let nested = Path::new("/tmp/runs/report.progress.json");
+        let nested_progress = progress_path_for_output(nested);
+        assert_ne!(nested_progress, nested);
+        assert_eq!(
+            nested_progress,
+            PathBuf::from("/tmp/runs/report.progress.progress.json")
+        );
+
+        for degenerate in [Path::new(""), Path::new("/"), Path::new("/tmp/..")] {
+            let derived = progress_path_for_output(degenerate);
+            assert_ne!(
+                derived, degenerate,
+                "progress path must never collide with {degenerate:?}"
+            );
+            assert!(
+                derived.to_string_lossy().ends_with(".progress.json"),
+                "unexpected fallback progress path: {derived:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_json_atomic_replaces_content_cleanly_and_leaves_zero_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("report.progress.json");
+
+        write_json_atomic(&target, br#"{"ready":false}"#).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"ready":false}"#);
+        assert!(tmp_entries(target.parent().unwrap()).is_empty());
+
+        // Atomic overwrite replaces previous contents without leaving temp files.
+        write_json_atomic(&target, br#"{"ready":true}"#).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"ready":true}"#);
+        assert!(tmp_entries(target.parent().unwrap()).is_empty());
+
+        // If rename fails (target is a directory), temp file is cleaned up.
+        let blocking_dir = dir.path().join("blocked.json");
+        fs::create_dir(&blocking_dir).unwrap();
+        assert!(write_json_atomic(&blocking_dir, br#"{"ready":true}"#).is_err());
+        assert!(
+            tmp_entries(dir.path()).is_empty(),
+            "failed atomic write must not leak sibling temp files"
+        );
     }
 }

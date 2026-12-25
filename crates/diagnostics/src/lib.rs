@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -372,7 +375,10 @@ pub fn run_diagnostic_bundle_smoke(
     })?;
     assert_no_sensitive_sentinels(&json)?;
 
-    if let Some(parent) = output_path.parent() {
+    if let Some(parent) = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent).map_err(|err| {
             VibexError::storage(
                 "diagnostic_bundle_smoke_output_dir_failed",
@@ -381,7 +387,7 @@ pub fn run_diagnostic_bundle_smoke(
             .with_diagnostic("error", err.to_string())
         })?;
     }
-    std::fs::write(output_path, json).map_err(|err| {
+    write_private_atomic(output_path, json.as_bytes()).map_err(|err| {
         VibexError::storage(
             "diagnostic_bundle_smoke_output_write_failed",
             "failed to write diagnostic smoke output",
@@ -398,6 +404,64 @@ pub fn run_diagnostic_bundle_smoke(
         scheduled_audit_count: bundle.scheduled_tasks.audit_count,
         redaction_verified: true,
     })
+}
+
+static DIAGNOSTIC_SMOKE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn write_private_atomic(output_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let file_name = output_path
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("diagnostic-bundle.json"));
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = DIAGNOSTIC_SMOKE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = output_path.with_file_name(tmp_name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err);
+                    }
+                }
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for diagnostic bundle output",
+        ));
+    };
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, output_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn seed_diagnostic_smoke_fixture(db_path: &Path) -> VibexResult<()> {
@@ -1539,6 +1603,71 @@ mod tests {
         assert!(!json.contains("needle fixture"));
         assert!(!json.contains("performance-baseline-"));
         assert!(!json.contains(".db"));
+    }
+
+    #[test]
+    fn diagnostic_bundle_smoke_writes_private_atomic_json_without_tmp_leaks() {
+        let root = std::env::temp_dir().join(format!(
+            "vibex-diagnostics-smoke-test-{}-{}",
+            std::process::id(),
+            unix_timestamp_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let db_path = root.join("smoke.db");
+        let output_dir = root.join("out");
+        let output_path = output_dir.join("bundle.json");
+
+        let result = run_diagnostic_bundle_smoke(&db_path, &output_path).unwrap();
+        assert_eq!(result.status, "ok");
+        assert!(result.redaction_verified);
+
+        let raw = fs::read_to_string(&output_path).unwrap();
+        assert_no_sensitive_sentinels(&raw).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["metadata"]["schemaVersion"].as_str(),
+            Some(result.schema_version.as_str())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&output_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "diagnostic bundle smoke output must be owner-only 0600"
+            );
+        }
+
+        let leftover_tmp: Vec<String> = fs::read_dir(&output_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "atomic write must leave zero temp files behind, found: {leftover_tmp:?}"
+        );
+
+        // Verify error cleanup when rename target is a directory.
+        let blocking_dir = output_dir.join("blocked-output.json");
+        fs::create_dir(&blocking_dir).unwrap();
+        assert!(run_diagnostic_bundle_smoke(&db_path, &blocking_dir).is_err());
+        let leftover_after_err: Vec<String> = fs::read_dir(&output_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            leftover_after_err.is_empty(),
+            "failed atomic write must clean up its temp file, found: {leftover_after_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn temp_db_path(name: &str) -> PathBuf {

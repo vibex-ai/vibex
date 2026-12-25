@@ -33,6 +33,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use gpui::{App, Global};
@@ -46,7 +49,6 @@ use vibex_desktop_runtime::DesktopRuntimeConfig;
 pub const SHELL_LOCK_FILE: &str = ".vibex-desktop-shell.lock";
 /// The record a later launch reads to reach the live shell.
 pub const SHELL_ENDPOINT_FILE: &str = ".vibex-desktop-shell.json";
-const SHELL_ENDPOINT_TEMP_FILE: &str = ".vibex-desktop-shell.json.tmp";
 const ENDPOINT_SCHEMA_VERSION: &str = "vibex-desktop-shell.v1";
 const ACTIVATION_SCHEMA_VERSION: &str = "vibex-desktop-shell-activation.v1";
 /// How long one activation round trip may take. The listener is bound before
@@ -55,6 +57,12 @@ const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(750);
 const ACTIVATION_ATTEMPTS: u32 = 8;
 const ACTIVATION_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_ACTIVATION_LINE_BYTES: u64 = 4 * 1024;
+/// Bound concurrent activation handlers so idle local sockets cannot
+/// head-of-line-block a legitimate second launch or spawn unbounded threads.
+const MAX_CONCURRENT_ACTIVATION_CLIENTS: usize = 8;
+const LISTENER_WAKE_TIMEOUT: Duration = Duration::from_millis(50);
+
+static ENDPOINT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// What this launch should do about the home it was started for.
 #[derive(Debug)]
@@ -84,6 +92,98 @@ pub struct ShellClaim {
     /// the process exits, including after a crash.
     lock: File,
     activations: tokio_mpsc::UnboundedReceiver<()>,
+    activation_listener: ActivationListener,
+}
+
+/// RAII handle for the loopback activation accept thread so both normal
+/// `ShellClaim` drops and `write_endpoint` failures shut the listener down
+/// cleanly without leaking the thread or loopback port.
+#[derive(Debug)]
+struct ActivationListener {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ActivationListener {
+    fn spawn(
+        listener: TcpListener,
+        token: String,
+        sender: tokio_mpsc::UnboundedSender<()>,
+    ) -> io::Result<Self> {
+        let addr = listener.local_addr()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_for_thread = Arc::clone(&shutdown);
+        let thread = std::thread::Builder::new()
+            .name("vibex-shell-activation".to_string())
+            .spawn(move || {
+                serve_activations(listener, token, sender, shutdown_for_thread, addr);
+            })?;
+        Ok(Self {
+            addr,
+            shutdown,
+            thread: Some(thread),
+        })
+    }
+
+    fn shutdown(&mut self) {
+        let was_shutdown = self.shutdown.swap(true, Ordering::AcqRel);
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if !was_shutdown {
+            if wake_activation_listener(self.addr) {
+                let _ = thread.join();
+            }
+        } else {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ActivationListener {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn wake_activation_listener(addr: SocketAddr) -> bool {
+    match TcpStream::connect_timeout(&addr, LISTENER_WAKE_TIMEOUT) {
+        Ok(stream) => {
+            drop(stream);
+            true
+        }
+        Err(error) => matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+        ),
+    }
+}
+
+struct ClientSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ClientSlotGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_CONCURRENT_ACTIVATION_CLIENTS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Where the live shell answers, as later launches read it.
@@ -144,21 +244,20 @@ impl ShellClaim {
         // The listener is answering before the record exists, so a launch that
         // reads the record never dials a port nobody is listening on.
         let (sender, activations) = tokio_mpsc::unbounded_channel();
-        let token = endpoint.token.clone();
-        std::thread::Builder::new()
-            .name("vibex-shell-activation".to_string())
-            .spawn(move || serve_activations(listener, token, sender))?;
+        let activation_listener =
+            ActivationListener::spawn(listener, endpoint.token.clone(), sender)?;
 
         let endpoint_path = config.home_dir.join(SHELL_ENDPOINT_FILE);
         // Publishing the record is what lets the next launch find this window,
         // so a shell that cannot publish it must not pretend to be the primary:
-        // returning the error drops the lock.
+        // returning the error drops both the activation listener and the lock.
         write_endpoint(&endpoint_path, &endpoint)?;
         Ok(Some(Self {
             endpoint,
             endpoint_path,
             lock,
             activations,
+            activation_listener,
         }))
     }
 
@@ -178,6 +277,7 @@ impl Drop for ShellClaim {
         if ours {
             let _ = fs::remove_file(&self.endpoint_path);
         }
+        self.activation_listener.shutdown();
         let _ = self.lock.unlock();
     }
 }
@@ -319,13 +419,46 @@ fn serve_activations(
     listener: TcpListener,
     token: String,
     sender: tokio_mpsc::UnboundedSender<()>,
+    shutdown: Arc<AtomicBool>,
+    listen_addr: SocketAddr,
 ) {
-    for stream in listener.incoming().flatten() {
-        if !serve_activation(stream, &token, &sender) {
-            // The workbench dropped the receiver: nothing can be brought
-            // forward anymore, so the thread can stop with it.
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    loop {
+        if shutdown.load(Ordering::Acquire) || sender.is_closed() {
             break;
         }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if shutdown.load(Ordering::Acquire) || sender.is_closed() {
+                    break;
+                }
+                continue;
+            }
+        };
+        if shutdown.load(Ordering::Acquire) || sender.is_closed() {
+            break;
+        }
+        let Some(slot) = ClientSlotGuard::try_acquire(&active_clients) else {
+            drop(stream);
+            continue;
+        };
+        let token = token.clone();
+        let sender = sender.clone();
+        let shutdown_for_worker = Arc::clone(&shutdown);
+        let _ = std::thread::Builder::new()
+            .name("vibex-shell-activation-client".to_string())
+            .spawn(move || {
+                let _slot = slot;
+                if !serve_activation(stream, &token, &sender) {
+                    // The workbench dropped the receiver: nothing can be brought
+                    // forward anymore, so shut down and wake the accept loop.
+                    if !shutdown_for_worker.swap(true, Ordering::AcqRel) {
+                        let _ = wake_activation_listener(listen_addr);
+                    }
+                }
+            });
     }
 }
 
@@ -351,7 +484,7 @@ fn serve_activation(
     });
     if !authorized {
         let _ = write_activation_response(&mut stream, "rejected");
-        return true;
+        return !sender.is_closed();
     }
     let queued = sender.send(()).is_ok();
     let _ = write_activation_response(&mut stream, if queued { "accepted" } else { "rejected" });
@@ -385,23 +518,62 @@ fn write_activation_response(stream: &mut TcpStream, status: &str) -> io::Result
 }
 
 fn write_endpoint(path: &Path, endpoint: &ShellEndpoint) -> io::Result<()> {
-    let temporary = path.with_file_name(SHELL_ENDPOINT_TEMP_FILE);
-    // Truncate: a record left by a crash is longer than the new one whenever
-    // the port or the pid got shorter, and a half-overwritten record is exactly
-    // the file the next launch would refuse to parse.
-    let mut file = create_private(&temporary)?;
     let bytes = serde_json::to_vec(endpoint).map_err(io::Error::other)?;
-    file.write_all(&bytes)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
+    let (temporary, mut file) = create_unique_private_temp(path)?;
+    let write_result = file
+        .write_all(&bytes)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all());
     drop(file);
-    replace_file(&temporary, path)?;
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = replace_file(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
     if let Some(parent) = path.parent() {
         // The rename is what publishes the record; syncing the directory keeps
         // it there across a crash, which is exactly when it is read again.
         let _ = File::open(parent).and_then(|directory| directory.sync_all());
     }
     Ok(())
+}
+
+fn create_unique_private_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = ENDPOINT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!("{SHELL_ENDPOINT_FILE}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique shell endpoint temp file",
+    ))
 }
 
 /// Puts `source` at `destination`, replacing any earlier record.
@@ -428,12 +600,6 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
 fn open_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
-    open_private_with(options, path)
-}
-
-fn create_private(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(true);
     open_private_with(options, path)
 }
 
@@ -685,5 +851,98 @@ mod tests {
             entry_point[attached..open].contains("return;"),
             "a launch that attached to the live shell must exit without a window"
         );
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn idle_local_sockets_do_not_head_of_line_block_second_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path());
+        let mut primary = ShellClaim::claim(&config).unwrap().unwrap();
+        let mut activations = primary.take_activations();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, primary.endpoint.port));
+
+        // Open multiple idle TCP connections that never send a newline.
+        let mut idle_sockets = Vec::new();
+        for _ in 0..4 {
+            let stream = TcpStream::connect_timeout(&addr, ACTIVATION_TIMEOUT).unwrap();
+            idle_sockets.push(stream);
+        }
+
+        // A legitimate second launch must still succeed promptly rather than
+        // waiting behind 4 * ACTIVATION_TIMEOUT.
+        let started = std::time::Instant::now();
+        assert_eq!(
+            notify_with(directory.path(), 1, Duration::ZERO),
+            NotifyOutcome::Activated
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "legitimate activation was delayed by idle sockets: {:?}",
+            started.elapsed()
+        );
+        assert!(wait_for_activation(&mut activations));
+        drop(idle_sockets);
+    }
+
+    #[test]
+    fn dropping_shell_claim_shuts_down_listener_port_and_leaves_no_tmp_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path());
+        let claim = ShellClaim::claim(&config).unwrap().unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, claim.endpoint.port));
+        assert!(
+            tmp_entries(directory.path()).is_empty(),
+            "endpoint write must leave zero temp files behind"
+        );
+
+        drop(claim);
+
+        assert!(
+            !directory.path().join(SHELL_ENDPOINT_FILE).exists(),
+            "dropping primary claim must remove its endpoint record"
+        );
+        assert!(
+            TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err(),
+            "listener port must be closed immediately after ShellClaim drops"
+        );
+        assert!(
+            tmp_entries(directory.path()).is_empty(),
+            "zero temp files may remain after ShellClaim drop"
+        );
+    }
+
+    #[test]
+    fn write_endpoint_failure_cleans_up_temp_files_and_releases_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path());
+        // Pre-create a directory at the endpoint path so replace_file fails.
+        let blocker = directory.path().join(SHELL_ENDPOINT_FILE);
+        fs::create_dir(&blocker).unwrap();
+
+        let result = ShellClaim::claim(&config);
+        assert!(
+            result.is_err(),
+            "claim must fail when endpoint file cannot be published"
+        );
+        assert!(
+            tmp_entries(directory.path()).is_empty(),
+            "failed write_endpoint must clean up its unique temp file"
+        );
+
+        // Removing the blocker must allow a fresh claim immediately (lock and
+        // listener from the failed attempt were released cleanly).
+        fs::remove_dir(&blocker).unwrap();
+        let reclaimed = ShellClaim::claim(&config).unwrap();
+        assert!(reclaimed.is_some());
+        drop(reclaimed);
     }
 }
