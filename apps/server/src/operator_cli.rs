@@ -7,6 +7,7 @@
 //! `vibex-server serve` or `vibex-desktop` is actively running.
 
 use std::path::Path;
+use std::time::Duration;
 
 use vibex_core::{
     OperatorApprovalPolicy, OperatorAuditListRequest, OperatorHttpEnvelope,
@@ -951,22 +952,13 @@ pub async fn run(config: &DesktopRuntimeConfig, command: OperatorCommand) -> Res
                 "{}/operator/v1/tools/{tool_name}",
                 base_url.trim_end_matches('/')
             );
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .map_err(|err| format!("failed to build HTTP client: {err}"))?;
-            let response = client
-                .post(&url)
-                .bearer_auth(&bearer)
-                .json(&body_val)
-                .send()
-                .await
-                .map_err(|err| format!("operator HTTP call to `{url}` failed: {err}"))?;
-            let status = response.status();
-            let raw_text = response
-                .text()
-                .await
-                .map_err(|err| format!("failed reading operator response: {err}"))?;
+            let (status, raw_text) = execute_operator_http_call(
+                &url,
+                &bearer,
+                &body_val,
+                MAX_OPERATOR_CLI_RESPONSE_BYTES,
+            )
+            .await?;
             if let Ok(envelope) = serde_json::from_str::<OperatorHttpEnvelope>(&raw_text) {
                 println!(
                     "{}",
@@ -1025,6 +1017,78 @@ pub async fn run(config: &DesktopRuntimeConfig, command: OperatorCommand) -> Res
                 .map_err(|err| format!("{}: {}", err.code, err.message))
         }
     }
+}
+
+const MAX_OPERATOR_CLI_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const OPERATOR_CLI_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const OPERATOR_CLI_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn build_operator_cli_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(OPERATOR_CLI_CONNECT_TIMEOUT)
+        .timeout(OPERATOR_CLI_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|err| format!("failed to build HTTP client: {err}"))
+}
+
+async fn read_bounded_operator_cli_text(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(content_length) = response.content_length()
+        && content_length > max_bytes as u64
+    {
+        return Err(format!(
+            "operator response exceeded {max_bytes}-byte limit (Content-Length: {content_length})"
+        ));
+    }
+    let initial_capacity = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("failed reading operator response: {err}"))?
+    {
+        if bytes
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|total| total > max_bytes)
+        {
+            return Err(format!("operator response exceeded {max_bytes}-byte limit"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
+}
+
+async fn execute_operator_http_call(
+    url: &str,
+    bearer: &str,
+    body_val: &serde_json::Value,
+    max_bytes: usize,
+) -> Result<(reqwest::StatusCode, String), String> {
+    let client = build_operator_cli_http_client()?;
+    let response = client
+        .post(url)
+        .bearer_auth(bearer)
+        .json(body_val)
+        .send()
+        .await
+        .map_err(|err| format!("operator HTTP call to `{url}` failed: {err}"))?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(format!(
+            "operator HTTP call to `{url}` refused redirect (HTTP {status})"
+        ));
+    }
+    let raw_text = read_bounded_operator_cli_text(response, max_bytes).await?;
+    Ok((status, raw_text))
 }
 
 #[cfg(test)]
@@ -1216,5 +1280,224 @@ mod tests {
         assert_eq!(after_revoke.status, OperatorPrincipalStatus::Revoked);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn operator_call_refuses_redirects_without_leaking_bearer_token() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let leak_hits = Arc::new(AtomicUsize::new(0));
+        let leak_hits_server = Arc::clone(&leak_hits);
+        let leak_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let leak_addr = leak_listener.local_addr().unwrap();
+        let leak_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = leak_listener.accept().await else {
+                    break;
+                };
+                leak_hits_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = redirect_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{leak_addr}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        // Direct HTTP helper refuses redirect without touching leak_addr.
+        let err = execute_operator_http_call(
+            &format!("http://{redirect_addr}/operator/v1/tools/ping"),
+            "vbx_secret_token",
+            &serde_json::json!({}),
+            MAX_OPERATOR_CLI_RESPONSE_BYTES,
+        )
+        .await
+        .expect_err("redirect response must be refused");
+        assert!(
+            err.contains("redirect") && err.contains("307"),
+            "unexpected redirect error: {err}"
+        );
+        assert_eq!(
+            leak_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted or receive Authorization header"
+        );
+
+        // Full OperatorCommand::Call path also refuses redirect.
+        let temp = tempfile::tempdir().unwrap();
+        let config = DesktopRuntimeConfig::isolated_preview(temp.path().to_path_buf());
+        let cmd_err = run(
+            &config,
+            OperatorCommand::Call {
+                tool_name: "ping".to_string(),
+                args_json: "{}".to_string(),
+                endpoint: Some(format!("http://{redirect_addr}")),
+                token: Some("vbx_secret_token".to_string()),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect_err("OperatorCommand::Call must refuse redirect");
+        assert!(
+            cmd_err.contains("redirect") && cmd_err.contains("307"),
+            "unexpected command redirect error: {cmd_err}"
+        );
+        assert_eq!(
+            leak_hits.load(Ordering::SeqCst),
+            0,
+            "OperatorCommand::Call must never forward bearer token across redirects"
+        );
+
+        redirect_task.abort();
+        leak_task.abort();
+    }
+
+    #[tokio::test]
+    async fn operator_call_enforces_bounded_response_body_size() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1. Oversized Content-Length is rejected upfront.
+        let cl_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let cl_addr = cl_listener.local_addr().unwrap();
+        let cl_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = cl_listener.accept().await {
+                let mut req_buf = [0_u8; 4096];
+                let _ = socket.read(&mut req_buf).await;
+                let body = vec![b'a'; 2048];
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            }
+        });
+
+        let cl_err = execute_operator_http_call(
+            &format!("http://{cl_addr}/operator/v1/tools/cl"),
+            "vbx_test_token",
+            &serde_json::json!({}),
+            1024,
+        )
+        .await
+        .expect_err("oversized Content-Length must be rejected");
+        assert!(
+            cl_err.contains("1024-byte limit"),
+            "unexpected Content-Length error: {cl_err}"
+        );
+        cl_task.abort();
+
+        // 2. Oversized chunked stream (no Content-Length) aborts early without draining 64 MiB.
+        let bytes_written = Arc::new(AtomicUsize::new(0));
+        let bytes_written_server = Arc::clone(&bytes_written);
+        let chunked_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let chunked_addr = chunked_listener.local_addr().unwrap();
+        let chunked_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = chunked_listener.accept().await {
+                let mut req_buf = [0_u8; 4096];
+                let _ = socket.read(&mut req_buf).await;
+                let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if socket.write_all(head).await.is_err() {
+                    return;
+                }
+                let payload = vec![b'b'; 64 * 1024];
+                let chunk_header = format!("{:x}\r\n", payload.len());
+                for _ in 0..1024 {
+                    if socket.write_all(chunk_header.as_bytes()).await.is_err()
+                        || socket.write_all(&payload).await.is_err()
+                        || socket.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                    bytes_written_server.fetch_add(payload.len(), Ordering::SeqCst);
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let chunked_err = execute_operator_http_call(
+            &format!("http://{chunked_addr}/operator/v1/tools/chunked"),
+            "vbx_test_token",
+            &serde_json::json!({}),
+            8 * 1024,
+        )
+        .await
+        .expect_err("oversized chunked stream must be rejected");
+        assert!(
+            chunked_err.contains("8192-byte limit"),
+            "unexpected chunked error: {chunked_err}"
+        );
+        let written = bytes_written.load(Ordering::SeqCst);
+        assert!(
+            written < 16 * 1024 * 1024,
+            "chunked read must stop early without draining 64 MiB, written={written}"
+        );
+        chunked_task.abort();
+
+        // 3. Chunked response within cap succeeds cleanly.
+        let ok_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = ok_listener.accept().await {
+                let mut req_buf = [0_u8; 4096];
+                let _ = socket.read(&mut req_buf).await;
+                let resp = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: application/json\r\n",
+                    "Transfer-Encoding: chunked\r\n",
+                    "Connection: close\r\n\r\n",
+                    "7\r\n{\"ok\":t\r\n",
+                    "4\r\nrue}\r\n",
+                    "0\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let (status, body) = execute_operator_http_call(
+            &format!("http://{ok_addr}/operator/v1/tools/ok"),
+            "vbx_test_token",
+            &serde_json::json!({}),
+            1024,
+        )
+        .await
+        .expect("bounded chunked response within cap must succeed");
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(body, r#"{"ok":true}"#);
+        ok_task.abort();
     }
 }

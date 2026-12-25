@@ -2,16 +2,20 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use vibex_core::{OperatorEvent, OperatorPrincipal, OperatorPrincipalId, VibexError, VibexResult};
 
 use crate::service::{OperatorCallSurface, OperatorService};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_MCP_STDIO_REQUEST_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MCP_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_ERROR_PREVIEW_CHARS: usize = 512;
+const MCP_HTTP_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_HTTP_BRIDGE_POST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcRequest {
@@ -315,21 +319,184 @@ pub async fn handle_mcp_message(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedStdioLine {
+    Line,
+    Oversized,
+    Eof,
+}
+
+/// Reads a single newline-delimited frame from `reader` into `out`, bounded to
+/// at most `max_bytes` payload bytes (excluding the trailing `\n` / `\r\n`).
+///
+/// If a line exceeds `max_bytes`, `out` is cleared immediately and the
+/// remainder of the oversized line is drained in place through `\n` or EOF so
+/// memory stays bounded and subsequent JSON-RPC frames remain aligned.
+async fn read_bounded_stdio_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedStdioLine> {
+    out.clear();
+    let mut any_bytes = false;
+    let mut oversized = false;
+
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if oversized {
+                out.clear();
+                return Ok(BoundedStdioLine::Oversized);
+            }
+            if !any_bytes {
+                return Ok(BoundedStdioLine::Eof);
+            }
+            return Ok(BoundedStdioLine::Line);
+        }
+
+        any_bytes = true;
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+
+        if oversized {
+            if let Some(pos) = newline_pos {
+                reader.consume(pos + 1);
+                out.clear();
+                return Ok(BoundedStdioLine::Oversized);
+            }
+            let len = available.len();
+            reader.consume(len);
+            continue;
+        }
+
+        match newline_pos {
+            Some(pos) => {
+                let slice = &available[..pos];
+                let payload = slice.strip_suffix(b"\r").unwrap_or(slice);
+                let fits = out
+                    .len()
+                    .checked_add(payload.len())
+                    .is_some_and(|total| total <= max_bytes);
+                if fits {
+                    out.extend_from_slice(payload);
+                    if slice.is_empty() && out.last() == Some(&b'\r') {
+                        out.pop();
+                    }
+                } else {
+                    out.clear();
+                }
+                reader.consume(pos + 1);
+                return Ok(if fits {
+                    BoundedStdioLine::Line
+                } else {
+                    BoundedStdioLine::Oversized
+                });
+            }
+            None => {
+                let len = available.len();
+                if out
+                    .len()
+                    .checked_add(len)
+                    .is_some_and(|total| total <= max_bytes)
+                {
+                    out.extend_from_slice(available);
+                } else {
+                    out.clear();
+                    oversized = true;
+                }
+                reader.consume(len);
+            }
+        }
+    }
+}
+
+fn build_mcp_http_bridge_client() -> VibexResult<reqwest::Client> {
+    // Do NOT configure a global `.timeout(...)` on this client because
+    // `sse_client = client.clone()` holds a long-lived `GET` `text/event-stream`
+    // SSE stream. Apply request timeouts per-POST instead.
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(MCP_HTTP_BRIDGE_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|err| {
+            VibexError::process(
+                "operator_http_client_failed",
+                format!("failed to build HTTP client: {err}"),
+            )
+        })
+}
+
 /// Runs an in-process MCP stdio server loop (used in tests or embedded hosts).
 pub async fn run_mcp_stdio_in_process(
     service: Arc<OperatorService>,
     bearer_token: String,
 ) -> VibexResult<()> {
     let stdin = BufReader::new(tokio::io::stdin());
-    let mut lines = stdin.lines();
-    let stdout = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    run_mcp_stdio_in_process_with_io(
+        service,
+        bearer_token,
+        stdin,
+        tokio::io::stdout(),
+        MAX_MCP_STDIO_REQUEST_LINE_BYTES,
+    )
+    .await
+}
 
-    while let Some(line) = lines.next_line().await.map_err(|err| {
-        VibexError::process(
-            "operator_stdio_read_failed",
-            format!("stdin read failed: {err}"),
-        )
-    })? {
+async fn run_mcp_stdio_in_process_with_io<R, W>(
+    service: Arc<OperatorService>,
+    bearer_token: String,
+    mut stdin: R,
+    stdout: W,
+    max_line_bytes: usize,
+) -> VibexResult<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let stdout = Arc::new(tokio::sync::Mutex::new(stdout));
+    let mut line_buf = Vec::new();
+
+    loop {
+        match read_bounded_stdio_line(&mut stdin, &mut line_buf, max_line_bytes)
+            .await
+            .map_err(|err| {
+                VibexError::process(
+                    "operator_stdio_read_failed",
+                    format!("stdin read failed: {err}"),
+                )
+            })? {
+            BoundedStdioLine::Eof => break,
+            BoundedStdioLine::Oversized => {
+                let resp = JsonRpcResponse::err(
+                    serde_json::Value::Null,
+                    -32600,
+                    format!("JSON-RPC request exceeded {max_line_bytes}-byte limit"),
+                    None,
+                );
+                write_json_line(&stdout, &resp).await?;
+                continue;
+            }
+            BoundedStdioLine::Line => {}
+        }
+
+        let line = match std::str::from_utf8(&line_buf) {
+            Ok(s) => s,
+            Err(err) => {
+                let resp = JsonRpcResponse::err(
+                    serde_json::Value::Null,
+                    -32700,
+                    format!("parse error: invalid UTF-8: {err}"),
+                    None,
+                );
+                write_json_line(&stdout, &resp).await?;
+                continue;
+            }
+        };
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -377,18 +544,34 @@ pub async fn run_mcp_stdio_in_process(
 /// runtime home lock, while also subscribing to live SSE notifications when
 /// permitted.
 pub async fn run_mcp_stdio_http_bridge(endpoint_base: &str, bearer_token: &str) -> VibexResult<()> {
-    let mcp_url = format!("{}/operator/mcp", endpoint_base.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|err| {
-            VibexError::process(
-                "operator_http_client_failed",
-                format!("failed to build HTTP client: {err}"),
-            )
-        })?;
+    let stdin = BufReader::new(tokio::io::stdin());
+    run_mcp_stdio_http_bridge_with_io(
+        endpoint_base,
+        bearer_token,
+        stdin,
+        tokio::io::stdout(),
+        MAX_MCP_STDIO_REQUEST_LINE_BYTES,
+        MCP_HTTP_BRIDGE_POST_TIMEOUT,
+    )
+    .await
+}
 
-    let stdout = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+async fn run_mcp_stdio_http_bridge_with_io<R, W>(
+    endpoint_base: &str,
+    bearer_token: &str,
+    mut stdin: R,
+    stdout: W,
+    max_line_bytes: usize,
+    post_timeout: Duration,
+) -> VibexResult<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mcp_url = format!("{}/operator/mcp", endpoint_base.trim_end_matches('/'));
+    let client = build_mcp_http_bridge_client()?;
+
+    let stdout = Arc::new(tokio::sync::Mutex::new(stdout));
     let mcp_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     // Spawn background SSE listener for live `notifications/vibex/event` frames.
@@ -419,83 +602,121 @@ pub async fn run_mcp_stdio_http_bridge(endpoint_base: &str, bearer_token: &str) 
         }
     });
 
-    let stdin = BufReader::new(tokio::io::stdin());
-    let mut lines = stdin.lines();
-
-    while let Some(line) = lines.next_line().await.map_err(|err| {
-        VibexError::process(
-            "operator_stdio_read_failed",
-            format!("stdin read failed: {err}"),
-        )
-    })? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed: serde_json::Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(err) => {
-                let resp = JsonRpcResponse::err(
-                    serde_json::Value::Null,
-                    -32700,
-                    format!("parse error: {err}"),
-                    None,
-                );
-                write_json_line(&stdout, &resp).await?;
-                continue;
-            }
-        };
-
-        let mut req_builder = client
-            .post(&mcp_url)
-            .bearer_auth(bearer_token.trim())
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
-        if let Some(sid) = mcp_session_id
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        {
-            req_builder = req_builder.header("Mcp-Session-Id", sid);
-        }
-
-        match req_builder.json(&parsed).send().await {
-            Ok(resp) => {
-                if let Some(hdr) = resp
-                    .headers()
-                    .get("mcp-session-id")
-                    .and_then(|v| v.to_str().ok())
-                {
-                    *mcp_session_id.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Some(hdr.to_string());
-                }
-                let outbound =
-                    process_mcp_http_response(resp, parsed.get("id"), MAX_MCP_HTTP_RESPONSE_BYTES)
-                        .await;
-                for message in outbound {
-                    write_json_line(&stdout, &message).await?;
-                }
-            }
-            Err(err) => {
-                if let Some(id) = parsed.get("id").cloned() {
-                    let rpc_err = JsonRpcResponse::err(
-                        id,
-                        -32000,
-                        format!("failed to reach operator endpoint `{mcp_url}`: {err}"),
+    let loop_result: VibexResult<()> = async {
+        let mut line_buf = Vec::new();
+        loop {
+            match read_bounded_stdio_line(&mut stdin, &mut line_buf, max_line_bytes)
+                .await
+                .map_err(|err| {
+                    VibexError::process(
+                        "operator_stdio_read_failed",
+                        format!("stdin read failed: {err}"),
+                    )
+                })? {
+                BoundedStdioLine::Eof => break,
+                BoundedStdioLine::Oversized => {
+                    let resp = JsonRpcResponse::err(
+                        serde_json::Value::Null,
+                        -32600,
+                        format!("JSON-RPC request exceeded {max_line_bytes}-byte limit"),
                         None,
                     );
-                    write_json_line(&stdout, &rpc_err).await?;
+                    write_json_line(&stdout, &resp).await?;
+                    continue;
+                }
+                BoundedStdioLine::Line => {}
+            }
+
+            let line = match std::str::from_utf8(&line_buf) {
+                Ok(s) => s,
+                Err(err) => {
+                    let resp = JsonRpcResponse::err(
+                        serde_json::Value::Null,
+                        -32700,
+                        format!("parse error: invalid UTF-8: {err}"),
+                        None,
+                    );
+                    write_json_line(&stdout, &resp).await?;
+                    continue;
+                }
+            };
+
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: serde_json::Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(err) => {
+                    let resp = JsonRpcResponse::err(
+                        serde_json::Value::Null,
+                        -32700,
+                        format!("parse error: {err}"),
+                        None,
+                    );
+                    write_json_line(&stdout, &resp).await?;
+                    continue;
+                }
+            };
+
+            let mut req_builder = client
+                .post(&mcp_url)
+                .timeout(post_timeout)
+                .bearer_auth(bearer_token.trim())
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream");
+            if let Some(sid) = mcp_session_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                req_builder = req_builder.header("Mcp-Session-Id", sid);
+            }
+
+            match req_builder.json(&parsed).send().await {
+                Ok(resp) => {
+                    if !resp.status().is_redirection()
+                        && let Some(hdr) = resp
+                            .headers()
+                            .get("mcp-session-id")
+                            .and_then(|v| v.to_str().ok())
+                    {
+                        *mcp_session_id.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(hdr.to_string());
+                    }
+                    let outbound = process_mcp_http_response(
+                        resp,
+                        parsed.get("id"),
+                        MAX_MCP_HTTP_RESPONSE_BYTES,
+                    )
+                    .await;
+                    for message in outbound {
+                        write_json_line(&stdout, &message).await?;
+                    }
+                }
+                Err(err) => {
+                    if let Some(id) = parsed.get("id").cloned() {
+                        let rpc_err = JsonRpcResponse::err(
+                            id,
+                            -32000,
+                            format!("failed to reach operator endpoint `{mcp_url}`: {err}"),
+                            None,
+                        );
+                        write_json_line(&stdout, &rpc_err).await?;
+                    }
                 }
             }
         }
+        Ok(())
     }
+    .await;
 
     sse_task.abort();
-    Ok(())
+    loop_result
 }
 
-async fn write_json_line<T: Serialize>(
-    stdout: &Arc<tokio::sync::Mutex<tokio::io::Stdout>>,
+async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(
+    stdout: &Arc<tokio::sync::Mutex<W>>,
     payload: &T,
 ) -> VibexResult<()> {
     let encoded = serde_json::to_string(payload).map_err(|err| {
@@ -1196,5 +1417,310 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["method"], "after_lf");
         assert!(decoder.buffered_len() <= cap);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_stdio_line_drains_oversized_lines_and_preserves_subsequent_frames() {
+        let cap = 64;
+        let frame1 = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let frame2 = br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(frame1);
+        raw.push(b'\n');
+        // 256 KiB oversized line without newlines until the terminator.
+        raw.extend(std::iter::repeat_n(b'x', 256 * 1024));
+        raw.push(b'\n');
+        // Valid CRLF-delimited frame immediately following oversized line.
+        raw.extend_from_slice(frame2);
+        raw.extend_from_slice(b"\r\n");
+        // Blank line.
+        raw.push(b'\n');
+        // Oversized line terminated by EOF without '\n'.
+        raw.extend(std::iter::repeat_n(b'z', 1024));
+
+        // Use a small 16-byte BufReader to force many fill_buf chunks and split CRLF.
+        let mut reader = BufReader::with_capacity(16, &raw[..]);
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_bounded_stdio_line(&mut reader, &mut buf, cap)
+                .await
+                .unwrap(),
+            BoundedStdioLine::Line
+        );
+        assert_eq!(buf, frame1);
+
+        assert_eq!(
+            read_bounded_stdio_line(&mut reader, &mut buf, cap)
+                .await
+                .unwrap(),
+            BoundedStdioLine::Oversized
+        );
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() <= cap * 2,
+            "oversized line must be drained without growing buffer past bound, capacity={}",
+            buf.capacity()
+        );
+
+        assert_eq!(
+            read_bounded_stdio_line(&mut reader, &mut buf, cap)
+                .await
+                .unwrap(),
+            BoundedStdioLine::Line
+        );
+        assert_eq!(buf, frame2);
+
+        assert_eq!(
+            read_bounded_stdio_line(&mut reader, &mut buf, cap)
+                .await
+                .unwrap(),
+            BoundedStdioLine::Line
+        );
+        assert!(buf.is_empty());
+
+        assert_eq!(
+            read_bounded_stdio_line(&mut reader, &mut buf, cap)
+                .await
+                .unwrap(),
+            BoundedStdioLine::Oversized
+        );
+        assert!(buf.is_empty());
+
+        assert_eq!(
+            read_bounded_stdio_line(&mut reader, &mut buf, cap)
+                .await
+                .unwrap(),
+            BoundedStdioLine::Eof
+        );
+
+        // Trailing valid line at EOF without '\n'.
+        let trailing = br#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        let mut trailing_reader = BufReader::with_capacity(8, &trailing[..]);
+        assert_eq!(
+            read_bounded_stdio_line(&mut trailing_reader, &mut buf, cap)
+                .await
+                .unwrap(),
+            BoundedStdioLine::Line
+        );
+        assert_eq!(buf, trailing);
+        assert_eq!(
+            read_bounded_stdio_line(&mut trailing_reader, &mut buf, cap)
+                .await
+                .unwrap(),
+            BoundedStdioLine::Eof
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_http_bridge_disables_redirects_bounds_stdin_and_keeps_sse_alive() {
+        use axum::body::Body;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+
+        // 1. Verify bridge HTTP client refuses redirects (protecting bearer token) on both POST & SSE GET.
+        let leak_hits = Arc::new(AtomicUsize::new(0));
+        let leak_hits_handler = Arc::clone(&leak_hits);
+        let redirect_router = axum::Router::new()
+            .route(
+                "/operator/mcp",
+                post(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, "/leak")],
+                    )
+                        .into_response()
+                })
+                .get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/leak")]).into_response()
+                }),
+            )
+            .route(
+                "/leak",
+                post({
+                    let hits = Arc::clone(&leak_hits_handler);
+                    move || async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                })
+                .get({
+                    let hits = Arc::clone(&leak_hits_handler);
+                    move || async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let (redirect_base, redirect_server) = spawn_mock_mcp_server(redirect_router).await;
+
+        let client = build_mcp_http_bridge_client().expect("bridge client builds");
+        let resp = client
+            .post(format!("{redirect_base}/operator/mcp"))
+            .bearer_auth("top-secret-token")
+            .send()
+            .await
+            .expect("no-redirect POST should return 307 response directly");
+        assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            leak_hits.load(Ordering::SeqCst),
+            0,
+            "bridge HTTP client must never follow redirects"
+        );
+
+        let redirect_input = b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}\n";
+        let (redirect_out_w, mut redirect_out_r) = tokio::io::duplex(16 * 1024);
+        run_mcp_stdio_http_bridge_with_io(
+            &redirect_base,
+            "top-secret-token",
+            BufReader::new(&redirect_input[..]),
+            redirect_out_w,
+            1024,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge loop completes on EOF");
+        let mut redirect_out = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut redirect_out_r, &mut redirect_out)
+            .await
+            .unwrap();
+        // Wait briefly so any background SSE task attempt settles.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            leak_hits.load(Ordering::SeqCst),
+            0,
+            "neither bridge POST nor SSE GET may follow redirects"
+        );
+        let redirect_lines: Vec<serde_json::Value> = String::from_utf8(redirect_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(redirect_lines.len(), 1);
+        assert_eq!(redirect_lines[0]["id"], 10);
+        assert_eq!(redirect_lines[0]["error"]["code"], -32000);
+        redirect_server.abort();
+
+        // 2. Verify oversized & invalid UTF-8 lines emit JSON-RPC errors and subsequent valid frames
+        // still succeed, while POST timeout does not cut off a long-lived SSE stream.
+        let live_router = axum::Router::new().route(
+            "/operator/mcp",
+            post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+                let method = body
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                if method == "slow" {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                }
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "method": method }
+                }))
+            })
+            .get(|| async {
+                let stream = futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    Ok::<_, std::io::Error>(
+                        b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/vibex/event\",\"params\":{\"live\":true}}\n\n"
+                            .to_vec(),
+                    )
+                });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(stream),
+                )
+                    .into_response()
+            }),
+        );
+        let (live_base, live_server) = spawn_mock_mcp_server(live_router).await;
+
+        let (mut stdin_w, stdin_r) = tokio::io::duplex(16 * 1024);
+        let (stdout_w, stdout_r) = tokio::io::duplex(16 * 1024);
+
+        let bridge_handle = tokio::spawn(async move {
+            run_mcp_stdio_http_bridge_with_io(
+                &live_base,
+                "test-token",
+                BufReader::with_capacity(32, stdin_r),
+                stdout_w,
+                128,
+                Duration::from_millis(200),
+            )
+            .await
+        });
+
+        // Oversized request (> 128 bytes) -> -32600 error, drained cleanly.
+        let mut oversized = vec![b'a'; 512];
+        oversized.push(b'\n');
+        stdin_w.write_all(&oversized).await.unwrap();
+        // Invalid UTF-8 line -> -32700 parse error.
+        stdin_w.write_all(b"\xff\xfe\n").await.unwrap();
+        // Slow POST exceeds 200ms per-POST timeout -> -32000 error.
+        stdin_w
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slow\"}\n")
+            .await
+            .unwrap();
+        // Wait past 350ms so SSE GET delivers its event (> 200ms post_timeout!).
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        // Valid ping request still succeeds after oversized + invalid UTF-8 + slow timeout.
+        stdin_w
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        drop(stdin_w);
+
+        bridge_handle
+            .await
+            .expect("bridge task join")
+            .expect("bridge exits cleanly on EOF");
+
+        let mut raw_out = Vec::new();
+        let mut out_reader = stdout_r;
+        tokio::io::AsyncReadExt::read_to_end(&mut out_reader, &mut raw_out)
+            .await
+            .unwrap();
+        let frames: Vec<serde_json::Value> = String::from_utf8(raw_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        assert!(
+            frames.iter().any(|f| f["error"]["code"] == -32600
+                && f["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("128-byte limit")),
+            "expected -32600 oversized line error in {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|f| f["error"]["code"] == -32700),
+            "expected -32700 invalid UTF-8 parse error in {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["id"] == 1 && f["error"]["code"] == -32000),
+            "expected -32000 per-POST timeout error for id=1 in {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["method"] == "notifications/vibex/event" && f["params"]["live"] == true),
+            "expected live SSE event past post_timeout in {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["id"] == 2 && f["result"]["method"] == "ping"),
+            "expected valid ping response for id=2 in {frames:?}"
+        );
+
+        live_server.abort();
     }
 }

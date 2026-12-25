@@ -18,6 +18,7 @@
 //! carry a Secret: the Key is only ever written into a request header, and
 //! transport errors are reported without their URL.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use command_group::{AsyncCommandGroup as _, AsyncGroupChild};
@@ -52,6 +53,8 @@ const PROVIDER_PROTOCOL_PREFERENCE: [WireProtocol; 4] = [
 
 /// The longest upstream message an error carries.
 const MAX_ERROR_MESSAGE_CHARS: usize = 400;
+/// Maximum HTTP response bytes accepted from a one-shot Helper AI HTTP call (16 MiB).
+const MAX_HELPER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum stdout bytes accepted from a one-shot Helper AI CLI invocation (2 MiB).
 const MAX_HELPER_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum stderr bytes retained for diagnostic error reporting (64 KiB).
@@ -445,17 +448,13 @@ pub async fn complete_via_gateway(
     request: &HelperCompletionRequest,
 ) -> VibexResult<HelperCompletion> {
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
-    // The gateway is on loopback: a system proxy must never see this call, and
-    // the perimeter refuses anything that looks like a browser, so no Origin
-    // header is ever set.
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(request.timeout)
-        .user_agent(HELPER_GATEWAY_AGENT)
-        .build()
-        .map_err(|error| transport_error(&error))?;
+    // The gateway is on loopback: a system proxy must never see this call,
+    // redirects are refused, and the perimeter refuses anything that looks
+    // like a browser, so no Origin header is ever set.
+    let client = gateway_http_client()?;
     let http = client
         .post(url)
+        .timeout(request.timeout)
         .header("x-vibex-agent", HELPER_GATEWAY_AGENT)
         .json(&gateway_request_body(request));
     let (status, bytes) = send(http, request.timeout).await?;
@@ -509,25 +508,12 @@ pub async fn complete_via_provider(
         None => None,
     };
 
-    let mut builder = reqwest::Client::builder()
+    let client = provider_http_client(profile, proxy)?;
+    let mut http = client
+        .as_client()
+        .post(url)
         .timeout(request.timeout)
-        .danger_accept_invalid_certs(profile.metadata.tls_accept_invalid)
-        .user_agent("vibex-helper/1");
-    if let Some(connect) = profile.metadata.connect_timeout_ms {
-        builder = builder.connect_timeout(Duration::from_millis(connect));
-    }
-    if matches!(
-        profile.proxy_policy,
-        vibex_core::ModelProviderProxyPolicy::Disabled
-    ) && proxy.is_none()
-    {
-        builder = builder.no_proxy();
-    }
-    if let Some(proxy) = proxy {
-        builder = builder.proxy(proxy);
-    }
-    let client = builder.build().map_err(|error| transport_error(&error))?;
-    let mut http = client.post(url).json(&body);
+        .json(&body);
     if let Some(secret) = secret.as_deref() {
         http = apply_auth(
             http,
@@ -544,6 +530,94 @@ pub async fn complete_via_provider(
         return Err(provider_refusal(status.as_u16(), &bytes));
     }
     completion_from_reply(protocol, &bytes, &model)
+}
+
+enum ProviderHttpClient {
+    Pooled(&'static reqwest::Client),
+    Custom(reqwest::Client),
+}
+
+impl ProviderHttpClient {
+    fn as_client(&self) -> &reqwest::Client {
+        match self {
+            Self::Pooled(client) => client,
+            Self::Custom(client) => client,
+        }
+    }
+}
+
+fn gateway_http_client() -> VibexResult<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(HELPER_GATEWAY_AGENT)
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|message| {
+            VibexError::provider(
+                HELPER_UPSTREAM,
+                format!("the helper call could not be sent: {}", bounded(message)),
+            )
+        })
+}
+
+fn default_provider_http_client(no_proxy: bool) -> VibexResult<&'static reqwest::Client> {
+    static SYSTEM_PROXY_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    static NO_PROXY_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let cell = if no_proxy {
+        &NO_PROXY_CLIENT
+    } else {
+        &SYSTEM_PROXY_CLIENT
+    };
+    cell.get_or_init(|| {
+        let mut builder = reqwest::Client::builder().user_agent("vibex-helper/1");
+        if no_proxy {
+            builder = builder.no_proxy();
+        }
+        builder.build().map_err(|error| error.to_string())
+    })
+    .as_ref()
+    .map_err(|message| {
+        VibexError::provider(
+            HELPER_UPSTREAM,
+            format!("the helper call could not be sent: {}", bounded(message)),
+        )
+    })
+}
+
+fn provider_http_client(
+    profile: &ModelProviderProfile,
+    proxy: Option<reqwest::Proxy>,
+) -> VibexResult<ProviderHttpClient> {
+    let no_proxy = matches!(profile.proxy_policy, ModelProviderProxyPolicy::Disabled);
+    if !profile.metadata.tls_accept_invalid
+        && profile.metadata.connect_timeout_ms.is_none()
+        && proxy.is_none()
+    {
+        return Ok(ProviderHttpClient::Pooled(default_provider_http_client(
+            no_proxy,
+        )?));
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .danger_accept_invalid_certs(profile.metadata.tls_accept_invalid)
+        .user_agent("vibex-helper/1");
+    if let Some(connect) = profile.metadata.connect_timeout_ms {
+        builder = builder.connect_timeout(Duration::from_millis(connect));
+    }
+    if no_proxy && proxy.is_none() {
+        builder = builder.no_proxy();
+    }
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(proxy);
+    }
+    let client = builder.build().map_err(|error| transport_error(&error))?;
+    Ok(ProviderHttpClient::Custom(client))
 }
 
 /// Strips one wrapping the model may put around a whole reply: a single
@@ -821,9 +895,56 @@ fn completion_from_response(
     })
 }
 
+async fn read_response_bytes_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> VibexResult<Vec<u8>> {
+    if let Some(content_length) = response.content_length()
+        && content_length > max_bytes as u64
+    {
+        return Err(VibexError::provider(
+            HELPER_UPSTREAM,
+            format!(
+                "the helper response exceeded the {max_bytes}-byte limit (Content-Length: {content_length})"
+            ),
+        ));
+    }
+    let initial_capacity = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| transport_error(&error))?
+    {
+        if bytes
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|total| total > max_bytes)
+        {
+            return Err(VibexError::provider(
+                HELPER_UPSTREAM,
+                format!("the helper response exceeded the {max_bytes}-byte limit"),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn send(
     request: reqwest::RequestBuilder,
     timeout: Duration,
+) -> VibexResult<(reqwest::StatusCode, Vec<u8>)> {
+    send_bounded(request, timeout, MAX_HELPER_RESPONSE_BYTES).await
+}
+
+async fn send_bounded(
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+    max_bytes: usize,
 ) -> VibexResult<(reqwest::StatusCode, Vec<u8>)> {
     let call = async {
         let response = request
@@ -831,11 +952,8 @@ async fn send(
             .await
             .map_err(|error| transport_error(&error))?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| transport_error(&error))?;
-        Ok::<_, VibexError>((status, bytes.to_vec()))
+        let bytes = read_response_bytes_bounded(response, max_bytes).await?;
+        Ok::<_, VibexError>((status, bytes))
     };
     match tokio::time::timeout(timeout, call).await {
         Ok(result) => result,

@@ -661,3 +661,249 @@ fn helper_ai_cli_spawn_applies_windows_no_window_and_linux_pdeathsig() {
     assert!(fn_body.contains("attach_parent_death_signal"));
     assert!(!fn_body.contains("command.output()"));
 }
+
+#[test]
+fn pooled_http_clients_are_reused_and_custom_overrides_fall_back() {
+    let gw1 = gateway_http_client().expect("gateway client 1");
+    let gw2 = gateway_http_client().expect("gateway client 2");
+    assert!(
+        std::ptr::eq(gw1, gw2),
+        "gateway_http_client must reuse a pooled OnceLock client"
+    );
+
+    let sys1 = default_provider_http_client(false).expect("system-proxy client 1");
+    let sys2 = default_provider_http_client(false).expect("system-proxy client 2");
+    assert!(
+        std::ptr::eq(sys1, sys2),
+        "default system-proxy provider client must be reused"
+    );
+
+    let no_proxy1 = default_provider_http_client(true).expect("no-proxy client 1");
+    let no_proxy2 = default_provider_http_client(true).expect("no-proxy client 2");
+    assert!(
+        std::ptr::eq(no_proxy1, no_proxy2),
+        "default no-proxy provider client must be reused"
+    );
+    assert!(
+        !std::ptr::eq(sys1, no_proxy1),
+        "system-proxy and no-proxy pools must be distinct"
+    );
+
+    let default_profile = profile(Vec::new());
+    match provider_http_client(&default_profile, None).expect("default provider client") {
+        ProviderHttpClient::Pooled(ptr) => assert!(std::ptr::eq(ptr, sys1)),
+        ProviderHttpClient::Custom(_) => panic!("default profile should reuse pooled client"),
+    }
+
+    let mut disabled_proxy_profile = profile(Vec::new());
+    disabled_proxy_profile.proxy_policy = ModelProviderProxyPolicy::Disabled;
+    match provider_http_client(&disabled_proxy_profile, None).expect("no-proxy provider client") {
+        ProviderHttpClient::Pooled(ptr) => assert!(std::ptr::eq(ptr, no_proxy1)),
+        ProviderHttpClient::Custom(_) => {
+            panic!("disabled-proxy profile without custom overrides should reuse pooled client")
+        }
+    }
+
+    let mut invalid_tls_profile = profile(Vec::new());
+    invalid_tls_profile.metadata.tls_accept_invalid = true;
+    assert!(matches!(
+        provider_http_client(&invalid_tls_profile, None).expect("tls override client"),
+        ProviderHttpClient::Custom(_)
+    ));
+
+    let mut connect_timeout_profile = profile(Vec::new());
+    connect_timeout_profile.metadata.connect_timeout_ms = Some(500);
+    assert!(matches!(
+        provider_http_client(&connect_timeout_profile, None)
+            .expect("connect_timeout override client"),
+        ProviderHttpClient::Custom(_)
+    ));
+
+    let explicit_proxy = reqwest::Proxy::all("http://127.0.0.1:3128").expect("valid proxy");
+    assert!(matches!(
+        provider_http_client(&default_profile, Some(explicit_proxy))
+            .expect("proxy override client"),
+        ProviderHttpClient::Custom(_)
+    ));
+}
+
+#[tokio::test]
+async fn gateway_client_refuses_http_redirects() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_server = Arc::clone(&target_hits);
+    let target_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = target_listener.accept().await {
+            target_hits_server.fetch_add(1, Ordering::SeqCst);
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let redirect_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    let redirect_task = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = redirect_listener.accept().await {
+            let mut buf = [0_u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let err = complete_via_gateway(&format!("http://{redirect_addr}"), &gateway_request())
+        .await
+        .expect_err("redirecting gateway response must fail");
+    assert_eq!(err.code, HELPER_UPSTREAM);
+    assert!(err.message.contains("302"), "got: {}", err.message);
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "pooled gateway client must never follow HTTP redirects"
+    );
+
+    redirect_task.abort();
+    target_task.abort();
+}
+
+#[tokio::test]
+async fn send_bounded_rejects_oversized_chunked_and_content_length_responses() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Oversized chunked HTTP response (no Content-Length) is aborted early.
+    let bytes_written = Arc::new(AtomicUsize::new(0));
+    let bytes_written_server = Arc::clone(&bytes_written);
+    let chunked_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let chunked_addr = chunked_listener.local_addr().unwrap();
+    let chunked_task = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = chunked_listener.accept().await {
+            let mut req_buf = [0_u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if socket.write_all(head).await.is_err() {
+                return;
+            }
+            let payload = vec![b'a'; 64 * 1024];
+            let chunk_header = format!("{:x}\r\n", payload.len());
+            // Up to 64 MiB if not aborted by the bounded reader.
+            for _ in 0..1024 {
+                if socket.write_all(chunk_header.as_bytes()).await.is_err()
+                    || socket.write_all(&payload).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+                bytes_written_server.fetch_add(payload.len(), Ordering::SeqCst);
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        }
+    });
+
+    let client = gateway_http_client().expect("gateway client");
+    let err = send_bounded(
+        client
+            .post(format!("http://{chunked_addr}/oversized-chunked"))
+            .timeout(Duration::from_secs(5)),
+        Duration::from_secs(5),
+        8 * 1024,
+    )
+    .await
+    .expect_err("oversized chunked response must be rejected");
+    assert_eq!(err.code, HELPER_UPSTREAM);
+    assert!(
+        err.message.contains("8192-byte limit"),
+        "unexpected error message: {}",
+        err.message
+    );
+    let written = bytes_written.load(Ordering::SeqCst);
+    assert!(
+        written < 16 * 1024 * 1024,
+        "chunked read must abort early without draining 64 MiB, written={written}"
+    );
+    chunked_task.abort();
+
+    // 2. Oversized Content-Length header is rejected upfront.
+    let cl_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let cl_addr = cl_listener.local_addr().unwrap();
+    let cl_task = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = cl_listener.accept().await {
+            let mut req_buf = [0_u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let body = vec![b'b'; 2048];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+        }
+    });
+
+    let cl_err = send_bounded(
+        client
+            .post(format!("http://{cl_addr}/oversized-cl"))
+            .timeout(Duration::from_secs(5)),
+        Duration::from_secs(5),
+        1024,
+    )
+    .await
+    .expect_err("oversized Content-Length response must be rejected");
+    assert_eq!(cl_err.code, HELPER_UPSTREAM);
+    assert!(
+        cl_err.message.contains("1024-byte limit"),
+        "unexpected error message: {}",
+        cl_err.message
+    );
+    cl_task.abort();
+
+    // 3. Chunked response within the cap succeeds cleanly.
+    let ok_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let ok_addr = ok_listener.local_addr().unwrap();
+    let ok_task = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = ok_listener.accept().await {
+            let mut req_buf = [0_u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n",
+                "6\r\n{\"ok\":\r\n",
+                "5\r\ntrue}\r\n",
+                "0\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let (status, bytes) = send_bounded(
+        client
+            .post(format!("http://{ok_addr}/ok-chunked"))
+            .timeout(Duration::from_secs(5)),
+        Duration::from_secs(5),
+        1024,
+    )
+    .await
+    .expect("small chunked response must succeed");
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(bytes, br#"{"ok":true}"#);
+    ok_task.abort();
+}
