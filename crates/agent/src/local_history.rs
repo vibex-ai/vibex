@@ -33,6 +33,10 @@ const MAX_TOOL_SUMMARY_CHARS: usize = 4_000;
 const MAX_SUMMARY_CACHE_ENTRIES: usize = 16_384;
 const MAX_LOCATOR_CACHE_ENTRIES: usize = 32_768;
 const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_JSON_DOCUMENT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GEMINI_PROJECT_ROOT_BYTES: usize = 16 * 1024;
+const MAX_KIMI_LOG_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_KIMI_LOG_LINE_BYTES: usize = 64 * 1024;
 const MAX_DEEPSEEK_EVENTS_BYTES: usize = 64 * 1024 * 1024;
 const DEEPSEEK_ZSTD_WINDOW_LOG_MAX: u32 = 25;
 
@@ -768,6 +772,191 @@ fn for_each_jsonl_bounded<R: BufRead>(
 fn json_file(path: &Path) -> Result<Value, String> {
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+const fn unix_o_nonblock_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0x0800
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )
+    )))]
+    {
+        0
+    }
+}
+
+fn open_regular_file_nonblocking(
+    path: &Path,
+    follow_symlinks: bool,
+) -> Result<(File, fs::Metadata), String> {
+    let pre_meta = if follow_symlinks {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    }
+    .map_err(|error| error.to_string())?;
+    if (!follow_symlinks && pre_meta.file_type().is_symlink()) || !pre_meta.file_type().is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular file: {}",
+            path.display()
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut flags = unix_o_nonblock_flag();
+        if !follow_symlinks {
+            flags |= unix_o_nofollow_flag();
+        }
+        if flags != 0 {
+            options.custom_flags(flags);
+        }
+    }
+    let file = options.open(path).map_err(|error| error.to_string())?;
+    let opened_meta = file.metadata().map_err(|error| error.to_string())?;
+    if !opened_meta.file_type().is_file() {
+        return Err(format!("path is not a regular file: {}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_meta.dev(), pre_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(format!("file changed while opening: {}", path.display()));
+        }
+    }
+    Ok((file, opened_meta))
+}
+
+fn read_regular_file_to_string_bounded(
+    path: &Path,
+    max_bytes: usize,
+    follow_symlinks: bool,
+) -> Result<String, String> {
+    let (file, meta) = open_regular_file_nonblocking(path, follow_symlinks)?;
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "file exceeds maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    let initial_cap = usize::try_from(meta.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "file exceeds maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
 fn string_field(value: &Value, key: &str) -> Option<String> {
@@ -1653,7 +1842,11 @@ fn scan_gemini_with_source(root: &LocalHistorySourceRoot, source: LocalHistorySo
 }
 
 fn parse_gemini_document(path: &Path) -> Result<Value, String> {
-    let raw = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    parse_gemini_document_with_limit(path, MAX_JSON_DOCUMENT_BYTES)
+}
+
+fn parse_gemini_document_with_limit(path: &Path, max_bytes: usize) -> Result<Value, String> {
+    let raw = read_regular_file_to_string_bounded(path, max_bytes, false)?;
     if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
         return serde_json::from_str(&raw).map_err(|error| error.to_string());
     }
@@ -1713,7 +1906,9 @@ fn gemini_workspace(root: &Path, alias_dir: &Path) -> Option<String> {
         root.join("tmp").join(alias).join(".project_root"),
         root.join("history").join(alias).join(".project_root"),
     ] {
-        if let Ok(value) = fs::read_to_string(candidate) {
+        if let Ok(value) =
+            read_regular_file_to_string_bounded(&candidate, MAX_GEMINI_PROJECT_ROOT_BYTES, false)
+        {
             let value = value.trim();
             if !value.is_empty() {
                 return Some(value.to_string());
@@ -3330,14 +3525,111 @@ fn read_kimi_state_title(session_dir: &Path) -> Option<String> {
     string_field(&value, "title").filter(|title| title != "New Session")
 }
 
-fn read_kimi_session_log_model(session_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(session_dir.join("logs").join("kimi-code.log")).ok()?;
-    raw.lines()
-        .filter(|line| line.contains("llm config"))
-        .flat_map(|line| line.split_whitespace())
+fn extract_kimi_log_model_from_line(line: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(line).ok()?;
+    if !text.contains("llm config") {
+        return None;
+    }
+    text.split_whitespace()
         .find_map(|token| token.strip_prefix("model=").map(str::trim))
         .filter(|model| !model.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn scan_kimi_log_model_bounded<R: BufRead>(
+    mut reader: R,
+    max_scan_bytes: usize,
+    max_line_bytes: usize,
+) -> Option<String> {
+    let mut line_buf = Vec::new();
+    let mut discarding = false;
+    let mut scanned_bytes = 0usize;
+
+    while scanned_bytes < max_scan_bytes {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if available.is_empty() {
+            if !discarding && !line_buf.is_empty() {
+                if line_buf.last() == Some(&b'\r') {
+                    line_buf.pop();
+                }
+                return extract_kimi_log_model_from_line(&line_buf);
+            }
+            return None;
+        }
+
+        let remaining_budget = max_scan_bytes - scanned_bytes;
+        let window_len = available.len().min(remaining_budget);
+        let window = &available[..window_len];
+        let mut offset = 0usize;
+        let mut found_model = None;
+
+        while offset < window.len() {
+            let remaining = &window[offset..];
+            let (chunk, found_newline) = match remaining.iter().position(|&byte| byte == b'\n') {
+                Some(pos) => (&remaining[..pos], true),
+                None => (remaining, false),
+            };
+            let advance = if found_newline {
+                chunk.len() + 1
+            } else {
+                chunk.len()
+            };
+
+            if !discarding {
+                let content = if found_newline && chunk.ends_with(b"\r") {
+                    &chunk[..chunk.len() - 1]
+                } else {
+                    chunk
+                };
+                if line_buf.len().saturating_add(content.len()) > max_line_bytes {
+                    discarding = true;
+                    line_buf.clear();
+                } else {
+                    line_buf.extend_from_slice(content);
+                }
+            }
+
+            if found_newline {
+                if !discarding && !line_buf.is_empty() {
+                    if line_buf.last() == Some(&b'\r') {
+                        line_buf.pop();
+                    }
+                    if let Some(model) = extract_kimi_log_model_from_line(&line_buf) {
+                        found_model = Some(model);
+                        offset += advance;
+                        break;
+                    }
+                }
+                line_buf.clear();
+                discarding = false;
+            }
+
+            offset += advance;
+        }
+
+        scanned_bytes = scanned_bytes.saturating_add(offset);
+        reader.consume(offset);
+
+        if found_model.is_some() {
+            return found_model;
+        }
+    }
+
+    None
+}
+
+fn read_kimi_session_log_model(session_dir: &Path) -> Option<String> {
+    let log_path = session_dir.join("logs").join("kimi-code.log");
+    let (file, _) = open_regular_file_nonblocking(&log_path, false).ok()?;
+    scan_kimi_log_model_bounded(
+        BufReader::new(file),
+        MAX_KIMI_LOG_SCAN_BYTES,
+        MAX_KIMI_LOG_LINE_BYTES,
+    )
 }
 
 fn parse_kimi_timeline(path: &Path) -> VibexResult<Vec<LocalHistoryTimelineEntry>> {
@@ -9086,5 +9378,163 @@ mod tests {
         )
         .expect("oversized EOF line does not error");
         assert_eq!(eof_seqs, vec![10]);
+    }
+
+    #[test]
+    fn read_kimi_session_log_model_streams_bounded_and_rejects_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let log_path = logs.join("kimi-code.log");
+
+        // Early extraction after an overlong (> 64 KiB) line and an empty `model=` entry.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"2026-01-01 INFO boot ");
+        payload.extend(std::iter::repeat_n(b'x', MAX_KIMI_LOG_LINE_BYTES + 2_048));
+        payload.push(b'\n');
+        payload.extend_from_slice(b"2026-01-01 INFO llm config model=   \n");
+        payload
+            .extend_from_slice(b"2026-01-01 INFO llm config model=kimi-k2-thinking temp=0.2\r\n");
+        payload.extend_from_slice(b"2026-01-01 INFO llm config model=should-not-override\n");
+        fs::write(&log_path, &payload).unwrap();
+        assert_eq!(
+            read_kimi_session_log_model(dir.path()).as_deref(),
+            Some("kimi-k2-thinking")
+        );
+
+        // Stops cleanly once past the 4 MiB scan cap without scanning the rest of the file.
+        let mut capped_payload = Vec::with_capacity(MAX_KIMI_LOG_SCAN_BYTES + 128);
+        let filler_line = b"2026-01-01 INFO heartbeat 0123456789abcdef0123456789abcdef\n";
+        while capped_payload.len() <= MAX_KIMI_LOG_SCAN_BYTES {
+            capped_payload.extend_from_slice(filler_line);
+        }
+        capped_payload.extend_from_slice(b"2026-01-01 INFO llm config model=past-4mib-cap\n");
+        fs::write(&log_path, &capped_payload).unwrap();
+        assert_eq!(read_kimi_session_log_model(dir.path()), None);
+
+        // Directory at log path is rejected.
+        fs::remove_file(&log_path).unwrap();
+        fs::create_dir(&log_path).unwrap();
+        assert_eq!(read_kimi_session_log_model(dir.path()), None);
+        fs::remove_dir(&log_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            assert_ne!(unix_o_nofollow_flag(), 0);
+            assert_ne!(unix_o_nonblock_flag(), 0);
+
+            // Symlinked log file must be rejected.
+            let outside = dir.path().join("outside.log");
+            fs::write(
+                &outside,
+                "2026-01-01 INFO llm config model=symlink-target\n",
+            )
+            .unwrap();
+            symlink(&outside, &log_path).unwrap();
+            assert_eq!(read_kimi_session_log_model(dir.path()), None);
+            fs::remove_file(&log_path).unwrap();
+
+            // FIFO at log path must be rejected immediately without blocking.
+            if std::process::Command::new("mkfifo")
+                .arg(&log_path)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert_eq!(read_kimi_session_log_model(dir.path()), None);
+                fs::remove_file(&log_path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_document_and_workspace_reject_oversized_dirs_symlinks_and_fifos() {
+        let root = tempfile::tempdir().unwrap();
+        let alias_dir = root.path().join("tmp").join("proj-a");
+        let chats = alias_dir.join("chats");
+        fs::create_dir_all(&chats).unwrap();
+
+        // Valid JSON and JSONL Gemini transcripts still parse cleanly.
+        let valid_json = chats.join("session-1.json");
+        fs::write(
+            &valid_json,
+            r#"{"sessionId":"s1","messages":[{"id":"m1","type":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        let parsed_json = parse_gemini_document(&valid_json).expect("valid gemini json");
+        assert_eq!(parsed_json["sessionId"], "s1");
+
+        let valid_jsonl = chats.join("session-2.jsonl");
+        fs::write(
+            &valid_jsonl,
+            "{\"sessionId\":\"s2\"}\n{\"id\":\"m1\",\"type\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+        let parsed_jsonl = parse_gemini_document(&valid_jsonl).expect("valid gemini jsonl");
+        assert_eq!(parsed_jsonl["sessionId"], "s2");
+        assert_eq!(parsed_jsonl["messages"].as_array().unwrap().len(), 1);
+
+        // Directory and oversized files are rejected by parse_gemini_document.
+        let dir_as_doc = chats.join("session-dir.json");
+        fs::create_dir(&dir_as_doc).unwrap();
+        assert!(parse_gemini_document(&dir_as_doc).is_err());
+
+        let oversized_doc = chats.join("session-huge.json");
+        fs::File::create(&oversized_doc)
+            .unwrap()
+            .set_len(MAX_JSON_DOCUMENT_BYTES as u64 + 1)
+            .unwrap();
+        assert!(parse_gemini_document(&oversized_doc).is_err());
+        assert!(parse_gemini_document_with_limit(&valid_jsonl, 16).is_err());
+
+        // Valid .project_root resolves workspace; oversized or directory .project_root is ignored.
+        let project_root = alias_dir.join(".project_root");
+        fs::write(&project_root, "/workspace/demo\n").unwrap();
+        assert_eq!(
+            gemini_workspace(root.path(), &alias_dir).as_deref(),
+            Some("/workspace/demo")
+        );
+
+        fs::write(&project_root, "x".repeat(MAX_GEMINI_PROJECT_ROOT_BYTES + 1)).unwrap();
+        assert_eq!(gemini_workspace(root.path(), &alias_dir), None);
+
+        fs::remove_file(&project_root).unwrap();
+        fs::create_dir(&project_root).unwrap();
+        assert_eq!(gemini_workspace(root.path(), &alias_dir), None);
+        fs::remove_dir(&project_root).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinks are rejected for both parse_gemini_document and .project_root.
+            let linked_doc = chats.join("session-link.json");
+            symlink(&valid_json, &linked_doc).unwrap();
+            assert!(parse_gemini_document(&linked_doc).is_err());
+
+            let outside_root = root.path().join("outside-project-root");
+            fs::write(&outside_root, "/workspace/leaked\n").unwrap();
+            symlink(&outside_root, &project_root).unwrap();
+            assert_eq!(gemini_workspace(root.path(), &alias_dir), None);
+            fs::remove_file(&project_root).unwrap();
+
+            // FIFOs are rejected immediately without blocking.
+            let fifo_doc = chats.join("session-fifo.json");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo_doc)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert!(parse_gemini_document(&fifo_doc).is_err());
+            }
+            if std::process::Command::new("mkfifo")
+                .arg(&project_root)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert_eq!(gemini_workspace(root.path(), &alias_dir), None);
+            }
+        }
     }
 }

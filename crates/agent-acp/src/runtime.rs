@@ -256,6 +256,9 @@ const ACP_INTERRUPT_SETTLE_TIMEOUT: Duration = Duration::from_millis(400);
 const ACP_INTERRUPT_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const ACP_DEBUG_LOG_LIMIT: usize = 256;
 const ACP_FS_READ_BYTE_LIMIT: u64 = 10 * 1024 * 1024;
+const ACP_CODEX_CONFIG_FINGERPRINT_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
+const DEEPSEEK_HARNESS_LOCK_SCAN_ENTRY_LIMIT: usize = 1024;
+const DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT: u64 = 4096;
 /// Concurrency and deadline for host filesystem work. Both exist to protect
 /// the JSON-RPC reader task, which is the connection's liveness guarantee.
 const ACP_FS_CONCURRENT_OPERATION_LIMIT: usize = 8;
@@ -11351,15 +11354,7 @@ impl AcpProcess {
             .and_then(Value::as_u64)
             .map(|limit| limit as usize);
         self.spawn_fs_operation(rpc_id, move || {
-            match std::fs::metadata(&path) {
-                Ok(metadata) if metadata.len() > ACP_FS_READ_BYTE_LIMIT => {
-                    return Err((-32603, "file exceeds the ACP read size limit".to_string()));
-                }
-                Err(err) => return Err((-32603, format!("failed to stat file: {err}"))),
-                _ => {}
-            }
-            let content = std::fs::read_to_string(&path)
-                .map_err(|err| (-32603, format!("failed to read file: {err}")))?;
+            let content = read_acp_fs_text_file(&path)?;
             let content = match (line, limit) {
                 (None, None) => content,
                 (line, limit) => {
@@ -15500,6 +15495,142 @@ fn pid_is_known_dead(pid: u32) -> bool {
     }
 }
 
+#[derive(Debug)]
+enum AcpRegularFileReadError {
+    Stat(std::io::Error),
+    NotRegularFile,
+    TooLarge,
+    ChangedWhileOpening,
+    Read(std::io::Error),
+    InvalidUtf8(std::string::FromUtf8Error),
+}
+
+/// Opens `path` once with `O_NONBLOCK` on Unix (following symlinks to regular
+/// files), verifies both pre-open and post-open metadata agree on a regular
+/// file within `max_bytes` and matching `(dev, ino)` on Unix, and reads at most
+/// `max_bytes` bytes via `Read::take(max_bytes + 1)`.
+fn read_acp_regular_file_bytes(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, AcpRegularFileReadError> {
+    use std::io::Read as _;
+
+    let pre_meta = std::fs::metadata(path).map_err(AcpRegularFileReadError::Stat)?;
+    if !pre_meta.is_file() {
+        return Err(AcpRegularFileReadError::NotRegularFile);
+    }
+    if pre_meta.len() > max_bytes {
+        return Err(AcpRegularFileReadError::TooLarge);
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EISDIR | libc::ENXIO)) => {
+            return Err(AcpRegularFileReadError::NotRegularFile);
+        }
+        Err(err) => return Err(AcpRegularFileReadError::Read(err)),
+    };
+
+    let opened_meta = file.metadata().map_err(AcpRegularFileReadError::Stat)?;
+    if !opened_meta.is_file() {
+        return Err(AcpRegularFileReadError::NotRegularFile);
+    }
+    if opened_meta.len() > max_bytes {
+        return Err(AcpRegularFileReadError::TooLarge);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_meta.dev(), pre_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(AcpRegularFileReadError::ChangedWhileOpening);
+        }
+    }
+
+    let initial_cap = usize::try_from(opened_meta.len().min(max_bytes).min(64 * 1024)).unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(AcpRegularFileReadError::Read)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(AcpRegularFileReadError::TooLarge);
+    }
+    Ok(raw)
+}
+
+fn read_acp_regular_file_utf8(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, AcpRegularFileReadError> {
+    let raw = read_acp_regular_file_bytes(path, max_bytes)?;
+    String::from_utf8(raw).map_err(AcpRegularFileReadError::InvalidUtf8)
+}
+
+fn read_acp_fs_text_file(path: &Path) -> Result<String, (i64, String)> {
+    read_acp_regular_file_utf8(path, ACP_FS_READ_BYTE_LIMIT).map_err(|err| match err {
+        AcpRegularFileReadError::Stat(err) => (-32603, format!("failed to stat file: {err}")),
+        AcpRegularFileReadError::NotRegularFile => {
+            (-32603, "path is not a regular file".to_string())
+        }
+        AcpRegularFileReadError::TooLarge => {
+            (-32603, "file exceeds the ACP read size limit".to_string())
+        }
+        AcpRegularFileReadError::ChangedWhileOpening => {
+            (-32603, "file changed while opening".to_string())
+        }
+        AcpRegularFileReadError::Read(err) => (-32603, format!("failed to read file: {err}")),
+        AcpRegularFileReadError::InvalidUtf8(err) => {
+            (-32603, format!("failed to read file: {err}"))
+        }
+    })
+}
+
+fn read_deepseek_harness_lock_file_nofollow(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || meta.len() > DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT
+        {
+            return None;
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT {
+        return None;
+    }
+
+    let initial_cap =
+        usize::try_from(meta.len().min(DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT)).unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    file.take(DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT {
+        return None;
+    }
+    String::from_utf8(raw).ok()
+}
+
 /// Removes stale `.lock` files left behind in `dsh-acp`'s cache directory when
 /// a previous DeepSeek Harness process was killed mid-download/extraction.
 ///
@@ -15514,7 +15645,10 @@ fn reap_stale_deepseek_harness_runtime_locks_in_dir(cache_dir: &Path) -> usize {
         return 0;
     };
     let mut removed = 0;
-    for entry in entries.flatten() {
+    for entry in entries
+        .take(DEEPSEEK_HARNESS_LOCK_SCAN_ENTRY_LIMIT)
+        .flatten()
+    {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
@@ -15522,7 +15656,7 @@ fn reap_stale_deepseek_harness_runtime_locks_in_dir(cache_dir: &Path) -> usize {
         if !name.starts_with('.') || !name.ends_with(".lock") {
             continue;
         }
-        let Ok(contents) = std::fs::read_to_string(&path) else {
+        let Some(contents) = read_deepseek_harness_lock_file_nofollow(&path) else {
             continue;
         };
         let Ok(pid) = contents.trim().parse::<u32>() else {
@@ -24674,7 +24808,9 @@ where
             let codex_dir = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
             let config_path = codex_dir.join("config.toml");
             let mut candidates = vec![config_path.clone()];
-            if let Ok(raw) = fs::read_to_string(&config_path) {
+            if let Ok(raw) =
+                read_acp_regular_file_utf8(&config_path, ACP_CODEX_CONFIG_FINGERPRINT_BYTE_LIMIT)
+            {
                 if let Some(catalog_path) =
                     extract_codex_model_catalog_json_path(&raw, &codex_dir, home)
                 {
@@ -24848,7 +24984,8 @@ where
         hash_component(&mut hasher, b"file");
         hash_component(&mut hasher, path.to_string_lossy().as_bytes());
         if metadata.len() <= NATIVE_CONFIG_FINGERPRINT_MAX_BYTES
-            && let Ok(bytes) = fs::read(&path)
+            && let Ok(bytes) =
+                read_acp_regular_file_bytes(&path, NATIVE_CONFIG_FINGERPRINT_MAX_BYTES)
         {
             hash_component(&mut hasher, &bytes);
         } else {
@@ -30939,11 +31076,7 @@ fn image_content_block(attachment: &ProviderTurnAttachment) -> Option<Value> {
     use base64::Engine as _;
 
     let path = attachment.local_path.as_ref()?;
-    let metadata = std::fs::metadata(path).ok()?;
-    if metadata.len() > ACP_IMAGE_ATTACHMENT_BYTE_LIMIT {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = read_acp_regular_file_bytes(path, ACP_IMAGE_ATTACHMENT_BYTE_LIMIT).ok()?;
     let mime_type = attachment
         .mime_type
         .clone()
@@ -61033,5 +61166,201 @@ for line in sys.stdin:
                 .latest_opencode_process_stream_error("ses_active")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn deepseek_harness_runtime_locks_hardens_symlinks_fifos_oversized_and_entry_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let dead_lock = dir.path().join(".dead.lock");
+        let live_lock = dir.path().join(".live.lock");
+        let oversized_lock = dir.path().join(".oversized.lock");
+        std::fs::write(&dead_lock, "0\n").unwrap();
+        std::fs::write(&live_lock, format!("{}\n", std::process::id())).unwrap();
+        std::fs::write(
+            &oversized_lock,
+            format!(
+                "0\n{}",
+                " ".repeat(DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT as usize)
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let (outside_target, symlink_lock, fifo_lock) = {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let outside_target = outside.path().join("victim.txt");
+            std::fs::write(&outside_target, "0\n").unwrap();
+            let symlink_lock = dir.path().join(".symlink.lock");
+            symlink(&outside_target, &symlink_lock).unwrap();
+
+            let fifo_lock = dir.path().join(".fifo.lock");
+            let c_fifo = CString::new(fifo_lock.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+            (outside_target, symlink_lock, fifo_lock)
+        };
+        #[cfg(not(unix))]
+        let _ = &outside;
+
+        let removed = reap_stale_deepseek_harness_runtime_locks_in_dir(dir.path());
+        assert_eq!(removed, 1);
+        assert!(!dead_lock.exists(), "valid dead-PID lock must be reaped");
+        assert!(live_lock.exists(), "live-PID lock must be preserved");
+        assert!(
+            oversized_lock.exists(),
+            "oversized lock file must be ignored"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                symlink_lock.symlink_metadata().is_ok(),
+                "symlink lock must not be followed or unlinked"
+            );
+            assert!(
+                outside_target.exists(),
+                "symlink target outside cache dir must remain untouched"
+            );
+            assert!(
+                fifo_lock.symlink_metadata().is_ok(),
+                "FIFO lock must be ignored without blocking or unlinking"
+            );
+        }
+
+        // Verify the 1024-entry directory scan cap prevents unbounded directory scans.
+        let capped_dir = tempfile::tempdir().unwrap();
+        for idx in 0..(DEEPSEEK_HARNESS_LOCK_SCAN_ENTRY_LIMIT + 32) {
+            std::fs::write(
+                capped_dir.path().join(format!(".lock-{idx:04}.lock")),
+                "0\n",
+            )
+            .unwrap();
+        }
+        let capped_removed = reap_stale_deepseek_harness_runtime_locks_in_dir(capped_dir.path());
+        assert_eq!(capped_removed, DEEPSEEK_HARNESS_LOCK_SCAN_ENTRY_LIMIT);
+    }
+
+    #[test]
+    fn acp_fs_read_image_and_codex_fingerprint_reject_special_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+
+        let regular_txt = dir.path().join("hello.txt");
+        std::fs::write(&regular_txt, "hello acp").unwrap();
+        assert_eq!(read_acp_fs_text_file(&regular_txt).unwrap(), "hello acp");
+
+        let dir_err = read_acp_fs_text_file(&subdir).unwrap_err();
+        assert_eq!(dir_err, (-32603, "path is not a regular file".to_string()));
+
+        let oversized_txt = dir.path().join("oversized.txt");
+        std::fs::File::create(&oversized_txt)
+            .unwrap()
+            .set_len(ACP_FS_READ_BYTE_LIMIT + 1)
+            .unwrap();
+        let oversized_err = read_acp_fs_text_file(&oversized_txt).unwrap_err();
+        assert_eq!(
+            oversized_err,
+            (-32603, "file exceeds the ACP read size limit".to_string())
+        );
+
+        let regular_png = dir.path().join("pixel.png");
+        std::fs::write(&regular_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let valid_image = image_content_block(&ProviderTurnAttachment {
+            label: "pixel.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: None,
+            local_path: Some(regular_png.clone()),
+        })
+        .expect("regular image file should succeed");
+        assert_eq!(valid_image["type"], "image");
+        assert_eq!(valid_image["mimeType"], "image/png");
+
+        assert!(
+            image_content_block(&ProviderTurnAttachment {
+                label: "subdir".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: None,
+                local_path: Some(subdir.clone()),
+            })
+            .is_none(),
+            "directory must be rejected by image_content_block"
+        );
+
+        let oversized_png = dir.path().join("oversized.png");
+        std::fs::File::create(&oversized_png)
+            .unwrap()
+            .set_len(ACP_IMAGE_ATTACHMENT_BYTE_LIMIT + 1)
+            .unwrap();
+        assert!(
+            image_content_block(&ProviderTurnAttachment {
+                label: "oversized.png".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: None,
+                local_path: Some(oversized_png),
+            })
+            .is_none(),
+            "oversized image must be rejected by image_content_block"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            // Workspace symlinks to regular files remain permitted for handle_fs_read.
+            let symlink_txt = dir.path().join("link.txt");
+            symlink(&regular_txt, &symlink_txt).unwrap();
+            assert_eq!(read_acp_fs_text_file(&symlink_txt).unwrap(), "hello acp");
+
+            // FIFOs must be rejected immediately without blocking.
+            let fifo = dir.path().join("pipe.fifo");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+            let fifo_err = read_acp_fs_text_file(&fifo).unwrap_err();
+            assert_eq!(fifo_err, (-32603, "path is not a regular file".to_string()));
+            assert!(
+                image_content_block(&ProviderTurnAttachment {
+                    label: "pipe.fifo".to_string(),
+                    mime_type: Some("image/png".to_string()),
+                    uri: None,
+                    local_path: Some(fifo.clone()),
+                })
+                .is_none(),
+                "FIFO must be rejected without blocking by image_content_block"
+            );
+
+            // Codex config.toml fingerprint: symlink to regular config works, FIFO does not block.
+            let no_env = |_: &str| -> Option<String> { None };
+            let home = tempfile::tempdir().unwrap();
+            let codex_dir = home.path().join(".codex");
+            std::fs::create_dir_all(&codex_dir).unwrap();
+            let real_config = dir.path().join("real-codex-config.toml");
+            std::fs::write(&real_config, "model_provider = \"openai\"\n").unwrap();
+            let linked_config = codex_dir.join("config.toml");
+            symlink(&real_config, &linked_config).unwrap();
+            assert!(
+                native_agent_config_fingerprint_with_home("codex", home.path(), &no_env).is_some(),
+                "symlinked codex config.toml to a regular file should be accepted"
+            );
+
+            let fifo_home = tempfile::tempdir().unwrap();
+            let fifo_codex_dir = fifo_home.path().join(".codex");
+            std::fs::create_dir_all(&fifo_codex_dir).unwrap();
+            let fifo_config = fifo_codex_dir.join("config.toml");
+            let c_fifo_config = CString::new(fifo_config.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo_config.as_ptr(), 0o600) }, 0);
+            assert!(
+                native_agent_config_fingerprint_with_home("codex", fifo_home.path(), &no_env)
+                    .is_none(),
+                "FIFO codex config.toml must be ignored without blocking"
+            );
+        }
     }
 }
