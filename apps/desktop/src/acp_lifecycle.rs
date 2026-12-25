@@ -243,19 +243,132 @@ fn status_row(
         .child(div().font_semibold().child(value.to_string()))
 }
 
+fn non_empty_absolute_env_path(raw: std::ffi::OsString) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_absolute().then_some(path)
+}
+
+fn acp_lifecycle_temp_base_dir_from(
+    tmpdir_env: Option<std::ffi::OsString>,
+    home_env: Option<std::ffi::OsString>,
+    fallback_temp: PathBuf,
+) -> PathBuf {
+    if let Some(tmpdir) = tmpdir_env.and_then(non_empty_absolute_env_path) {
+        return tmpdir;
+    }
+    if let Some(home) = home_env.and_then(non_empty_absolute_env_path) {
+        let home_tmp = home.join("tmp");
+        if home_tmp.is_dir() {
+            return home_tmp;
+        }
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        if builder.create(&home_tmp).is_ok() && home_tmp.is_dir() {
+            return home_tmp;
+        }
+    }
+    fallback_temp
+}
+
+fn acp_lifecycle_temp_base_dir() -> PathBuf {
+    #[cfg(windows)]
+    let home_env = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home_env = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+    acp_lifecycle_temp_base_dir_from(std::env::var_os("TMPDIR"), home_env, std::env::temp_dir())
+}
+
+struct AcpLifecycleTempRoot {
+    path: PathBuf,
+    removed: bool,
+}
+
+impl AcpLifecycleTempRoot {
+    fn create() -> std::io::Result<Self> {
+        Self::create_in(&acp_lifecycle_temp_base_dir())
+    }
+
+    fn create_in(base_dir: &Path) -> std::io::Result<Self> {
+        let path = base_dir.join(format!(
+            "vibex-acp-lifecycle-{}",
+            vibex_core::RequestId::new().as_str()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)) {
+                let _ = fs::remove_dir_all(&path);
+                return Err(error);
+            }
+        }
+        Ok(Self {
+            path,
+            removed: false,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn remove_now(&mut self) {
+        if !self.removed {
+            let _ = fs::remove_dir_all(&self.path);
+            self.removed = !self.path.exists();
+        }
+    }
+}
+
+impl Drop for AcpLifecycleTempRoot {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
 async fn run_lifecycle(progress: mpsc::UnboundedSender<Progress>) -> AcpLifecycleReport {
     let started = Instant::now();
-    let root = std::env::temp_dir().join(format!(
-        "vibex-acp-lifecycle-{}",
-        vibex_core::RequestId::new().as_str()
-    ));
+    let mut report = empty_report();
+    let mut temp_root = match AcpLifecycleTempRoot::create() {
+        Ok(temp_root) => temp_root,
+        Err(error) => {
+            report.shutdown.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            report.shutdown.bounded = report.shutdown.elapsed_ms < 120_000;
+            report.failure = Some(failure_observation(
+                &VibexError::storage(
+                    "acp_workspace_create_failed",
+                    "GPUI ACP temporary root could not be created",
+                )
+                .with_diagnostic("error", error.kind().to_string()),
+            ));
+            return report;
+        }
+    };
+    let root = temp_root.path().to_path_buf();
     let workspace = root.join("workspace");
     let db_path = root.join("vibex.db");
-    let mut report = empty_report();
     let outcome = run_lifecycle_inner(&root, &workspace, &db_path, &progress, &mut report).await;
     report.shutdown.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     report.shutdown.bounded = report.shutdown.elapsed_ms < 120_000;
-    let _ = fs::remove_dir_all(&root);
+    temp_root.remove_now();
     report.shutdown.temporary_root_removed = !root.exists();
     if let Err(error) = outcome {
         report.failure = Some(failure_observation(&error));
@@ -1054,5 +1167,61 @@ done
         assert!(production.contains("sanitize_inherited_appimage_environment"));
         assert!(production.contains("spawn_std_command_with_parent_death_signal"));
         assert!(!production.contains("command.output()"));
+    }
+
+    #[test]
+    fn acp_lifecycle_temp_root_resolves_tmpdir_home_tmp_enforces_0700_and_cleans_up_on_drop() {
+        use std::ffi::OsString;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let fallback = dir.path().join("fallback");
+        let explicit_tmpdir = dir.path().join("custom-tmpdir");
+
+        assert_eq!(
+            acp_lifecycle_temp_base_dir_from(
+                Some(explicit_tmpdir.as_os_str().to_os_string()),
+                Some(fake_home.as_os_str().to_os_string()),
+                fallback.clone(),
+            ),
+            explicit_tmpdir
+        );
+        let home_tmp = acp_lifecycle_temp_base_dir_from(
+            Some(OsString::from("")),
+            Some(fake_home.as_os_str().to_os_string()),
+            fallback.clone(),
+        );
+        assert_eq!(home_tmp, fake_home.join("tmp"));
+        assert!(home_tmp.is_dir());
+        assert_eq!(
+            acp_lifecycle_temp_base_dir_from(None, None, fallback.clone()),
+            fallback
+        );
+
+        // Explicit remove_now removes the directory before drop.
+        let mut explicit = AcpLifecycleTempRoot::create_in(&home_tmp).expect("create temp root");
+        let explicit_path = explicit.path().to_path_buf();
+        assert!(explicit_path.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&explicit_path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        fs::write(explicit_path.join("marker.txt"), b"ok").unwrap();
+        explicit.remove_now();
+        assert!(!explicit_path.exists());
+        drop(explicit);
+
+        // Dropping without remove_now cleans up automatically (RAII fallback).
+        let dropped = AcpLifecycleTempRoot::create_in(&home_tmp).expect("create drop temp root");
+        let dropped_path = dropped.path().to_path_buf();
+        fs::write(dropped_path.join("marker.txt"), b"ok").unwrap();
+        assert!(dropped_path.exists());
+        drop(dropped);
+        assert!(!dropped_path.exists());
     }
 }

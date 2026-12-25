@@ -11,6 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SAMPLE_TTL_SECS: u64 = 60;
 const TIGHT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(any(target_os = "macos", test))]
+const SYSCTL_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(any(target_os = "macos", test))]
+const SYSCTL_MAX_STDOUT_BYTES: usize = 1024;
+#[cfg(any(target_os = "macos", test))]
+const SYSCTL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Standard upstream ephemeral prompt-cache window (5 minutes). Under tight
 /// memory pressure, idle processes whose last turn finished within this window
 /// are retained behind cold-cache processes so active conversations avoid
@@ -121,16 +127,14 @@ fn sample_host_memory_pressure() -> MemoryPressureLevel {
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("sysctl")
-            .args(["-n", "kern.memorystatus_vm_pressure_level"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .and_then(|raw| parse_macos_vm_pressure_level(&raw))
-            .unwrap_or(MemoryPressureLevel::Plenty)
+        run_bounded_stdout_command(
+            "sysctl",
+            &["-n", "kern.memorystatus_vm_pressure_level"],
+            SYSCTL_TIMEOUT,
+            SYSCTL_MAX_STDOUT_BYTES,
+        )
+        .and_then(|raw| parse_macos_vm_pressure_level(&raw))
+        .unwrap_or(MemoryPressureLevel::Plenty)
     }
     #[cfg(target_os = "windows")]
     {
@@ -142,6 +146,75 @@ fn sample_host_memory_pressure() -> MemoryPressureLevel {
     {
         MemoryPressureLevel::Plenty
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_bounded_stdout_command(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Option<String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+
+    let stdout_reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let _ = (&mut stdout)
+                .take(max_stdout_bytes as u64)
+                .read_to_end(&mut captured);
+            // Drain any remaining bytes so a noisy child never blocks on a full
+            // stdout pipe before exiting.
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+            captured
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = stdout_reader {
+                        let _ = reader.join();
+                    }
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(SYSCTL_POLL_INTERVAL));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
+                return None;
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        return None;
+    }
+    String::from_utf8(stdout_bytes).ok()
 }
 
 /// Classifies Windows `MEMORYSTATUSEX.dwMemoryLoad` (`0..=100` percent in use):
@@ -324,5 +397,72 @@ mod tests {
         assert!(is_prompt_cache_hot(now_ms - 180_000, now_ms));
         assert!(!is_prompt_cache_hot(now_ms - 300_000, now_ms));
         assert!(!is_prompt_cache_hot(now_ms - 600_000, now_ms));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_stdout_command_caps_output_and_reaps_timed_out_child() {
+        use std::time::Instant;
+
+        let ok = run_bounded_stdout_command(
+            "/bin/sh",
+            &["-c", "printf '2\\n'"],
+            SYSCTL_TIMEOUT,
+            SYSCTL_MAX_STDOUT_BYTES,
+        )
+        .expect("normal command succeeds");
+        assert_eq!(
+            parse_macos_vm_pressure_level(&ok),
+            Some(MemoryPressureLevel::Tight)
+        );
+
+        assert!(
+            run_bounded_stdout_command(
+                "/bin/sh",
+                &["-c", "exit 1"],
+                SYSCTL_TIMEOUT,
+                SYSCTL_MAX_STDOUT_BYTES,
+            )
+            .is_none()
+        );
+
+        // Emit >128 KiB of stdout to verify both the 1 KiB capture cap and pipe draining.
+        let noisy = run_bounded_stdout_command(
+            "/bin/sh",
+            &[
+                "-c",
+                "chunk='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
+                 chunk=\"$chunk$chunk$chunk$chunk\"; \
+                 i=0; while [ \"$i\" -lt 512 ]; do printf '%s' \"$chunk\"; i=$((i + 1)); done",
+            ],
+            Duration::from_secs(5),
+            SYSCTL_MAX_STDOUT_BYTES,
+        )
+        .expect("noisy command must not pipe-deadlock");
+        assert_eq!(noisy.len(), SYSCTL_MAX_STDOUT_BYTES);
+
+        // Hanging process times out promptly and is killed + reaped.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("hang.pid");
+        let script = format!("echo $$ > \"{}\"; exec sleep 30", pid_file.display());
+        let started = Instant::now();
+        let timed_out = run_bounded_stdout_command(
+            "/bin/sh",
+            &["-c", &script],
+            Duration::from_millis(150),
+            SYSCTL_MAX_STDOUT_BYTES,
+        );
+        assert!(timed_out.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timed-out child must be killed and reaped promptly"
+        );
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>()
+        {
+            // SAFETY: signal 0 only checks process existence.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!alive, "timed-out child pid {pid} must be killed");
+        }
     }
 }

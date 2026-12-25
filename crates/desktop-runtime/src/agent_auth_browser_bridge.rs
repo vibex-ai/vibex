@@ -422,6 +422,40 @@ impl Drop for BrowserLaunchInterceptor {
     }
 }
 
+fn non_empty_absolute_env_path(raw: std::ffi::OsString) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_absolute().then_some(path)
+}
+
+fn bridge_temp_base_dir_from(
+    tmpdir_env: Option<std::ffi::OsString>,
+    home_env: Option<std::ffi::OsString>,
+    fallback_temp: PathBuf,
+) -> PathBuf {
+    if let Some(tmpdir) = tmpdir_env.and_then(non_empty_absolute_env_path) {
+        return tmpdir;
+    }
+    if let Some(home) = home_env.and_then(non_empty_absolute_env_path) {
+        return home.join("tmp");
+    }
+    fallback_temp
+}
+
+fn bridge_temp_base_dir() -> PathBuf {
+    #[cfg(windows)]
+    let home_env = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home_env = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+    bridge_temp_base_dir_from(std::env::var_os("TMPDIR"), home_env, std::env::temp_dir())
+}
+
 fn create_private_bridge_dir(
     operation_id: &AgentAuthenticationOperationId,
 ) -> VibexResult<PathBuf> {
@@ -430,7 +464,7 @@ fn create_private_bridge_dir(
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
         .collect::<String>();
-    let base = std::env::temp_dir().join(format!(
+    let base = bridge_temp_base_dir().join(format!(
         "vibex-auth-bridge-{}-{}-{}",
         std::process::id(),
         suffix,
@@ -441,14 +475,59 @@ fn create_private_bridge_dir(
 }
 
 fn create_private_subdir(path: &Path) -> VibexResult<()> {
-    fs::create_dir_all(path).map_err(|error| {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(VibexError::process(
+                    "agent_auth_browser_bridge_dir_failed",
+                    "Refusing symlink or non-directory for remote browser authentication bridge",
+                )
+                .with_diagnostic("path", path.display().to_string()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(path).map_err(|create_error| {
+                VibexError::process(
+                    "agent_auth_browser_bridge_dir_failed",
+                    "Failed to create temporary directory for remote browser authentication bridge",
+                )
+                .with_diagnostic("path", path.display().to_string())
+                .with_diagnostic("error", create_error.to_string())
+            })?;
+        }
+        Err(error) => {
+            return Err(VibexError::process(
+                "agent_auth_browser_bridge_dir_failed",
+                "Failed to inspect temporary directory for remote browser authentication bridge",
+            )
+            .with_diagnostic("path", path.display().to_string())
+            .with_diagnostic("error", error.to_string()));
+        }
+    }
+
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
         VibexError::process(
             "agent_auth_browser_bridge_dir_failed",
-            "Failed to create temporary directory for remote browser authentication bridge",
+            "Failed to verify temporary directory for remote browser authentication bridge",
         )
         .with_diagnostic("path", path.display().to_string())
         .with_diagnostic("error", error.to_string())
     })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(VibexError::process(
+            "agent_auth_browser_bridge_dir_failed",
+            "Refusing symlink or non-directory for remote browser authentication bridge",
+        )
+        .with_diagnostic("path", path.display().to_string()));
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1848,5 +1927,87 @@ mod tests {
         assert!(production.contains("umask 077"));
         assert!(production.contains("set -C"));
         assert!(production.contains(".create_new(true)"));
+    }
+
+    #[test]
+    fn bridge_temp_base_dir_prefers_tmpdir_then_home_tmp_then_fallback() {
+        use std::ffi::OsString;
+
+        let fallback = PathBuf::from("/fallback/tmp");
+        assert_eq!(
+            bridge_temp_base_dir_from(
+                Some(OsString::from("/custom/tmpdir")),
+                Some(OsString::from("/home/alice")),
+                fallback.clone(),
+            ),
+            PathBuf::from("/custom/tmpdir")
+        );
+        assert_eq!(
+            bridge_temp_base_dir_from(
+                Some(OsString::from("   ")),
+                Some(OsString::from("/home/alice")),
+                fallback.clone(),
+            ),
+            PathBuf::from("/home/alice/tmp")
+        );
+        assert_eq!(
+            bridge_temp_base_dir_from(
+                Some(OsString::from("relative/tmp")),
+                Some(OsString::from("/home/alice")),
+                fallback.clone(),
+            ),
+            PathBuf::from("/home/alice/tmp")
+        );
+        assert_eq!(
+            bridge_temp_base_dir_from(None, None, fallback.clone()),
+            fallback
+        );
+    }
+
+    #[test]
+    fn create_private_subdir_enforces_0700_and_rejects_symlinks_and_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let created = dir.path().join("nested").join("private-dir");
+        create_private_subdir(&created).expect("create private subdir");
+        assert!(created.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            assert_eq!(
+                fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+
+            // Symlink to an existing directory must be rejected without modifying target mode.
+            let target_dir = dir.path().join("outside-target");
+            fs::create_dir(&target_dir).unwrap();
+            fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let dir_link = dir.path().join("symlink-dir");
+            symlink(&target_dir, &dir_link).unwrap();
+            let err =
+                create_private_subdir(&dir_link).expect_err("symlink directory must be rejected");
+            assert_eq!(err.code, "agent_auth_browser_bridge_dir_failed");
+            assert_eq!(
+                fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+
+            // Dangling symlink must be rejected without creating its target.
+            let missing_target = dir.path().join("never-created");
+            let dangling_link = dir.path().join("dangling-link");
+            symlink(&missing_target, &dangling_link).unwrap();
+            let err = create_private_subdir(&dangling_link)
+                .expect_err("dangling symlink must be rejected");
+            assert_eq!(err.code, "agent_auth_browser_bridge_dir_failed");
+            assert!(!missing_target.exists());
+        }
+
+        // Pre-existing regular file must be rejected.
+        let file_path = dir.path().join("regular-file");
+        fs::write(&file_path, b"data").unwrap();
+        let err = create_private_subdir(&file_path).expect_err("regular file must be rejected");
+        assert_eq!(err.code, "agent_auth_browser_bridge_dir_failed");
     }
 }

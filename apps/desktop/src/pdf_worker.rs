@@ -222,20 +222,85 @@ struct PdfWorkerFileError {
     message: String,
 }
 
+fn non_empty_absolute_env_path(raw: std::ffi::OsString) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_absolute().then_some(path)
+}
+
+fn pdf_worker_temp_base_dir_from(
+    tmpdir_env: Option<std::ffi::OsString>,
+    home_env: Option<std::ffi::OsString>,
+    fallback_temp: PathBuf,
+) -> PathBuf {
+    if let Some(tmpdir) = tmpdir_env.and_then(non_empty_absolute_env_path) {
+        return tmpdir;
+    }
+    if let Some(home) = home_env.and_then(non_empty_absolute_env_path) {
+        let home_tmp = home.join("tmp");
+        if home_tmp.is_dir() {
+            return home_tmp;
+        }
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        if builder.create(&home_tmp).is_ok() && home_tmp.is_dir() {
+            return home_tmp;
+        }
+    }
+    fallback_temp
+}
+
+fn pdf_worker_temp_base_dir() -> PathBuf {
+    #[cfg(windows)]
+    let home_env = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home_env = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+    pdf_worker_temp_base_dir_from(std::env::var_os("TMPDIR"), home_env, std::env::temp_dir())
+}
+
 struct PdfWorkerTempDir(PathBuf);
 
 impl PdfWorkerTempDir {
     fn create() -> std::io::Result<Self> {
+        Self::create_in(&pdf_worker_temp_base_dir())
+    }
+
+    fn create_in(base_dir: &Path) -> std::io::Result<Self> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let counter = PDF_WORKER_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = base_dir.join(format!(
             "vibex-pdf-worker-{}-{timestamp}-{counter}",
             std::process::id()
         ));
-        fs::create_dir(&path)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)) {
+                let _ = fs::remove_dir_all(&path);
+                return Err(error);
+            }
+        }
         Ok(Self(path))
     }
 
@@ -1005,7 +1070,7 @@ fn direct_child_count() -> Option<usize> {
 fn worker_temp_directory_count() -> Option<usize> {
     let prefix = format!("vibex-pdf-worker-{}-", std::process::id());
     Some(
-        fs::read_dir(std::env::temp_dir())
+        fs::read_dir(pdf_worker_temp_base_dir())
             .ok()?
             .filter_map(Result::ok)
             .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
@@ -1228,5 +1293,54 @@ mod tests {
                 .expect_err("exhausted symlink collisions must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert!(!victim_exhausted.exists());
+    }
+
+    #[test]
+    fn pdf_worker_temp_dir_prefers_tmpdir_home_tmp_and_enforces_0700() {
+        use std::ffi::OsString;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let fallback = dir.path().join("fallback");
+        let explicit_tmpdir = dir.path().join("custom-tmpdir");
+
+        assert_eq!(
+            pdf_worker_temp_base_dir_from(
+                Some(explicit_tmpdir.as_os_str().to_os_string()),
+                Some(fake_home.as_os_str().to_os_string()),
+                fallback.clone(),
+            ),
+            explicit_tmpdir
+        );
+        // Empty TMPDIR falls back to $HOME/tmp and creates it if missing.
+        let home_tmp = pdf_worker_temp_base_dir_from(
+            Some(OsString::from("   ")),
+            Some(fake_home.as_os_str().to_os_string()),
+            fallback.clone(),
+        );
+        assert_eq!(home_tmp, fake_home.join("tmp"));
+        assert!(home_tmp.is_dir());
+
+        // Neither TMPDIR nor HOME falls back to std::env::temp_dir() argument.
+        assert_eq!(
+            pdf_worker_temp_base_dir_from(None, None, fallback.clone()),
+            fallback
+        );
+
+        let worker_dir = PdfWorkerTempDir::create_in(&home_tmp).expect("create worker temp dir");
+        let created_path = worker_dir.path().to_path_buf();
+        assert!(created_path.is_dir());
+        assert!(created_path.starts_with(&home_tmp));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&created_path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        drop(worker_dir);
+        assert!(!created_path.exists());
     }
 }

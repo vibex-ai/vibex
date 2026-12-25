@@ -181,14 +181,7 @@ impl AcpBridgeContractRunner {
         self.verify_set_model(descriptor, connection, &session_id, &session_new, results)
             .await;
 
-        let attachment_path = workspace.join("bridge-contract-attachment.txt");
-        fs::write(&attachment_path, b"vibex bridge contract attachment\n").map_err(|error| {
-            VibexError::storage(
-                "acp_bridge_contract_attachment_write_failed",
-                "ACP bridge contract attachment fixture could not be written",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
+        let attachment_path = write_bridge_contract_attachment(workspace)?;
         let prompt = vec![
             json!({
                 "type": "text",
@@ -1073,6 +1066,22 @@ async fn wait_for_marker(path: &Path, wait: Duration) -> bool {
     .is_ok()
 }
 
+fn write_bridge_contract_attachment(workspace: &Path) -> VibexResult<PathBuf> {
+    let attachment_path = workspace.join("bridge-contract-attachment.txt");
+    crate::private_fs::write_private_runtime_file_atomic(
+        &attachment_path,
+        b"vibex bridge contract attachment\n",
+    )
+    .map_err(|error| {
+        VibexError::storage(
+            "acp_bridge_contract_attachment_write_failed",
+            "ACP bridge contract attachment fixture could not be written",
+        )
+        .with_diagnostic("error", error.code)
+    })?;
+    Ok(attachment_path)
+}
+
 fn validate_contract_workspace(workspace: &Path) -> VibexResult<()> {
     if !workspace.is_absolute() || !workspace.is_dir() {
         return Err(VibexError::validation(
@@ -1165,5 +1174,44 @@ mod tests {
     async fn marker_wait_is_bounded() {
         let temp = TempDir::new().unwrap();
         assert!(!wait_for_marker(&temp.path().join("missing"), Duration::from_millis(5)).await);
+    }
+
+    #[test]
+    fn bridge_contract_attachment_writes_atomically_with_0600_and_rejects_symlinks() {
+        let temp = TempDir::new().unwrap();
+        let written = write_bridge_contract_attachment(temp.path()).unwrap();
+        assert_eq!(written, temp.path().join("bridge-contract-attachment.txt"));
+        assert_eq!(
+            fs::read(&written).unwrap(),
+            b"vibex bridge contract attachment\n"
+        );
+        assert!(fs::read_dir(temp.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-")
+        }));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            assert_eq!(
+                fs::metadata(&written).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+
+            let symlink_dir = TempDir::new().unwrap();
+            let victim = temp.path().join("outside-victim.txt");
+            fs::write(&victim, b"untouched").unwrap();
+            symlink(
+                &victim,
+                symlink_dir.path().join("bridge-contract-attachment.txt"),
+            )
+            .unwrap();
+            let err = write_bridge_contract_attachment(symlink_dir.path()).unwrap_err();
+            assert_eq!(err.code, "acp_bridge_contract_attachment_write_failed");
+            assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        }
     }
 }

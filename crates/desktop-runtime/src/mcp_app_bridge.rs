@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -54,6 +54,26 @@ impl McpAppTransport for DynMcpTransport {
     }
 }
 
+static SHARED_HTTP_MCP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn shared_http_mcp_client() -> VibexResult<&'static reqwest::Client> {
+    SHARED_HTTP_MCP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(HTTP_MCP_TIMEOUT_SECS))
+                .build()
+                .map_err(|err| err.to_string())
+        })
+        .as_ref()
+        .map_err(|err| {
+            VibexError::process(
+                "mcp_app_http_client_init_failed",
+                format!("failed to build MCP HTTP client: {err}"),
+            )
+        })
+}
+
 /// JSON-RPC 2.0 Streamable HTTP transport for MCP servers that expose an HTTP
 /// endpoint (`POST` with `application/json` or single-event `text/event-stream`).
 pub struct HttpMcpAppTransport {
@@ -77,15 +97,7 @@ impl HttpMcpAppTransport {
                 "MCP HTTP endpoint must use http:// or https://",
             ));
         }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(HTTP_MCP_TIMEOUT_SECS))
-            .build()
-            .map_err(|err| {
-                VibexError::process(
-                    "mcp_app_http_client_init_failed",
-                    format!("failed to build MCP HTTP client: {err}"),
-                )
-            })?;
+        let client = shared_http_mcp_client()?.clone();
         Ok(Self {
             client,
             endpoint: parsed,
@@ -1583,5 +1595,93 @@ mod tests {
             .expect("notify stays non-fatal");
 
         server.abort();
+    }
+
+    #[test]
+    fn shared_http_mcp_client_reuses_pooled_instance() {
+        let first = shared_http_mcp_client().expect("first pooled client");
+        let second = shared_http_mcp_client().expect("second pooled client");
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[tokio::test]
+    async fn http_mcp_transport_does_not_follow_302_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_server = Arc::clone(&target_hits);
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hits_server.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"leaked\":true}}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_location = format!("http://{target_addr}/steal");
+        let redirect_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = redirect_listener.accept().await {
+                let location = redirect_location.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer secret-mcp-token".to_string(),
+        );
+        let transport = HttpMcpAppTransport::new(&format!("http://{redirect_addr}/mcp"), headers)
+            .expect("transport");
+
+        let err = transport
+            .request("tools/list", json!({}))
+            .await
+            .expect_err("302 redirect must not be followed");
+        assert_eq!(err.code, "mcp_app_http_status_error");
+        assert!(
+            err.message.contains("302"),
+            "expected 302 status error, got: {}",
+            err.message
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive forwarded request or Authorization header"
+        );
+
+        transport
+            .notify("notifications/initialized", json!({}))
+            .await
+            .expect("notify stays non-fatal on 302");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive notification"
+        );
+
+        redirect_server.abort();
+        target_server.abort();
     }
 }

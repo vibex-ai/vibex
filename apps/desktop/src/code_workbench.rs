@@ -11199,7 +11199,6 @@ impl CodeWorkbench {
         } else {
             format!("{base_dir_rel}/assets")
         };
-        let assets_dir_abs = workspace_root.join(&assets_dir_rel);
 
         let mut insertions = Vec::<String>::new();
         let mut cached_images = Vec::<(String, String, Arc<Image>)>::new();
@@ -11213,9 +11212,13 @@ impl CodeWorkbench {
                     }
                     let ext = image.format().extension();
                     let filename = pasted_markdown_image_filename(bytes, ext);
-                    let disk_path = assets_dir_abs.join(&filename);
-                    if std::fs::create_dir_all(&assets_dir_abs).is_err()
-                        || std::fs::write(&disk_path, bytes).is_err()
+                    if write_pasted_markdown_asset_atomic(
+                        &workspace_root,
+                        &assets_dir_rel,
+                        &filename,
+                        bytes,
+                    )
+                    .is_err()
                     {
                         continue;
                     }
@@ -11267,9 +11270,13 @@ impl CodeWorkbench {
                         } else {
                             let ext = format.extension();
                             let filename = pasted_markdown_image_filename(&bytes, ext);
-                            let disk_path = assets_dir_abs.join(&filename);
-                            if std::fs::create_dir_all(&assets_dir_abs).is_err()
-                                || std::fs::write(&disk_path, &bytes).is_err()
+                            if write_pasted_markdown_asset_atomic(
+                                &workspace_root,
+                                &assets_dir_rel,
+                                &filename,
+                                &bytes,
+                            )
+                            .is_err()
                             {
                                 continue;
                             }
@@ -37675,6 +37682,160 @@ fn pasted_markdown_image_filename(bytes: &[u8], ext: &str) -> String {
     format!("pasted-{millis}-{short_hash}.{ext}")
 }
 
+fn write_pasted_markdown_asset_atomic(
+    workspace_root: &Path,
+    assets_dir_rel: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::path::Component;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PASTED_ASSET_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    const MAX_PASTED_ASSET_TEMP_ATTEMPTS: usize = 64;
+
+    let mut filename_components = Path::new(filename).components();
+    if !matches!(filename_components.next(), Some(Component::Normal(_)))
+        || filename_components.next().is_some()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pasted markdown asset filename must be a single path component",
+        ));
+    }
+
+    let mut current = workspace_root.to_path_buf();
+    let mut saw_normal_component = false;
+    for component in Path::new(assets_dir_rel).components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "pasted markdown asset directory must stay relative to workspace root",
+                ));
+            }
+            Component::Normal(part) => {
+                saw_normal_component = true;
+                current.push(part);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "refusing symlink or non-directory component in pasted markdown assets path",
+                            ));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&current) {
+                            Ok(()) => {}
+                            Err(create_err)
+                                if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(create_err) => return Err(create_err),
+                        }
+                        let meta = std::fs::symlink_metadata(&current)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "refusing symlink or non-directory component in pasted markdown assets path",
+                            ));
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    if !saw_normal_component {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pasted markdown asset directory must not be empty",
+        ));
+    }
+
+    let disk_path = current.join(filename);
+    match std::fs::symlink_metadata(&disk_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlink or non-regular pasted markdown asset target",
+                ));
+            }
+            if meta.len() == bytes.len() as u64 {
+                return Ok(disk_path);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let pid = std::process::id();
+    let mut created_temp = None;
+    for _ in 0..MAX_PASTED_ASSET_TEMP_ATTEMPTS {
+        let seq = PASTED_ASSET_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = current.join(format!(".{filename}.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created_temp = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((tmp_path, mut file)) = created_temp else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary pasted markdown asset file",
+        ));
+    };
+
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&disk_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink or non-regular pasted markdown asset target",
+        ));
+    }
+
+    let rename_result = match std::fs::rename(&tmp_path, &disk_path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(&disk_path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file()) =>
+        {
+            std::fs::remove_file(&disk_path).and_then(|()| std::fs::rename(&tmp_path, &disk_path))
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = rename_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(disk_path)
+}
+
 fn relative_markdown_asset_path(base_dir: &str, target_rel: &str) -> String {
     let from: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
     let to: Vec<&str> = target_rel.split('/').filter(|s| !s.is_empty()).collect();
@@ -46189,5 +46350,106 @@ mod tests {
         let dir_menus = snapshot.matching_file_menus("api", true);
         assert_eq!(dir_menus.len(), 1);
         assert_eq!(dir_menus[0].command_id, "inspect");
+    }
+
+    #[test]
+    fn write_pasted_markdown_asset_atomic_confines_symlinks_and_preserves_existing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Normal write creates nested directories and writes atomically.
+        let payload = b"\x89PNG\r\n\x1a\nfake-image";
+        let written = write_pasted_markdown_asset_atomic(
+            &workspace,
+            "docs/assets",
+            "pasted-1-abc123.png",
+            payload,
+        )
+        .expect("normal paste write");
+        assert_eq!(written, workspace.join("docs/assets/pasted-1-abc123.png"));
+        assert_eq!(std::fs::read(&written).unwrap(), payload);
+        assert!(
+            std::fs::read_dir(workspace.join("docs/assets"))
+                .unwrap()
+                .all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".tmp.")
+                })
+        );
+
+        // 2. Existing content-addressed regular file of matching length is preserved without rewrite.
+        let same_len_marker = vec![b'M'; payload.len()];
+        let existing_path = workspace.join("docs/assets/pasted-same-len.png");
+        std::fs::write(&existing_path, &same_len_marker).unwrap();
+        let preserved = write_pasted_markdown_asset_atomic(
+            &workspace,
+            "docs/assets",
+            "pasted-same-len.png",
+            payload,
+        )
+        .expect("idempotent existing file");
+        assert_eq!(preserved, existing_path);
+        assert_eq!(std::fs::read(&existing_path).unwrap(), same_len_marker);
+
+        // 3. Traversal / non-relative paths and multi-component filenames are rejected.
+        for bad_dir in ["../outside", "/etc", ""] {
+            assert_eq!(
+                write_pasted_markdown_asset_atomic(&workspace, bad_dir, "img.png", payload)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        for bad_name in ["../escape.png", "sub/img.png", ""] {
+            assert_eq!(
+                write_pasted_markdown_asset_atomic(&workspace, "docs/assets", bad_name, payload)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+
+        // 4. Symlinked assets directory and symlinked target file are rejected without
+        // touching anything outside workspace_root.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlinked_assets_parent = workspace.join("linked_doc");
+            std::fs::create_dir_all(&symlinked_assets_parent).unwrap();
+            symlink(&outside, symlinked_assets_parent.join("assets")).unwrap();
+            let err = write_pasted_markdown_asset_atomic(
+                &workspace,
+                "linked_doc/assets",
+                "escape.png",
+                payload,
+            )
+            .expect_err("symlinked assets directory must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!outside.join("escape.png").exists());
+
+            let outside_victim = outside.join("victim.png");
+            std::fs::write(&outside_victim, b"untouched").unwrap();
+            symlink(
+                &outside_victim,
+                workspace.join("docs/assets/linked-target.png"),
+            )
+            .unwrap();
+            let err = write_pasted_markdown_asset_atomic(
+                &workspace,
+                "docs/assets",
+                "linked-target.png",
+                payload,
+            )
+            .expect_err("symlinked target file must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(std::fs::read(&outside_victim).unwrap(), b"untouched");
+        }
     }
 }

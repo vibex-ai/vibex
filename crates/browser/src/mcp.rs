@@ -346,42 +346,151 @@ pub fn parse_json_rpc_message(bytes: &[u8]) -> Option<Value> {
     serde_json::from_slice(bytes).ok()
 }
 
+const MAX_STDIO_MESSAGE_BYTES: usize = 1024 * 1024;
+const MAX_STDIO_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_STDIO_HEADER_LINES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedLineOutcome {
+    Eof,
+    Line,
+    Oversized,
+}
+
+fn read_bounded_stdio_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLineOutcome> {
+    buf.clear();
+    let mut saw_any = false;
+    let mut oversized = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if chunk.is_empty() {
+            return Ok(if !saw_any {
+                BoundedLineOutcome::Eof
+            } else if oversized {
+                BoundedLineOutcome::Oversized
+            } else {
+                BoundedLineOutcome::Line
+            });
+        }
+        saw_any = true;
+        let (consume_len, found_newline) = match chunk.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        if !oversized {
+            if buf.len().saturating_add(consume_len) > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&chunk[..consume_len]);
+            }
+        }
+        reader.consume(consume_len);
+        if found_newline {
+            return Ok(if oversized {
+                BoundedLineOutcome::Oversized
+            } else {
+                BoundedLineOutcome::Line
+            });
+        }
+    }
+}
+
+fn parse_content_length_header(line: &str) -> Option<&str> {
+    let (name, value) = line.split_once(':')?;
+    name.trim()
+        .eq_ignore_ascii_case("content-length")
+        .then(|| value.trim())
+}
+
 /// Reads one MCP stdio message, accepting both `Content-Length` framing and
 /// newline-delimited JSON.
 ///
 /// Different agent CLIs use different framings, and getting this wrong is
 /// invisible until an agent silently never calls a tool.
 pub fn read_stdio_message<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
-    const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
-    let mut first = String::new();
+    let mut first_buf = Vec::new();
+    let mut header_buf = Vec::new();
     loop {
-        first.clear();
-        let read = reader.read_line(&mut first)?;
-        if read == 0 {
-            return Ok(None);
+        match read_bounded_stdio_line(reader, &mut first_buf, MAX_STDIO_MESSAGE_BYTES + 2)? {
+            BoundedLineOutcome::Eof => return Ok(None),
+            BoundedLineOutcome::Oversized => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MCP stdio message exceeds maximum size",
+                ));
+            }
+            BoundedLineOutcome::Line => {}
         }
+        let first = std::str::from_utf8(&first_buf)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let trimmed = first.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(value) = trimmed.strip_prefix("Content-Length:") {
-            let length: usize = value.trim().parse().unwrap_or(0);
-            if length == 0 || length > MAX_MESSAGE_BYTES {
-                return Ok(None);
+        if let Some(value) = parse_content_length_header(trimmed) {
+            if first_buf.len() > MAX_STDIO_HEADER_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MCP stdio header exceeds maximum size",
+                ));
+            }
+            let length: usize = value.parse().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid MCP stdio Content-Length header",
+                )
+            })?;
+            if length == 0 || length > MAX_STDIO_MESSAGE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MCP stdio Content-Length exceeds maximum size or is zero",
+                ));
             }
             // Consume the remaining headers up to the blank line.
+            let mut header_lines = 1usize;
             loop {
-                let mut header = String::new();
-                if reader.read_line(&mut header)? == 0 {
-                    return Ok(None);
+                match read_bounded_stdio_line(reader, &mut header_buf, MAX_STDIO_HEADER_LINE_BYTES)?
+                {
+                    BoundedLineOutcome::Eof => return Ok(None),
+                    BoundedLineOutcome::Oversized => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "MCP stdio header exceeds maximum size",
+                        ));
+                    }
+                    BoundedLineOutcome::Line => {}
                 }
+                let header = std::str::from_utf8(&header_buf)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
                 if header.trim().is_empty() {
                     break;
+                }
+                header_lines += 1;
+                if header_lines > MAX_STDIO_HEADER_LINES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "MCP stdio frame exceeds maximum header count",
+                    ));
                 }
             }
             let mut buffer = vec![0u8; length];
             std::io::Read::read_exact(reader, &mut buffer)?;
             return Ok(Some(buffer));
+        }
+        if trimmed.len() > MAX_STDIO_MESSAGE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "MCP stdio message exceeds maximum size",
+            ));
         }
         return Ok(Some(trimmed.as_bytes().to_vec()));
     }
@@ -415,7 +524,9 @@ mod tests {
 
     fn handler() -> BrowserMcpHandler {
         BrowserMcpHandler::new(BrowserService::new(
-            crate::service::BrowserServiceConfig::new("/tmp/vibex-browser-mcp-test"),
+            crate::service::BrowserServiceConfig::new(
+                std::env::temp_dir().join("vibex-browser-mcp-test"),
+            ),
         ))
     }
 
@@ -633,6 +744,112 @@ mod tests {
     }
 
     #[test]
+    fn stdio_reader_accepts_case_insensitive_content_length_and_extra_headers() {
+        let payload = b"{\"id\":20}";
+        let framed = format!(
+            "content-length: {}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n",
+            payload.len()
+        );
+        let mut bytes = framed.into_bytes();
+        bytes.extend_from_slice(payload);
+        let mut input = std::io::Cursor::new(bytes);
+        let message = read_stdio_message(&mut input).unwrap().unwrap();
+        assert_eq!(parse_json_rpc_message(&message).unwrap()["id"], 20);
+
+        let upper = format!("CONTENT-LENGTH: {}\r\n\r\n", payload.len());
+        let mut upper_bytes = upper.into_bytes();
+        upper_bytes.extend_from_slice(payload);
+        let mut upper_input = std::io::Cursor::new(upper_bytes);
+        let upper_msg = read_stdio_message(&mut upper_input).unwrap().unwrap();
+        assert_eq!(parse_json_rpc_message(&upper_msg).unwrap()["id"], 20);
+    }
+
+    #[test]
+    fn stdio_reader_bounds_ndjson_lines_and_drains_without_unbounded_buffering() {
+        use std::io::{BufReader, Read as _};
+
+        // Exact MAX_STDIO_MESSAGE_BYTES payload followed by CRLF succeeds.
+        let prefix = "{\"id\":1,\"p\":\"";
+        let suffix = "\"}";
+        let pad_len = MAX_STDIO_MESSAGE_BYTES - prefix.len() - suffix.len();
+        let mut exact = Vec::with_capacity(MAX_STDIO_MESSAGE_BYTES + 2);
+        exact.extend_from_slice(prefix.as_bytes());
+        exact.resize(prefix.len() + pad_len, b'x');
+        exact.extend_from_slice(suffix.as_bytes());
+        assert_eq!(exact.len(), MAX_STDIO_MESSAGE_BYTES);
+        exact.extend_from_slice(b"\r\n");
+        let mut exact_cursor = std::io::Cursor::new(exact);
+        let read = read_stdio_message(&mut exact_cursor).unwrap().unwrap();
+        assert_eq!(read.len(), MAX_STDIO_MESSAGE_BYTES);
+
+        // One byte over MAX_STDIO_MESSAGE_BYTES fails with InvalidData.
+        let mut one_over = vec![b'a'; MAX_STDIO_MESSAGE_BYTES + 1];
+        one_over.push(b'\n');
+        let mut one_over_cursor = std::io::Cursor::new(one_over);
+        let err = read_stdio_message(&mut one_over_cursor).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Multi-megabyte streaming NDJSON line is drained up to `\n` without
+        // buffering, leaving the next valid message readable.
+        let oversized_stream = std::io::repeat(b'z')
+            .take((MAX_STDIO_MESSAGE_BYTES * 3) as u64)
+            .chain(&b"\n{\"id\":99}\n"[..]);
+        let mut reader = BufReader::new(oversized_stream);
+        let err = read_stdio_message(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let next = read_stdio_message(&mut reader).unwrap().unwrap();
+        assert_eq!(parse_json_rpc_message(&next).unwrap()["id"], 99);
+    }
+
+    #[test]
+    fn stdio_reader_rejects_oversized_or_excessive_headers_and_bad_lengths() {
+        // Oversized subsequent header line.
+        let mut oversized_header = b"Content-Length: 8\r\nX-Pad: ".to_vec();
+        oversized_header.extend(std::iter::repeat_n(b'h', MAX_STDIO_HEADER_LINE_BYTES + 16));
+        oversized_header.extend_from_slice(b"\r\n\r\n{\"id\":1}");
+        let mut cursor = std::io::Cursor::new(oversized_header);
+        assert_eq!(
+            read_stdio_message(&mut cursor).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // Excessive header count (> MAX_STDIO_HEADER_LINES).
+        let mut too_many = String::from("Content-Length: 8\r\n");
+        for idx in 0..MAX_STDIO_HEADER_LINES {
+            too_many.push_str(&format!("X-H-{idx}: ok\r\n"));
+        }
+        too_many.push_str("\r\n{\"id\":1}");
+        let mut too_many_cursor = std::io::Cursor::new(too_many.into_bytes());
+        assert_eq!(
+            read_stdio_message(&mut too_many_cursor).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // Oversized Content-Length header line itself.
+        let mut huge_cl_line = b"Content-Length: ".to_vec();
+        huge_cl_line.extend(std::iter::repeat_n(b' ', MAX_STDIO_HEADER_LINE_BYTES));
+        huge_cl_line.extend_from_slice(b"8\r\n\r\n{\"id\":1}");
+        let mut huge_cl_cursor = std::io::Cursor::new(huge_cl_line);
+        assert_eq!(
+            read_stdio_message(&mut huge_cl_cursor).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // Zero and over-limit Content-Length values.
+        for bad in [
+            "Content-Length: 0\r\n\r\n".to_string(),
+            format!("Content-Length: {}\r\n\r\n", MAX_STDIO_MESSAGE_BYTES + 1),
+            "Content-Length: not-a-number\r\n\r\n".to_string(),
+        ] {
+            let mut bad_cursor = std::io::Cursor::new(bad.into_bytes());
+            assert_eq!(
+                read_stdio_message(&mut bad_cursor).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
     fn stdio_reader_returns_none_at_eof() {
         let mut input = std::io::Cursor::new(Vec::new());
         assert!(read_stdio_message(&mut input).unwrap().is_none());
@@ -688,7 +905,9 @@ mod tests {
 
     fn handler_with_host(decision: BrowserPermissionDecision) -> BrowserMcpHandler {
         BrowserMcpHandler::new(BrowserService::new(
-            crate::service::BrowserServiceConfig::new("/tmp/vibex-browser-approval-test"),
+            crate::service::BrowserServiceConfig::new(
+                std::env::temp_dir().join("vibex-browser-approval-test"),
+            ),
         ))
         .with_host(Arc::new(ApprovalHost {
             decision,
