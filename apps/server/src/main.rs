@@ -33,6 +33,7 @@ mod worker;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVER_STATE_FILE: &str = "server-state.json";
+const SERVER_STATE_MAX_BYTES: u64 = 64 * 1024;
 const PAIRING_SCHEMA_VERSION: &str = "vibex-server-pairing.v1";
 const STATUS_SCHEMA_VERSION: &str = "vibex-server-status.v1";
 const HOME_INSPECT_SCHEMA_VERSION: &str = "vibex-home-inspect.v1";
@@ -59,6 +60,73 @@ struct ServerStateGuard {
 }
 
 static SERVER_STATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub(crate) enum BoundedReadError {
+    NotFound,
+    NotRegularFile,
+    TooLarge,
+    Io(std::io::Error),
+}
+
+/// Opens `path` once without following symlinks on Unix (`O_NOFOLLOW | O_NONBLOCK`),
+/// verifies the opened descriptor is a regular file within `max_bytes`, and reads at
+/// most `max_bytes + 1` bytes so oversized or non-regular files are rejected without
+/// unbounded allocation.
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read as _;
+
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(BoundedReadError::NotRegularFile);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(BoundedReadError::NotFound);
+            }
+            Err(error) => return Err(BoundedReadError::Io(error)),
+        }
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(BoundedReadError::NotFound);
+        }
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(BoundedReadError::NotRegularFile);
+        }
+        Err(error) => return Err(BoundedReadError::Io(error)),
+    };
+    let metadata = file.metadata().map_err(BoundedReadError::Io)?;
+    if !metadata.is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    if metadata.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    let mut raw = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(BoundedReadError::Io)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(raw)
+}
 
 fn rename_server_state_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     match fs::rename(from, to) {
@@ -183,7 +251,7 @@ impl ServerStateGuard {
 
 impl Drop for ServerStateGuard {
     fn drop(&mut self) {
-        let owned = fs::read(&self.path)
+        let owned = read_regular_file_bounded(&self.path, SERVER_STATE_MAX_BYTES)
             .ok()
             .and_then(|raw| serde_json::from_slice::<ServerState>(&raw).ok())
             .is_some_and(|state| state.pid == self.pid);
@@ -1702,7 +1770,7 @@ fn server_state_path(config: &DesktopRuntimeConfig) -> PathBuf {
 
 fn read_server_state(config: &DesktopRuntimeConfig) -> Result<Option<ServerState>, VibexError> {
     let path = server_state_path(config);
-    match fs::read(&path) {
+    match read_regular_file_bounded(&path, SERVER_STATE_MAX_BYTES) {
         Ok(raw) => match serde_json::from_slice(&raw) {
             Ok(state) => Ok(Some(state)),
             Err(_) => {
@@ -1712,11 +1780,19 @@ fn read_server_state(config: &DesktopRuntimeConfig) -> Result<Option<ServerState
                 Ok(None)
             }
         },
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(VibexError::storage(
-            "server_state_read_failed",
-            "the runtime state file could not be read",
-        )),
+        Err(BoundedReadError::NotFound) => Ok(None),
+        Err(BoundedReadError::TooLarge) => {
+            // An oversized regular state file is corrupt and removed so the next
+            // `serve` recreates it; symlinks and directories are never unlinked here.
+            let _ = fs::remove_file(&path);
+            Ok(None)
+        }
+        Err(BoundedReadError::NotRegularFile | BoundedReadError::Io(_)) => {
+            Err(VibexError::storage(
+                "server_state_read_failed",
+                "the runtime state file could not be read",
+            ))
+        }
     }
 }
 
@@ -1737,7 +1813,11 @@ fn home_lock_held(config: &DesktopRuntimeConfig) -> Result<bool, VibexError> {
 /// Returns the PID recorded in `.vibex-runtime.lock` when the lock is held by a
 /// live `vibex-server serve` instance for this runtime's application id.
 fn read_starting_server_pid(config: &DesktopRuntimeConfig) -> Option<u32> {
-    let raw = fs::read(config.home_dir.join(DESKTOP_RUNTIME_LOCK_FILE)).ok()?;
+    let raw = read_regular_file_bounded(
+        &config.home_dir.join(DESKTOP_RUNTIME_LOCK_FILE),
+        SERVER_STATE_MAX_BYTES,
+    )
+    .ok()?;
     let owner: HomeLockOwner = serde_json::from_slice(&raw).ok()?;
     if owner.application_id == config.application_id && process_matches(owner.process_id) {
         Some(owner.process_id)
@@ -1881,7 +1961,11 @@ fn home_command(command: HomeCommand) -> Result<(), VibexError> {
 }
 
 fn read_lock_owner_metadata(config: &DesktopRuntimeConfig) -> Option<HomeLockOwner> {
-    let raw = fs::read(config.home_dir.join(DESKTOP_RUNTIME_LOCK_FILE)).ok()?;
+    let raw = read_regular_file_bounded(
+        &config.home_dir.join(DESKTOP_RUNTIME_LOCK_FILE),
+        SERVER_STATE_MAX_BYTES,
+    )
+    .ok()?;
     serde_json::from_slice::<HomeLockOwner>(&raw).ok()
 }
 
@@ -2775,5 +2859,112 @@ mod tests {
             rx2.try_recv().is_ok(),
             "post-poison waiter must be notified"
         );
+    }
+
+    #[test]
+    fn read_server_state_rejects_symlinks_and_dirs_and_cleans_oversized_regular_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = DesktopRuntimeConfig::isolated_preview(temp.path());
+        fs::create_dir_all(&config.home_dir).unwrap();
+        let state_path = server_state_path(&config);
+
+        // Missing file returns Ok(None).
+        assert!(read_server_state(&config).unwrap().is_none());
+
+        // Valid regular state file loads cleanly.
+        let valid_state = ServerState {
+            pid: 4242,
+            port: 8791,
+            version: VERSION.to_string(),
+            started_at_ms: 1_700_000_000_000,
+        };
+        let valid_bytes = serde_json::to_vec(&valid_state).unwrap();
+        fs::write(&state_path, &valid_bytes).unwrap();
+        let loaded = read_server_state(&config)
+            .unwrap()
+            .expect("valid state must load");
+        assert_eq!(loaded.pid, 4242);
+        assert_eq!(loaded.port, 8791);
+
+        // Oversized regular file is treated as corrupt and cleaned up.
+        fs::write(&state_path, vec![b' '; SERVER_STATE_MAX_BYTES as usize + 1]).unwrap();
+        assert!(read_server_state(&config).unwrap().is_none());
+        assert!(
+            !state_path.exists(),
+            "oversized regular state file should be removed"
+        );
+
+        // Directory at state path returns storage error and is NOT removed.
+        fs::create_dir(&state_path).unwrap();
+        let dir_err = read_server_state(&config).expect_err("directory must fail");
+        assert_eq!(dir_err.code, "server_state_read_failed");
+        assert!(state_path.is_dir(), "directory must not be unlinked");
+        fs::remove_dir(&state_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target = temp.path().join("target-state.json");
+            fs::write(&target, &valid_bytes).unwrap();
+            symlink(&target, &state_path).unwrap();
+
+            let link_err = read_server_state(&config).expect_err("symlink must fail");
+            assert_eq!(link_err.code, "server_state_read_failed");
+            assert!(
+                fs::symlink_metadata(&state_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "symlink must not be unlinked by read_server_state"
+            );
+            assert_eq!(fs::read(&target).unwrap(), valid_bytes);
+
+            // Dropping ServerStateGuard must not remove a symlink replacement either.
+            let guard = ServerStateGuard {
+                path: state_path.clone(),
+                pid: 4242,
+            };
+            drop(guard);
+            assert!(
+                fs::symlink_metadata(&state_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "ServerStateGuard::drop must not remove a symlink"
+            );
+        }
+    }
+
+    #[test]
+    fn read_lock_owner_metadata_rejects_symlinks_and_oversized_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = DesktopRuntimeConfig::isolated_preview(temp.path());
+        fs::create_dir_all(&config.home_dir).unwrap();
+        let lock_path = config.home_dir.join(DESKTOP_RUNTIME_LOCK_FILE);
+
+        let valid_lock = br#"{"applicationId":"vibex-server","processId":12345}"#;
+        fs::write(&lock_path, valid_lock).unwrap();
+        let owner = read_lock_owner_metadata(&config).expect("valid lock file loads");
+        assert_eq!(owner.application_id, "vibex-server");
+        assert_eq!(owner.process_id, 12345);
+
+        // Oversized lock file is rejected without reading unbounded data.
+        fs::write(&lock_path, vec![b' '; SERVER_STATE_MAX_BYTES as usize + 1]).unwrap();
+        assert!(read_lock_owner_metadata(&config).is_none());
+        fs::remove_file(&lock_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target = temp.path().join("target-lock.json");
+            fs::write(&target, valid_lock).unwrap();
+            symlink(&target, &lock_path).unwrap();
+            assert!(
+                read_lock_owner_metadata(&config).is_none(),
+                "symlinked lock file must be rejected"
+            );
+        }
     }
 }

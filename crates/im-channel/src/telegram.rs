@@ -891,30 +891,36 @@ impl TelegramAdapter {
     }
 
     fn set_state(&self, state: ImChannelState, error_code: Option<String>, retry_after_ms: u64) {
-        if let Ok(mut status) = self.status.lock() {
-            status.state = state;
-            status.since_ms = unix_timestamp_ms();
-            status.generation = status.generation.saturating_add(1);
-            status.last_error = error_code.map(|code| vibex_core::ImChannelErrorView {
-                code,
-                message: "Telegram connection reported an error".to_string(),
-                retry_at_ms: (retry_after_ms > 0)
-                    .then(|| unix_timestamp_ms().saturating_add(retry_after_ms as i64)),
-            });
-        }
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.state = state;
+        status.since_ms = unix_timestamp_ms();
+        status.generation = status.generation.saturating_add(1);
+        status.last_error = error_code.map(|code| vibex_core::ImChannelErrorView {
+            code,
+            message: "Telegram connection reported an error".to_string(),
+            retry_at_ms: (retry_after_ms > 0)
+                .then(|| unix_timestamp_ms().saturating_add(retry_after_ms as i64)),
+        });
     }
 
     fn mark_outbound(&self) {
-        if let Ok(mut status) = self.status.lock() {
-            status.last_outbound_at_ms = Some(unix_timestamp_ms());
-            status.state = ImChannelState::Connected;
-        }
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.last_outbound_at_ms = Some(unix_timestamp_ms());
+        status.state = ImChannelState::Connected;
     }
 
     pub fn mark_inbound(&self) {
-        if let Ok(mut status) = self.status.lock() {
-            status.last_inbound_at_ms = Some(unix_timestamp_ms());
-        }
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.last_inbound_at_ms = Some(unix_timestamp_ms());
     }
 }
 
@@ -1783,5 +1789,45 @@ mod tests {
         ));
 
         server.abort();
+    }
+
+    #[test]
+    fn telegram_adapter_status_updates_recover_from_poisoned_mutex() {
+        let status = Arc::new(Mutex::new(ImChannelStatus::default()));
+        let adapter = TelegramAdapter::new(
+            ImChannelId::new(),
+            "123456:TESTTOKEN".to_string(),
+            "-100123".to_string(),
+            true,
+            None,
+            Arc::clone(&status),
+        )
+        .expect("adapter");
+
+        let status_for_poison = Arc::clone(&status);
+        let _ = std::thread::spawn(move || {
+            let _guard = status_for_poison.lock().unwrap();
+            panic!("intentional telegram status poison");
+        })
+        .join();
+        assert!(status.is_poisoned());
+
+        adapter.set_state(
+            ImChannelState::Degraded,
+            Some("poll_timeout".to_string()),
+            1_500,
+        );
+        adapter.mark_inbound();
+        adapter.mark_outbound();
+
+        let guard = status.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.state, ImChannelState::Connected);
+        assert_eq!(guard.generation, 1);
+        assert!(guard.last_inbound_at_ms.is_some());
+        assert!(guard.last_outbound_at_ms.is_some());
+        assert_eq!(
+            guard.last_error.as_ref().map(|e| e.code.as_str()),
+            Some("poll_timeout")
+        );
     }
 }

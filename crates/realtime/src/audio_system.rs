@@ -475,9 +475,10 @@ impl SystemAudioBackend {
     }
 
     fn set_state(&self, next: VoiceDeviceState) {
-        if let Ok(mut guard) = self.device_state.lock() {
-            *guard = next;
-        }
+        *self
+            .device_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
     }
 
     fn ensure_playback_process(&mut self) -> RealtimeResult<&mut ActivePlaybackProcess> {
@@ -555,14 +556,16 @@ impl AudioBackend for SystemAudioBackend {
                             spec.backend_label
                         );
                         if attempt > MAX_CAPTURE_RESTART_ATTEMPTS {
-                            if let Ok(mut guard) = state_ref.lock() {
-                                *guard = VoiceDeviceState::Degraded { reason };
-                            }
+                            *state_ref
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                VoiceDeviceState::Degraded { reason };
                             return;
                         }
-                        if let Ok(mut guard) = state_ref.lock() {
-                            *guard = VoiceDeviceState::Recovering { attempt };
-                        }
+                        *state_ref
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            VoiceDeviceState::Recovering { attempt };
                         tokio::time::sleep(compute_recovery_backoff(base_backoff, attempt)).await;
                         continue;
                     }
@@ -573,9 +576,9 @@ impl AudioBackend for SystemAudioBackend {
                     return;
                 };
 
-                if let Ok(mut guard) = state_ref.lock() {
-                    *guard = VoiceDeviceState::Healthy;
-                }
+                *state_ref
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = VoiceDeviceState::Healthy;
 
                 let mut pending_bytes = Vec::with_capacity(CAPTURE_CHUNK_BYTES * 2);
                 let mut read_buf = [0u8; CAPTURE_CHUNK_BYTES * 2];
@@ -623,23 +626,26 @@ impl AudioBackend for SystemAudioBackend {
                         spec.backend_label
                     );
                     warn!("{reason}");
-                    if let Ok(mut guard) = state_ref.lock() {
-                        *guard = VoiceDeviceState::Degraded { reason };
-                    }
+                    *state_ref
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        VoiceDeviceState::Degraded { reason };
                     return;
                 }
                 if attempt > MAX_CAPTURE_RESTART_ATTEMPTS {
-                    if let Ok(mut guard) = state_ref.lock() {
-                        *guard = VoiceDeviceState::Degraded {
+                    *state_ref
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        VoiceDeviceState::Degraded {
                             reason: "microphone stream disconnected after recovery retries"
                                 .to_string(),
                         };
-                    }
                     return;
                 }
-                if let Ok(mut guard) = state_ref.lock() {
-                    *guard = VoiceDeviceState::Recovering { attempt };
-                }
+                *state_ref
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    VoiceDeviceState::Recovering { attempt };
                 tokio::time::sleep(compute_recovery_backoff(base_backoff, attempt)).await;
             }
         });
@@ -705,10 +711,8 @@ impl AudioBackend for SystemAudioBackend {
     fn device_state(&self) -> VoiceDeviceState {
         self.device_state
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or(VoiceDeviceState::Degraded {
-                reason: "audio device state unavailable".to_string(),
-            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -1158,5 +1162,59 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn device_state_mutex_recovers_after_poison_across_set_read_and_capture() {
+        let mut backend = SystemAudioBackend::with_commands_and_backoff(
+            Some(AudioCommandSpec::new(
+                "/nonexistent/vibex-missing-capture-binary",
+                Vec::new(),
+                "missing-test",
+            )),
+            None,
+            Duration::from_millis(10),
+        );
+
+        // Poison device_state mutex.
+        let state_for_poison = Arc::clone(&backend.device_state);
+        let _ = std::thread::spawn(move || {
+            let _guard = state_for_poison.lock().unwrap();
+            panic!("intentional device_state poison");
+        })
+        .join();
+        assert!(backend.device_state.is_poisoned());
+
+        // device_state() recovers existing state instead of returning fallback unavailable.
+        match backend.device_state() {
+            VoiceDeviceState::Degraded { reason } => {
+                assert!(reason.contains("playback command unavailable"), "{reason}");
+            }
+            other => panic!("expected preserved Degraded state, got {other:?}"),
+        }
+
+        // set_state() recovers and writes through poisoned mutex.
+        backend.set_state(VoiceDeviceState::Healthy);
+        assert_eq!(backend.device_state(), VoiceDeviceState::Healthy);
+
+        // Capture loop transitions also recover poisoned mutex and reach Degraded on spawn failure.
+        let _rx = backend
+            .start_capture_16k()
+            .await
+            .expect("capture task spawns");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let VoiceDeviceState::Degraded { reason } = backend.device_state()
+                && reason.contains("spawn failed")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "capture task did not update poisoned device_state; current={:?}",
+                backend.device_state()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

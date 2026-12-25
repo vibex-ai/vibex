@@ -3871,6 +3871,13 @@ impl UiStateStore {
     }
 
     fn prune_corrupt_backups(&self) -> Result<(), UiStateError> {
+        self.prune_corrupt_backups_with_scan_limit(MAX_UI_STATE_BACKUP_SCAN_ENTRIES)
+    }
+
+    fn prune_corrupt_backups_with_scan_limit(
+        &self,
+        max_scan_entries: usize,
+    ) -> Result<(), UiStateError> {
         let Some(parent) = self.path.parent() else {
             return Ok(());
         };
@@ -3882,7 +3889,13 @@ impl UiStateStore {
                 .unwrap_or("desktop-ui-state.json")
         );
         let mut backups = fs::read_dir(parent)?
+            .take(max_scan_entries)
             .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_type()
+                    .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+            })
             .map(|entry| entry.path())
             .filter(|path| {
                 path.file_name()
@@ -3898,6 +3911,8 @@ impl UiStateStore {
         Ok(())
     }
 }
+
+const MAX_UI_STATE_BACKUP_SCAN_ENTRIES: usize = 4_096;
 
 fn sha256_bytes(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -7906,5 +7921,109 @@ mod tests {
         let outcome = read_bounded_bytes_from_reader(&mut reader, MAX_UI_STATE_FILE_BYTES).unwrap();
         assert!(matches!(outcome, BoundedUiStateRead::Oversized));
         assert_eq!(reader.bytes_read, MAX_UI_STATE_FILE_BYTES as usize + 1);
+    }
+
+    #[test]
+    fn prune_corrupt_backups_skips_symlinks_dirs_and_honors_scan_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&state_path).with_corrupt_backup_limit(2);
+
+        // Create 4 regular corrupt backups; the 2 oldest should be pruned.
+        for ts in [1001, 1002, 1003, 1004] {
+            fs::write(
+                dir.path()
+                    .join(format!("desktop-ui-state.json.corrupt-{ts}.json")),
+                b"{bad",
+            )
+            .unwrap();
+        }
+        // Create a directory matching the corrupt backup pattern (sorts earliest).
+        let dir_backup = dir.path().join("desktop-ui-state.json.corrupt-0001.json");
+        fs::create_dir(&dir_backup).unwrap();
+
+        #[cfg(unix)]
+        let (target_file, live_link, dangling_link) = {
+            use std::os::unix::fs::symlink;
+
+            let target_file = dir.path().join("outside-target.json");
+            fs::write(&target_file, b"keep-target").unwrap();
+            let live_link = dir.path().join("desktop-ui-state.json.corrupt-0000.json");
+            symlink(&target_file, &live_link).unwrap();
+
+            let dangling_link = dir.path().join("desktop-ui-state.json.corrupt-0002.json");
+            symlink(dir.path().join("does-not-exist.json"), &dangling_link).unwrap();
+
+            (target_file, live_link, dangling_link)
+        };
+
+        store.prune_corrupt_backups().unwrap();
+
+        // Only regular backups 1001 and 1002 are pruned; 1003 and 1004 remain.
+        assert!(
+            !dir.path()
+                .join("desktop-ui-state.json.corrupt-1001.json")
+                .exists()
+        );
+        assert!(
+            !dir.path()
+                .join("desktop-ui-state.json.corrupt-1002.json")
+                .exists()
+        );
+        assert!(
+            dir.path()
+                .join("desktop-ui-state.json.corrupt-1003.json")
+                .is_file()
+        );
+        assert!(
+            dir.path()
+                .join("desktop-ui-state.json.corrupt-1004.json")
+                .is_file()
+        );
+        assert!(
+            dir_backup.is_dir(),
+            "matching directory must never be removed"
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(
+                fs::symlink_metadata(&live_link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "matching symlink must never be removed"
+            );
+            assert_eq!(fs::read(&target_file).unwrap(), b"keep-target");
+            assert!(
+                fs::symlink_metadata(&dangling_link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "matching dangling symlink must never be removed"
+            );
+        }
+
+        // Verify scan cap bounds directory traversal cleanly.
+        let capped_dir = tempfile::tempdir().unwrap();
+        let capped_store = UiStateStore::new(capped_dir.path().join("desktop-ui-state.json"))
+            .with_corrupt_backup_limit(2);
+        for idx in 0..20 {
+            fs::write(
+                capped_dir
+                    .path()
+                    .join(format!("desktop-ui-state.json.corrupt-{idx:04}.json")),
+                b"{bad",
+            )
+            .unwrap();
+        }
+        capped_store
+            .prune_corrupt_backups_with_scan_limit(5)
+            .unwrap();
+        let remaining = fs::read_dir(capped_dir.path()).unwrap().count();
+        assert_eq!(
+            remaining, 17,
+            "scanning at most 5 entries with limit 2 removes exactly 3 backups (20 -> 17)"
+        );
     }
 }

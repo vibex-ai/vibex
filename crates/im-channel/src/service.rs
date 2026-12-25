@@ -77,6 +77,169 @@ mod live;
 #[path = "service_reactions.rs"]
 mod reactions;
 
+const NOOP_SESSIONS_CAPACITY: usize = 1_024;
+const SESSION_CHOICES_CAPACITY: usize = 1_024;
+
+/// Bounded set of sessions with FIFO/LRU eviction at `capacity` entries so
+/// one-shot `fresh_routine_session` noop runs never leak unboundedly.
+pub(super) struct BoundedSessionSet {
+    entries: std::collections::HashSet<VibexSessionId>,
+    order: std::collections::VecDeque<VibexSessionId>,
+    capacity: usize,
+}
+
+impl BoundedSessionSet {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            entries: std::collections::HashSet::with_capacity(capacity.min(NOOP_SESSIONS_CAPACITY)),
+            order: std::collections::VecDeque::with_capacity(capacity.min(NOOP_SESSIONS_CAPACITY)),
+            capacity,
+        }
+    }
+
+    pub(super) fn insert(&mut self, session_id: VibexSessionId) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.entries.contains(&session_id) {
+            if let Some(pos) = self
+                .order
+                .iter()
+                .position(|existing| existing == &session_id)
+            {
+                self.order.remove(pos);
+            }
+            self.order.push_back(session_id);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(session_id.clone());
+        self.entries.insert(session_id);
+    }
+
+    pub(super) fn remove(&mut self, session_id: &VibexSessionId) -> bool {
+        if self.entries.remove(session_id) {
+            if let Some(pos) = self
+                .order
+                .iter()
+                .position(|existing| existing == session_id)
+            {
+                self.order.remove(pos);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn contains(&self, session_id: &VibexSessionId) -> bool {
+        self.entries.contains(session_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn queue_len(&self) -> usize {
+        self.order.len()
+    }
+}
+
+impl Default for BoundedSessionSet {
+    fn default() -> Self {
+        Self::new(NOOP_SESSIONS_CAPACITY)
+    }
+}
+
+/// Bounded map of recent `/sessions` pick lists per principal with FIFO/LRU
+/// eviction at `capacity` entries so inactive principals do not accumulate.
+pub(super) struct BoundedChoiceMap {
+    entries: HashMap<ImPrincipalId, Vec<VibexSessionId>>,
+    order: std::collections::VecDeque<ImPrincipalId>,
+    capacity: usize,
+}
+
+impl BoundedChoiceMap {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity.min(SESSION_CHOICES_CAPACITY)),
+            order: std::collections::VecDeque::with_capacity(
+                capacity.min(SESSION_CHOICES_CAPACITY),
+            ),
+            capacity,
+        }
+    }
+
+    pub(super) fn insert(&mut self, principal_id: ImPrincipalId, choices: Vec<VibexSessionId>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.entries.contains_key(&principal_id) {
+            self.entries.insert(principal_id.clone(), choices);
+            if let Some(pos) = self
+                .order
+                .iter()
+                .position(|existing| existing == &principal_id)
+            {
+                self.order.remove(pos);
+            }
+            self.order.push_back(principal_id);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(principal_id.clone());
+        self.entries.insert(principal_id, choices);
+    }
+
+    pub(super) fn get(&self, principal_id: &ImPrincipalId) -> Option<&Vec<VibexSessionId>> {
+        self.entries.get(principal_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn remove(&mut self, principal_id: &ImPrincipalId) -> Option<Vec<VibexSessionId>> {
+        let removed = self.entries.remove(principal_id);
+        if removed.is_some()
+            && let Some(pos) = self
+                .order
+                .iter()
+                .position(|existing| existing == principal_id)
+        {
+            self.order.remove(pos);
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn queue_len(&self) -> usize {
+        self.order.len()
+    }
+}
+
+impl Default for BoundedChoiceMap {
+    fn default() -> Self {
+        Self::new(SESSION_CHOICES_CAPACITY)
+    }
+}
+
 struct Inner {
     config: ImChannelServiceConfig,
     agent: Arc<dyn ImAgentPort>,
@@ -88,7 +251,7 @@ struct Inner {
     router_task: AsyncMutex<Option<JoinHandle<()>>>,
     event_task: AsyncMutex<Option<JoinHandle<()>>>,
     retention_task: AsyncMutex<Option<JoinHandle<()>>>,
-    session_choices: Mutex<HashMap<ImPrincipalId, Vec<VibexSessionId>>>,
+    session_choices: Mutex<BoundedChoiceMap>,
     inbound_limiter: InboundLimiter,
     /// One live turn per binding, keyed by binding id.
     live_turns: Mutex<HashMap<ImBindingId, Arc<Mutex<live::LiveTurn>>>>,
@@ -99,7 +262,7 @@ struct Inner {
     lag_recovery: LagRecovery,
     /// Sessions whose current Bot turn called `vibex_bot_noop` so final replies
     /// are suppressed from bound IM chats.
-    noop_sessions: Mutex<std::collections::HashSet<VibexSessionId>>,
+    noop_sessions: Mutex<BoundedSessionSet>,
     /// Deduplication keys (`"{binding_id}:{dedup_key}"`) for outbound Forge
     /// approval/cleanup cards so repeated offer updates never double-send.
     sent_forge_cards: Mutex<approvals::BoundedDedupRing>,
@@ -148,12 +311,12 @@ impl ImChannelService {
                 router_task: AsyncMutex::new(None),
                 event_task: AsyncMutex::new(None),
                 retention_task: AsyncMutex::new(None),
-                session_choices: Mutex::new(HashMap::new()),
+                session_choices: Mutex::new(BoundedChoiceMap::default()),
                 inbound_limiter: InboundLimiter::new(),
                 live_turns: Mutex::new(HashMap::new()),
                 prompt_targets: Mutex::new(reactions::PromptTargets::default()),
                 lag_recovery: LagRecovery::default(),
-                noop_sessions: Mutex::new(std::collections::HashSet::new()),
+                noop_sessions: Mutex::new(BoundedSessionSet::default()),
                 sent_forge_cards: Mutex::new(approvals::BoundedDedupRing::default()),
             }),
         })
@@ -268,10 +431,11 @@ impl ImChannelService {
         }
         let statuses = self.inner.statuses.write().await;
         for status in statuses.values() {
-            if let Ok(mut status) = status.lock() {
-                status.state = ImChannelState::Stopped;
-                status.since_ms = unix_timestamp_ms();
-            }
+            let mut status = status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status.state = ImChannelState::Stopped;
+            status.since_ms = unix_timestamp_ms();
         }
     }
 
@@ -798,8 +962,8 @@ impl ImChannelService {
         if let Some(status) = self.inner.statuses.read().await.get(channel_id) {
             return status
                 .lock()
-                .map(|status| status.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
         }
         ImChannelStatus {
             state: if enabled {
@@ -838,7 +1002,10 @@ impl ImChannelService {
             })?;
         let conn = self.open()?;
         let status = self.status_slot(&record.channel_id).await;
-        if let Ok(mut status) = status.lock() {
+        {
+            let mut status = status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             status.state = ImChannelState::Starting;
             status.since_ms = unix_timestamp_ms();
         }
@@ -940,9 +1107,10 @@ impl ImChannelService {
         if let Some(runtime) = self.inner.channels.write().await.remove(channel_id) {
             runtime.task.abort();
         }
-        if let Some(status) = self.inner.statuses.read().await.get(channel_id)
-            && let Ok(mut status) = status.lock()
-        {
+        if let Some(status) = self.inner.statuses.read().await.get(channel_id) {
+            let mut status = status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             status.state = ImChannelState::Stopped;
             status.since_ms = unix_timestamp_ms();
         }
@@ -1861,12 +2029,15 @@ impl ImChannelService {
             return Ok(());
         }
         let session_id = if let Ok(index) = args.parse::<usize>() {
-            self.inner
+            let choices = self
+                .inner
                 .session_choices
                 .lock()
-                .ok()
-                .and_then(|choices| choices.get(&principal.principal_id).cloned())
-                .and_then(|choices| choices.get(index.saturating_sub(1)).cloned())
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            choices
+                .get(&principal.principal_id)
+                .and_then(|choices| choices.get(index.saturating_sub(1)))
+                .cloned()
         } else {
             let sessions = self.inner.agent.list_sessions(false).await?;
             sessions
@@ -3815,6 +3986,243 @@ mod tests {
         assert!(
             !service.claim_forge_card_delivery(&binding_id, "after-poison"),
             "duplicate key after mutex poisoning must still be deduplicated"
+        );
+    }
+
+    #[test]
+    fn noop_sessions_and_session_choices_enforce_1024_bound_and_refresh_in_place() {
+        let mut noop = BoundedSessionSet::default();
+        let mut session_ids = Vec::with_capacity(NOOP_SESSIONS_CAPACITY + 5);
+        for _ in 0..(NOOP_SESSIONS_CAPACITY + 5) {
+            session_ids.push(VibexSessionId::new());
+        }
+
+        // Fill to capacity 1,024.
+        for id in &session_ids[..NOOP_SESSIONS_CAPACITY] {
+            noop.insert(id.clone());
+        }
+        assert_eq!(noop.len(), NOOP_SESSIONS_CAPACITY);
+        assert_eq!(noop.queue_len(), NOOP_SESSIONS_CAPACITY);
+        assert!(noop.contains(&session_ids[0]));
+
+        // Re-inserting session_ids[0] refreshes it to the back without duplicate queue entries.
+        noop.insert(session_ids[0].clone());
+        assert_eq!(noop.len(), NOOP_SESSIONS_CAPACITY);
+        assert_eq!(noop.queue_len(), NOOP_SESSIONS_CAPACITY);
+
+        // Inserting 5 fresh routine sessions past 1,024 evicts session_ids[1..=5], keeping [0].
+        for id in &session_ids[NOOP_SESSIONS_CAPACITY..] {
+            noop.insert(id.clone());
+        }
+        assert_eq!(noop.len(), NOOP_SESSIONS_CAPACITY);
+        assert_eq!(noop.queue_len(), NOOP_SESSIONS_CAPACITY);
+        assert!(
+            noop.contains(&session_ids[0]),
+            "refreshed session must survive oldest eviction"
+        );
+        for id in &session_ids[1..=5] {
+            assert!(
+                !noop.contains(id),
+                "oldest unrefreshed routine session must be evicted"
+            );
+        }
+        for id in &session_ids[NOOP_SESSIONS_CAPACITY..] {
+            assert!(noop.contains(id));
+        }
+
+        // Explicit remove frees both set and queue cleanly.
+        assert!(noop.remove(&session_ids[0]));
+        assert!(!noop.contains(&session_ids[0]));
+        assert_eq!(noop.len(), NOOP_SESSIONS_CAPACITY - 1);
+        assert_eq!(noop.queue_len(), NOOP_SESSIONS_CAPACITY - 1);
+
+        // Same 1,024 bound + in-place update/refresh for session_choices.
+        let mut choices = BoundedChoiceMap::default();
+        let mut principals = Vec::with_capacity(SESSION_CHOICES_CAPACITY + 3);
+        for _ in 0..(SESSION_CHOICES_CAPACITY + 3) {
+            principals.push(ImPrincipalId::new());
+        }
+        for (idx, principal_id) in principals[..SESSION_CHOICES_CAPACITY].iter().enumerate() {
+            choices.insert(principal_id.clone(), vec![session_ids[idx].clone()]);
+        }
+        assert_eq!(choices.len(), SESSION_CHOICES_CAPACITY);
+        assert_eq!(choices.queue_len(), SESSION_CHOICES_CAPACITY);
+
+        // Updating principals[0] replaces value in place and refreshes recency.
+        choices.insert(
+            principals[0].clone(),
+            vec![session_ids[NOOP_SESSIONS_CAPACITY].clone()],
+        );
+        assert_eq!(choices.len(), SESSION_CHOICES_CAPACITY);
+        assert_eq!(choices.queue_len(), SESSION_CHOICES_CAPACITY);
+        assert_eq!(
+            choices.get(&principals[0]),
+            Some(&vec![session_ids[NOOP_SESSIONS_CAPACITY].clone()])
+        );
+
+        // Inserting 3 new principals evicts principals[1..=3], keeping principals[0].
+        for principal_id in &principals[SESSION_CHOICES_CAPACITY..] {
+            choices.insert(principal_id.clone(), vec![session_ids[0].clone()]);
+        }
+        assert_eq!(choices.len(), SESSION_CHOICES_CAPACITY);
+        assert_eq!(choices.queue_len(), SESSION_CHOICES_CAPACITY);
+        assert!(choices.get(&principals[0]).is_some());
+        for principal_id in &principals[1..=3] {
+            assert!(choices.get(principal_id).is_none());
+        }
+        assert!(choices.remove(&principals[0]).is_some());
+        assert_eq!(choices.len(), SESSION_CHOICES_CAPACITY - 1);
+        assert_eq!(choices.queue_len(), SESSION_CHOICES_CAPACITY - 1);
+    }
+
+    #[tokio::test]
+    async fn service_recovers_poisoned_status_session_choices_and_noop_mutexes() {
+        let dir = tempdir().expect("tempdir");
+        let service = Arc::new(
+            ImChannelService::new(ImChannelServiceConfig {
+                db_path: dir.path().join("im.db"),
+                home_dir: dir.path().to_path_buf(),
+                agent: Arc::new(MockAgent::new()),
+                telegram_api_base: None,
+                lark_api_base: None,
+                locale: None,
+            })
+            .expect("service"),
+        );
+
+        // 1. Poison a channel status mutex and confirm status_for + disconnect_channel recover.
+        let channel_id = ImChannelId::new();
+        let slot = service.status_slot(&channel_id).await;
+        {
+            let mut status = slot.lock().unwrap();
+            status.state = ImChannelState::Connected;
+            status.generation = 7;
+        }
+        let slot_for_poison = Arc::clone(&slot);
+        let _ = std::thread::spawn(move || {
+            let _guard = slot_for_poison.lock().unwrap();
+            panic!("intentional status poison");
+        })
+        .join();
+        assert!(slot.is_poisoned());
+
+        let snapshot = service.status_for(&channel_id, true).await;
+        assert_eq!(snapshot.state, ImChannelState::Connected);
+        assert_eq!(snapshot.generation, 7);
+
+        service.disconnect_channel(&channel_id).await;
+        let stopped = service.status_for(&channel_id, true).await;
+        assert_eq!(stopped.state, ImChannelState::Stopped);
+
+        // 2. Poison noop_sessions and confirm handle_timeline_event still records & clears noop state.
+        let mut conn = service.open().expect("open db");
+        vibex_db::apply_migrations(&mut conn).expect("migrate db");
+        drop(conn);
+
+        let inner_for_noop = Arc::clone(&service.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = inner_for_noop.noop_sessions.lock().unwrap();
+            panic!("intentional noop_sessions poison");
+        })
+        .join();
+        assert!(service.inner.noop_sessions.is_poisoned());
+
+        let sid = VibexSessionId::new();
+        let noop_event = TimelineLiveEvent {
+            session_id: sid.clone(),
+            sequence: 1,
+            item: vibex_core::TimelineItem {
+                id: vibex_core::TimelineItemId::new(),
+                session_id: sid.clone(),
+                sequence: 1,
+                timestamp_ms: unix_timestamp_ms(),
+                source: vibex_core::TimelineSource::System,
+                kind: vibex_core::TimelineItemKind::SystemNotice,
+                correlation_id: None,
+                provider_correlation_id: Some(format!(
+                    "{}test-1",
+                    vibex_core::BOT_NOOP_CORRELATION_PREFIX
+                )),
+                redaction_state: vibex_core::TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                payload: TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                    level: vibex_core::SystemNoticeLevel::Info,
+                    message: "noop".to_string(),
+                }),
+            },
+        };
+        service
+            .handle_timeline_event(noop_event)
+            .await
+            .expect("noop event succeeds after poison");
+        assert!(
+            service
+                .inner
+                .noop_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&sid)
+        );
+
+        let user_event = TimelineLiveEvent {
+            session_id: sid.clone(),
+            sequence: 2,
+            item: vibex_core::TimelineItem {
+                id: vibex_core::TimelineItemId::new(),
+                session_id: sid.clone(),
+                sequence: 2,
+                timestamp_ms: unix_timestamp_ms(),
+                source: vibex_core::TimelineSource::User,
+                kind: vibex_core::TimelineItemKind::UserMessage,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: vibex_core::TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                payload: TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "hello".to_string(),
+                    ..vibex_core::UserMessagePayload::default()
+                }),
+            },
+        };
+        service
+            .handle_timeline_event(user_event)
+            .await
+            .expect("user message clears noop after poison");
+        assert!(
+            !service
+                .inner
+                .noop_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&sid)
+        );
+
+        // 3. Poison session_choices and confirm lookup/insert recover cleanly.
+        let inner_for_choices = Arc::clone(&service.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = inner_for_choices.session_choices.lock().unwrap();
+            panic!("intentional session_choices poison");
+        })
+        .join();
+        assert!(service.inner.session_choices.is_poisoned());
+
+        let principal_id = ImPrincipalId::new();
+        service
+            .inner
+            .session_choices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(principal_id.clone(), vec![sid.clone()]);
+        assert_eq!(
+            service
+                .inner
+                .session_choices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&principal_id),
+            Some(&vec![sid])
         );
     }
 }

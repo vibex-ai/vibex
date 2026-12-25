@@ -43,6 +43,86 @@ const MAX_RUNTIME_ARCHIVE_ENTRIES: usize = 4_096;
 const MAX_RUNTIME_ARCHIVE_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RUNTIME_ARCHIVE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DIR_SCAN_ENTRIES: usize = 8_192;
+const MAX_STAGING_CLEANUP_SCAN_ENTRIES: usize = 512;
+const MAX_SPEECH_MARKER_BYTES: usize = 64 * 1024;
+
+/// Opens a small UTF-8 marker file (`.ready`, `.source`, `.verified`) without
+/// following symlinks on Unix (`O_NOFOLLOW | O_NONBLOCK`), verifying it is a
+/// regular file and reading at most `MAX_SPEECH_MARKER_BYTES` (64 KiB).
+fn read_marker_file_bounded(path: &Path) -> io::Result<String> {
+    #[cfg(not(unix))]
+    {
+        let sym = fs::symlink_metadata(path)?;
+        if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+            return Err(io::Error::other("speech marker is not a regular file"));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("speech marker is not a regular file"));
+    }
+    let max_bytes = MAX_SPEECH_MARKER_BYTES as u64;
+    if meta.len() > max_bytes {
+        return Err(io::Error::other("speech marker exceeds size limit"));
+    }
+    let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes + 1).read_to_end(&mut raw)?;
+    if raw.len() > MAX_SPEECH_MARKER_BYTES {
+        return Err(io::Error::other("speech marker exceeds size limit"));
+    }
+    String::from_utf8(raw).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "speech marker is not valid UTF-8",
+        )
+    })
+}
+
+async fn read_marker_file_bounded_async(path: &Path) -> io::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+
+    #[cfg(not(unix))]
+    {
+        let sym = tokio::fs::symlink_metadata(path).await?;
+        if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+            return Err(io::Error::other("speech marker is not a regular file"));
+        }
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        return Err(io::Error::other("speech marker is not a regular file"));
+    }
+    let max_bytes = MAX_SPEECH_MARKER_BYTES as u64;
+    if meta.len() > max_bytes {
+        return Err(io::Error::other("speech marker exceeds size limit"));
+    }
+    let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes + 1).read_to_end(&mut raw).await?;
+    if raw.len() > MAX_SPEECH_MARKER_BYTES {
+        return Err(io::Error::other("speech marker exceeds size limit"));
+    }
+    String::from_utf8(raw).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "speech marker is not valid UTF-8",
+        )
+    })
+}
 
 /// On-disk state of one curated GGUF speech model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,17 +170,37 @@ impl SpeechModelStore {
     /// Removes orphaned temporary extraction directories on startup while
     /// preserving resumable `.part` downloads.
     pub fn cleanup_stale_staging(&self) {
+        self.cleanup_stale_staging_with_limit(MAX_STAGING_CLEANUP_SCAN_ENTRIES);
+    }
+
+    fn cleanup_stale_staging_with_limit(&self, max_entries: usize) {
         let rt_root = self.runtime_root_dir();
+        let Ok(rt_meta) = fs::symlink_metadata(&rt_root) else {
+            return;
+        };
+        if rt_meta.file_type().is_symlink() || !rt_meta.file_type().is_dir() {
+            return;
+        }
         if let Ok(entries) = fs::read_dir(&rt_root) {
-            for entry in entries.flatten() {
+            for entry in entries.take(max_entries).flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
                 let name = entry.file_name();
                 if name.to_string_lossy().contains(".staging-") {
                     let _ = fs::remove_dir_all(entry.path());
-                } else if entry.path().is_dir()
-                    && let Ok(sub_entries) = fs::read_dir(entry.path())
-                {
-                    for sub in sub_entries.flatten() {
-                        if sub.file_name().to_string_lossy().contains(".staging-") {
+                } else if let Ok(sub_entries) = fs::read_dir(entry.path()) {
+                    for sub in sub_entries.take(max_entries).flatten() {
+                        let Ok(sub_ft) = sub.file_type() else {
+                            continue;
+                        };
+                        if !sub_ft.is_symlink()
+                            && sub_ft.is_dir()
+                            && sub.file_name().to_string_lossy().contains(".staging-")
+                        {
                             let _ = fs::remove_dir_all(sub.path());
                         }
                     }
@@ -153,7 +253,7 @@ impl SpeechModelStore {
             .join(format!("v{version}"))
             .join(target_key);
         let ready_path = target_dir.join(RUNTIME_READY_MARKER);
-        let ready = fs::read_to_string(&ready_path).ok()?;
+        let ready = read_marker_file_bounded(&ready_path).ok()?;
         if ready.trim() != expected_sha256 {
             return None;
         }
@@ -536,7 +636,7 @@ impl SpeechModelStore {
         if let Ok(target) = fs::read_link(dest) {
             return Some(target);
         }
-        fs::read_to_string(source_marker_path(dest))
+        read_marker_file_bounded(&source_marker_path(dest))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -551,7 +651,7 @@ impl SpeechModelStore {
             return false;
         }
         let fingerprint = format_stat_fingerprint(&meta, expected_sha256);
-        if let Ok(cached) = fs::read_to_string(verified_marker_path(path))
+        if let Ok(cached) = read_marker_file_bounded(&verified_marker_path(path))
             && cached.trim() == fingerprint
         {
             return true;
@@ -587,7 +687,7 @@ impl SpeechModelStore {
             return false;
         }
         let fingerprint = format_stat_fingerprint(&meta, expected_sha256);
-        if let Ok(cached) = tokio::fs::read_to_string(verified_marker_path(path)).await
+        if let Ok(cached) = read_marker_file_bounded_async(&verified_marker_path(path)).await
             && cached.trim() == fingerprint
         {
             return true;
@@ -2699,5 +2799,209 @@ mod tests {
             find_named_file_in_dir_with_limit(&crowded, "missing.so", 5),
             None
         );
+    }
+
+    #[test]
+    fn cleanup_stale_staging_skips_symlinks_files_and_enforces_entry_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path());
+        let rt_root = store.runtime_root_dir();
+        fs::create_dir_all(rt_root.join("v1/target.staging-nested")).unwrap();
+        fs::create_dir_all(rt_root.join("top.staging-orphan")).unwrap();
+        let regular_staging_file = rt_root.join("keep.staging-file");
+        fs::write(&regular_staging_file, b"not-a-dir").unwrap();
+
+        #[cfg(unix)]
+        let (outside_direct, outside_version) = {
+            use std::os::unix::fs::symlink;
+
+            let outside_direct = tmp.path().join("outside-direct");
+            fs::create_dir_all(&outside_direct).unwrap();
+            fs::write(outside_direct.join("sentinel.txt"), b"keep").unwrap();
+            symlink(&outside_direct, rt_root.join("link.staging-direct")).unwrap();
+
+            let outside_version = tmp.path().join("outside-version");
+            fs::create_dir_all(outside_version.join("child.staging-victim")).unwrap();
+            symlink(&outside_version, rt_root.join("v-link")).unwrap();
+
+            (outside_direct, outside_version)
+        };
+
+        store.cleanup_stale_staging();
+
+        // Real staging directories are removed.
+        assert!(!rt_root.join("top.staging-orphan").exists());
+        assert!(!rt_root.join("v1/target.staging-nested").exists());
+        // Regular file matching `.staging-` is not removed.
+        assert!(regular_staging_file.is_file());
+
+        #[cfg(unix)]
+        {
+            assert!(
+                outside_direct.join("sentinel.txt").is_file(),
+                "symlinked .staging- entry must not delete target"
+            );
+            assert!(
+                fs::symlink_metadata(rt_root.join("link.staging-direct"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(
+                outside_version.join("child.staging-victim").is_dir(),
+                "symlinked version dir must not be traversed for .staging- cleanup"
+            );
+
+            // Symlinked runtime root itself is never traversed.
+            let linked_home = tmp.path().join("linked-home");
+            fs::create_dir_all(linked_home.join("speech")).unwrap();
+            let outside_rt = tmp.path().join("outside-runtime");
+            fs::create_dir_all(outside_rt.join("real.staging-outside")).unwrap();
+            std::os::unix::fs::symlink(&outside_rt, linked_home.join("speech/runtime")).unwrap();
+            SpeechModelStore::new(&linked_home).cleanup_stale_staging();
+            assert!(
+                outside_rt.join("real.staging-outside").is_dir(),
+                "symlinked runtime root must not be traversed"
+            );
+        }
+
+        // Entry scan cap limits how many directories cleanup visits in one pass.
+        let capped_home = tmp.path().join("capped-home");
+        let capped_store = SpeechModelStore::new(&capped_home);
+        let capped_rt = capped_store.runtime_root_dir();
+        for idx in 0..12 {
+            fs::create_dir_all(capped_rt.join(format!("item-{idx:02}.staging-cap"))).unwrap();
+        }
+        capped_store.cleanup_stale_staging_with_limit(4);
+        let remaining = fs::read_dir(&capped_rt).unwrap().count();
+        assert_eq!(
+            remaining, 8,
+            "cleanup_stale_staging must stop after max_entries (4 of 12 removed)"
+        );
+    }
+
+    #[tokio::test]
+    async fn speech_markers_reject_symlinks_dirs_and_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path());
+
+        // 1. `.ready` marker in resolve_installed_runtime_for.
+        let rt_dir = store.runtime_root_dir().join("v1.0.0").join("linux-x86_64");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::write(rt_dir.join("libtranscribe.so"), b"elf").unwrap();
+        let ready_path = rt_dir.join(RUNTIME_READY_MARKER);
+        let digest = "deadbeef";
+
+        fs::write(&ready_path, digest).unwrap();
+        assert!(
+            store
+                .resolve_installed_runtime_for("1.0.0", "linux-x86_64", digest, "libtranscribe.so")
+                .is_some()
+        );
+
+        // Oversized `.ready` (> 64 KiB) is rejected.
+        let mut oversized_ready = format!("{digest}\n").into_bytes();
+        oversized_ready.resize(MAX_SPEECH_MARKER_BYTES + 1, b' ');
+        fs::write(&ready_path, &oversized_ready).unwrap();
+        assert!(
+            store
+                .resolve_installed_runtime_for("1.0.0", "linux-x86_64", digest, "libtranscribe.so")
+                .is_none()
+        );
+        fs::remove_file(&ready_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside_ready = tmp.path().join("outside-ready");
+            fs::write(&outside_ready, digest).unwrap();
+            std::os::unix::fs::symlink(&outside_ready, &ready_path).unwrap();
+            assert!(
+                store
+                    .resolve_installed_runtime_for(
+                        "1.0.0",
+                        "linux-x86_64",
+                        digest,
+                        "libtranscribe.so"
+                    )
+                    .is_none(),
+                "symlinked .ready marker must be rejected"
+            );
+        }
+
+        // 2. `.source` marker in read_linked_source.
+        let model_path = store.model_path("demo.gguf");
+        fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+        fs::write(&model_path, b"gguf-bytes").unwrap();
+        let src_marker = source_marker_path(&model_path);
+
+        fs::write(&src_marker, "/opt/models/demo.gguf").unwrap();
+        assert_eq!(
+            store.read_linked_source(&model_path),
+            Some(PathBuf::from("/opt/models/demo.gguf"))
+        );
+
+        let mut oversized_src = b"/opt/models/demo.gguf".to_vec();
+        oversized_src.resize(MAX_SPEECH_MARKER_BYTES + 1, b' ');
+        fs::write(&src_marker, &oversized_src).unwrap();
+        assert_eq!(store.read_linked_source(&model_path), None);
+        fs::remove_file(&src_marker).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside_src = tmp.path().join("outside-src");
+            fs::write(&outside_src, "/opt/models/demo.gguf").unwrap();
+            std::os::unix::fs::symlink(&outside_src, &src_marker).unwrap();
+            assert_eq!(
+                store.read_linked_source(&model_path),
+                None,
+                "symlinked .source marker must be rejected"
+            );
+        }
+
+        // 3. `.verified` marker in both sync and async is_file_verified.
+        // Use a non-matching expected_sha256 so returning `true` is ONLY possible
+        // if the `.verified` marker was trusted.
+        let model_meta = fs::metadata(&model_path).unwrap();
+        let fake_sha = "0".repeat(64);
+        let forged_fp = format_stat_fingerprint(&model_meta, &fake_sha);
+        let verified_path = verified_marker_path(&model_path);
+
+        // Baseline: valid small regular `.verified` marker matches fingerprint.
+        fs::write(&verified_path, &forged_fp).unwrap();
+        assert!(store.is_file_verified(&model_path, model_meta.len(), &fake_sha));
+        assert!(
+            store
+                .is_file_verified_async(&model_path, model_meta.len(), &fake_sha)
+                .await
+        );
+
+        // Oversized `.verified` (> 64 KiB) must be rejected by both sync and async readers.
+        let mut oversized_verified = forged_fp.as_bytes().to_vec();
+        oversized_verified.resize(MAX_SPEECH_MARKER_BYTES + 1, b' ');
+        fs::write(&verified_path, &oversized_verified).unwrap();
+        assert!(!store.is_file_verified(&model_path, model_meta.len(), &fake_sha));
+        assert!(
+            !store
+                .is_file_verified_async(&model_path, model_meta.len(), &fake_sha)
+                .await
+        );
+        fs::remove_file(&verified_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside_verified = tmp.path().join("outside-verified");
+            fs::write(&outside_verified, &forged_fp).unwrap();
+            std::os::unix::fs::symlink(&outside_verified, &verified_path).unwrap();
+            assert!(
+                !store.is_file_verified(&model_path, model_meta.len(), &fake_sha),
+                "symlinked .verified marker must be rejected by sync reader"
+            );
+            assert!(
+                !store
+                    .is_file_verified_async(&model_path, model_meta.len(), &fake_sha)
+                    .await,
+                "symlinked .verified marker must be rejected by async reader"
+            );
+        }
     }
 }

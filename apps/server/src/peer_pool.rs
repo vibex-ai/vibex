@@ -48,6 +48,8 @@ fn backend_error_to_vibex(error: BackendError) -> VibexError {
     mapped
 }
 
+const PEER_CREDENTIAL_MAX_BYTES: u64 = 256 * 1024;
+
 /// Optional JSON schema stored inside `peer_instances.endpoint_json` (or in a
 /// referenced credential file under `<home_dir>/peers/<credential_ref>.json`)
 /// allowing a headless `vibex-server` to dial a peer over Remote v2.
@@ -99,8 +101,8 @@ impl HeadlessPeerEndpointConfig {
                 return None;
             }
             let path = home_dir.join("peers").join(format!("{cred_ref}.json"));
-            let raw = std::fs::read_to_string(path).ok()?;
-            let cfg = serde_json::from_str::<Self>(&raw).ok()?;
+            let raw = crate::read_regular_file_bounded(&path, PEER_CREDENTIAL_MAX_BYTES).ok()?;
+            let cfg = serde_json::from_slice::<Self>(&raw).ok()?;
             if cfg.url.trim().is_empty() || cfg.auth.auth_token.trim().is_empty() {
                 return None;
             }
@@ -557,6 +559,96 @@ impl PeerRuntimePool for ServerPeerPool {
                     handle.notify_progress();
                 }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{BotPeerLinkPreset, DeviceId, PeerTransportKind, PeerTrustTier};
+
+    fn test_peer_record(credential_ref: &str) -> PeerInstanceRecord {
+        PeerInstanceRecord {
+            instance_id: "peer-test".to_string(),
+            server_id: "srv-peer".to_string(),
+            display_name: "Peer Test".to_string(),
+            transport_kind: PeerTransportKind::Direct,
+            endpoint_json: serde_json::Value::Null,
+            credential_ref: credential_ref.to_string(),
+            trust_tier: PeerTrustTier::default(),
+            default_peer_link_preset: BotPeerLinkPreset::default(),
+            confirm_before_autonomous_ask: true,
+            enabled: true,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn from_record_reads_regular_peer_credential_and_rejects_symlinks_dirs_and_oversized() {
+        let temp = tempfile::tempdir().unwrap();
+        let peers_dir = temp.path().join("peers");
+        std::fs::create_dir_all(&peers_dir).unwrap();
+
+        let valid_cfg = HeadlessPeerEndpointConfig {
+            url: "https://peer.example.test:8791".to_string(),
+            auth: RemoteAuthProof {
+                device_id: DeviceId::new(),
+                auth_token: "secret-peer-token".to_string(),
+            },
+            client_type: None,
+            identity_private_key: None,
+            expected_server_id: None,
+            expected_server_identity_public_key: None,
+            pinned_tls_certificate_der: None,
+            allow_insecure_local_dev: false,
+            relay: None,
+        };
+        let valid_json = serde_json::to_vec(&valid_cfg).unwrap();
+
+        let regular_path = peers_dir.join("valid-cred.json");
+        std::fs::write(&regular_path, &valid_json).unwrap();
+        let loaded =
+            HeadlessPeerEndpointConfig::from_record(temp.path(), &test_peer_record("valid-cred"))
+                .expect("valid regular peer credential file must load");
+        assert_eq!(loaded.url, valid_cfg.url);
+        assert_eq!(loaded.auth.auth_token, valid_cfg.auth.auth_token);
+
+        // Oversized credential file (> 256 KiB) is rejected.
+        let oversized_path = peers_dir.join("huge-cred.json");
+        let mut oversized = vec![b' '; PEER_CREDENTIAL_MAX_BYTES as usize + 1];
+        oversized[..valid_json.len()].copy_from_slice(&valid_json);
+        std::fs::write(&oversized_path, &oversized).unwrap();
+        assert!(
+            HeadlessPeerEndpointConfig::from_record(temp.path(), &test_peer_record("huge-cred"))
+                .is_none(),
+            "oversized peer credential file must be rejected"
+        );
+
+        // Directory at credential path is rejected.
+        std::fs::create_dir(peers_dir.join("dir-cred.json")).unwrap();
+        assert!(
+            HeadlessPeerEndpointConfig::from_record(temp.path(), &test_peer_record("dir-cred"))
+                .is_none(),
+            "directory at peer credential path must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = temp.path().join("outside-cred.json");
+            std::fs::write(&outside, &valid_json).unwrap();
+            symlink(&outside, peers_dir.join("link-cred.json")).unwrap();
+            assert!(
+                HeadlessPeerEndpointConfig::from_record(
+                    temp.path(),
+                    &test_peer_record("link-cred")
+                )
+                .is_none(),
+                "symlinked peer credential file must be rejected"
+            );
         }
     }
 }

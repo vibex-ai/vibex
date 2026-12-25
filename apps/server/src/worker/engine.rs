@@ -47,6 +47,7 @@ const RECEIPTS_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum tail window read from `receipts.jsonl` during startup loading.
 const RECEIPTS_LOAD_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const RECEIPTS_KEEP: usize = 500;
+const JOB_META_MAX_BYTES: u64 = 4096;
 /// Finished jobs remembered per runtime (without output past retention).
 const FINISHED_KEEP_PER_CLIENT: usize = 64;
 const FINISHED_FORGET_AFTER_MS: i64 = 24 * 60 * 60 * 1000;
@@ -1643,13 +1644,19 @@ fn write_meta(meta_dir: &Path, meta: &JobMeta) -> std::io::Result<()> {
 
 fn read_meta(meta_dir: &Path, job_id: &str) -> std::io::Result<JobMeta> {
     let path = meta_path(meta_dir, job_id);
-    let metadata = std::fs::symlink_metadata(&path)?;
-    if !metadata.is_file() || metadata.len() > 4096 {
-        return Err(std::io::Error::other(
-            "job metadata is not a small regular file",
-        ));
-    }
-    serde_json::from_slice(&std::fs::read(path)?).map_err(std::io::Error::other)
+    let raw = match crate::read_regular_file_bounded(&path, JOB_META_MAX_BYTES) {
+        Ok(raw) => raw,
+        Err(crate::BoundedReadError::NotFound) => {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        Err(crate::BoundedReadError::NotRegularFile | crate::BoundedReadError::TooLarge) => {
+            return Err(std::io::Error::other(
+                "job metadata is not a small regular file",
+            ));
+        }
+        Err(crate::BoundedReadError::Io(error)) => return Err(error),
+    };
+    serde_json::from_slice(&raw).map_err(std::io::Error::other)
 }
 
 /// Reads at most the trailing `max_bytes` of `path` without following symlinks
@@ -1657,12 +1664,19 @@ fn read_meta(meta_dir: &Path, job_id: &str) -> std::io::Result<JobMeta> {
 /// line up through the first `'\n'` is discarded so only complete lines remain.
 fn read_receipts_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
     use std::io::{Read as _, Seek as _, SeekFrom};
+    #[cfg(not(unix))]
+    {
+        let sym = std::fs::symlink_metadata(path)?;
+        if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+            return Err(std::io::Error::other("receipts path is not a regular file"));
+        }
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = options.open(path)?;
     let metadata = file.metadata()?;
@@ -1707,36 +1721,54 @@ fn append_receipt_bounded(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut encoded = serde_json::to_vec(line).map_err(std::io::Error::other)?;
     encoded.push(b'\n');
-    if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > max_bytes) {
-        let existing = std::fs::read_to_string(path).unwrap_or_default();
-        let lines = existing.lines().collect::<Vec<_>>();
-        let keep = lines[lines.len().saturating_sub(keep)..].join("\n");
-        let mut rewritten = keep.into_bytes();
-        rewritten.push(b'\n');
-        rewritten.extend_from_slice(&encoded);
-        let temporary = path.with_extension(format!(
-            "jsonl.{}.tmp",
-            vibex_core::RequestId::new().as_str()
-        ));
-        if let Err(error) = jobfs::write_private_new(&temporary, &rewritten) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error);
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(std::io::Error::other("receipts path is not a regular file"));
         }
-        if let Err(error) = std::fs::rename(&temporary, path) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error);
+        Ok(meta) if meta.len() > max_bytes => {
+            let tail_budget = max_bytes
+                .saturating_mul(2)
+                .clamp(256 * 1024, 8 * 1024 * 1024);
+            let existing = read_receipts_tail(path, tail_budget)?;
+            let lines = existing.lines().collect::<Vec<_>>();
+            let kept = lines[lines.len().saturating_sub(keep)..].join("\n");
+            let mut rewritten = kept.into_bytes();
+            if !rewritten.is_empty() {
+                rewritten.push(b'\n');
+            }
+            rewritten.extend_from_slice(&encoded);
+            let temporary = path.with_extension(format!(
+                "jsonl.{}.tmp",
+                vibex_core::RequestId::new().as_str()
+            ));
+            if let Err(error) = jobfs::write_private_new(&temporary, &rewritten) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error);
+            }
+            if let Err(error) = std::fs::rename(&temporary, path) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error);
+            }
+            jobfs::sync_parent(path);
+            return Ok(());
         }
-        jobfs::sync_parent(path);
-        return Ok(());
+        Ok(_) => {}
     }
     let mut options = std::fs::OpenOptions::new();
     options.append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("receipts path is not a regular file"));
+    }
     file.write_all(&encoded)?;
     file.sync_data()
 }
@@ -2025,6 +2057,158 @@ mod write_meta_tests {
             "O_NOFOLLOW must reject symlinked receipts.jsonl"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_receipt_line(job_id: &str) -> ReceiptLine {
+        ReceiptLine {
+            client: "srv-1".to_string(),
+            state: ComputeJobState::Succeeded,
+            created_at_ms: 1_700_000_000_000,
+            exit_code: Some(0),
+            signal: None,
+            error_code: None,
+            output_bytes: 0,
+            receipt: ComputeWipeReceipt {
+                job_id: job_id.to_string(),
+                reason: ComputeWipeReason::Completed,
+                removed_files: 1,
+                removed_dirs: 1,
+                removed_symlinks: 0,
+                removed_bytes: 16,
+                manifest_sha256: None,
+                received_bytes: 16,
+                verified_absent: true,
+                wiped_at_ms: 1_700_000_000_001,
+                error_code: None,
+            },
+        }
+    }
+
+    #[test]
+    fn append_receipt_bounded_rotates_via_bounded_tail_and_rejects_symlinks_and_dirs() {
+        let dir = scratch_meta_dir("receipts-rotate");
+        let path = dir.join(RECEIPTS_FILE);
+        let lock = Mutex::new(());
+
+        // Seed an oversized ledger (> 512 KiB, well above the 256 KiB minimum tail window)
+        // with bulk prefix lines followed by 4 distinct trailing receipt lines.
+        let mut content = String::new();
+        let padding_line = format!(
+            "{}\n",
+            serde_json::to_string(&sample_receipt_line(&"p".repeat(1024))).unwrap()
+        );
+        while content.len() < 512 * 1024 {
+            content.push_str(&padding_line);
+        }
+        for idx in 1..=4 {
+            content.push_str(
+                &serde_json::to_string(&sample_receipt_line(&format!("tail-{idx}"))).unwrap(),
+            );
+            content.push('\n');
+        }
+        std::fs::write(&path, &content).expect("write oversized receipts");
+
+        let new_line = sample_receipt_line("tail-5");
+        append_receipt_bounded(&path, &lock, &new_line, 1024, 3)
+            .expect("rotation via bounded tail must succeed");
+
+        let rotated = std::fs::read_to_string(&path).expect("read rotated receipts");
+        let job_ids: Vec<String> = rotated
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<ReceiptLine>(line)
+                    .expect("each rotated line must be valid JSON")
+                    .receipt
+                    .job_id
+            })
+            .collect();
+        assert_eq!(job_ids, vec!["tail-2", "tail-3", "tail-4", "tail-5"]);
+
+        // Directory at receipts path is rejected.
+        let dir_path = dir.join("dir-receipts.jsonl");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert!(append_receipt_bounded(&dir_path, &lock, &new_line, 1024, 3).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink below max_bytes is rejected without touching target.
+            let target_small = dir.join("target-small.jsonl");
+            std::fs::write(&target_small, "keep-small\n").unwrap();
+            let link_small = dir.join("link-small.jsonl");
+            symlink(&target_small, &link_small).unwrap();
+            assert!(append_receipt_bounded(&link_small, &lock, &new_line, 1024, 3).is_err());
+            assert_eq!(
+                std::fs::read_to_string(&target_small).unwrap(),
+                "keep-small\n"
+            );
+
+            // Symlink above max_bytes is rejected without rotating or touching target.
+            let target_large = dir.join("target-large.jsonl");
+            let large_payload = "x".repeat(4096);
+            std::fs::write(&target_large, &large_payload).unwrap();
+            let link_large = dir.join("link-large.jsonl");
+            symlink(&target_large, &link_large).unwrap();
+            assert!(append_receipt_bounded(&link_large, &lock, &new_line, 1024, 3).is_err());
+            assert_eq!(
+                std::fs::read_to_string(&target_large).unwrap(),
+                large_payload
+            );
+            assert!(
+                std::fs::symlink_metadata(&link_large)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+
+            // Dangling symlink is rejected without creating the missing target.
+            let missing_target = dir.join("missing-target.jsonl");
+            let dangling = dir.join("dangling.jsonl");
+            symlink(&missing_target, &dangling).unwrap();
+            assert!(append_receipt_bounded(&dangling, &lock, &new_line, 1024, 3).is_err());
+            assert!(!missing_target.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_meta_rejects_symlinks_dirs_and_oversized_files() {
+        let meta_dir = scratch_meta_dir("read-meta-hardening");
+        let valid = JobMeta {
+            job_id: "job-valid".to_string(),
+            client: "srv-1".to_string(),
+            manifest_sha256: "abc".to_string(),
+            created_at_ms: 1,
+            pgid: None,
+        };
+        let valid_bytes = serde_json::to_vec(&valid).unwrap();
+
+        // Oversized regular file (> 4096 bytes) is rejected.
+        let oversized_path = meta_path(&meta_dir, "job-oversized");
+        std::fs::write(&oversized_path, vec![b' '; JOB_META_MAX_BYTES as usize + 1]).unwrap();
+        assert!(read_meta(&meta_dir, "job-oversized").is_err());
+
+        // Directory at metadata path is rejected.
+        let dir_meta_path = meta_path(&meta_dir, "job-dir");
+        std::fs::create_dir(&dir_meta_path).unwrap();
+        assert!(read_meta(&meta_dir, "job-dir").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = meta_dir.join("outside.json");
+            std::fs::write(&outside, &valid_bytes).unwrap();
+            symlink(&outside, meta_path(&meta_dir, "job-link")).unwrap();
+            assert!(
+                read_meta(&meta_dir, "job-link").is_err(),
+                "O_NOFOLLOW must reject symlinked job metadata"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&meta_dir);
     }
 
     #[test]

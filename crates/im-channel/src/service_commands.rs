@@ -209,7 +209,12 @@ impl ImChannelService {
         sessions.sort_by_key(|session| std::cmp::Reverse(session.last_message_at_ms));
         sessions.truncate(SESSION_PICK_LIMIT);
         // `/use <n>` still needs the same order the card showed.
-        if let Ok(mut choices) = self.inner.session_choices.lock() {
+        {
+            let mut choices = self
+                .inner
+                .session_choices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             choices.insert(
                 principal.principal_id.clone(),
                 sessions.iter().map(|session| session.id.clone()).collect(),

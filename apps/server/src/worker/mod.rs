@@ -47,6 +47,7 @@ pub use platform::{HostPlatform, WorkerPlatform};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const WORKER_CLIENT_ID: &str = "vibex-compute-worker";
 const WORKER_STORE_FILE: &str = "runtimes.json";
+const WORKER_STORE_MAX_BYTES: u64 = 1024 * 1024;
 const WORKER_STORE_SCHEMA_VERSION: &str = "vibex-compute-worker-runtimes.v1";
 const WORKER_STATUS_SCHEMA_VERSION: &str = "vibex-compute-worker-status.v1";
 const WORKER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -507,13 +508,19 @@ impl WorkerStore {
     }
 
     pub fn load(&self) -> Result<Vec<WorkerRuntimeRecord>, VibexError> {
-        let raw = match std::fs::read(self.path()) {
+        let raw = match crate::read_regular_file_bounded(&self.path(), WORKER_STORE_MAX_BYTES) {
             Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => {
+            Err(crate::BoundedReadError::NotFound) => return Ok(Vec::new()),
+            Err(crate::BoundedReadError::NotRegularFile | crate::BoundedReadError::Io(_)) => {
                 return Err(VibexError::storage(
                     "worker_store_read_failed",
                     "the compute worker runtime list could not be read",
+                ));
+            }
+            Err(crate::BoundedReadError::TooLarge) => {
+                return Err(VibexError::storage(
+                    "worker_store_decode_failed",
+                    "the compute worker runtime list is not valid",
                 ));
             }
         };
@@ -1117,6 +1124,47 @@ mod private_file_tests {
             !partial.exists(),
             "failed post-open write must remove the newly created partial file"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_store_load_rejects_symlinks_dirs_and_oversized_files() {
+        let dir = scratch_dir("store-load-hardening");
+        let store = WorkerStore::new(dir.clone());
+        let store_path = store.path();
+
+        // Missing store returns empty Vec.
+        assert!(store.load().expect("missing store is empty").is_empty());
+
+        // Oversized file (> 1 MiB) maps to worker_store_decode_failed.
+        std::fs::write(&store_path, vec![b' '; WORKER_STORE_MAX_BYTES as usize + 1]).unwrap();
+        assert_eq!(store.load().unwrap_err().code, "worker_store_decode_failed");
+        std::fs::remove_file(&store_path).unwrap();
+
+        // Bad JSON maps to worker_store_decode_failed.
+        std::fs::write(&store_path, b"{not-json").unwrap();
+        assert_eq!(store.load().unwrap_err().code, "worker_store_decode_failed");
+        std::fs::remove_file(&store_path).unwrap();
+
+        // Directory at store path maps to worker_store_read_failed.
+        std::fs::create_dir(&store_path).unwrap();
+        assert_eq!(store.load().unwrap_err().code, "worker_store_read_failed");
+        std::fs::remove_dir(&store_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.join("outside-runtimes.json");
+            std::fs::write(
+                &outside,
+                format!(r#"{{"schemaVersion":"{WORKER_STORE_SCHEMA_VERSION}","runtimes":[]}}"#),
+            )
+            .unwrap();
+            symlink(&outside, &store_path).unwrap();
+            assert_eq!(store.load().unwrap_err().code, "worker_store_read_failed");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

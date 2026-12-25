@@ -848,14 +848,20 @@ impl Seat {
             runtime.set_home_owner_gateway_publisher(None);
             let _ = runtime.shutdown().await;
         }
-        if let Ok(mut waiters) = self.yield_waiters.lock() {
+        {
+            let mut waiters = self
+                .yield_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for tx in waiters.drain(..) {
                 let _ = tx.send(());
             }
         }
-        if let Ok(mut control) = self.owner_control.lock() {
-            drop(control.take());
-        }
+        let mut control = self
+            .owner_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(control.take());
     }
 }
 
@@ -902,7 +908,11 @@ impl HomeOwnerControlHooks for TuiHomeControlHooks {
             };
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        if let Ok(mut waiters) = self.yield_waiters.lock() {
+        {
+            let mut waiters = self
+                .yield_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             waiters.push(tx);
         }
         self.yield_signal.trigger();
@@ -1825,5 +1835,85 @@ mod tests {
         let err = read_private_credential_file(&sub_dir)
             .expect_err("directory at credential path must be rejected");
         assert!(matches!(err, SeatError::Environment { .. }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn authority_seat_yield_and_shutdown_recover_from_poisoned_mutexes() {
+        let directory = tempfile::tempdir().expect("temp home");
+        let home = directory.path().join("desktop-preview");
+        std::fs::create_dir_all(&home).expect("create the home");
+        let config = home_config(&home).expect("the config resolves");
+
+        let seat = Seat::take_authority(&home, &config)
+            .await
+            .expect("take authority succeeds")
+            .expect("authority seat acquired");
+        assert!(
+            seat.owner_control.lock().unwrap().is_some(),
+            "authority seat should install owner_control"
+        );
+
+        // Poison yield_waiters.
+        let waiters_for_poison = Arc::clone(&seat.yield_waiters);
+        let _ = std::thread::spawn(move || {
+            let _guard = waiters_for_poison.lock().unwrap();
+            panic!("intentional yield_waiters poison");
+        })
+        .join();
+        assert!(seat.yield_waiters.is_poisoned());
+
+        // Poison owner_control.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = seat.owner_control.lock().unwrap();
+            panic!("intentional owner_control poison");
+        }));
+        assert!(seat.owner_control.is_poisoned());
+
+        let yield_signal = seat.yield_signal.clone().expect("yield signal present");
+        let hooks = TuiHomeControlHooks {
+            runtime: Arc::clone(seat._runtime.as_ref().expect("runtime present")),
+            tokio_handle: tokio::runtime::Handle::current(),
+            application_id: config.application_id.clone(),
+            yield_signal: yield_signal.clone(),
+            yield_waiters: Arc::clone(&seat.yield_waiters),
+        };
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let yield_thread = std::thread::spawn(move || {
+            let outcome = hooks.request_yield(true, "poison-recovery-test".to_string());
+            let _ = done_tx.send(outcome);
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !yield_signal.is_triggered() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "request_yield did not trigger yield_signal"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Wait briefly to confirm request_yield did NOT drop tx prematurely and
+        // return early before shutdown completes.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            done_rx.try_recv().is_err(),
+            "request_yield must wait on shutdown even when yield_waiters is poisoned"
+        );
+
+        seat.shutdown().await;
+
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown must notify poisoned yield_waiters");
+        assert!(matches!(outcome, HomeYieldOutcome::Yielded));
+        yield_thread.join().expect("yield thread joined cleanly");
+
+        assert!(
+            seat.owner_control
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none(),
+            "shutdown must release owner_control even when mutex was poisoned"
+        );
     }
 }

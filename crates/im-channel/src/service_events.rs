@@ -267,15 +267,20 @@ impl ImChannelService {
         Ok(())
     }
 
-    async fn handle_timeline_event(self: &Arc<Self>, event: TimelineLiveEvent) -> VibexResult<()> {
+    pub(super) async fn handle_timeline_event(
+        self: &Arc<Self>,
+        event: TimelineLiveEvent,
+    ) -> VibexResult<()> {
         let conn = self.open()?;
         // A user item names the prompt that produced it. This is the join a
         // later Agent reaction needs, and it is not a filtered event: a channel
         // that hides its own prompt echo still has to know where it went.
         if let TimelinePayload::UserMessage(_) = &event.item.payload {
-            if let Ok(mut set) = self.inner.noop_sessions.lock() {
-                set.remove(&event.session_id);
-            }
+            self.inner
+                .noop_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&event.session_id);
             if let Some(correlation) = event.item.correlation_id.as_ref() {
                 self.bind_prompt_item(
                     &event.session_id,
@@ -292,9 +297,11 @@ impl ImChannelService {
             && let Some(correlation) = event.item.provider_correlation_id.as_deref()
         {
             if correlation.starts_with(vibex_core::BOT_NOOP_CORRELATION_PREFIX) {
-                if let Ok(mut set) = self.inner.noop_sessions.lock() {
-                    set.insert(event.session_id.clone());
-                }
+                self.inner
+                    .noop_sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(event.session_id.clone());
             } else {
                 self.mirror_reaction(&event.session_id, notice, correlation)
                     .await;
@@ -308,8 +315,8 @@ impl ImChannelService {
             .inner
             .noop_sessions
             .lock()
-            .ok()
-            .is_some_and(|set| set.contains(&event.session_id));
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&event.session_id);
         let event_id = timeline_event_id(&event.item.payload);
         for binding in bindings {
             let Some(record) = ImChannelRepository::get(&conn, &binding.channel_id)? else {

@@ -954,6 +954,66 @@ struct RoomDailyTrafficTable {
 
 const TRAFFIC_PERSIST_MIN_BYTES: u64 = 1024 * 1024;
 const TRAFFIC_PERSIST_INTERVAL_MS: i64 = 5_000;
+const MAX_TRAFFIC_STATE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1154,14 +1214,93 @@ impl TrafficQuotaTracker {
 }
 
 fn load_traffic_state(path: &FsPath) -> Option<PersistedTrafficQuotaState> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    load_traffic_state_bounded(path, MAX_TRAFFIC_STATE_BYTES)
+}
+
+fn load_traffic_state_bounded(path: &FsPath, max_bytes: u64) -> Option<PersistedTrafficQuotaState> {
+    use std::io::Read as _;
+
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            warn!(error = %err, "relay traffic state file could not be inspected");
+            return None;
+        }
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        warn!("relay traffic state path is not a regular file");
+        return None;
+    }
+    if sym_meta.len() > max_bytes {
+        warn!(
+            size_bytes = sym_meta.len(),
+            max_bytes, "relay traffic state file exceeds size limit"
+        );
+        return None;
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flag = unix_o_nofollow_flag();
+        if flag != 0 {
+            options.custom_flags(flag);
+        }
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(err) => {
             warn!(error = %err, "relay traffic state file could not be read");
             return None;
         }
     };
+    let open_meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            warn!(error = %err, "relay traffic state handle metadata could not be read");
+            return None;
+        }
+    };
+    if !open_meta.is_file() {
+        warn!("relay traffic state handle is not a regular file");
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if sym_meta.dev() != open_meta.dev() || sym_meta.ino() != open_meta.ino() {
+            warn!("relay traffic state file changed during open");
+            return None;
+        }
+    }
+    if open_meta.len() > max_bytes {
+        warn!(
+            size_bytes = open_meta.len(),
+            max_bytes, "relay traffic state file exceeds size limit"
+        );
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(usize::try_from(open_meta.len()).unwrap_or(0));
+    if let Err(err) = file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        warn!(error = %err, "relay traffic state file could not be read");
+        return None;
+    }
+    if bytes.len() as u64 > max_bytes {
+        warn!(
+            size_bytes = bytes.len(),
+            max_bytes, "relay traffic state file grew past size limit while reading"
+        );
+        return None;
+    }
+
     match serde_json::from_slice::<PersistedTrafficQuotaState>(&bytes) {
         Ok(state) => Some(state),
         Err(err) => {
@@ -2431,9 +2570,10 @@ impl RelayServerState {
                 last_seen_at_ms: now,
             },
         );
-        if let Ok(mut active) = room.active_device_connections.lock() {
-            active.insert(peer_id.clone(), connection_id.clone());
-        }
+        room.active_device_connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(peer_id.clone(), connection_id.clone());
         room.last_seen_at_ms = now;
         info!(
             room_id = room_id.as_str(),
@@ -2469,9 +2609,11 @@ impl RelayServerState {
                 .is_some_and(|route| &route.connection_id == connection_id)
         {
             room.peers.remove(peer_id);
-            if let Ok(mut active) = room.active_device_connections.lock()
-                && active.get(peer_id) == Some(connection_id)
-            {
+            let mut active = room
+                .active_device_connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active.get(peer_id) == Some(connection_id) {
                 active.remove(peer_id);
             }
             room.last_seen_at_ms = self.now_ms();
@@ -4062,10 +4204,12 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                     };
                     let bytes = frame.encoded.len();
                     if let Some((source_peer, source_conn)) = frame.source_device.as_ref() {
-                        let still_active = writer_active_devices
-                            .lock()
-                            .map(|active| active.get(source_peer) == Some(source_conn))
-                            .unwrap_or(true);
+                        let still_active = {
+                            let active = writer_active_devices
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            active.get(source_peer) == Some(source_conn)
+                        };
                         if !still_active {
                             // The device that queued this frame has disconnected
                             // or reconnected on a newer socket; drop stale data
@@ -8352,5 +8496,133 @@ mod tests {
             assert!(min_state.charge_room_daily_traffic(&room, 200).is_ok());
             assert_eq!(min_state.room_daily_traffic().bytes_by_room.len(), 1);
         }
+    }
+
+    #[test]
+    fn load_traffic_state_rejects_symlinks_dirs_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-relay-traffic-state-test-{}",
+            RelayRoomId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file silently returns None.
+        let missing = dir.join("missing.json");
+        assert!(load_traffic_state(&missing).is_none());
+
+        // Valid regular state file loads cleanly.
+        let valid_state = PersistedTrafficQuotaState {
+            version: 1,
+            mode: RelayTrafficLimitMode::Monthly,
+            period: Some("2026-12".to_string()),
+            used_bytes: 12345,
+            daily_period: Some("2026-12-26".to_string()),
+            daily_used_bytes: 678,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let valid_path = dir.join("traffic-state.json");
+        let valid_bytes = serde_json::to_vec(&valid_state).unwrap();
+        std::fs::write(&valid_path, &valid_bytes).unwrap();
+        let loaded = load_traffic_state(&valid_path).expect("valid state must load");
+        assert_eq!(loaded.used_bytes, 12345);
+        assert_eq!(loaded.daily_used_bytes, 678);
+
+        // Oversized file exceeding 16 MiB is rejected without reading unbounded bytes.
+        let oversized = dir.join("oversized.json");
+        {
+            let file = std::fs::File::create(&oversized).unwrap();
+            file.set_len(MAX_TRAFFIC_STATE_BYTES + 1).unwrap();
+        }
+        assert!(load_traffic_state(&oversized).is_none());
+
+        // Exact small bound also rejects files exceeding max_bytes.
+        assert!(load_traffic_state_bounded(&valid_path, (valid_bytes.len() as u64) - 1).is_none());
+
+        // Directory at state path is rejected.
+        let dir_path = dir.join("dir-state.json");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert!(load_traffic_state(&dir_path).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let link_path = dir.join("symlink-state.json");
+            symlink(&valid_path, &link_path).unwrap();
+            assert!(
+                load_traffic_state(&link_path).is_none(),
+                "symlinked traffic state file must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn active_device_connections_mutex_recovers_after_poison() {
+        let state = RelayServerState::new(test_config());
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+        let device_peer_id = RelayPeerId::new();
+        let (pc_control_tx, _pc_control_rx) = mpsc::channel(4);
+        let (pc_data_tx, _pc_data_rx) = mpsc::channel(4);
+        let pc_queued_bytes = std::sync::Arc::new(AtomicUsize::new(0));
+        let active_devices = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+        let _ = state
+            .register_room(
+                room_id.clone(),
+                pc_peer_id.clone(),
+                PcRoomChannels {
+                    control_sender: pc_control_tx,
+                    data_sender: pc_data_tx,
+                    queued_bytes: pc_queued_bytes,
+                    active_device_connections: active_devices.clone(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Poison the active_device_connections mutex.
+        let poison_target = active_devices.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.lock().unwrap();
+            panic!("intentional active_device_connections poison");
+        })
+        .join();
+        assert!(active_devices.is_poisoned());
+
+        // register_device must recover from poison and record the device connection.
+        let (dev_ctrl, _) = mpsc::channel(4);
+        let (dev_data, _) = mpsc::channel(4);
+        let (dev_conn, _, _) = state
+            .register_device(
+                room_id.clone(),
+                device_peer_id.clone(),
+                dev_ctrl,
+                dev_data,
+                std::sync::Arc::new(AtomicUsize::new(0)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            active_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&device_peer_id),
+            Some(&dev_conn)
+        );
+
+        // unregister_device must recover from poison and remove the device connection.
+        state
+            .unregister_device(&room_id, &device_peer_id, &dev_conn)
+            .await;
+        assert!(
+            !active_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&device_peer_id)
+        );
     }
 }

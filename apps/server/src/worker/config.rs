@@ -97,18 +97,17 @@ impl WorkerConfig {
     pub fn load(home: &Path, cpus: Option<u32>) -> VibexResult<Self> {
         let path = home.join(WORKER_CONFIG_FILE);
         let invalid = |message: &str| VibexError::validation("worker_config_invalid", message);
-        let raw = match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::defaults(cpus));
-            }
-            Err(_) => return Err(invalid("compute-worker.json could not be read")),
-            Ok(metadata) if !metadata.is_file() || metadata.len() > WORKER_CONFIG_MAX_BYTES => {
+        let raw = match crate::read_regular_file_bounded(&path, WORKER_CONFIG_MAX_BYTES) {
+            Ok(raw) => raw,
+            Err(crate::BoundedReadError::NotFound) => return Ok(Self::defaults(cpus)),
+            Err(crate::BoundedReadError::NotRegularFile | crate::BoundedReadError::TooLarge) => {
                 return Err(invalid(
                     "compute-worker.json must be a regular file of at most 16 KiB",
                 ));
             }
-            Ok(_) => std::fs::read(&path)
-                .map_err(|_| invalid("compute-worker.json could not be read"))?,
+            Err(crate::BoundedReadError::Io(_)) => {
+                return Err(invalid("compute-worker.json could not be read"));
+            }
         };
         Self::parse(&raw, cpus)
     }
@@ -212,6 +211,58 @@ mod tests {
         ] {
             assert_eq!(
                 WorkerConfig::parse(bad, None).unwrap_err().code,
+                "worker_config_invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn load_uses_single_open_bounded_reader_and_rejects_symlinks_dirs_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(WORKER_CONFIG_FILE);
+
+        // Missing file returns defaults.
+        assert_eq!(
+            WorkerConfig::load(dir.path(), Some(16)).unwrap(),
+            WorkerConfig::defaults(Some(16))
+        );
+
+        // Valid regular file parses cleanly.
+        std::fs::write(&config_path, br#"{"maxQueue": 12}"#).unwrap();
+        assert_eq!(
+            WorkerConfig::load(dir.path(), Some(16)).unwrap().max_queue,
+            12
+        );
+
+        // Oversized regular file (> 16 KiB) is rejected as worker_config_invalid.
+        std::fs::write(
+            &config_path,
+            vec![b' '; WORKER_CONFIG_MAX_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            WorkerConfig::load(dir.path(), Some(16)).unwrap_err().code,
+            "worker_config_invalid"
+        );
+        std::fs::remove_file(&config_path).unwrap();
+
+        // Directory at config path is rejected as worker_config_invalid.
+        std::fs::create_dir(&config_path).unwrap();
+        assert_eq!(
+            WorkerConfig::load(dir.path(), Some(16)).unwrap_err().code,
+            "worker_config_invalid"
+        );
+        std::fs::remove_dir(&config_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.path().join("outside-config.json");
+            std::fs::write(&outside, br#"{"maxQueue": 8}"#).unwrap();
+            symlink(&outside, &config_path).unwrap();
+            assert_eq!(
+                WorkerConfig::load(dir.path(), Some(16)).unwrap_err().code,
                 "worker_config_invalid"
             );
         }
