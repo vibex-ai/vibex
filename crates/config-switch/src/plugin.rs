@@ -954,22 +954,30 @@ impl PluginConfigService {
         let conn = self.open_migrated_db()?;
         if let Some(installed) = PluginRepository::get_plugin(&conn, &req.plugin_id)? {
             let versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
-            let target_dir = req
-                .version
-                .as_deref()
-                .and_then(|v| versions.iter().find(|rec| rec.version == v))
-                .map(|rec| PathBuf::from(&rec.install_dir))
-                .or_else(|| active_install_dir_for_plugin(&installed, &versions));
-            if let Some(dir) = target_dir
-                && let Some(payload) = resolve_theme_preview_from_dir(
+            let target_dir = match req.version.as_deref() {
+                Some(v) => versions
+                    .iter()
+                    .find(|rec| rec.version == v)
+                    .map(|rec| PathBuf::from(&rec.install_dir)),
+                None => active_install_dir_for_plugin(&installed, &versions),
+            };
+            if let Some(dir) = target_dir {
+                if let Some(payload) = resolve_theme_preview_from_dir(
                     &req.plugin_id,
                     &installed.slug,
                     &installed.manifest.contributes.themes,
                     &dir,
                     requested_slug,
-                )?
-            {
-                return Ok(payload);
+                )? {
+                    return Ok(payload);
+                }
+                return Err(VibexError::validation(
+                    "plugin_theme_invalid",
+                    format!(
+                        "theme `{}` was not found in installed plugin `{}`",
+                        req.theme_slug, req.plugin_id
+                    ),
+                ));
             }
         }
 

@@ -21504,6 +21504,8 @@ mod tests {
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
                 "110:timeline_item_details",
+                "111:bot_peer_link_collaboration",
+                "112_plugin_system_foundation",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21698,6 +21700,8 @@ mod tests {
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
                 "110:timeline_item_details",
+                "111:bot_peer_link_collaboration",
+                "112_plugin_system_foundation",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -21877,6 +21881,8 @@ mod tests {
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
                 "110:timeline_item_details",
+                "111:bot_peer_link_collaboration",
+                "112_plugin_system_foundation",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -22090,6 +22096,8 @@ mod tests {
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
                 "110:timeline_item_details",
+                "111:bot_peer_link_collaboration",
+                "112_plugin_system_foundation",
             ]
         );
         assert_eq!(
@@ -23631,6 +23639,8 @@ mod tests {
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
                 "110:timeline_item_details",
+                "111:bot_peer_link_collaboration",
+                "112_plugin_system_foundation",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

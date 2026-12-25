@@ -56802,7 +56802,32 @@ impl VibexWorkbench {
             .step(remaining, viewport_h, now, motion::speed_scale())
         {
             crate::timeline_motion::SmoothScrollStep::Advance(delta) => {
-                self.timeline_scroll.scroll_by(px(delta));
+                // Advance via `scroll_to` (`Scroll::Jump`) rather than
+                // `scroll_by` (`Scroll::Continuous`): this chase runs inside
+                // `TimelineSurfaceView::render()` while live turns and 30Hz
+                // cached animations are actively rebuilding. Marking it as a
+                // continuous wheel scroll promotes `gpui::list` to a list
+                // layer mid-render, which triggers an inverted paint-range
+                // slice panic in `gpui-fast 0.1.24` on the next `splice_paint`.
+                let current = self.timeline_scroll.logical_scroll_top();
+                let mut remaining_delta = delta.max(0.0);
+                let mut item_ix = current.item_ix;
+                let mut offset_in_item = f32::from(current.offset_in_item).max(0.0);
+                while item_ix < self.timeline_row_sizes.len() {
+                    let row_h = f32::from(self.timeline_row_sizes[item_ix].height).max(0.0);
+                    let left_in_row = (row_h - offset_in_item).max(0.0);
+                    if remaining_delta < left_in_row {
+                        offset_in_item += remaining_delta;
+                        break;
+                    }
+                    remaining_delta -= left_in_row;
+                    item_ix += 1;
+                    offset_in_item = 0.0;
+                }
+                self.timeline_scroll.scroll_to(gpui::ListOffset {
+                    item_ix,
+                    offset_in_item: px(offset_in_item),
+                });
             }
             crate::timeline_motion::SmoothScrollStep::LandAtBottom => {
                 self.scroll_timeline_to_latest();
@@ -127732,8 +127757,8 @@ fn sidebar_unselected_session_foreground(foreground: Hsla, is_dark: bool) -> Hsl
     foreground.opacity(if is_dark { 0.72 } else { 0.88 })
 }
 
-fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
-    if theme::sidebar_frosted_glass_enabled() {
+fn sidebar_selected_session_background_for(accent: Hsla, is_dark: bool, frosted: bool) -> Hsla {
+    if frosted {
         return theme::sidebar_frosted_selection_surface(is_dark, false);
     }
     if is_dark {
@@ -127743,8 +127768,12 @@ fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
     }
 }
 
-fn sidebar_move_selected_background(accent: Hsla, is_dark: bool) -> Hsla {
-    if theme::sidebar_frosted_glass_enabled() {
+fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
+    sidebar_selected_session_background_for(accent, is_dark, theme::sidebar_frosted_glass_enabled())
+}
+
+fn sidebar_move_selected_background_for(accent: Hsla, is_dark: bool, frosted: bool) -> Hsla {
+    if frosted {
         return theme::sidebar_frosted_selection_surface(is_dark, true);
     }
     if is_dark {
@@ -127752,6 +127781,10 @@ fn sidebar_move_selected_background(accent: Hsla, is_dark: bool) -> Hsla {
     } else {
         accent.darken(0.12)
     }
+}
+
+fn sidebar_move_selected_background(accent: Hsla, is_dark: bool) -> Hsla {
+    sidebar_move_selected_background_for(accent, is_dark, theme::sidebar_frosted_glass_enabled())
 }
 
 fn sidebar_workspace_focus_border(accent: Hsla, is_dark: bool) -> Hsla {
@@ -153338,14 +153371,26 @@ mod tests {
     #[test]
     fn modifier_selected_sidebar_rows_use_stronger_contrast_than_active_rows() {
         let light_accent = theme::semantic_color("sidebar-accent", false);
-        let light_active = sidebar_selected_session_background(light_accent, false);
-        let light_move = sidebar_move_selected_background(light_accent, false);
+        let dark_accent = theme::semantic_color("sidebar-accent", true);
+
+        // Standard (non-frosted) sidebar increases contrast by shifting lightness.
+        let light_active = sidebar_selected_session_background_for(light_accent, false, false);
+        let light_move = sidebar_move_selected_background_for(light_accent, false, false);
         assert!(light_move.l < light_active.l);
 
-        let dark_accent = theme::semantic_color("sidebar-accent", true);
-        let dark_active = sidebar_selected_session_background(dark_accent, true);
-        let dark_move = sidebar_move_selected_background(dark_accent, true);
+        let dark_active = sidebar_selected_session_background_for(dark_accent, true, false);
+        let dark_move = sidebar_move_selected_background_for(dark_accent, true, false);
         assert!(dark_move.l > dark_active.l);
+
+        // Frosted-glass sidebar increases contrast by raising foreground wash alpha.
+        let light_frosted_active =
+            sidebar_selected_session_background_for(light_accent, false, true);
+        let light_frosted_move = sidebar_move_selected_background_for(light_accent, false, true);
+        assert!(light_frosted_move.a > light_frosted_active.a);
+
+        let dark_frosted_active = sidebar_selected_session_background_for(dark_accent, true, true);
+        let dark_frosted_move = sidebar_move_selected_background_for(dark_accent, true, true);
+        assert!(dark_frosted_move.a > dark_frosted_active.a);
     }
 
     #[test]
@@ -165236,7 +165281,7 @@ mod tests {
         assert!(!composer.contains("open-session-usage"));
         assert!(composer.contains(".when(!composer_is_slim, |this| {"));
         assert!(composer.contains(".pb_1()"));
-        assert!(composer.contains(".when(composer_extension_visible, |this|"));
+        assert!(composer.contains("else if composer_extension_visible {"));
         assert!(composer.contains("px(-2.0)"));
         assert!(composer.contains(".blur_radius(px(6.0))"));
         assert!(composer.contains(".px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))"));
@@ -179063,7 +179108,7 @@ Intro paragraph.
         // chrome metrics. A collapsed rail is the one state that needs one, and
         // it takes the page the rest of the strip paints rather than a surface
         // of its own choosing.
-        assert!(sidebar.contains(".when(!sidebar_inline_open, |this| this.bg("));
+        assert!(sidebar.contains(".when(!sidebar_inline_open, |this| {"));
         assert!(sidebar.contains(".bg(cx.theme().background)"));
         assert!(!sidebar.contains(".border_r_1()"));
         assert!(sidebar.contains(".px(px(TITLE_BAR_CLUSTER_PAD))"));
