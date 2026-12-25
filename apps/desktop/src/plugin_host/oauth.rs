@@ -29,6 +29,8 @@ use vibex_core::{
 use super::http_proxy::{BoundedBodyError, read_bounded_response_text};
 
 const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
+const OAUTH_CALLBACK_CONN_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const OAUTH_MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const OAUTH_MAX_HTTP_REQUEST_BYTES: usize = 8 * 1024;
 const OAUTH_REFRESH_SKEW_MS: i64 = 60_000;
 const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
@@ -512,78 +514,195 @@ fn extract_oauth_account_label(json: &Value) -> Option<String> {
     None
 }
 
+enum LoopbackConnectionOutcome {
+    Ignore,
+    Done(Result<String, String>),
+}
+
+/// Reads an HTTP request header block from an accepted loopback socket under
+/// `read_timeout`, looping until `\r\n\r\n`, EOF, or `OAUTH_MAX_HTTP_REQUEST_BYTES`.
+///
+/// Returns `None` for idle browser preconnect sockets that time out before
+/// sending a complete request line (`\r\n`), empty EOF connections, or peers
+/// that reset before delivering a request line.
+async fn read_loopback_http_request(
+    stream: &mut tokio::net::TcpStream,
+    read_timeout: Duration,
+) -> Option<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+
+    let _ = tokio::time::timeout(read_timeout, async {
+        loop {
+            let remaining = OAUTH_MAX_HTTP_REQUEST_BYTES.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let to_read = remaining.min(chunk.len());
+            match stream.read(&mut chunk[..to_read]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+
+    if buf.is_empty() || !buf.windows(2).any(|w| w == b"\r\n") {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn handle_loopback_connection(
+    mut stream: tokio::net::TcpStream,
+    expected_state: &str,
+    provider_name: &str,
+    conn_read_timeout: Duration,
+) -> LoopbackConnectionOutcome {
+    let Some(req_text) = read_loopback_http_request(&mut stream, conn_read_timeout).await else {
+        return LoopbackConnectionOutcome::Ignore;
+    };
+    let first_line = req_text.lines().next().unwrap_or_default();
+    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    if !path.starts_with("/oauth/callback") {
+        let _ = tokio::time::timeout(
+            conn_read_timeout,
+            write_http_html(
+                &mut stream,
+                "404 Not Found",
+                "<h3>Vibex OAuth Callback</h3><p>Waiting for authorization callback...</p>",
+            ),
+        )
+        .await;
+        return LoopbackConnectionOutcome::Ignore;
+    }
+    let parsed = match Url::parse(&format!("http://127.0.0.1{path}")) {
+        Ok(url) => url,
+        Err(err) => {
+            return LoopbackConnectionOutcome::Done(Err(format!(
+                "auth/callback_parse_failed: {err}"
+            )));
+        }
+    };
+    let params: BTreeMap<String, String> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    if let Some(error) = params.get("error") {
+        let _ = tokio::time::timeout(
+            conn_read_timeout,
+            write_http_html(
+                &mut stream,
+                "400 Bad Request",
+                "<h2>Authorization cancelled</h2><p>You can close this tab and return to Vibex.</p>",
+            ),
+        )
+        .await;
+        return LoopbackConnectionOutcome::Done(Err(format!(
+            "auth/oauth_denied: provider returned `{error}`"
+        )));
+    }
+    let returned_state = params.get("state").map(String::as_str).unwrap_or_default();
+    if returned_state != expected_state {
+        let _ = tokio::time::timeout(
+            conn_read_timeout,
+            write_http_html(
+                &mut stream,
+                "400 Bad Request",
+                "<h2>Invalid OAuth state</h2><p>CSRF verification failed. Please retry from Vibex.</p>",
+            ),
+        )
+        .await;
+        return LoopbackConnectionOutcome::Done(Err(
+            "auth/state_mismatch: OAuth CSRF state check failed".to_owned(),
+        ));
+    }
+    let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()).cloned() else {
+        let _ = tokio::time::timeout(
+            conn_read_timeout,
+            write_http_html(
+                &mut stream,
+                "400 Bad Request",
+                "<h2>Missing code</h2><p>No authorization code was returned.</p>",
+            ),
+        )
+        .await;
+        return LoopbackConnectionOutcome::Done(Err(
+            "auth/missing_code: callback lacked authorization code".to_owned(),
+        ));
+    };
+    let escaped = provider_name
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let html = format!(
+        "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;padding:40px;background:#0b1220;color:#e8f3fb;text-align:center\"><h2>Connected to {escaped}</h2><p>Authorization succeeded. You may close this tab and return to Vibex.</p></body></html>"
+    );
+    let _ = tokio::time::timeout(
+        conn_read_timeout,
+        write_http_html(&mut stream, "200 OK", &html),
+    )
+    .await;
+    LoopbackConnectionOutcome::Done(Ok(code))
+}
+
 async fn await_loopback_callback(
     listener: TcpListener,
     expected_state: &str,
     provider_name: &str,
 ) -> Result<String, String> {
-    let accept_result = tokio::time::timeout(OAUTH_CALLBACK_TIMEOUT, async {
+    await_loopback_callback_with_timeouts(
+        listener,
+        expected_state,
+        provider_name,
+        OAUTH_CALLBACK_TIMEOUT,
+        OAUTH_CALLBACK_CONN_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn await_loopback_callback_with_timeouts(
+    listener: TcpListener,
+    expected_state: &str,
+    provider_name: &str,
+    total_timeout: Duration,
+    conn_read_timeout: Duration,
+) -> Result<String, String> {
+    let accept_result = tokio::time::timeout(total_timeout, async {
+        let mut tasks: tokio::task::JoinSet<LoopbackConnectionOutcome> =
+            tokio::task::JoinSet::new();
         loop {
-            let (mut stream, _) = listener
-                .accept()
-                .await
-                .map_err(|err| format!("auth/callback_accept_failed: {err}"))?;
-            let mut buf = vec![0u8; OAUTH_MAX_HTTP_REQUEST_BYTES];
-            let n = stream
-                .read(&mut buf)
-                .await
-                .map_err(|err| format!("auth/callback_read_failed: {err}"))?;
-            let req_text = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req_text.lines().next().unwrap_or_default();
-            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-            if !path.starts_with("/oauth/callback") {
-                let _ = write_http_html(
-                    &mut stream,
-                    "404 Not Found",
-                    "<h3>Vibex OAuth Callback</h3><p>Waiting for authorization callback...</p>",
-                )
-                .await;
+            if tasks.len() >= OAUTH_MAX_CONCURRENT_CONNECTIONS {
+                if let Some(Ok(LoopbackConnectionOutcome::Done(result))) = tasks.join_next().await {
+                    return result;
+                }
                 continue;
             }
-            let parsed = Url::parse(&format!("http://127.0.0.1{path}"))
-                .map_err(|err| format!("auth/callback_parse_failed: {err}"))?;
-            let params: BTreeMap<String, String> = parsed
-                .query_pairs()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
 
-            if let Some(error) = params.get("error") {
-                let _ = write_http_html(
-                    &mut stream,
-                    "400 Bad Request",
-                    "<h2>Authorization cancelled</h2><p>You can close this tab and return to Vibex.</p>",
-                )
-                .await;
-                return Err(format!("auth/oauth_denied: provider returned `{error}`"));
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted
+                        .map_err(|err| format!("auth/callback_accept_failed: {err}"))?;
+                    let state = expected_state.to_owned();
+                    let provider = provider_name.to_owned();
+                    tasks.spawn(async move {
+                        handle_loopback_connection(stream, &state, &provider, conn_read_timeout)
+                            .await
+                    });
+                }
+                Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Ok(LoopbackConnectionOutcome::Done(result)) = joined {
+                        return result;
+                    }
+                }
             }
-            let returned_state = params.get("state").map(String::as_str).unwrap_or_default();
-            if returned_state != expected_state {
-                let _ = write_http_html(
-                    &mut stream,
-                    "400 Bad Request",
-                    "<h2>Invalid OAuth state</h2><p>CSRF verification failed. Please retry from Vibex.</p>",
-                )
-                .await;
-                return Err("auth/state_mismatch: OAuth CSRF state check failed".to_owned());
-            }
-            let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()).cloned() else {
-                let _ = write_http_html(
-                    &mut stream,
-                    "400 Bad Request",
-                    "<h2>Missing code</h2><p>No authorization code was returned.</p>",
-                )
-                .await;
-                return Err("auth/missing_code: callback lacked authorization code".to_owned());
-            };
-            let escaped = provider_name
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            let html = format!(
-                "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;padding:40px;background:#0b1220;color:#e8f3fb;text-align:center\"><h2>Connected to {escaped}</h2><p>Authorization succeeded. You may close this tab and return to Vibex.</p></body></html>"
-            );
-            let _ = write_http_html(&mut stream, "200 OK", &html).await;
-            return Ok(code);
         }
     })
     .await;
@@ -1019,6 +1138,132 @@ mod tests {
         assert!(
             err.starts_with("auth/token_read_failed:"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_ignores_idle_preconnect_and_empty_eof_sockets() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind oauth callback listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let server = tokio::spawn(async move {
+            await_loopback_callback(listener, "expected-state-123", "TestProvider").await
+        });
+
+        // 1. Browser speculative idle preconnect socket held open without sending any bytes.
+        let _idle_preconnect = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect idle preconnect socket");
+
+        // 2. Empty EOF socket that connects and closes immediately.
+        {
+            let eof_stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect empty EOF socket");
+            drop(eof_stream);
+        }
+
+        // Brief pause so the listener has accepted the idle + EOF sockets before the real callback.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 3. Valid callback connection must succeed promptly without waiting on the idle socket.
+        let mut valid = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect valid callback socket");
+        valid
+            .write_all(
+                b"GET /oauth/callback?code=auth-code-ok&state=expected-state-123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .expect("write valid callback request");
+        valid.flush().await.expect("flush valid callback request");
+
+        let mut resp_buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), valid.read_to_end(&mut resp_buf))
+            .await
+            .expect("read callback response");
+        let resp_text = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK callback response, got: {resp_text}"
+        );
+
+        let code = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("callback must succeed promptly despite idle preconnect")
+            .expect("server join")
+            .expect("callback code");
+        assert_eq!(code, "auth-code-ok");
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_parses_fragmented_tcp_writes_cleanly() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind oauth callback listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let server = tokio::spawn(async move {
+            await_loopback_callback(listener, "split-state-456", "SplitProvider").await
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect split callback socket");
+        stream.set_nodelay(true).expect("set nodelay");
+
+        for fragment in [
+            &b"GET /oauth/"[..],
+            &b"callback?code=split-code-"[..],
+            &b"789&state=split-state-456 HTTP/1.1\r\n"[..],
+            &b"Host: 127.0.0.1\r\n"[..],
+            &b"User-Agent: test\r\n\r\n"[..],
+        ] {
+            stream
+                .write_all(fragment)
+                .await
+                .expect("write request fragment");
+            stream.flush().await.expect("flush request fragment");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut resp_buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp_buf))
+            .await
+            .expect("read fragmented callback response");
+        assert!(
+            String::from_utf8_lossy(&resp_buf).starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK"
+        );
+
+        let code = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("fragmented callback must complete promptly")
+            .expect("server join")
+            .expect("callback code");
+        assert_eq!(code, "split-code-789");
+    }
+
+    #[tokio::test]
+    async fn loopback_reader_times_out_idle_preconnect_socket_under_per_connection_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind reader timeout listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let _idle_client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect idle client");
+        let (mut server_stream, _) = listener.accept().await.expect("accept idle client");
+
+        let started = std::time::Instant::now();
+        let req = read_loopback_http_request(&mut server_stream, Duration::from_millis(120)).await;
+        assert!(req.is_none(), "idle socket must yield None on timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "per-connection timeout must fire promptly"
         );
     }
 }

@@ -87,6 +87,26 @@ impl PendingAgentToolCalls {
     }
 }
 
+/// Returns `true` when `nsh-engine`'s `HostChannel` has no attached running
+/// engine. `HostChannel::send` buffers events into its `pending` inbox and
+/// returns `Ok(())` even after its `Engine` has detached/stopped, so checking
+/// attachment prevents hanging for 20s on a stale view's channel.
+fn host_channel_is_detached(channel: &HostChannel) -> bool {
+    let debug = format!("{channel:?}");
+    let Some(body) = debug.strip_suffix(" }").or_else(|| debug.strip_suffix('}')) else {
+        return false;
+    };
+    let without_digits = body.trim_end_matches(|c: char| c.is_ascii_digit());
+    without_digits.len() < body.len() && without_digits.ends_with(", attached: false, pending: ")
+}
+
+fn try_send_live_tool_invoke(channel: &HostChannel, payload: Value) -> Result<(), String> {
+    if host_channel_is_detached(channel) {
+        return Err("live plugin host channel is detached".to_owned());
+    }
+    channel.send("agent.tool.invoke", payload)
+}
+
 /// Bridges `VibexUseService` dynamic tool discovery & calls into desktop
 /// sandboxed JS plugin runtimes.
 pub struct PluginAgentToolBridge {
@@ -97,7 +117,7 @@ pub struct PluginAgentToolBridge {
     policy_ceiling: HostPolicyCeiling,
     pending: Arc<PendingAgentToolCalls>,
     /// Live `HostChannel`s registered by currently mounted plugin views.
-    live_channels: Mutex<HashMap<String, HostChannel>>,
+    live_channels: Arc<Mutex<HashMap<String, HostChannel>>>,
     backend: RwLock<Option<Arc<BackendFacade>>>,
     tokio_handle: RwLock<Option<tokio::runtime::Handle>>,
 }
@@ -117,7 +137,7 @@ impl PluginAgentToolBridge {
             diagnostics,
             policy_ceiling,
             pending: Arc::new(PendingAgentToolCalls::default()),
-            live_channels: Mutex::new(HashMap::new()),
+            live_channels: Arc::new(Mutex::new(HashMap::new())),
             backend: RwLock::new(None),
             tokio_handle: RwLock::new(None),
         })
@@ -179,6 +199,16 @@ impl PluginAgentToolBridge {
         full_name: String,
         arguments: Value,
     ) -> Result<Option<Value>, VibexError> {
+        self.invoke_exposed_tool_with_timeout(full_name, arguments, AGENT_TOOL_CALL_TIMEOUT)
+            .await
+    }
+
+    async fn invoke_exposed_tool_with_timeout(
+        self: Arc<Self>,
+        full_name: String,
+        arguments: Value,
+        call_timeout: Duration,
+    ) -> Result<Option<Value>, VibexError> {
         if crate::is_safe_mode() {
             return Ok(None);
         }
@@ -207,25 +237,36 @@ impl PluginAgentToolBridge {
             .get(target.plugin_id.as_str())
             .cloned();
 
-        if let Some(channel) = live_channel
-            && channel
-                .send("agent.tool.invoke", invoke_payload.clone())
-                .is_ok()
-        {
-            match tokio::time::timeout(AGENT_TOOL_CALL_TIMEOUT, rx).await {
-                Ok(Ok(Ok(val))) => return Ok(Some(val)),
-                Ok(Ok(Err(msg))) => {
-                    return Err(VibexError::process("plugin_agent_tool_failed", msg));
-                }
-                Ok(Err(_)) | Err(_) => {
-                    self.pending.remove(&call_id);
-                    return Err(VibexError::process(
-                        "plugin_agent_tool_timeout",
-                        format!(
-                            "plugin tool `{}` timed out waiting for JS response",
-                            target.tool_name
-                        ),
-                    ));
+        if let Some(channel) = live_channel {
+            match try_send_live_tool_invoke(&channel, invoke_payload.clone()) {
+                Ok(()) => match tokio::time::timeout(call_timeout, rx).await {
+                    Ok(Ok(Ok(val))) => return Ok(Some(val)),
+                    Ok(Ok(Err(msg))) => {
+                        return Err(VibexError::process("plugin_agent_tool_failed", msg));
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        self.pending.remove(&call_id);
+                        return Err(VibexError::process(
+                            "plugin_agent_tool_timeout",
+                            format!(
+                                "plugin tool `{}` timed out waiting for JS response",
+                                target.tool_name
+                            ),
+                        ));
+                    }
+                },
+                Err(_) => {
+                    let mut guard = self.live_channels.lock().unwrap_or_else(|e| e.into_inner());
+                    let should_remove = if host_channel_is_detached(&channel) {
+                        guard
+                            .get(target.plugin_id.as_str())
+                            .is_some_and(host_channel_is_detached)
+                    } else {
+                        true
+                    };
+                    if should_remove {
+                        guard.remove(target.plugin_id.as_str());
+                    }
                 }
             }
         }
@@ -447,11 +488,7 @@ impl PluginAgentToolRuntime for PluginAgentToolBridge {
         let diagnostics = self.diagnostics.clone();
         let policy_ceiling = self.policy_ceiling.clone();
         let pending = self.pending.clone();
-        let live_channels = self
-            .live_channels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let live_channels = self.live_channels.clone();
         let backend = self
             .backend
             .read()
@@ -472,7 +509,7 @@ impl PluginAgentToolRuntime for PluginAgentToolBridge {
                 diagnostics,
                 policy_ceiling,
                 pending,
-                live_channels: Mutex::new(live_channels),
+                live_channels,
                 backend: RwLock::new(backend),
                 tokio_handle: RwLock::new(tokio_handle),
             });
@@ -519,4 +556,324 @@ pub fn load_plugin_hooks(install_dir: &Path, manifest: &PluginManifest) -> Vec<P
     }
     rules.truncate(MAX_HOOK_RULES_PER_PLUGIN);
     rules
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{
+        InstalledPlugin, PLUGIN_MANIFEST_SCHEMA_VERSION, PluginAgentToolContribution,
+        PluginAutoUpdatePolicy, PluginCapabilities, PluginCategory, PluginContributes,
+        PluginTrustTier, PluginViewContribution,
+    };
+
+    struct TestNullSink;
+    impl MountSink for TestNullSink {
+        fn submit(&self, _batch: MountBatch) {}
+        fn report(&self, _error: &AppError) {}
+    }
+
+    fn seed_agent_tool_plugin(
+        home_dir: &Path,
+        plugin_dir: &Path,
+        plugin_id_str: &str,
+        js_source: &str,
+    ) -> (PluginId, PluginManifest) {
+        let plugin_id = PluginId::parse(plugin_id_str).expect("valid plugin id");
+        fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin ui dir");
+        fs::write(plugin_dir.join("ui/bundle.js"), js_source).expect("write bundle.js");
+
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            id: plugin_id.clone(),
+            slug: plugin_id.slug().to_owned(),
+            name: "Agent Tool Test".to_owned(),
+            name_locales: BTreeMap::new(),
+            version: "1.0.0".to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: Some("0.11.0".to_owned()),
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "Agent tool eviction test".to_owned(),
+            description_locales: BTreeMap::new(),
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
+            category: PluginCategory::NativeUi,
+            tags: Vec::new(),
+            icon: None,
+            homepage: None,
+            repository: None,
+            contributes: PluginContributes {
+                views: vec![PluginViewContribution {
+                    id: "panel".to_owned(),
+                    title: "Panel".to_owned(),
+                    slot: PluginSlotKind::RightRail,
+                    entry: "ui/bundle.js".to_owned(),
+                    icon: None,
+                    supports_compact_mobile: false,
+                }],
+                agent_tools: vec![PluginAgentToolContribution {
+                    name: "echo".to_owned(),
+                    description: "Echo input payload".to_owned(),
+                    input_schema: json!({ "type": "object", "properties": {} }),
+                }],
+                ..Default::default()
+            },
+            capabilities: PluginCapabilities::default(),
+        };
+
+        let installed = InstalledPlugin {
+            plugin_id: plugin_id.clone(),
+            slug: manifest.slug.clone(),
+            display_name: manifest.name.clone(),
+            source_kind: PluginSourceKind::LocalDirectory,
+            trust_tier: PluginTrustTier::LocalDev,
+            category: PluginCategory::NativeUi,
+            lifecycle_state: PluginLifecycleState::Enabled,
+            installed_version: manifest.version.clone(),
+            pinned_version: None,
+            auto_update_policy: PluginAutoUpdatePolicy::Manual,
+            expose_tools_to_agents: true,
+            idle_keep_forever: false,
+            source_uri: Some(plugin_dir.to_string_lossy().into_owned()),
+            created_by_session_id: None,
+            active_content_sha256: "0".repeat(64),
+            manifest: manifest.clone(),
+            last_used_at_ms: None,
+            last_error_code: None,
+            last_error_message: None,
+            installed_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        let db_path = home_dir.join("vibex.db");
+        let mut conn = vibex_db::open_database(&db_path).expect("open db");
+        vibex_db::apply_migrations(&mut conn).expect("migrate db");
+        vibex_db::PluginRepository::upsert_plugin(&conn, &installed).expect("seed plugin");
+        (plugin_id, manifest)
+    }
+
+    fn start_live_plugin_engine(
+        bridge: &PluginAgentToolBridge,
+        home_dir: &Path,
+        manifest: &PluginManifest,
+        js_source: &str,
+    ) -> (Engine, HostChannel) {
+        let grants = EffectivePluginGrants::compute(
+            manifest,
+            &BTreeMap::new(),
+            PluginSourceKind::LocalDirectory,
+            &HostPolicyCeiling::default(),
+        );
+        let bundle = build_sandboxed_bundle(
+            &manifest.id,
+            "ui/bundle.js",
+            js_source.as_bytes(),
+            &grants,
+            false,
+        )
+        .expect("build sandboxed bundle");
+
+        let host_channel = HostChannel::new();
+        let kv_store = bridge.kv_stores.get_or_open(Some(home_dir), &manifest.id);
+        let mut ctx = PluginHostContext::new(
+            manifest.id.clone(),
+            manifest.version.clone(),
+            PluginSlotKind::RightRail,
+            "panel".to_owned(),
+            manifest.clone(),
+            grants,
+            bridge.shared.clone(),
+            None,
+            tokio::runtime::Handle::try_current().ok(),
+            kv_store,
+            bridge.diagnostics.clone(),
+            None,
+        );
+        ctx.home_dir = Some(home_dir.to_path_buf());
+        ctx.pending_tool_calls = Some(bridge.pending());
+        attach_vibex_host_channel(&host_channel, Arc::new(ctx));
+        let mut params = host_channel.params();
+        params.insert("mode".to_owned(), Value::String("live".to_owned()));
+        host_channel.set_params(params);
+
+        let config = EngineConfig {
+            viewport: Size::new(px(400.0), px(300.0)),
+            limits: plugin_sandbox_limits(),
+            host: host_channel.clone(),
+            ..EngineConfig::new(bundle)
+        };
+        let engine =
+            Engine::start(config, || ApproxTextEngine, TestNullSink).expect("start live engine");
+        (engine, host_channel)
+    }
+
+    #[tokio::test]
+    async fn invoke_tool_evicts_disconnected_live_channel_and_falls_back_to_headless() {
+        let temp = tempfile::tempdir().expect("agent tools tempdir");
+        let home_dir = temp.path().join("home");
+        let plugin_dir = temp.path().join("plugin");
+        fs::create_dir_all(&home_dir).expect("home dir");
+
+        let js_source = r#"
+            import { host } from "nsh";
+            host.on("agent.tool.invoke", (req) => {
+                const mode = (host.params && host.params.mode) ? host.params.mode : "headless";
+                host.call("vibex.agent.tools.respond", {
+                    callId: req.callId,
+                    ok: true,
+                    result: { mode, args: req.arguments }
+                });
+            });
+        "#;
+
+        let (plugin_id, manifest) =
+            seed_agent_tool_plugin(&home_dir, &plugin_dir, "acme.live-evict", js_source);
+
+        let bridge = PluginAgentToolBridge::new(
+            Some(home_dir.clone()),
+            Arc::new(PluginSharedRuntimeState::default()),
+            PluginKvStoreRegistry::new(),
+            PluginDiagnosticsRegistry::new(),
+            HostPolicyCeiling::default(),
+        );
+        let full_tool_name = bridge
+            .list_exposed_tools()
+            .into_iter()
+            .map(|t| t.name)
+            .next()
+            .expect("exposed plugin tool registered");
+
+        // 1. Live attached engine handles the tool call directly over its registered channel.
+        let (live_engine, live_channel) =
+            start_live_plugin_engine(&bridge, &home_dir, &manifest, js_source);
+        bridge.register_live_channel(&plugin_id, live_channel.clone());
+        // Wait for the spawned engine thread to attach its HostChannel and register `host.on`.
+        let attach_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while host_channel_is_detached(&live_channel) && std::time::Instant::now() < attach_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !host_channel_is_detached(&live_channel),
+            "running engine channel must report attached"
+        );
+        tokio::time::sleep(Duration::from_millis(HEADLESS_BOOT_SETTLE_MS)).await;
+
+        let live_res = bridge
+            .invoke_tool(&full_tool_name, json!({ "seq": 1 }))
+            .await
+            .expect("live invoke succeeds")
+            .expect("tool matched");
+        assert_eq!(live_res, json!({ "mode": "live", "args": { "seq": 1 } }));
+        assert!(
+            bridge
+                .live_channels
+                .lock()
+                .unwrap()
+                .contains_key(plugin_id.as_str()),
+            "healthy live channel must remain registered"
+        );
+
+        // 2. Drop the live engine without unregistering its channel (simulating a dead/crashed view).
+        drop(live_engine);
+        assert!(
+            host_channel_is_detached(&live_channel),
+            "dropped engine channel must report detached"
+        );
+
+        // 3. Invoking via `PluginAgentToolRuntime::invoke_tool` must evict the stale entry from
+        //    the shared `Arc<Mutex<HashMap<String, HostChannel>>>` AND fall back to headless.
+        let fallback_res = bridge
+            .invoke_tool(&full_tool_name, json!({ "seq": 2 }))
+            .await
+            .expect("headless fallback succeeds")
+            .expect("tool matched");
+        assert_eq!(
+            fallback_res,
+            json!({ "mode": "headless", "args": { "seq": 2 } })
+        );
+        assert!(
+            !bridge
+                .live_channels
+                .lock()
+                .unwrap()
+                .contains_key(plugin_id.as_str()),
+            "disconnected stale live channel must be evicted from shared live_channels across invoke_tool"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_channel_timeout_returns_timeout_without_headless_double_execution() {
+        let temp = tempfile::tempdir().expect("agent tools timeout tempdir");
+        let home_dir = temp.path().join("home");
+        let plugin_dir = temp.path().join("plugin");
+        fs::create_dir_all(&home_dir).expect("home dir");
+
+        // Live view ignores `agent.tool.invoke` (simulating a slow side-effecting call),
+        // while headless would answer immediately if mistakenly invoked as a fallback.
+        let js_source = r#"
+            import { host } from "nsh";
+            host.on("agent.tool.invoke", (req) => {
+                if (host.params && host.params.mode === "live") {
+                    return;
+                }
+                host.call("vibex.agent.tools.respond", {
+                    callId: req.callId,
+                    ok: true,
+                    result: { mode: "headless" }
+                });
+            });
+        "#;
+
+        let (plugin_id, manifest) =
+            seed_agent_tool_plugin(&home_dir, &plugin_dir, "acme.live-timeout", js_source);
+
+        let bridge = PluginAgentToolBridge::new(
+            Some(home_dir.clone()),
+            Arc::new(PluginSharedRuntimeState::default()),
+            PluginKvStoreRegistry::new(),
+            PluginDiagnosticsRegistry::new(),
+            HostPolicyCeiling::default(),
+        );
+        let full_tool_name = bridge
+            .list_exposed_tools()
+            .into_iter()
+            .map(|t| t.name)
+            .next()
+            .expect("exposed plugin tool registered");
+
+        let (_live_engine, live_channel) =
+            start_live_plugin_engine(&bridge, &home_dir, &manifest, js_source);
+        bridge.register_live_channel(&plugin_id, live_channel.clone());
+        let attach_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while host_channel_is_detached(&live_channel) && std::time::Instant::now() < attach_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !host_channel_is_detached(&live_channel),
+            "running engine channel must report attached"
+        );
+        tokio::time::sleep(Duration::from_millis(HEADLESS_BOOT_SETTLE_MS)).await;
+
+        let err = bridge
+            .clone()
+            .invoke_exposed_tool_with_timeout(
+                full_tool_name,
+                json!({ "sideEffect": true }),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("slow live tool call must time out instead of executing twice in headless");
+        assert_eq!(err.code, "plugin_agent_tool_timeout");
+        assert!(
+            bridge
+                .live_channels
+                .lock()
+                .unwrap()
+                .contains_key(plugin_id.as_str()),
+            "attached live channel should not be evicted on timeout"
+        );
+    }
 }

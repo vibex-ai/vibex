@@ -149,15 +149,22 @@ pub fn evaluate_local_plugin_change(
     ))
 }
 
+#[derive(Default)]
+struct WatcherInner {
+    stopped: bool,
+    entries: HashMap<String, WatchedPluginEntry>,
+    #[cfg(test)]
+    worker_wakeups: usize,
+}
+
 /// Manages `notify` recursive watches for attached local development plugins.
 ///
 /// The OS filesystem watcher and background debounce thread are started lazily
 /// on the first [`Self::watch_plugin`] call so windows and deterministic GPUI
 /// tests without attached local dev plugins spawn no background OS thread.
 pub struct PluginDevWatcher {
-    state: Arc<Mutex<HashMap<String, WatchedPluginEntry>>>,
+    state: Arc<(Mutex<WatcherInner>, Condvar)>,
     watcher: Option<RecommendedWatcher>,
-    stop: Arc<(Mutex<bool>, Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// Kept on the owning thread so `close_channel` fires synchronously on the
     /// owner's thread after the worker thread exits and drops its clone.
@@ -167,9 +174,8 @@ pub struct PluginDevWatcher {
 impl PluginDevWatcher {
     pub fn start(event_tx: UnboundedSender<PluginDevWatchEvent>) -> Self {
         Self {
-            state: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new((Mutex::new(WatcherInner::default()), Condvar::new())),
             watcher: None,
-            stop: Arc::new((Mutex::new(false), Condvar::new())),
             worker: None,
             event_tx,
         }
@@ -184,57 +190,95 @@ impl PluginDevWatcher {
             let Ok(event) = res else {
                 return;
             };
-            if event.paths.is_empty() {
+            if event.paths.is_empty()
+                || matches!(
+                    event.kind,
+                    notify::EventKind::Access(kind)
+                        if !matches!(
+                            kind,
+                            notify::event::AccessKind::Close(notify::event::AccessMode::Write)
+                        )
+                )
+            {
                 return;
             }
             let now = Instant::now();
-            let mut guard = notify_state.lock().unwrap_or_else(|e| e.into_inner());
-            for entry in guard.values_mut() {
-                if event.paths.iter().any(|p| p.starts_with(&entry.directory)) {
-                    entry.pending_since = Some(now);
+            let (lock, cvar) = &*notify_state;
+            let mut changed = false;
+            {
+                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                for entry in inner.entries.values_mut() {
+                    if event.paths.iter().any(|p| p.starts_with(&entry.directory)) {
+                        entry.pending_since = Some(now);
+                        changed = true;
+                    }
                 }
+            }
+            if changed {
+                cvar.notify_all();
             }
         })
         .ok();
 
-        // Background debounce worker checks dirty plugins every 100ms until
-        // signaled to stop via `self.stop`.
-        let poll_state = self.state.clone();
-        let poll_stop = self.stop.clone();
+        // Background debounce worker sleeps via `Condvar::wait` with zero
+        // periodic wakeups while idle, and wakes immediately on notify events,
+        // state changes, or stop.
+        let worker_state = self.state.clone();
         let worker_tx = self.event_tx.clone();
         self.worker = std::thread::Builder::new()
             .name("vibex-plugin-dev-watch".to_owned())
             .spawn(move || {
-                let (lock, cvar) = &*poll_stop;
+                let (lock, cvar) = &*worker_state;
                 loop {
-                    let stopped = {
-                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if *guard {
-                            true
-                        } else {
-                            let (guard, _) = cvar
-                                .wait_timeout(guard, Duration::from_millis(100))
-                                .unwrap_or_else(|e| e.into_inner());
-                            *guard
-                        }
-                    };
-                    if stopped {
-                        return;
-                    }
                     let due: Vec<(String, WatchedPluginEntry)> = {
-                        let mut guard = poll_state.lock().unwrap_or_else(|e| e.into_inner());
-                        let now = Instant::now();
-                        let mut ready = Vec::new();
-                        for (key, entry) in guard.iter_mut() {
-                            if let Some(since) = entry.pending_since
-                                && now.duration_since(since) >= DEV_WATCH_DEBOUNCE
-                            {
-                                entry.pending_since = None;
-                                ready.push((key.clone(), entry.clone()));
+                        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if inner.stopped {
+                                return;
+                            }
+                            let now = Instant::now();
+                            let next_due = inner
+                                .entries
+                                .values()
+                                .filter_map(|e| e.pending_since.map(|s| s + DEV_WATCH_DEBOUNCE))
+                                .min();
+                            match next_due {
+                                None => {
+                                    inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+                                    #[cfg(test)]
+                                    {
+                                        inner.worker_wakeups += 1;
+                                    }
+                                }
+                                Some(deadline) if deadline > now => {
+                                    let wait_dur = deadline.saturating_duration_since(now);
+                                    let (next_inner, _) = cvar
+                                        .wait_timeout(inner, wait_dur)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    inner = next_inner;
+                                    #[cfg(test)]
+                                    {
+                                        inner.worker_wakeups += 1;
+                                    }
+                                }
+                                Some(_) => {
+                                    let mut ready = Vec::new();
+                                    for (key, entry) in inner.entries.iter_mut() {
+                                        if let Some(since) = entry.pending_since
+                                            && since + DEV_WATCH_DEBOUNCE <= now
+                                        {
+                                            entry.pending_since = None;
+                                            ready.push((key.clone(), entry.clone()));
+                                        }
+                                    }
+                                    if !ready.is_empty() {
+                                        break ready;
+                                    }
+                                }
                             }
                         }
-                        ready
                     };
+
                     for (key, snapshot) in due {
                         if let Some((ev, next_digest, next_theme_digest)) =
                             evaluate_local_plugin_change(
@@ -246,9 +290,8 @@ impl PluginDevWatcher {
                             )
                         {
                             {
-                                let mut guard =
-                                    poll_state.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(entry) = guard.get_mut(&key) {
+                                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(entry) = inner.entries.get_mut(&key) {
                                     entry.last_digest = next_digest;
                                     entry.last_theme_digest = next_theme_digest;
                                 }
@@ -274,8 +317,8 @@ impl PluginDevWatcher {
         }
         let key = plugin_id.as_str().to_owned();
         let existing_dir = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.get(&key) {
+            let inner = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = inner.entries.get(&key) {
                 if existing.directory == directory
                     && existing.approved_manifest == approved_manifest
                 {
@@ -300,35 +343,42 @@ impl PluginDevWatcher {
         {
             let _ = watcher.watch(&directory, RecursiveMode::Recursive);
         }
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            key,
-            WatchedPluginEntry {
-                plugin_id,
-                directory,
-                approved_manifest,
-                last_digest,
-                last_theme_digest,
-                pending_since: None,
-            },
-        );
+        {
+            let mut inner = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            inner.entries.insert(
+                key,
+                WatchedPluginEntry {
+                    plugin_id,
+                    directory,
+                    approved_manifest,
+                    last_digest,
+                    last_theme_digest,
+                    pending_since: None,
+                },
+            );
+        }
+        self.state.1.notify_all();
     }
 
     /// Unwatches any previously tracked plugin IDs that are no longer in
     /// `active_ids` (e.g. uninstalled or disabled local dev plugins).
     pub fn retain_plugins(&mut self, active_ids: &HashSet<&str>) {
         let removed_dirs: Vec<PathBuf> = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let stale_keys: Vec<String> = guard
+            let mut inner = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            let stale_keys: Vec<String> = inner
+                .entries
                 .keys()
                 .filter(|k| !active_ids.contains(k.as_str()))
                 .cloned()
                 .collect();
             stale_keys
                 .into_iter()
-                .filter_map(|k| guard.remove(&k).map(|e| e.directory))
+                .filter_map(|k| inner.entries.remove(&k).map(|e| e.directory))
                 .collect()
         };
+        if !removed_dirs.is_empty() {
+            self.state.1.notify_all();
+        }
         if let Some(watcher) = &mut self.watcher {
             for dir in removed_dirs {
                 let _ = watcher.unwatch(&dir);
@@ -338,31 +388,41 @@ impl PluginDevWatcher {
 
     pub fn unwatch_plugin(&mut self, plugin_id: &PluginId) {
         let removed = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(plugin_id.as_str())
+            let mut inner = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            inner.entries.remove(plugin_id.as_str())
         };
-        if let (Some(entry), Some(watcher)) = (removed, &mut self.watcher) {
-            let _ = watcher.unwatch(&entry.directory);
+        if let Some(entry) = removed {
+            self.state.1.notify_all();
+            if let Some(watcher) = &mut self.watcher {
+                let _ = watcher.unwatch(&entry.directory);
+            }
         }
     }
 
     pub fn approve_manifest(&self, plugin_id: &PluginId, manifest: PluginManifest) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get_mut(plugin_id.as_str()) {
-            let (digest, theme_digest) = compute_directory_digests(&entry.directory, &manifest);
-            entry.approved_manifest = manifest;
-            entry.last_digest = digest;
-            entry.last_theme_digest = theme_digest;
+        let mut updated = false;
+        {
+            let mut inner = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = inner.entries.get_mut(plugin_id.as_str()) {
+                let (digest, theme_digest) = compute_directory_digests(&entry.directory, &manifest);
+                entry.approved_manifest = manifest;
+                entry.last_digest = digest;
+                entry.last_theme_digest = theme_digest;
+                updated = true;
+            }
+        }
+        if updated {
+            self.state.1.notify_all();
         }
     }
 }
 
 impl Drop for PluginDevWatcher {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.stop;
+        let (lock, cvar) = &*self.state;
         {
-            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *stopped = true;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.stopped = true;
         }
         cvar.notify_all();
         // Drop the OS watcher first so no further notify callbacks fire.
@@ -506,15 +566,25 @@ mod tests {
         let (tx, _rx) = futures_channel::mpsc::unbounded();
         let mut watcher = PluginDevWatcher::start(tx);
         watcher.watch_plugin(pid.clone(), dir.path().to_path_buf(), manifest.clone());
-        assert!(watcher.state.lock().unwrap().contains_key(pid.as_str()));
+        assert!(
+            watcher
+                .state
+                .0
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(pid.as_str())
+        );
 
         // Simulate an in-flight debounce timer and re-sync identical plugin state;
         // watch_plugin must short-circuit without wiping pending_since.
         let marked = Instant::now();
         watcher
             .state
+            .0
             .lock()
             .unwrap()
+            .entries
             .get_mut(pid.as_str())
             .unwrap()
             .pending_since = Some(marked);
@@ -522,8 +592,10 @@ mod tests {
         assert_eq!(
             watcher
                 .state
+                .0
                 .lock()
                 .unwrap()
+                .entries
                 .get(pid.as_str())
                 .unwrap()
                 .pending_since,
@@ -533,6 +605,116 @@ mod tests {
         // Removing the plugin from the active set unwatches & prunes it cleanly.
         let empty = HashSet::new();
         watcher.retain_plugins(&empty);
-        assert!(!watcher.state.lock().unwrap().contains_key(pid.as_str()));
+        assert!(
+            !watcher
+                .state
+                .0
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(pid.as_str())
+        );
+    }
+
+    #[test]
+    fn dev_watcher_sleeps_idle_without_wakeups_and_wakes_on_change_and_stop() {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-watch-idle-")
+            .tempdir_in(base)
+            .expect("tempdir");
+
+        let manifest_json = serde_json::json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "acme.watch-idle",
+            "slug": "watch-idle",
+            "name": "Watch Idle Demo",
+            "version": "1.0.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "acme",
+            "license": "MIT",
+            "description": "idle wait test",
+            "category": "native_ui",
+            "contributes": {},
+            "capabilities": { "storage": true }
+        });
+        fs::write(
+            dir.path().join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&manifest_json).unwrap(),
+        )
+        .expect("write manifest");
+        fs::write(dir.path().join("entry.js"), "export const v = 1;").expect("write entry");
+        let manifest: PluginManifest =
+            serde_json::from_value(manifest_json).expect("parse manifest");
+        let pid = manifest.id.clone();
+
+        let (tx, mut rx) = futures_channel::mpsc::unbounded();
+        let mut watcher = PluginDevWatcher::start(tx);
+        watcher.watch_plugin(pid.clone(), dir.path().to_path_buf(), manifest);
+
+        // Allow worker thread to enter idle `Condvar::wait`.
+        std::thread::sleep(Duration::from_millis(60));
+        let wakeups_before = watcher.state.0.lock().unwrap().worker_wakeups;
+
+        // While idle for 350ms, the worker must suffer ZERO periodic wakeups.
+        std::thread::sleep(Duration::from_millis(350));
+        let wakeups_after_idle = watcher.state.0.lock().unwrap().worker_wakeups;
+        assert_eq!(
+            wakeups_after_idle, wakeups_before,
+            "idle watcher must not perform periodic wakeups"
+        );
+
+        // Modify a watched file and verify the notify callback immediately wakes the worker
+        // and emits a debounced HotReload event.
+        fs::write(dir.path().join("entry.js"), "export const v = 2;").expect("update entry");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received = None;
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    received = Some(ev);
+                    break;
+                }
+                Err(futures_channel::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(futures_channel::mpsc::TryRecvError::Closed) => break,
+            }
+        }
+        assert!(
+            matches!(
+                received,
+                Some(PluginDevWatchEvent::HotReload { ref plugin_id, .. }) if *plugin_id == pid
+            ),
+            "expected HotReload event after modifying watched file, got: {received:?}"
+        );
+
+        let wakeups_after_reload = watcher.state.0.lock().unwrap().worker_wakeups;
+        assert!(
+            wakeups_after_reload > wakeups_before,
+            "worker should have woken to process notify event"
+        );
+
+        // Once settled back to idle, verify zero additional periodic wakeups.
+        std::thread::sleep(Duration::from_millis(60));
+        let settled_wakeups = watcher.state.0.lock().unwrap().worker_wakeups;
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            watcher.state.0.lock().unwrap().worker_wakeups,
+            settled_wakeups,
+            "worker must return to zero-wakeup idle wait after processing changes"
+        );
+
+        // Dropping the watcher must wake the sleeping worker and join immediately.
+        let drop_start = Instant::now();
+        drop(watcher);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(300),
+            "dropping watcher must wake and join immediately"
+        );
     }
 }
