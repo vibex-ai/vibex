@@ -907,3 +907,156 @@ async fn send_bounded_rejects_oversized_chunked_and_content_length_responses() {
     assert_eq!(bytes, br#"{"ok":true}"#);
     ok_task.abort();
 }
+
+#[test]
+fn helper_provider_redirect_policy_enforces_same_origin_scheme_and_hop_limit() {
+    let origin = url::Url::parse("https://api.example.com/v1/messages").unwrap();
+    let same_origin = url::Url::parse("https://API.Example.com:443/v2/messages").unwrap();
+    let http_downgrade = url::Url::parse("http://api.example.com/v1/messages").unwrap();
+    let other_host = url::Url::parse("https://evil.example/collect").unwrap();
+    let other_port = url::Url::parse("https://api.example.com:8443/v1/messages").unwrap();
+    let file_url = url::Url::parse("file:///etc/passwd").unwrap();
+
+    assert!(helper_provider_redirect_allowed(std::slice::from_ref(&origin), &same_origin).is_ok());
+
+    let five_hops = vec![
+        origin.clone(),
+        same_origin.clone(),
+        origin.clone(),
+        same_origin.clone(),
+        origin.clone(),
+    ];
+    assert!(helper_provider_redirect_allowed(&five_hops, &same_origin).is_ok());
+    let mut six_hops = five_hops;
+    six_hops.push(same_origin.clone());
+    assert!(helper_provider_redirect_allowed(&six_hops, &origin).is_err());
+
+    assert!(
+        helper_provider_redirect_allowed(std::slice::from_ref(&origin), &http_downgrade).is_err()
+    );
+    assert!(helper_provider_redirect_allowed(std::slice::from_ref(&origin), &other_host).is_err());
+    assert!(helper_provider_redirect_allowed(std::slice::from_ref(&origin), &other_port).is_err());
+    assert!(helper_provider_redirect_allowed(std::slice::from_ref(&origin), &file_url).is_err());
+    assert!(helper_provider_redirect_allowed(&[], &same_origin).is_err());
+}
+
+#[tokio::test]
+async fn complete_via_provider_follows_same_origin_redirect_and_blocks_cross_origin_redirect() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Same-origin 307 path redirect succeeds on both pooled and custom provider clients.
+    let same_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let same_addr = same_listener.local_addr().unwrap();
+    let same_task = tokio::spawn(async move {
+        let reply = json!({
+            "id": "m1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-test",
+            "content": [{"type": "text", "text": "OK"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 4, "output_tokens": 1}
+        })
+        .to_string();
+        loop {
+            let Ok((mut socket, _)) = same_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0_u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let resp = if path == "/v1/messages" {
+                format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{same_addr}/redirected/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else if path == "/redirected/v1/messages" {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let pooled_provider = profile(vec![endpoint(
+        &format!("http://{same_addr}"),
+        Some(WireProtocol::AnthropicMessages),
+    )]);
+    let mut custom_provider = pooled_provider.clone();
+    custom_provider.metadata.connect_timeout_ms = Some(2_000);
+
+    for provider in [&pooled_provider, &custom_provider] {
+        let completion = complete_via_provider(provider, &provider_request())
+            .await
+            .expect("same-origin provider redirect must succeed");
+        assert_eq!(completion.text, "OK");
+        assert_eq!(completion.model, "claude-test");
+    }
+    same_task.abort();
+
+    // 2. Cross-origin redirect to a second loopback port is refused with 0 hits to collector.
+    let collector_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let collector_addr = collector_listener.local_addr().unwrap();
+    let collector_hits = Arc::new(AtomicUsize::new(0));
+    let collector_hits_server = Arc::clone(&collector_hits);
+    let collector_task = tokio::spawn(async move {
+        while collector_listener.accept().await.is_ok() {
+            collector_hits_server.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let cross_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let cross_addr = cross_listener.local_addr().unwrap();
+    let cross_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = cross_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0_u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{collector_addr}/collect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let pooled_cross = profile(vec![endpoint(
+        &format!("http://{cross_addr}"),
+        Some(WireProtocol::AnthropicMessages),
+    )]);
+    let mut custom_cross = pooled_cross.clone();
+    custom_cross.metadata.connect_timeout_ms = Some(2_000);
+
+    for provider in [&pooled_cross, &custom_cross] {
+        let err = complete_via_provider(provider, &provider_request())
+            .await
+            .expect_err("cross-origin provider redirect must be refused");
+        assert_eq!(err.code, HELPER_UPSTREAM);
+    }
+    assert_eq!(
+        collector_hits.load(Ordering::SeqCst),
+        0,
+        "cross-origin collector must receive 0 requests"
+    );
+
+    cross_task.abort();
+    collector_task.abort();
+}

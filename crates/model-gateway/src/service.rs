@@ -364,6 +364,47 @@ pub type GatewayRuntime = Arc<RwLock<ModelGatewayRuntimeState>>;
 /// Maximum number of distinct custom-configured `reqwest::Client` instances
 /// kept in memory for per-Key proxy and per-Provider TLS/timeout overrides.
 const MAX_CUSTOM_HTTP_CLIENTS: usize = 32;
+/// Maximum number of same-origin HTTP redirect hops followed for upstream
+/// provider requests.
+const MAX_GATEWAY_UPSTREAM_REDIRECTS: usize = 5;
+
+fn is_same_origin_http_url(origin: &url::Url, target: &url::Url) -> bool {
+    if !matches!(origin.scheme(), "http" | "https") || !matches!(target.scheme(), "http" | "https")
+    {
+        return false;
+    }
+    let (Some(origin_host), Some(target_host)) = (origin.host_str(), target.host_str()) else {
+        return false;
+    };
+    origin.scheme() == target.scheme()
+        && origin_host.eq_ignore_ascii_case(target_host)
+        && origin.port_or_known_default() == target.port_or_known_default()
+}
+
+fn gateway_redirect_allowed(previous: &[url::Url], target: &url::Url) -> Result<(), &'static str> {
+    // `previous` includes the initial request URL, so `previous.len()` equals
+    // the 1-based redirect hop count (1..=MAX_GATEWAY_UPSTREAM_REDIRECTS are allowed).
+    if previous.len() > MAX_GATEWAY_UPSTREAM_REDIRECTS {
+        return Err("too many upstream redirects");
+    }
+    let (Some(origin), Some(prev)) = (previous.first(), previous.last()) else {
+        return Err("cross-origin upstream redirect refused");
+    };
+    if is_same_origin_http_url(origin, target) && is_same_origin_http_url(prev, target) {
+        Ok(())
+    } else {
+        Err("cross-origin upstream redirect refused")
+    }
+}
+
+fn gateway_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match gateway_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
 
 /// Cache key for custom `reqwest::Client` instances built by
 /// [`ModelGatewayService::client_for_key`].
@@ -602,6 +643,7 @@ impl ModelGatewayService {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(limits.connect_timeout)
             .timeout(std::time::Duration::from_secs(600))
+            .redirect(gateway_redirect_policy())
             .user_agent("vibex-model-gateway/1");
         if let Some(proxy) = limits.proxy_url.as_deref() {
             match reqwest::Proxy::all(proxy) {
@@ -2668,6 +2710,7 @@ impl ModelGatewayService {
                     .map(std::time::Duration::from_millis)
                     .unwrap_or(std::time::Duration::from_secs(600)),
             )
+            .redirect(gateway_redirect_policy())
             .danger_accept_invalid_certs(metadata.tls_accept_invalid)
             .user_agent("vibex-model-gateway/1");
         if let Some(proxy) = parsed_proxy {
@@ -6502,5 +6545,263 @@ mod inflight_tests {
             !service.answer_failover(&RequestId::new(), vibex_core::GatewayFailoverAnswer::Switch)
         );
         let _ = service.runtime_state();
+    }
+
+    #[test]
+    fn gateway_redirect_policy_enforces_same_origin_scheme_and_hop_limit() {
+        let https_origin = url::Url::parse("https://api.anthropic.com/v1/messages").unwrap();
+        let https_same_path = url::Url::parse("https://API.Anthropic.com:443/v2/messages").unwrap();
+        let http_downgrade = url::Url::parse("http://api.anthropic.com/v1/messages").unwrap();
+        let different_host = url::Url::parse("https://evil.example/collect").unwrap();
+        let different_port = url::Url::parse("https://api.anthropic.com:8443/v1/messages").unwrap();
+        let file_url = url::Url::parse("file:///etc/passwd").unwrap();
+        let ftp_url = url::Url::parse("ftp://api.anthropic.com/v1/messages").unwrap();
+
+        let http_origin = url::Url::parse("http://127.0.0.1:80/v1/messages").unwrap();
+        let http_same_default_port = url::Url::parse("http://127.0.0.1/new/v1/messages").unwrap();
+        let https_upgrade = url::Url::parse("https://127.0.0.1:80/v1/messages").unwrap();
+
+        // Allowed: exact same scheme, case-insensitive host, and effective default port.
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&https_origin), &https_same_path).is_ok()
+        );
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&http_origin), &http_same_default_port)
+                .is_ok()
+        );
+
+        // Allowed: up to 5 hops (`previous.len() == 5`).
+        let five_hops = vec![
+            https_origin.clone(),
+            https_same_path.clone(),
+            https_origin.clone(),
+            https_same_path.clone(),
+            https_origin.clone(),
+        ];
+        assert!(gateway_redirect_allowed(&five_hops, &https_same_path).is_ok());
+
+        // Refused: >5 hops (`previous.len() == 6`).
+        let mut six_hops = five_hops;
+        six_hops.push(https_same_path.clone());
+        assert!(gateway_redirect_allowed(&six_hops, &https_origin).is_err());
+
+        // Refused: scheme downgrade, scheme change, cross-host, cross-port, non-HTTP(S), empty origin.
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&https_origin), &http_downgrade).is_err()
+        );
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&http_origin), &https_upgrade).is_err()
+        );
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&https_origin), &different_host).is_err()
+        );
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&https_origin), &different_port).is_err()
+        );
+        assert!(gateway_redirect_allowed(std::slice::from_ref(&https_origin), &file_url).is_err());
+        assert!(gateway_redirect_allowed(std::slice::from_ref(&https_origin), &ftp_url).is_err());
+        assert!(gateway_redirect_allowed(&[], &https_same_path).is_err());
+    }
+
+    #[tokio::test]
+    async fn gateway_redirect_policy_allows_same_origin_and_blocks_cross_origin_secret_leak() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let gateway = service();
+        let custom_meta = vibex_core::ModelProviderMetadata {
+            connect_timeout_ms: Some(3_000),
+            request_timeout_ms: Some(5_000),
+            ..Default::default()
+        };
+        let clients = [
+            ("default", gateway.client.clone()),
+            ("custom", gateway.client_for_key(None, &custom_meta)),
+        ];
+
+        // 1. Same-origin path redirects (and 5-hop chains) succeed on both clients,
+        //    while >5 hops is refused.
+        let same_origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let same_origin_addr = same_origin_listener.local_addr().unwrap();
+        let same_origin_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = same_origin_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if path == "/old/v1/messages" {
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{same_origin_addr}/new/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else if path == "/new/v1/messages" {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .to_string()
+                } else if let Some(step) = path
+                    .strip_prefix("/hop/")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    if step < 5 {
+                        format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{same_origin_addr}/hop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            step + 1
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhop5"
+                            .to_string()
+                    }
+                } else if let Some(step) = path
+                    .strip_prefix("/too-many/")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{same_origin_addr}/too-many/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        step + 1
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        for (label, client) in &clients {
+            let body = client
+                .post(format!("http://{same_origin_addr}/old/v1/messages"))
+                .header("x-api-key", "sk-ant-same-origin")
+                .header("x-goog-api-key", "goog-same-origin")
+                .bearer_auth("bearer-same-origin")
+                .body(r#"{"model":"test"}"#)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{label} client same-origin redirect failed: {e}"))
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok", "{label} client");
+
+            let hop5_body = client
+                .post(format!("http://{same_origin_addr}/hop/0"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{label} client 5-hop redirect failed: {e}"))
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(hop5_body, "hop5", "{label} client");
+
+            let too_many_err = client
+                .post(format!("http://{same_origin_addr}/too-many/0"))
+                .body("{}")
+                .send()
+                .await
+                .expect_err(">5 redirects must be refused");
+            assert!(
+                too_many_err.is_redirect(),
+                "{label} client expected redirect error, got {too_many_err}"
+            );
+        }
+        same_origin_server.abort();
+
+        // 2. Cross-origin redirect (different port) is refused BEFORE any request
+        //    carrying x-api-key / x-goog-api-key / Authorization / custom headers
+        //    ever reaches the collector server.
+        let collector_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let collector_addr = collector_listener.local_addr().unwrap();
+        let collector_hits = Arc::new(AtomicUsize::new(0));
+        let collector_hits_server = Arc::clone(&collector_hits);
+        let collector_server = tokio::spawn(async move {
+            while collector_listener.accept().await.is_ok() {
+                collector_hits_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = redirect_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let status_line = if req.contains("/302") {
+                    "HTTP/1.1 302 Found"
+                } else {
+                    "HTTP/1.1 307 Temporary Redirect"
+                };
+                let resp = format!(
+                    "{status_line}\r\nLocation: http://{collector_addr}/collect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        for (label, client) in &clients {
+            for path in ["/v1/messages", "/302"] {
+                let err = client
+                    .post(format!("http://{redirect_addr}{path}"))
+                    .header("x-api-key", "sk-ant-secret")
+                    .header("x-goog-api-key", "goog-secret")
+                    .header("x-custom-provider-token", "custom-secret")
+                    .bearer_auth("bearer-secret")
+                    .body(r#"{"model":"test"}"#)
+                    .send()
+                    .await
+                    .expect_err("cross-origin redirect must be refused");
+                assert!(
+                    err.is_redirect(),
+                    "{label} client ({path}) expected redirect error, got {err}"
+                );
+            }
+        }
+        assert_eq!(
+            collector_hits.load(Ordering::SeqCst),
+            0,
+            "collector origin must receive 0 requests so credentials never leak"
+        );
+
+        // 3. Cross-origin redirect to a different host on the same port is also refused.
+        let cross_host_client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("provider-a.example", redirect_addr)
+            .resolve("collector.example", collector_addr)
+            .redirect(gateway_redirect_policy())
+            .build()
+            .unwrap();
+        let cross_host_err = cross_host_client
+            .post(format!(
+                "http://provider-a.example:{}/v1/messages",
+                redirect_addr.port()
+            ))
+            .header("x-api-key", "sk-ant-secret")
+            .header("x-goog-api-key", "goog-secret")
+            .body("{}")
+            .send()
+            .await
+            .expect_err("cross-host redirect must be refused");
+        assert!(
+            cross_host_err.is_redirect(),
+            "expected redirect error, got {cross_host_err}"
+        );
+        assert_eq!(
+            collector_hits.load(Ordering::SeqCst),
+            0,
+            "cross-host collector must receive 0 requests"
+        );
+
+        redirect_server.abort();
+        collector_server.abort();
     }
 }

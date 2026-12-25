@@ -53,6 +53,14 @@ const PROVIDER_PROTOCOL_PREFERENCE: [WireProtocol; 4] = [
 
 /// The longest upstream message an error carries.
 const MAX_ERROR_MESSAGE_CHARS: usize = 400;
+/// Connect timeout for local loopback Model Gateway helper requests.
+const HELPER_GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default connect timeout for direct Provider helper requests when the
+/// Provider profile does not configure `connect_timeout_ms`.
+const HELPER_PROVIDER_DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum number of same-origin HTTP redirect hops followed for direct
+/// Provider helper requests.
+const MAX_HELPER_PROVIDER_REDIRECTS: usize = 5;
 /// Maximum HTTP response bytes accepted from a one-shot Helper AI HTTP call (16 MiB).
 const MAX_HELPER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum stdout bytes accepted from a one-shot Helper AI CLI invocation (2 MiB).
@@ -546,12 +554,54 @@ impl ProviderHttpClient {
     }
 }
 
+fn is_same_origin_http_url(origin: &url::Url, target: &url::Url) -> bool {
+    if !matches!(origin.scheme(), "http" | "https") || !matches!(target.scheme(), "http" | "https")
+    {
+        return false;
+    }
+    let (Some(origin_host), Some(target_host)) = (origin.host_str(), target.host_str()) else {
+        return false;
+    };
+    origin.scheme() == target.scheme()
+        && origin_host.eq_ignore_ascii_case(target_host)
+        && origin.port_or_known_default() == target.port_or_known_default()
+}
+
+fn helper_provider_redirect_allowed(
+    previous: &[url::Url],
+    target: &url::Url,
+) -> Result<(), &'static str> {
+    // `previous` includes the initial request URL, so `previous.len()` equals
+    // the 1-based redirect hop count (1..=MAX_HELPER_PROVIDER_REDIRECTS are allowed).
+    if previous.len() > MAX_HELPER_PROVIDER_REDIRECTS {
+        return Err("too many provider redirects");
+    }
+    let (Some(origin), Some(prev)) = (previous.first(), previous.last()) else {
+        return Err("cross-origin provider redirect refused");
+    };
+    if is_same_origin_http_url(origin, target) && is_same_origin_http_url(prev, target) {
+        Ok(())
+    } else {
+        Err("cross-origin provider redirect refused")
+    }
+}
+
+fn helper_provider_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match helper_provider_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
 fn gateway_http_client() -> VibexResult<&'static reqwest::Client> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
                 .no_proxy()
+                .connect_timeout(HELPER_GATEWAY_CONNECT_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent(HELPER_GATEWAY_AGENT)
                 .build()
@@ -575,7 +625,10 @@ fn default_provider_http_client(no_proxy: bool) -> VibexResult<&'static reqwest:
         &SYSTEM_PROXY_CLIENT
     };
     cell.get_or_init(|| {
-        let mut builder = reqwest::Client::builder().user_agent("vibex-helper/1");
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(HELPER_PROVIDER_DEFAULT_CONNECT_TIMEOUT)
+            .redirect(helper_provider_redirect_policy())
+            .user_agent("vibex-helper/1");
         if no_proxy {
             builder = builder.no_proxy();
         }
@@ -605,11 +658,16 @@ fn provider_http_client(
     }
 
     let mut builder = reqwest::Client::builder()
+        .connect_timeout(
+            profile
+                .metadata
+                .connect_timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(HELPER_PROVIDER_DEFAULT_CONNECT_TIMEOUT),
+        )
+        .redirect(helper_provider_redirect_policy())
         .danger_accept_invalid_certs(profile.metadata.tls_accept_invalid)
         .user_agent("vibex-helper/1");
-    if let Some(connect) = profile.metadata.connect_timeout_ms {
-        builder = builder.connect_timeout(Duration::from_millis(connect));
-    }
     if no_proxy && proxy.is_none() {
         builder = builder.no_proxy();
     }

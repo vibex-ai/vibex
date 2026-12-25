@@ -182,6 +182,125 @@ const TIMELINE_COMPACTION_MIN_PACING_DELAY: std::time::Duration =
 const TIMELINE_COMPACTION_ACTIVE_PACING_DELAY: std::time::Duration =
     std::time::Duration::from_millis(250);
 const TIMELINE_COMPACTION_MAX_PACING_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+const MODEL_CATALOG_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MODEL_CATALOG_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const MAX_MODEL_CATALOG_REDIRECTS: usize = 5;
+
+static MODEL_CATALOG_HTTP_CLIENT_CACHE: std::sync::OnceLock<Mutex<Option<(u64, reqwest::Client)>>> =
+    std::sync::OnceLock::new();
+
+fn is_local_or_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || a == 0
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_local_or_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_local_or_private_ipv4(v4);
+    }
+    let first = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+}
+
+fn is_local_or_private_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host == "internal"
+                || host.ends_with(".internal")
+                || matches!(host.as_str(), "metadata.goog" | "instance-data")
+        }
+        Some(url::Host::Ipv4(ip)) => is_local_or_private_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => is_local_or_private_ipv6(ip),
+        None => false,
+    }
+}
+
+fn model_catalog_redirect_allowed(
+    previous: &[url::Url],
+    target: &url::Url,
+) -> Result<(), &'static str> {
+    // `previous` includes the initial request URL, so `previous.len()` equals
+    // the 1-based redirect hop count (1..=MAX_MODEL_CATALOG_REDIRECTS are allowed).
+    if previous.len() > MAX_MODEL_CATALOG_REDIRECTS {
+        return Err("too many model catalogue redirects");
+    }
+    if !matches!(target.scheme(), "http" | "https") || target.host().is_none() {
+        return Err("unsupported model catalogue redirect scheme");
+    }
+    if previous.is_empty() {
+        return Err("missing model catalogue redirect origin");
+    }
+    if previous.iter().any(|url| url.scheme() == "https") && target.scheme() == "http" {
+        return Err("HTTPS-to-HTTP model catalogue redirect blocked");
+    }
+    if previous.iter().any(|url| !is_local_or_private_host(url)) && is_local_or_private_host(target)
+    {
+        return Err("cross-network model catalogue redirect to local or private host blocked");
+    }
+    Ok(())
+}
+
+fn model_catalog_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match model_catalog_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+fn model_catalog_http_client() -> VibexResult<reqwest::Client> {
+    let current_revision = crate::network_proxy::revision();
+    let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_revision, client)) = guard.as_ref()
+            && *cached_revision == current_revision
+        {
+            return Ok(client.clone());
+        }
+    }
+
+    let builder =
+        crate::network_proxy::async_client_builder().unwrap_or_else(|_| reqwest::Client::builder());
+    let client = builder
+        .connect_timeout(MODEL_CATALOG_CONNECT_TIMEOUT)
+        .timeout(MODEL_CATALOG_REQUEST_TIMEOUT)
+        .redirect(model_catalog_redirect_policy())
+        .build()
+        .map_err(|error| {
+            VibexError::capability(
+                "model_catalog_client_failed",
+                "failed to build the catalogue request",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+
+    if crate::network_proxy::revision() == current_revision {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some((current_revision, client.clone()));
+    }
+    Ok(client)
+}
 pub use management::{
     BackupProgress, ExternalOpenUrl, ManagementMutationGuard, ProviderManagementFacade,
     validate_external_open_url,
@@ -3086,17 +3205,7 @@ impl ManagementHandle {
     /// refresh uses. A failure is reported to the caller that asked; the
     /// editor's suggestions stay on the previous document.
     pub async fn refresh_model_catalog(&self) -> VibexResult<vibex_core::ModelCatalogStatus> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|error| {
-                VibexError::capability(
-                    "model_catalog_client_failed",
-                    "failed to build the catalogue request",
-                )
-                .with_diagnostic("error", error.to_string())
-            })?;
+        let client = model_catalog_http_client()?;
         self.model_catalog
             .refresh(&client, vibex_core::unix_timestamp_ms())
             .await
@@ -4386,16 +4495,24 @@ impl DesktopRuntime {
         // state that the editor already renders as "nothing to show".
         {
             let catalog = Arc::clone(&runtime.model_catalog);
-            let client = reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .build()
-                .unwrap_or_default();
             let tasks = Arc::clone(&runtime);
             tokio::spawn(async move {
                 let now = vibex_core::unix_timestamp_ms();
                 if catalog.load(now).is_fresh() {
                     return;
                 }
+                let client = match model_catalog_http_client() {
+                    Ok(client) => client,
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "vibex_model_catalog",
+                            error_code = %error.code,
+                            %error,
+                            "the model catalogue HTTP client could not be initialized; suggestions stay unavailable"
+                        );
+                        return;
+                    }
+                };
                 if let Err(error) = catalog.refresh(&client, now).await {
                     tracing::debug!(
                         target: "vibex_model_catalog",
@@ -6608,17 +6725,7 @@ impl DesktopRuntime {
     /// refresh uses. A failure is reported to the caller that asked; the
     /// editor's suggestions stay on the previous document.
     pub async fn refresh_model_catalog(&self) -> VibexResult<vibex_core::ModelCatalogStatus> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|error| {
-                VibexError::capability(
-                    "model_catalog_client_failed",
-                    "failed to build the catalogue request",
-                )
-                .with_diagnostic("error", error.to_string())
-            })?;
+        let client = model_catalog_http_client()?;
         self.model_catalog
             .refresh(&client, vibex_core::unix_timestamp_ms())
             .await
@@ -9071,5 +9178,307 @@ mod tests {
                 .exists()
         );
         assert!(root.join("unrelated-backup").exists());
+    }
+
+    #[test]
+    fn model_catalog_redirect_policy_blocks_downgrades_ssrf_and_excess_hops() {
+        let public_https = url::Url::parse("https://models.dev/api.json").unwrap();
+        let public_cdn = url::Url::parse("https://cdn.models.dev/api.json").unwrap();
+        let public_http = url::Url::parse("http://models.dev/api.json").unwrap();
+        let local_a = url::Url::parse("http://127.0.0.1:18080/a.json").unwrap();
+        let local_b = url::Url::parse("http://127.0.0.1:18080/b.json").unwrap();
+
+        assert!(
+            model_catalog_redirect_allowed(std::slice::from_ref(&public_https), &public_cdn)
+                .is_ok()
+        );
+        assert!(model_catalog_redirect_allowed(std::slice::from_ref(&local_a), &local_b).is_ok());
+
+        let five_hops = vec![
+            public_https.clone(),
+            public_cdn.clone(),
+            public_https.clone(),
+            public_cdn.clone(),
+            public_https.clone(),
+        ];
+        assert!(model_catalog_redirect_allowed(&five_hops, &public_cdn).is_ok());
+        let mut six_hops = five_hops;
+        six_hops.push(public_cdn.clone());
+        assert!(model_catalog_redirect_allowed(&six_hops, &public_https).is_err());
+
+        // HTTPS -> HTTP downgrade and non-HTTP(S) schemes are blocked.
+        assert!(
+            model_catalog_redirect_allowed(std::slice::from_ref(&public_https), &public_http)
+                .is_err()
+        );
+        let file_url = url::Url::parse("file:///etc/passwd").unwrap();
+        assert!(
+            model_catalog_redirect_allowed(std::slice::from_ref(&public_https), &file_url).is_err()
+        );
+
+        // Public -> local/private/link-local/CGNAT/unspecified/broadcast/multicast/metadata blocked.
+        let prohibited_targets = [
+            "http://127.0.0.1:8080/secret",
+            "https://127.0.0.1:8443/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/secret",
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://10.0.0.1/internal",
+            "https://172.16.0.1/internal",
+            "https://192.168.1.1/internal",
+            "https://100.64.0.1/cgnat",
+            "https://0.0.0.0/unspecified",
+            "https://255.255.255.255/broadcast",
+            "https://224.0.0.1/multicast",
+            "https://[::1]/loopback",
+            "https://[::]/unspecified",
+            "https://[fc00::1]/ula",
+            "https://[fe80::1]/link-local",
+            "https://[ff02::1]/multicast",
+            "https://localhost/secret",
+            "https://api.localhost/secret",
+            "https://printer.local/secret",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.goog/computeMetadata/v1/",
+            "https://instance-data/latest/meta-data/",
+        ];
+        for raw in prohibited_targets {
+            let target = url::Url::parse(raw).unwrap();
+            assert!(
+                model_catalog_redirect_allowed(std::slice::from_ref(&public_https), &target)
+                    .is_err(),
+                "public HTTPS -> {raw} must be blocked"
+            );
+            assert!(
+                model_catalog_redirect_allowed(std::slice::from_ref(&public_http), &target)
+                    .is_err(),
+                "public HTTP -> {raw} must be blocked"
+            );
+        }
+
+        // Local -> public -> local bounce is blocked.
+        assert!(
+            model_catalog_redirect_allowed(&[local_a.clone(), public_https.clone()], &local_b)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn model_catalog_http_client_pools_recovers_from_poison_and_hardens_redirects() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1. Pools across identical `network_proxy::revision()` calls and reuses keep-alive TCP.
+        let current_rev = crate::network_proxy::revision();
+        let first_client = model_catalog_http_client().expect("init pooled catalog client");
+        {
+            let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE
+                .get()
+                .expect("catalog cache initialized");
+            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(guard.as_ref().map(|(rev, _)| *rev), Some(current_rev));
+        }
+
+        let keepalive_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let keepalive_addr = keepalive_listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        let keepalive_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = keepalive_listener.accept().await {
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                for _ in 0..2 {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let reply =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}";
+                    if socket.write_all(reply).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let keepalive_url = format!("http://{keepalive_addr}/api.json");
+        assert_eq!(
+            first_client
+                .get(&keepalive_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "{}"
+        );
+        let second_client = model_catalog_http_client().expect("reuse pooled catalog client");
+        assert_eq!(
+            second_client
+                .get(&keepalive_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "{}"
+        );
+        keepalive_server.await.unwrap();
+        if crate::network_proxy::revision() == current_rev {
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                1,
+                "pooled model_catalog_http_client must reuse TCP keep-alive across identical revisions"
+            );
+        }
+
+        // 2. Stale revision refreshes to current revision.
+        {
+            let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE
+                .get()
+                .expect("catalog cache initialized");
+            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some((current_rev.wrapping_sub(1), first_client.clone()));
+        }
+        let refreshed_rev = crate::network_proxy::revision();
+        let _ = model_catalog_http_client().expect("refresh stale catalog client");
+        {
+            let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE
+                .get()
+                .expect("catalog cache initialized");
+            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(guard.as_ref().map(|(rev, _)| *rev), Some(refreshed_rev));
+        }
+
+        // 3. Recovers cleanly from a poisoned cache mutex.
+        let _ = std::thread::spawn(|| {
+            let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE.get_or_init(|| Mutex::new(None));
+            let _guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            panic!("intentional model catalog cache poison");
+        })
+        .join();
+        let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE
+            .get()
+            .expect("catalog cache initialized");
+        assert!(cache.is_poisoned());
+        let recovered_client = model_catalog_http_client()
+            .expect("model_catalog_http_client must recover from poison");
+
+        // 4. Local -> local redirect succeeds, while >5 hops fails.
+        let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = local_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if path == "/old" {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{local_addr}/new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else if path == "/new" {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        .to_string()
+                } else if let Some(step) = path
+                    .strip_prefix("/loop/")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{local_addr}/loop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        step + 1
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let body = recovered_client
+            .get(format!("http://{local_addr}/old"))
+            .send()
+            .await
+            .expect("local -> local redirect must succeed")
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "{}");
+
+        let loop_err = recovered_client
+            .get(format!("http://{local_addr}/loop/0"))
+            .send()
+            .await
+            .expect_err(">5 catalog redirects must be blocked");
+        assert!(
+            loop_err.is_redirect(),
+            "expected redirect error, got {loop_err}"
+        );
+        local_server.abort();
+
+        // 5. Public -> loopback SSRF redirect is blocked before connecting to loopback target.
+        let victim_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let victim_addr = victim_listener.local_addr().unwrap();
+        let victim_hits = Arc::new(AtomicUsize::new(0));
+        let victim_hits_server = Arc::clone(&victim_hits);
+        let victim_server = tokio::spawn(async move {
+            while victim_listener.accept().await.is_ok() {
+                victim_hits_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let attacker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_addr = attacker_listener.local_addr().unwrap();
+        let attacker_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = attacker_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{victim_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let public_client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("models.dev", attacker_addr)
+            .redirect(model_catalog_redirect_policy())
+            .build()
+            .unwrap();
+        let ssrf_err = public_client
+            .get(format!(
+                "http://models.dev:{}/api.json",
+                attacker_addr.port()
+            ))
+            .send()
+            .await
+            .expect_err("public -> loopback catalog redirect must be blocked");
+        assert!(
+            ssrf_err.is_redirect(),
+            "expected redirect error, got {ssrf_err}"
+        );
+        assert_eq!(
+            victim_hits.load(Ordering::SeqCst),
+            0,
+            "blocked SSRF redirect must never connect to loopback target"
+        );
+
+        attacker_server.abort();
+        victim_server.abort();
     }
 }

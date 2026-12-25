@@ -37,6 +37,7 @@ const DOWNLOAD_USER_AGENT: &str = "Vibex-Speech/0.1";
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_DOWNLOAD_REDIRECTS: usize = 5;
 const MAX_NO_PROGRESS_RETRIES: usize = 3;
 const RUNTIME_READY_MARKER: &str = ".ready";
 const MAX_RUNTIME_ARCHIVE_ENTRIES: usize = 4_096;
@@ -1004,6 +1005,81 @@ impl SpeechModelStore {
     }
 }
 
+fn is_local_or_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || a == 0
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_local_or_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_local_or_private_ipv4(v4);
+    }
+    let first = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+}
+
+fn is_local_or_private_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host == "internal"
+                || host.ends_with(".internal")
+                || matches!(host.as_str(), "metadata.goog" | "instance-data")
+        }
+        Some(url::Host::Ipv4(ip)) => is_local_or_private_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => is_local_or_private_ipv6(ip),
+        None => false,
+    }
+}
+
+fn speech_download_redirect_allowed(
+    previous: &[url::Url],
+    target: &url::Url,
+) -> Result<(), &'static str> {
+    // `previous` includes the initial request URL, so `previous.len()` equals
+    // the 1-based redirect hop count (1..=MAX_DOWNLOAD_REDIRECTS are allowed).
+    if previous.len() > MAX_DOWNLOAD_REDIRECTS {
+        return Err("too many redirects");
+    }
+    if !matches!(target.scheme(), "http" | "https") || target.host().is_none() {
+        return Err("unsupported download redirect scheme");
+    }
+    if previous.is_empty() {
+        return Err("missing download redirect origin");
+    }
+    if previous.iter().any(|url| url.scheme() == "https") && target.scheme() == "http" {
+        return Err("HTTPS-to-HTTP download redirect blocked");
+    }
+    if previous.iter().any(|url| !is_local_or_private_host(url)) && is_local_or_private_host(target)
+    {
+        return Err("cross-network download redirect to local or private host blocked");
+    }
+    Ok(())
+}
+
+fn speech_download_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match speech_download_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
 fn download_http_client() -> SpeechResult<&'static reqwest::Client> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
@@ -1011,6 +1087,7 @@ fn download_http_client() -> SpeechResult<&'static reqwest::Client> {
     }
     let built = reqwest::Client::builder()
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .redirect(speech_download_redirect_policy())
         .user_agent(DOWNLOAD_USER_AGENT)
         .build()
         .map_err(|e| SpeechError::Download(format!("HTTP client init failed: {e}")))?;
@@ -3003,5 +3080,243 @@ mod tests {
                 "symlinked .verified marker must be rejected by async reader"
             );
         }
+    }
+
+    #[test]
+    fn speech_download_redirect_policy_blocks_downgrades_ssrf_and_excess_hops() {
+        let public_https =
+            url::Url::parse("https://huggingface.co/owner/repo/resolve/main/model.gguf").unwrap();
+        let public_cdn = url::Url::parse("https://cdn-lfs-us-1.hf.co/objects/model.gguf").unwrap();
+        let public_http = url::Url::parse("http://public.example/model.gguf").unwrap();
+        let public_https_other = url::Url::parse("https://public.example/model.gguf").unwrap();
+        let local_a = url::Url::parse("http://127.0.0.1:18080/a.gguf").unwrap();
+        let local_b = url::Url::parse("http://127.0.0.1:18080/b.gguf").unwrap();
+
+        // Allowed: public HTTPS -> public HTTPS CDN and local -> local.
+        assert!(
+            speech_download_redirect_allowed(std::slice::from_ref(&public_https), &public_cdn)
+                .is_ok()
+        );
+        assert!(speech_download_redirect_allowed(std::slice::from_ref(&local_a), &local_b).is_ok());
+
+        // Allowed: up to 5 hops (`previous.len() == 5`).
+        let five_hops = vec![
+            public_https.clone(),
+            public_cdn.clone(),
+            public_https.clone(),
+            public_cdn.clone(),
+            public_https.clone(),
+        ];
+        assert!(speech_download_redirect_allowed(&five_hops, &public_cdn).is_ok());
+
+        // Blocked: >5 hops (`previous.len() == 6`).
+        let mut six_hops = five_hops.clone();
+        six_hops.push(public_cdn.clone());
+        assert!(speech_download_redirect_allowed(&six_hops, &public_https).is_err());
+
+        // Blocked: HTTPS -> HTTP protocol downgrade.
+        assert!(
+            speech_download_redirect_allowed(
+                std::slice::from_ref(&public_https_other),
+                &public_http,
+            )
+            .is_err()
+        );
+
+        // Blocked: non-HTTP(S) schemes.
+        let file_url = url::Url::parse("file:///etc/passwd").unwrap();
+        let ftp_url = url::Url::parse("ftp://public.example/model.gguf").unwrap();
+        assert!(
+            speech_download_redirect_allowed(std::slice::from_ref(&public_https), &file_url)
+                .is_err()
+        );
+        assert!(
+            speech_download_redirect_allowed(std::slice::from_ref(&public_https), &ftp_url)
+                .is_err()
+        );
+
+        // Blocked: public -> local/private/link-local/CGNAT/unspecified/broadcast/multicast/metadata.
+        let prohibited_targets = [
+            "http://127.0.0.1:8080/secret",
+            "https://127.0.0.1:8443/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/secret",
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://10.0.0.1/internal",
+            "https://172.16.0.1/internal",
+            "https://192.168.1.1/internal",
+            "https://100.64.0.1/cgnat",
+            "https://0.0.0.0/unspecified",
+            "https://0.1.2.3/unspecified",
+            "https://255.255.255.255/broadcast",
+            "https://224.0.0.1/multicast",
+            "https://[::1]/loopback",
+            "https://[::]/unspecified",
+            "https://[fc00::1]/ula",
+            "https://[fe80::1]/link-local",
+            "https://[ff02::1]/multicast",
+            "https://localhost/secret",
+            "https://api.localhost/secret",
+            "https://printer.local/secret",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.goog/computeMetadata/v1/",
+            "https://instance-data/latest/meta-data/",
+        ];
+        for raw in prohibited_targets {
+            let target = url::Url::parse(raw).unwrap_or_else(|e| panic!("valid URL {raw}: {e}"));
+            assert!(
+                speech_download_redirect_allowed(std::slice::from_ref(&public_https), &target)
+                    .is_err(),
+                "public HTTPS -> {raw} must be blocked"
+            );
+            assert!(
+                speech_download_redirect_allowed(std::slice::from_ref(&public_http), &target)
+                    .is_err(),
+                "public HTTP -> {raw} must be blocked"
+            );
+        }
+
+        // Blocked: local -> public -> local bounce.
+        assert!(
+            speech_download_redirect_allowed(&[local_a.clone(), public_https.clone()], &local_b)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn download_http_client_follows_bounded_local_redirects_and_blocks_ssrf_and_excess_hops()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Local -> local 5-hop redirect chain succeeds via `download_verified_file`.
+        let payload = b"redirected-speech-model-payload";
+        let digest = sha256_bytes(payload);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.to_vec();
+        let server = tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let req = read_http_request(&mut socket).await;
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if let Some(step) = path
+                    .strip_prefix("/hop/")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    if step < 5 {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/hop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            step + 1
+                        )
+                    } else {
+                        let mut full = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            server_payload.len()
+                        )
+                        .into_bytes();
+                        full.extend_from_slice(&server_payload);
+                        let _ = socket.write_all(&full).await;
+                        let _ = socket.shutdown().await;
+                        continue;
+                    }
+                } else if let Some(step) = path
+                    .strip_prefix("/too-many/")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/too-many/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        step + 1
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path().join("home"));
+        let dest = store.model_path("redirected.gguf");
+        let cancel = AtomicBool::new(false);
+        store
+            .download_verified_file(
+                &format!("http://{addr}/hop/0"),
+                &dest,
+                payload.len() as u64,
+                &digest,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .await
+            .expect("5-hop local redirect must succeed");
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        // 2. >5 hops is rejected by the pooled download client.
+        let err = download_http_client()
+            .unwrap()
+            .get(format!("http://{addr}/too-many/0"))
+            .send()
+            .await
+            .expect_err(">5 redirect hops must be rejected");
+        assert!(err.is_redirect(), "expected redirect error, got {err}");
+        server.abort();
+
+        // 3. End-to-end public host redirecting -> loopback IP is blocked before connecting.
+        let victim_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let victim_addr = victim_listener.local_addr().unwrap();
+        let victim_hits = Arc::new(AtomicUsize::new(0));
+        let victim_hits_task = Arc::clone(&victim_hits);
+        let victim_server = tokio::spawn(async move {
+            while victim_listener.accept().await.is_ok() {
+                victim_hits_task.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let attacker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_addr = attacker_listener.local_addr().unwrap();
+        let attacker_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = attacker_listener.accept().await {
+                let _req = read_http_request(&mut socket).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{victim_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let public_client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("public.example", attacker_addr)
+            .redirect(speech_download_redirect_policy())
+            .build()
+            .unwrap();
+        let err = public_client
+            .get(format!(
+                "http://public.example:{}/model.gguf",
+                attacker_addr.port()
+            ))
+            .send()
+            .await
+            .expect_err("public -> loopback redirect must be blocked");
+        assert!(err.is_redirect(), "expected redirect error, got {err}");
+        assert_eq!(
+            victim_hits.load(Ordering::SeqCst),
+            0,
+            "blocked SSRF redirect must never connect to loopback target"
+        );
+
+        attacker_server.abort();
+        victim_server.abort();
     }
 }
