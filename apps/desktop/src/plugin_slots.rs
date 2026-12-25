@@ -590,6 +590,13 @@ impl PluginSlotManager {
                         },
                     );
                 }
+            } else if asset_dir.is_none() && plugin_declares_any_icon(plugin) {
+                let remote_fp = remote_icon_cache_fingerprint(plugin);
+                if let Some(prev) = self.plugin_icons.get(&plugin.plugin_id)
+                    && prev.fingerprint == remote_fp
+                {
+                    next_plugin_icons.insert(plugin.plugin_id.clone(), prev.clone());
+                }
             }
             for view in &plugin.manifest.contributes.views {
                 let key = PluginSlotKey::new(plugin.plugin_id.clone(), view.id.clone());
@@ -636,6 +643,48 @@ impl PluginSlotManager {
         self.installed = installed;
         self.grants_by_plugin = grants;
         reload_plugin_ids
+    }
+
+    /// Returns enabled plugins on a remote authority (no local `asset_dir`)
+    /// whose icon has not yet been fetched and decoded for the active version.
+    pub fn plugins_needing_remote_icons(&self) -> Vec<(PluginId, String)> {
+        let mut out = Vec::new();
+        for plugin in &self.installed {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+                continue;
+            }
+            if self.host.resolve_asset_dir(plugin).is_some() || !plugin_declares_any_icon(plugin) {
+                continue;
+            }
+            let remote_fp = remote_icon_cache_fingerprint(plugin);
+            if self
+                .plugin_icons
+                .get(&plugin.plugin_id)
+                .is_some_and(|cached| cached.fingerprint == remote_fp)
+            {
+                continue;
+            }
+            out.push((plugin.plugin_id.clone(), remote_fp));
+        }
+        out
+    }
+
+    /// Caches a decoded plugin icon fetched asynchronously over remote RPC.
+    pub fn insert_remote_plugin_icon(
+        &mut self,
+        plugin_id: PluginId,
+        fingerprint: String,
+        image: Option<Arc<RenderImage>>,
+        data_uri: Option<String>,
+    ) {
+        self.plugin_icons.insert(
+            plugin_id,
+            CachedPluginSlotIcon {
+                fingerprint,
+                image,
+                data_uri,
+            },
+        );
     }
 
     /// Returns the cached decoded custom icon for a plugin view slot, if the
@@ -1016,6 +1065,8 @@ impl PluginSlotManager {
         self.active_settings_page = None;
         self.installed.clear();
         self.grants_by_plugin.clear();
+        self.slot_icons.clear();
+        self.plugin_icons.clear();
         self.status_badges.clear();
         self.registered_commands.clear();
         self.loaded_hooks.clear();
@@ -1760,12 +1811,19 @@ impl PluginSlotManager {
             let wb = workbench.clone();
             let pid = entry.key.plugin_id.as_str().to_owned();
             let vid = entry.key.view_id.clone();
+            let entry_icon = self.icon_for_slot(&entry.key);
             let label = format!("{} · {}", entry.plugin_name, entry.view_title);
             row = row.child(
                 Button::new(("plugin-settings-entry", idx))
                     .ghost()
                     .xsmall()
-                    .label(label)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(render_slot_icon_or_puzzle(entry_icon, 13.0, 3.0, theme))
+                            .child(div().text_xs().child(label)),
+                    )
                     .on_click(move |_, window, cx| {
                         let _ = wb.update(cx, |this, cx| {
                             this.open_plugin_view_by_id(&pid, &vid, window, cx);
@@ -1965,6 +2023,8 @@ impl VibexWorkbench {
         let Some(handle) = self.plugin_tokio_handle(cx) else {
             return;
         };
+        let backend_icons = backend.clone();
+        let handle_icons = handle.clone();
 
         cx.spawn(async move |this, cx| {
             let fetched = handle
@@ -1992,11 +2052,13 @@ impl VibexWorkbench {
                 .await;
 
             if let Ok(Ok((plugins, grants))) = fetched {
+                let mut missing_remote_icons: Vec<(PluginId, String)> = Vec::new();
                 let _ = this.update(cx, |this, cx| {
                     if this.plugin_slots.refresh_generation != generation {
                         return;
                     }
                     let changed_plugins = this.plugin_slots.sync_installed(plugins, grants, cx);
+                    missing_remote_icons = this.plugin_slots.plugins_needing_remote_icons();
                     this.sync_code_workbench_plugin_extensions(cx);
                     if !changed_plugins.is_empty() {
                         let keys_to_reload: Vec<PluginSlotKey> = this
@@ -2012,6 +2074,57 @@ impl VibexWorkbench {
                     }
                     cx.notify();
                 });
+
+                if !missing_remote_icons.is_empty() {
+                    let decoded_icons = handle_icons
+                        .spawn(async move {
+                            let mut join_set = tokio::task::JoinSet::new();
+                            for (plugin_id, fingerprint) in missing_remote_icons {
+                                let b = backend_icons.clone();
+                                join_set.spawn(async move {
+                                    let res =
+                                        b.plugin().get_plugin_market_icon(plugin_id.clone()).await;
+                                    match res {
+                                        Ok(icon) => {
+                                            let (image, data_uri) = decode_plugin_icon_bytes(
+                                                &icon.bytes,
+                                                icon.mime.as_deref(),
+                                            );
+                                            Some((plugin_id, fingerprint, image, data_uri))
+                                        }
+                                        Err(_) => None,
+                                    }
+                                });
+                            }
+                            let mut resolved = Vec::new();
+                            while let Some(joined) = join_set.join_next().await {
+                                if let Ok(Some(item)) = joined {
+                                    resolved.push(item);
+                                }
+                            }
+                            resolved
+                        })
+                        .await;
+
+                    if let Ok(resolved) = decoded_icons
+                        && !resolved.is_empty()
+                    {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.plugin_slots.refresh_generation != generation {
+                                return;
+                            }
+                            for (plugin_id, fingerprint, image, data_uri) in resolved {
+                                this.plugin_slots.insert_remote_plugin_icon(
+                                    plugin_id,
+                                    fingerprint,
+                                    image,
+                                    data_uri,
+                                );
+                            }
+                            cx.notify();
+                        });
+                    }
+                }
             }
         })
         .detach();
@@ -2933,6 +3046,27 @@ fn render_slot_icon_or_puzzle(
     }
 }
 
+fn plugin_declares_any_icon(plugin: &InstalledPlugin) -> bool {
+    plugin
+        .manifest
+        .icon
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || plugin
+            .manifest
+            .contributes
+            .views
+            .iter()
+            .any(|v| v.icon.as_deref().is_some_and(|s| !s.trim().is_empty()))
+}
+
+fn remote_icon_cache_fingerprint(plugin: &InstalledPlugin) -> String {
+    format!(
+        "remote|{}|{}",
+        plugin.installed_version, plugin.active_content_sha256
+    )
+}
+
 fn icon_cache_fingerprint(plugin: &InstalledPlugin, dir: &Path, icon_rel: &str) -> String {
     let mtime_tag = fs::symlink_metadata(dir.join(icon_rel))
         .ok()
@@ -3005,32 +3139,41 @@ fn load_confined_plugin_slot_icon_and_uri(
     let Ok(bytes) = fs::read(&canonical_file) else {
         return (None, None);
     };
+    let mime_hint = rel_path
+        .to_ascii_lowercase()
+        .ends_with(".svg")
+        .then_some("image/svg+xml");
+    decode_plugin_icon_bytes(&bytes, mime_hint)
+}
+
+/// Validates and decodes raw plugin icon bytes (SVG or raster) into a 64px
+/// HiDPI GPUI [`RenderImage`] plus a base64 `data:` URI for `nsh` surfaces.
+fn decode_plugin_icon_bytes(
+    bytes: &[u8],
+    mime_hint: Option<&str>,
+) -> (Option<Arc<RenderImage>>, Option<String>) {
     if bytes.is_empty() || (bytes.len() as u64) > PLUGIN_MAX_ICON_BYTES {
         return (None, None);
     }
 
-    let lower = rel_path.to_ascii_lowercase();
-    if lower.ends_with(".svg") {
-        if !is_safe_plugin_svg_bytes(&bytes) {
+    let detected_mime = sniff_plugin_icon_mime(bytes).or(mime_hint);
+    if detected_mime == Some("image/svg+xml") {
+        if !is_safe_plugin_svg_bytes(bytes) {
             return (None, None);
         }
-        let img = rasterize_svg_plugin_icon(&bytes, PLUGIN_SLOT_ICON_MAX_EDGE_PX);
+        let img = rasterize_svg_plugin_icon(bytes, PLUGIN_SLOT_ICON_MAX_EDGE_PX);
         let uri = img.as_ref().map(|_| {
             format!(
                 "data:image/svg+xml;base64,{}",
-                BASE64_STANDARD.encode(&bytes)
+                BASE64_STANDARD.encode(bytes)
             )
         });
         return (img, uri);
     }
 
-    let mime = sniff_plugin_icon_mime(&bytes);
-    let img = decode_raster_plugin_icon(&bytes);
-    let uri = match (&img, mime) {
-        (Some(_), Some(m)) => Some(format!(
-            "data:{m};base64,{}",
-            BASE64_STANDARD.encode(&bytes)
-        )),
+    let img = decode_raster_plugin_icon(bytes);
+    let uri = match (&img, detected_mime) {
+        (Some(_), Some(m)) => Some(format!("data:{m};base64,{}", BASE64_STANDARD.encode(bytes))),
         _ => None,
     };
     (img, uri)
@@ -3145,6 +3288,26 @@ mod tests {
             load_confined_plugin_slot_icon(dir.path(), "assets/evil.svg").is_none(),
             "scripted SVG must be rejected"
         );
+    }
+
+    #[test]
+    fn decode_plugin_icon_bytes_supports_remote_svg_and_caches_slot_fallback() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#c7343a"/></svg>"##;
+        let (img, uri) = decode_plugin_icon_bytes(svg, Some("image/svg+xml"));
+        assert!(img.is_some());
+        assert!(
+            uri.as_deref()
+                .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,"))
+        );
+
+        let (mut mgr, _, _) = PluginSlotManager::new(None);
+        let pid = PluginId::parse("vibex-ai.focus-pomodoro").unwrap();
+        let slot_key = PluginSlotKey::new(pid.clone(), "focus-studio");
+        assert!(mgr.icon_for_slot(&slot_key).is_none());
+
+        mgr.insert_remote_plugin_icon(pid.clone(), "remote|0.1.0|abc".to_owned(), img, uri);
+        assert!(mgr.icon_for_slot(&slot_key).is_some());
+        assert!(mgr.icon_data_uri_for_plugin(&pid).is_some());
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {

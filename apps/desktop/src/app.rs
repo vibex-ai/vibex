@@ -7058,6 +7058,23 @@ impl RightRailActivity {
     }
 }
 
+/// One draggable slot in the right-rail activity bar: either a built-in
+/// workbench activity or an enabled `RightRail` plugin view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RightRailBarItem {
+    Builtin(RightRailActivity),
+    Plugin(crate::plugin_slots::PluginSlotKey),
+}
+
+impl RightRailBarItem {
+    fn id(&self) -> String {
+        match self {
+            Self::Builtin(activity) => activity.id().to_string(),
+            Self::Plugin(key) => key.persisted_id(),
+        }
+    }
+}
+
 /// Which side of the button under the pointer a dragged activity would land on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RightRailActivityDropPosition {
@@ -7068,18 +7085,39 @@ enum RightRailActivityDropPosition {
 /// The place a dragged activity button would land.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RightRailActivityDropTarget {
-    activity: RightRailActivity,
+    item: RightRailBarItem,
     position: RightRailActivityDropPosition,
 }
 
-/// An activity button being dragged along the bar.
+/// An activity button (built-in or installed plugin) being dragged along the bar.
 #[derive(Clone)]
 struct RightRailActivityDrag {
-    activity: RightRailActivity,
+    item: RightRailBarItem,
+    plugin_icon: Option<Arc<gpui::RenderImage>>,
 }
 
 impl Render for RightRailActivityDrag {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon_el: AnyElement = match &self.item {
+            RightRailBarItem::Builtin(activity) => activity
+                .icon()
+                .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
+                .into_any_element(),
+            RightRailBarItem::Plugin(_) => {
+                if let Some(icon_img) = self.plugin_icon.clone() {
+                    gpui::img(icon_img)
+                        .size(px(18.0))
+                        .rounded(px(4.5))
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    Icon::default()
+                        .path("icons/vibex/puzzle.svg")
+                        .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
+                        .into_any_element()
+                }
+            }
+        };
         div()
             .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
             .flex()
@@ -7093,11 +7131,7 @@ impl Render for RightRailActivityDrag {
             .text_color(cx.theme().foreground)
             .shadow_lg()
             .opacity(0.94)
-            .child(
-                self.activity
-                    .icon()
-                    .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75)),
-            )
+            .child(icon_el)
     }
 }
 
@@ -7120,11 +7154,93 @@ fn right_rail_activity_drop_line(position: RightRailActivityDropPosition, cx: &A
         .into_any_element()
 }
 
+fn resolved_right_rail_bar_order(
+    persisted: &[String],
+    plugin_keys: &[crate::plugin_slots::PluginSlotKey],
+) -> Vec<RightRailBarItem> {
+    let mut order = Vec::with_capacity(RightRailActivity::ALL.len() + plugin_keys.len());
+    for id in persisted {
+        if let Some(activity) = RightRailActivity::ALL
+            .into_iter()
+            .find(|activity| activity.id() == id)
+        {
+            let item = RightRailBarItem::Builtin(activity);
+            if !order.contains(&item) {
+                order.push(item);
+            }
+            continue;
+        }
+        if let Some(key) = plugin_keys.iter().find(|key| key.persisted_id() == *id) {
+            let item = RightRailBarItem::Plugin(key.clone());
+            if !order.contains(&item) {
+                order.push(item);
+            }
+        }
+    }
+    for activity in RightRailActivity::ALL {
+        let item = RightRailBarItem::Builtin(activity);
+        if !order.contains(&item) {
+            order.push(item);
+        }
+    }
+    for key in plugin_keys {
+        let item = RightRailBarItem::Plugin(key.clone());
+        if !order.contains(&item) {
+            order.push(item);
+        }
+    }
+    order
+}
+
+/// Moves `dragged` beside `target` across the unified built-in + plugin order,
+/// preserving persisted `plugin:*` positions for inactive or remote-authority
+/// plugins while dropping retired built-in activity IDs.
+fn reordered_right_rail_bar_ids(
+    persisted: &[String],
+    current_items: &[RightRailBarItem],
+    dragged: &RightRailBarItem,
+    target: &RightRailBarItem,
+    position: RightRailActivityDropPosition,
+) -> Vec<String> {
+    let active_ids: Vec<String> = current_items.iter().map(RightRailBarItem::id).collect();
+    let mut ids: Vec<String> = Vec::with_capacity(active_ids.len() + persisted.len());
+    for id in persisted {
+        if (active_ids.contains(id) || id.starts_with("plugin:")) && !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    for id in active_ids {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let dragged_id = dragged.id();
+    let target_id = target.id();
+    if dragged_id == target_id {
+        return ids;
+    }
+    let Some(from) = ids.iter().position(|id| *id == dragged_id) else {
+        return ids;
+    };
+    let moved = ids.remove(from);
+    let Some(target_idx) = ids.iter().position(|id| *id == target_id) else {
+        ids.insert(from, moved);
+        return ids;
+    };
+    let insert_at = match position {
+        RightRailActivityDropPosition::Before => target_idx,
+        RightRailActivityDropPosition::After => target_idx + 1,
+    };
+    ids.insert(insert_at, moved);
+    ids
+}
+
 /// The activity bar buttons in the reader's order.
 ///
 /// The persisted order leads; a button it does not name — a fresh install, or
 /// one that predates the button — keeps its built-in place after the named
 /// ones.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolved_right_rail_activity_order(persisted: &[String]) -> Vec<RightRailActivity> {
     let mut order = Vec::with_capacity(RightRailActivity::ALL.len());
     for id in persisted {
@@ -7145,6 +7261,7 @@ fn resolved_right_rail_activity_order(persisted: &[String]) -> Vec<RightRailActi
 }
 
 /// Moves `dragged` beside `target`, returning the bar's new order.
+#[cfg_attr(not(test), allow(dead_code))]
 fn reordered_right_rail_activities(
     order: &[RightRailActivity],
     dragged: RightRailActivity,
@@ -77920,15 +78037,22 @@ impl VibexWorkbench {
         }
     }
 
-    /// The activity bar buttons in the reader's order.
-    fn right_rail_activity_order(&self) -> Vec<RightRailActivity> {
-        resolved_right_rail_activity_order(&self.ui_state.right_rail.activity_order)
+    /// The activity bar buttons (built-in + enabled right-rail plugins) in the
+    /// reader's persisted order.
+    fn right_rail_activity_order(&self) -> Vec<RightRailBarItem> {
+        let plugin_keys: Vec<crate::plugin_slots::PluginSlotKey> = self
+            .plugin_slots
+            .entries_for_slot(vibex_core::PluginSlotKind::RightRail)
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect();
+        resolved_right_rail_bar_order(&self.ui_state.right_rail.activity_order, &plugin_keys)
     }
 
     /// Remembers which side of a button a dragged activity would land on.
     fn track_right_rail_activity_drop(
         &mut self,
-        activity: RightRailActivity,
+        item: RightRailBarItem,
         bounds: gpui::Bounds<gpui::Pixels>,
         position: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
@@ -77938,32 +78062,31 @@ impl VibexWorkbench {
         } else {
             RightRailActivityDropPosition::After
         };
-        let next = RightRailActivityDropTarget { activity, position };
+        let next = RightRailActivityDropTarget { item, position };
         if self.right_rail_activity_drop_target.as_ref() != Some(&next) {
             self.right_rail_activity_drop_target = Some(next);
             cx.notify();
         }
     }
 
-    /// Moves a dropped activity button beside the one it landed on.
+    /// Moves a dropped activity button (built-in or plugin) beside the one it
+    /// landed on.
     fn drop_right_rail_activity(
         &mut self,
-        dragged: RightRailActivity,
-        target: RightRailActivity,
+        dragged: RightRailBarItem,
+        target: RightRailBarItem,
         position: RightRailActivityDropPosition,
         cx: &mut Context<Self>,
     ) {
         self.right_rail_activity_drop_target = None;
-        let order = reordered_right_rail_activities(
-            &self.right_rail_activity_order(),
-            dragged,
-            target,
+        let current_order = self.right_rail_activity_order();
+        let next = reordered_right_rail_bar_ids(
+            &self.ui_state.right_rail.activity_order,
+            &current_order,
+            &dragged,
+            &target,
             position,
         );
-        let next = order
-            .iter()
-            .map(|activity| activity.id().to_string())
-            .collect::<Vec<_>>();
         if self.ui_state.right_rail.activity_order != next {
             self.ui_state.right_rail.activity_order = next;
             self.queue_ui_state();
@@ -78003,163 +78126,188 @@ impl VibexWorkbench {
             .then(|| self.right_rail_activity_drop_target.clone())
             .flatten();
 
-        let mut activities = Vec::with_capacity(RightRailActivity::ALL.len());
-        for activity in self.right_rail_activity_order() {
-            let available = match activity {
-                RightRailActivity::Git => git_available,
-                RightRailActivity::ChildAgents => child_agents_available,
-                RightRailActivity::SideChat => side_chat_session_id.is_some(),
-                RightRailActivity::Computer => computer_available,
-                RightRailActivity::Phone => phone_available,
-                _ => true,
-            };
-            if !available {
-                continue;
-            }
-            let button = match activity {
-                RightRailActivity::Editor => {
-                    right_rail_activity_button("activity-preview", activity.icon())
-                        .tooltip(if preview_open {
-                            locale::text("Collapse editor", "收起编辑器", "收起編輯器")
-                        } else {
-                            locale::text("Open editor", "打开编辑器", "開啟編輯器")
-                        })
-                        .selected(preview_open)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
-                        .into_any_element()
-                }
-                RightRailActivity::Files => right_rail_activity_button(
-                    "activity-files",
-                    right_rail_mode_icon(RightRailMode::Files),
-                )
-                .tooltip(locale::text("Files", "文件", "檔案"))
-                .selected(
-                    panel_open
-                        && !self.child_agent_panel_active
-                        && !self.computer_panel_active
-                        && !self.phone_panel_active
-                        && self.plugin_slots.active_right_rail.is_none()
-                        && active_mode == RightRailMode::Files,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_right_rail_mode(RightRailMode::Files, cx)
-                }))
-                .into_any_element(),
-                RightRailActivity::Git => {
-                    let git = right_rail_activity_button(
-                        "activity-git",
-                        right_rail_mode_icon(RightRailMode::Git),
-                    )
-                    .tooltip("Git")
-                    .selected(
-                        panel_open
-                            && !self.child_agent_panel_active
-                            && !self.computer_panel_active
-                            && !self.phone_panel_active
-                            && self.plugin_slots.active_right_rail.is_none()
-                            && active_mode == RightRailMode::Git,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_right_rail_mode(RightRailMode::Git, cx)
-                    }));
-                    div()
-                        .relative()
-                        .child(git)
-                        .when(show_git_badge, |this| {
-                            this.child(git_activity_badge(pending_commit_count, cx))
-                        })
-                        .into_any_element()
-                }
-                RightRailActivity::ChildAgents => {
-                    right_rail_activity_button("activity-child-agents", Icon::new(IconName::Bot))
-                        .tooltip(locale::text(
-                            "Child Agent timelines",
-                            "子 Agent 时间线",
-                            "子 Agent 時間線",
-                        ))
-                        .selected(panel_open && self.child_agent_panel_active)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_child_agent_panel(cx)))
-                        .into_any_element()
-                }
-                RightRailActivity::SideChat => {
-                    let menu_entity = cx.weak_entity();
-                    let delete_side_chat_id = side_chat_session_id.clone();
-                    div()
-                        .id("activity-side-chat-wrap")
-                        .child(
-                            right_rail_activity_button(
-                                "activity-side-chat",
-                                RightRailActivity::SideChat.icon(),
-                            )
-                            .tooltip(if side_chat_active {
-                                locale::text("Collapse side chat", "收起侧聊", "收起側聊")
-                            } else {
-                                locale::text("Side Chat", "侧聊", "側聊")
-                            })
-                            .selected(side_chat_active)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.toggle_side_chat_for_selected(window, cx)
-                                },
-                            )),
+        let plugin_entries: HashMap<
+            crate::plugin_slots::PluginSlotKey,
+            crate::plugin_slots::PluginSlotEntry,
+        > = self
+            .plugin_slots
+            .entries_for_slot(vibex_core::PluginSlotKind::RightRail)
+            .into_iter()
+            .map(|entry| (entry.key.clone(), entry))
+            .collect();
+        let ordered_items = self.right_rail_activity_order();
+        let mut activities = Vec::with_capacity(ordered_items.len());
+        for item in ordered_items {
+            let (slot_id, button, drag_plugin_icon): (
+                SharedString,
+                AnyElement,
+                Option<Arc<gpui::RenderImage>>,
+            ) = match &item {
+                RightRailBarItem::Builtin(activity) => {
+                    let activity = *activity;
+                    let available = match activity {
+                        RightRailActivity::Git => git_available,
+                        RightRailActivity::ChildAgents => child_agents_available,
+                        RightRailActivity::SideChat => side_chat_session_id.is_some(),
+                        RightRailActivity::Computer => computer_available,
+                        RightRailActivity::Phone => phone_available,
+                        _ => true,
+                    };
+                    if !available {
+                        continue;
+                    }
+                    let button = match activity {
+                        RightRailActivity::Editor => {
+                            right_rail_activity_button("activity-preview", activity.icon())
+                                .tooltip(if preview_open {
+                                    locale::text("Collapse editor", "收起编辑器", "收起編輯器")
+                                } else {
+                                    locale::text("Open editor", "打开编辑器", "開啟編輯器")
+                                })
+                                .selected(preview_open)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
+                                .into_any_element()
+                        }
+                        RightRailActivity::Files => right_rail_activity_button(
+                            "activity-files",
+                            right_rail_mode_icon(RightRailMode::Files),
                         )
-                        .context_menu(move |menu, _, _| {
-                            let toggle_entity = menu_entity.clone();
-                            let delete_entity = menu_entity.clone();
-                            let delete_id = delete_side_chat_id.clone();
-                            let primary_label = if side_chat_active {
-                                locale::text("Collapse Side Chat", "收起侧聊", "收起側聊")
-                            } else {
-                                locale::text("Open Side Chat", "打开侧聊", "開啟側聊")
-                            };
-                            let mut menu = menu.min_w(px(180.0)).max_w(px(220.0)).item(
-                                PopupMenuItem::new(primary_label)
-                                    .icon(Icon::default().path("icons/vibex/message-square.svg"))
-                                    .on_click(move |_, window, cx| {
-                                        let _ = toggle_entity.update(cx, |this, cx| {
-                                            this.toggle_side_chat_for_selected(window, cx);
-                                        });
-                                    }),
-                            );
-                            if let Some(sid) = delete_id {
-                                menu = menu.separator().item(
-                                    PopupMenuItem::new(locale::text(
-                                        "Delete Side Chat",
-                                        "删除侧聊",
-                                        "刪除側聊",
-                                    ))
-                                    .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            let _ = delete_entity.update(cx, |this, cx| {
-                                                this.confirm_or_delete_side_chat(&sid, window, cx);
-                                            });
-                                        },
-                                    ),
-                                );
-                            }
-                            menu
+                        .tooltip(locale::text("Files", "文件", "檔案"))
+                        .selected(
+                            panel_open
+                                && !self.child_agent_panel_active
+                                && !self.computer_panel_active
+                                && !self.phone_panel_active
+                                && self.plugin_slots.active_right_rail.is_none()
+                                && active_mode == RightRailMode::Files,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_right_rail_mode(RightRailMode::Files, cx)
+                        }))
+                        .into_any_element(),
+                        RightRailActivity::Git => {
+                            let git = right_rail_activity_button(
+                                "activity-git",
+                                right_rail_mode_icon(RightRailMode::Git),
+                            )
+                            .tooltip("Git")
+                            .selected(
+                                panel_open
+                                    && !self.child_agent_panel_active
+                                    && !self.computer_panel_active
+                                    && !self.phone_panel_active
+                                    && self.plugin_slots.active_right_rail.is_none()
+                                    && active_mode == RightRailMode::Git,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_right_rail_mode(RightRailMode::Git, cx)
+                            }));
+                            div()
+                                .relative()
+                                .child(git)
+                                .when(show_git_badge, |this| {
+                                    this.child(git_activity_badge(pending_commit_count, cx))
+                                })
+                                .into_any_element()
+                        }
+                        RightRailActivity::ChildAgents => {
+                            right_rail_activity_button(
+                                "activity-child-agents",
+                                Icon::new(IconName::Bot),
+                            )
+                            .tooltip(locale::text(
+                                "Child Agent timelines",
+                                "子 Agent 时间线",
+                                "子 Agent 時間線",
+                            ))
+                            .selected(panel_open && self.child_agent_panel_active)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_child_agent_panel(cx)),
+                            )
+                            .into_any_element()
+                        }
+                        RightRailActivity::SideChat => {
+                            let menu_entity = cx.weak_entity();
+                            let delete_side_chat_id = side_chat_session_id.clone();
+                            div()
+                                .id("activity-side-chat-wrap")
+                                .child(
+                                    right_rail_activity_button(
+                                        "activity-side-chat",
+                                        RightRailActivity::SideChat.icon(),
+                                    )
+                                    .tooltip(if side_chat_active {
+                                        locale::text("Collapse side chat", "收起侧聊", "收起側聊")
+                                    } else {
+                                        locale::text("Side Chat", "侧聊", "側聊")
+                                    })
+                                    .selected(side_chat_active)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_side_chat_for_selected(window, cx)
+                                    })),
+                                )
+                                .context_menu(move |menu, _, _| {
+                                    let toggle_entity = menu_entity.clone();
+                                    let delete_entity = menu_entity.clone();
+                                    let delete_id = delete_side_chat_id.clone();
+                                    let primary_label = if side_chat_active {
+                                        locale::text("Collapse Side Chat", "收起侧聊", "收起側聊")
+                                    } else {
+                                        locale::text("Open Side Chat", "打开侧聊", "開啟側聊")
+                                    };
+                                    let mut menu = menu.min_w(px(180.0)).max_w(px(220.0)).item(
+                                        PopupMenuItem::new(primary_label)
+                                            .icon(
+                                                Icon::default()
+                                                    .path("icons/vibex/message-square.svg"),
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                let _ = toggle_entity.update(cx, |this, cx| {
+                                                    this.toggle_side_chat_for_selected(window, cx);
+                                                });
+                                            }),
+                                    );
+                                    if let Some(sid) = delete_id {
+                                        menu = menu.separator().item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Delete Side Chat",
+                                                "删除侧聊",
+                                                "刪除側聊",
+                                            ))
+                                            .icon(Icon::default().path("icons/vibex/trash-2.svg"))
+                                            .on_click(move |_, window, cx| {
+                                                let _ = delete_entity.update(cx, |this, cx| {
+                                                    this.confirm_or_delete_side_chat(
+                                                        &sid, window, cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                    }
+                                    menu
+                                })
+                                .into_any_element()
+                        }
+                        RightRailActivity::Computer => right_rail_activity_button(
+                            "activity-computer",
+                            RightRailActivity::Computer.icon(),
+                        )
+                        .tooltip(if panel_open && self.computer_panel_active {
+                            locale::text(
+                                "Collapse computer preview",
+                                "收起电脑控制预览",
+                                "收起電腦控制預覽",
+                            )
+                        } else {
+                            locale::text("Computer preview", "电脑控制预览", "電腦控制預覽")
                         })
-                        .into_any_element()
-                }
-                RightRailActivity::Computer => right_rail_activity_button(
-                    "activity-computer",
-                    RightRailActivity::Computer.icon(),
-                )
-                .tooltip(if panel_open && self.computer_panel_active {
-                    locale::text(
-                        "Collapse computer preview",
-                        "收起电脑控制预览",
-                        "收起電腦控制預覽",
-                    )
-                } else {
-                    locale::text("Computer preview", "电脑控制预览", "電腦控制預覽")
-                })
-                .selected(panel_open && self.computer_panel_active)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_computer_rail_panel(cx)))
-                .into_any_element(),
-                RightRailActivity::Phone => {
-                    right_rail_activity_button("activity-phone", RightRailActivity::Phone.icon())
+                        .selected(panel_open && self.computer_panel_active)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_computer_rail_panel(cx)))
+                        .into_any_element(),
+                        RightRailActivity::Phone => right_rail_activity_button(
+                            "activity-phone",
+                            RightRailActivity::Phone.icon(),
+                        )
                         .tooltip(if panel_open && self.phone_panel_active {
                             locale::text(
                                 "Collapse phone preview",
@@ -78171,31 +78319,71 @@ impl VibexWorkbench {
                         })
                         .selected(panel_open && self.phone_panel_active)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_phone_rail_panel(cx)))
-                        .into_any_element()
+                        .into_any_element(),
+                    };
+                    (
+                        SharedString::from(format!("right-rail-activity-slot-{}", activity.id())),
+                        button,
+                        None,
+                    )
+                }
+                RightRailBarItem::Plugin(key) => {
+                    let Some(entry) = plugin_entries.get(key) else {
+                        continue;
+                    };
+                    let selected = panel_open
+                        && self.plugin_slots.active_right_rail.as_ref() == Some(&entry.key);
+                    let click_key = entry.key.clone();
+                    let custom_icon = self.plugin_slots.icon_for_slot(&entry.key);
+                    let tooltip_text = format!("{} · {}", entry.view_title, entry.plugin_name);
+                    let id = SharedString::from(format!("activity-{}", entry.key.persisted_id()));
+                    let button = right_rail_plugin_activity_button(id, custom_icon.clone())
+                        .tooltip(tooltip_text)
+                        .selected(selected)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_right_rail_plugin(click_key.clone(), window, cx);
+                        }))
+                        .into_any_element();
+                    (
+                        SharedString::from(format!(
+                            "right-rail-plugin-slot-{}",
+                            entry.key.persisted_id()
+                        )),
+                        button,
+                        custom_icon,
+                    )
                 }
             };
+
             let drop_position = drop_target
                 .as_ref()
-                .filter(|target| target.activity == activity)
+                .filter(|target| target.item == item)
                 .map(|target| target.position);
+            let drag_item = item.clone();
+            let move_item = item.clone();
+            let drop_item = item;
             activities.push(
                 div()
-                    .id(format!("right-rail-activity-slot-{}", activity.id()))
+                    .id(slot_id)
                     .relative()
                     .flex_none()
                     .child(button)
-                    // Dragging a button past its neighbours reorders the bar;
-                    // the order is persisted, so it survives a restart.
-                    .on_drag(RightRailActivityDrag { activity }, |drag, _, _, cx| {
-                        cx.new(|_| drag.clone())
-                    })
+                    // Dragging any built-in or plugin button past its neighbours
+                    // reorders the bar; the order is persisted across restarts.
+                    .on_drag(
+                        RightRailActivityDrag {
+                            item: drag_item,
+                            plugin_icon: drag_plugin_icon,
+                        },
+                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                    )
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<RightRailActivityDrag>, _, cx| {
                             if !event.bounds.contains(&event.event.position) {
                                 return;
                             }
                             this.track_right_rail_activity_drop(
-                                activity,
+                                move_item.clone(),
                                 event.bounds,
                                 event.event.position,
                                 cx,
@@ -78207,46 +78395,21 @@ impl VibexWorkbench {
                             let position = this
                                 .right_rail_activity_drop_target
                                 .as_ref()
-                                .filter(|target| target.activity == activity)
+                                .filter(|target| target.item == drop_item)
                                 .map(|target| target.position)
                                 .unwrap_or(RightRailActivityDropPosition::Before);
-                            this.drop_right_rail_activity(drag.activity, activity, position, cx);
+                            this.drop_right_rail_activity(
+                                drag.item.clone(),
+                                drop_item.clone(),
+                                position,
+                                cx,
+                            );
                             cx.stop_propagation();
                         }),
                     )
                     .when_some(drop_position, |this, position| {
                         this.child(right_rail_activity_drop_line(position, cx))
                     })
-                    .into_any_element(),
-            );
-        }
-
-        for entry in self
-            .plugin_slots
-            .entries_for_slot(vibex_core::PluginSlotKind::RightRail)
-        {
-            let selected =
-                panel_open && self.plugin_slots.active_right_rail.as_ref() == Some(&entry.key);
-            let click_key = entry.key.clone();
-            let custom_icon = self.plugin_slots.icon_for_slot(&entry.key);
-            let tooltip_text = format!("{} · {}", entry.view_title, entry.plugin_name);
-            let id = SharedString::from(format!("activity-{}", entry.key.persisted_id()));
-            activities.push(
-                div()
-                    .id(SharedString::from(format!(
-                        "right-rail-plugin-slot-{}",
-                        entry.key.persisted_id()
-                    )))
-                    .relative()
-                    .flex_none()
-                    .child(
-                        right_rail_plugin_activity_button(id, custom_icon)
-                            .tooltip(tooltip_text)
-                            .selected(selected)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.toggle_right_rail_plugin(click_key.clone(), window, cx);
-                            })),
-                    )
                     .into_any_element(),
             );
         }
@@ -154198,7 +154361,7 @@ mod tests {
             .map(|(renderer, _)| renderer)
             .expect("right rail activity renderer should remain inspectable");
 
-        assert!(renderer.contains("on_drag(RightRailActivityDrag { activity }"));
+        assert!(renderer.contains("RightRailActivityDrag {"));
         assert!(renderer.contains("DragMoveEvent<RightRailActivityDrag>"));
         assert!(renderer.contains("on_drop("));
         assert!(renderer.contains("right_rail_activity_drop_line(position, cx)"));
@@ -154211,6 +154374,57 @@ mod tests {
             .expect("the drop handler should remain inspectable");
         assert!(drop.contains("self.ui_state.right_rail.activity_order = next"));
         assert!(drop.contains("self.queue_ui_state()"));
+    }
+
+    #[test]
+    fn the_activity_order_interleaves_and_reorders_plugins_with_builtins() {
+        let todo = crate::plugin_slots::PluginSlotKey::new(
+            vibex_core::PluginId::parse("vibex-ai.todo").unwrap(),
+            "todo-panel",
+        );
+        let focus = crate::plugin_slots::PluginSlotKey::new(
+            vibex_core::PluginId::parse("vibex-ai.focus-pomodoro").unwrap(),
+            "focus-studio",
+        );
+        let notion = crate::plugin_slots::PluginSlotKey::new(
+            vibex_core::PluginId::parse("vibex-ai.notion-connector").unwrap(),
+            "notion-explorer",
+        );
+
+        let initial = resolved_right_rail_bar_order(&[], &[todo.clone(), focus.clone()]);
+        assert_eq!(initial.last(), Some(&RightRailBarItem::Plugin(focus.clone())));
+
+        // Dragging a plugin before Files places it between Editor and Files.
+        let moved_ids = reordered_right_rail_bar_ids(
+            &[],
+            &initial,
+            &RightRailBarItem::Plugin(focus.clone()),
+            &RightRailBarItem::Builtin(RightRailActivity::Files),
+            RightRailActivityDropPosition::Before,
+        );
+        let resolved = resolved_right_rail_bar_order(&moved_ids, &[todo.clone(), focus.clone()]);
+        assert_eq!(
+            &resolved[..3],
+            &[
+                RightRailBarItem::Builtin(RightRailActivity::Editor),
+                RightRailBarItem::Plugin(focus.clone()),
+                RightRailBarItem::Builtin(RightRailActivity::Files),
+            ]
+        );
+
+        // Switching to a remote authority that only has Notion preserves the
+        // saved local `plugin:*` positions when reordering Notion.
+        let remote_initial = resolved_right_rail_bar_order(&moved_ids, &[notion.clone()]);
+        let after_remote_drag = reordered_right_rail_bar_ids(
+            &moved_ids,
+            &remote_initial,
+            &RightRailBarItem::Plugin(notion.clone()),
+            &RightRailBarItem::Builtin(RightRailActivity::Editor),
+            RightRailActivityDropPosition::Before,
+        );
+        assert!(after_remote_drag.contains(&focus.persisted_id()));
+        assert!(after_remote_drag.contains(&todo.persisted_id()));
+        assert_eq!(after_remote_drag[0], notion.persisted_id());
     }
 
     /// Closing the editor panel collapses it, and the rail's logo button
