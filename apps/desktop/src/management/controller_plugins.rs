@@ -585,6 +585,19 @@ impl ManagementCenter {
         cx.emit(ManagementEvent::ThemeAppearanceChanged);
     }
 
+    pub(crate) fn apply_background_plugin_governance(
+        &mut self,
+        pending_candidates: Vec<PluginUpdateCandidate>,
+        refresh_installed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.plugins.update_candidates = pending_candidates;
+        if refresh_installed {
+            self.refresh_plugins_installed(cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn refresh_plugins_installed(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -623,10 +636,17 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(resp) = result {
-                    this.plugins.published = Some(resp);
-                    cx.notify();
+                match result {
+                    Ok(resp) => {
+                        this.plugins.published = Some(resp);
+                    }
+                    Err(err) => {
+                        if this.plugins.sub_view == PluginsSubView::Published {
+                            this.plugins.error = Some(err.message);
+                        }
+                    }
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -1321,6 +1341,9 @@ impl ManagementCenter {
                             )
                             .to_string(),
                         );
+                        cx.emit(ManagementEvent::PluginSettingsChanged {
+                            plugin_id: plugin_id.clone(),
+                        });
                         this.open_plugin_detail(plugin_id, false, cx);
                     }
                     Err(err) => this.plugins.error = Some(err.message),
@@ -1366,6 +1389,9 @@ impl ManagementCenter {
                             )
                             .to_string(),
                         );
+                        cx.emit(ManagementEvent::PluginSettingsChanged {
+                            plugin_id: plugin_id.clone(),
+                        });
                         this.open_plugin_detail(plugin_id, false, cx);
                     }
                     Err(err) => this.plugins.error = Some(err.message),
@@ -1437,7 +1463,11 @@ impl ManagementCenter {
                     match res {
                         Ok(resp) => {
                             let count = resp.candidates.len();
+                            let quarantined = !resp.blocked_by_advisory.is_empty();
                             this.plugins.update_candidates = resp.candidates;
+                            if quarantined {
+                                this.reload_desktop_plugin_themes(None, cx);
+                            }
                             this.refresh_plugins_installed(cx);
                             this.plugins.notice = Some(if count == 0 {
                                 management_locale_text(
@@ -1687,6 +1717,17 @@ impl ManagementCenter {
                         {
                             this.plugins.theme_preview = None;
                         }
+                        this.plugins
+                            .update_candidates
+                            .retain(|c| c.plugin_id.as_str() != plugin_id);
+                        if this
+                            .plugins
+                            .pending_update_review
+                            .as_ref()
+                            .is_some_and(|c| c.plugin_id.as_str() == plugin_id)
+                        {
+                            this.plugins.pending_update_review = None;
+                        }
                         this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.refresh(cx);
@@ -1756,6 +1797,17 @@ impl ManagementCenter {
                         {
                             this.plugins.theme_preview = None;
                         }
+                        this.plugins
+                            .update_candidates
+                            .retain(|c| !raw_ids.iter().any(|id| id == c.plugin_id.as_str()));
+                        if this
+                            .plugins
+                            .pending_update_review
+                            .as_ref()
+                            .is_some_and(|c| raw_ids.iter().any(|id| id == c.plugin_id.as_str()))
+                        {
+                            this.plugins.pending_update_review = None;
+                        }
                         this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.refresh(cx);
@@ -1796,6 +1848,17 @@ impl ManagementCenter {
                             .is_some_and(|p| raw_ids.iter().any(|id| id == &p.plugin_id))
                         {
                             this.plugins.theme_preview = None;
+                        }
+                        this.plugins
+                            .update_candidates
+                            .retain(|c| !raw_ids.iter().any(|id| id == c.plugin_id.as_str()));
+                        if this
+                            .plugins
+                            .pending_update_review
+                            .as_ref()
+                            .is_some_and(|c| raw_ids.iter().any(|id| id == c.plugin_id.as_str()))
+                        {
+                            this.plugins.pending_update_review = None;
                         }
                         this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);

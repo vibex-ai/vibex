@@ -157,6 +157,26 @@ pub struct PluginAdvisoryPollResult {
     pub newly_quarantined: Vec<PluginAdvisory>,
 }
 
+/// Outcome of one unified background plugin governance pass (security advisory
+/// quarantine + silent safe auto-updates for eligible plugins).
+#[derive(Debug, Clone, Default)]
+pub struct PluginAutoUpdatePollResult {
+    /// `true` when at least one plugin is installed and remote/cached feeds
+    /// were evaluated; `false` when zero plugins are installed and all network
+    /// I/O was skipped.
+    pub checked_remote: bool,
+    /// Advisories that newly quarantined an installed plugin during this pass.
+    pub newly_quarantined: Vec<PluginAdvisory>,
+    /// Plugins silently upgraded because `auto_eligible == true` (unpinned,
+    /// zero escalated permissions, and permitted by policy/trust tier).
+    pub applied_updates: Vec<InstalledPlugin>,
+    /// Remaining update candidates that need explicit user action (permission
+    /// escalation, manual/community policy, pinned version, or transient error).
+    pub pending_candidates: Vec<PluginUpdateCandidate>,
+    /// Non-fatal per-plugin error codes for auto-eligible updates that failed.
+    pub failed_updates: BTreeMap<String, String>,
+}
+
 impl PluginConfigService {
     // -----------------------------------------------------------------------
     // Marketplace Search, Detail & Icon Proxy
@@ -1179,13 +1199,99 @@ impl PluginConfigService {
     pub fn check_plugin_updates(&self) -> VibexResult<PluginUpdateCheckResponse> {
         let blocked_by_advisory = self.refresh_advisories_and_quarantine_cached(true)?;
         let loaded = self.load_verified_catalog_cached(true)?;
+        let candidates = self.compute_update_candidates_from_catalog(loaded.doc.entries)?;
+
+        Ok(PluginUpdateCheckResponse {
+            candidates,
+            blocked_by_advisory,
+            checked_at_ms: unix_timestamp_ms(),
+        })
+    }
+
+    /// Runs one background governance pass: refreshes signed advisories and
+    /// quarantines affected plugins, then checks for marketplace updates and
+    /// silently applies only safe `auto_eligible` updates (unpinned, zero
+    /// escalated permissions, permitted by auto-update policy & trust tier).
+    ///
+    /// Performs zero network I/O when no plugins are installed.
+    pub fn poll_and_apply_auto_updates(&self) -> VibexResult<PluginAutoUpdatePollResult> {
+        let initial_installed = {
+            let conn = self.open_migrated_db()?;
+            PluginRepository::list_plugins(&conn)?
+        };
+        if initial_installed.is_empty() {
+            return Ok(PluginAutoUpdatePollResult::default());
+        }
+
+        let advisory_outcome = self.refresh_advisories_and_quarantine_inner(true)?;
+
+        // Check whether any non-local, non-advisory-disabled plugins exist
+        // before fetching catalog.v1.json for update evaluation.
+        let has_updatable = {
+            let conn = self.open_migrated_db()?;
+            PluginRepository::list_plugins(&conn)?
+                .into_iter()
+                .any(|plugin| {
+                    !matches!(
+                        plugin.source_kind,
+                        PluginSourceKind::LocalDirectory | PluginSourceKind::AiAuthored
+                    ) && plugin.lifecycle_state != PluginLifecycleState::DisabledByAdvisory
+                })
+        };
+        if !has_updatable {
+            return Ok(PluginAutoUpdatePollResult {
+                checked_remote: true,
+                newly_quarantined: advisory_outcome.newly_quarantined,
+                ..Default::default()
+            });
+        }
+
+        let loaded = self.load_verified_catalog_cached(true)?;
+        let candidates = self.compute_update_candidates_from_catalog(loaded.doc.entries)?;
+
+        let mut applied_updates = Vec::new();
+        let mut pending_candidates = Vec::new();
+        let mut failed_updates = BTreeMap::new();
+
+        for candidate in candidates {
+            if candidate.auto_eligible {
+                match self.update_plugin(
+                    PluginUpdateRequest {
+                        plugin_id: candidate.plugin_id.clone(),
+                        target_version: Some(candidate.target_version.clone()),
+                        approved_new_permissions: false,
+                    },
+                    None,
+                ) {
+                    Ok(updated) => applied_updates.push(updated),
+                    Err(err) => {
+                        failed_updates.insert(candidate.plugin_id.as_str().to_owned(), err.code);
+                        pending_candidates.push(candidate);
+                    }
+                }
+            } else {
+                pending_candidates.push(candidate);
+            }
+        }
+
+        Ok(PluginAutoUpdatePollResult {
+            checked_remote: true,
+            newly_quarantined: advisory_outcome.newly_quarantined,
+            applied_updates,
+            pending_candidates,
+            failed_updates,
+        })
+    }
+
+    fn compute_update_candidates_from_catalog(
+        &self,
+        catalog_entries: Vec<SignedCatalogItem>,
+    ) -> VibexResult<Vec<PluginUpdateCandidate>> {
         let conn = self.open_migrated_db()?;
         let installed_list = PluginRepository::list_plugins(&conn)?;
         let advisories = PluginRepository::list_advisories(&conn)?;
 
-        let catalog_by_id: BTreeMap<PluginId, SignedCatalogItem> = loaded
-            .doc
-            .entries
+        let catalog_by_id: BTreeMap<PluginId, SignedCatalogItem> = catalog_entries
             .into_iter()
             .map(|item| (item.entry.plugin_id.clone(), item))
             .collect();
@@ -1248,11 +1354,30 @@ impl PluginConfigService {
             });
         }
 
-        Ok(PluginUpdateCheckResponse {
-            candidates,
-            blocked_by_advisory,
-            checked_at_ms: unix_timestamp_ms(),
-        })
+        Ok(candidates)
+    }
+
+    /// Reads already-verified marketplace catalog entries from memory or disk
+    /// cache without performing any network request.
+    pub(crate) fn cached_market_entries(&self) -> Option<Vec<PluginMarketEntry>> {
+        let slot = market_cache_slot(&self.market_cache_key());
+        {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = &guard.catalog {
+                return Some(
+                    cached
+                        .doc
+                        .entries
+                        .iter()
+                        .map(|item| item.entry.clone())
+                        .collect(),
+                );
+            }
+        }
+        self.read_verified_cache::<SignedCatalogDocument>("catalog.v1.json")
+            .ok()
+            .filter(|doc| doc.schema_version == PLUGIN_CATALOG_SCHEMA_VERSION)
+            .map(|doc| doc.entries.into_iter().map(|item| item.entry).collect())
     }
 
     pub fn update_plugin(
@@ -3665,5 +3790,280 @@ mod tests {
         assert_eq!(second_poll.matched_advisories.len(), 1);
         assert!(second_poll.newly_quarantined.is_empty());
         assert_eq!(advisory_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn poll_and_apply_auto_updates_upgrades_safe_official_and_holds_escalations() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        let home = tempfile::tempdir().unwrap();
+        let signing = SigningKey::from_bytes(&[88u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing.verifying_key().to_bytes());
+        let now_ms = unix_timestamp_ms();
+
+        // Build three marketplace plugins:
+        // 1. Official safe update (1.0.0 -> 1.1.0, identical permissions) => auto-applied
+        // 2. Verified escalating update (1.0.0 -> 1.1.0, adds workspace.write) => held pending
+        // 3. Community safe update (1.0.0 -> 1.1.0, Default policy) => held pending
+        let make_custom_plugin = |root: &Path,
+                                  id: &str,
+                                  slug: &str,
+                                  version: &str,
+                                  write_perm: bool|
+         -> PluginManifest {
+            let mut m = write_sample_plugin_dir(root, version, write_perm);
+            m.id = PluginId::parse(id).unwrap();
+            m.slug = slug.to_owned();
+            m.name = format!("Plugin {slug}");
+            fs::write(
+                root.join("vibex-plugin.json"),
+                serde_json::to_vec_pretty(&m).unwrap(),
+            )
+            .unwrap();
+            m
+        };
+
+        let dir_off_v1 = home.path().join("auto-off-v1");
+        let dir_off_v2 = home.path().join("auto-off-v2");
+        let dir_esc_v1 = home.path().join("auto-esc-v1");
+        let dir_esc_v2 = home.path().join("auto-esc-v2");
+        let dir_com_v1 = home.path().join("auto-com-v1");
+        let dir_com_v2 = home.path().join("auto-com-v2");
+
+        let m_off_v1 = make_custom_plugin(
+            &dir_off_v1,
+            "vibex-ai.auto-safe",
+            "auto-safe",
+            "1.0.0",
+            false,
+        );
+        let m_off_v2 = make_custom_plugin(
+            &dir_off_v2,
+            "vibex-ai.auto-safe",
+            "auto-safe",
+            "1.1.0",
+            false,
+        );
+        let m_esc_v1 = make_custom_plugin(&dir_esc_v1, "acme.auto-esc", "auto-esc", "1.0.0", false);
+        let m_esc_v2 = make_custom_plugin(&dir_esc_v2, "acme.auto-esc", "auto-esc", "1.1.0", true);
+        let m_com_v1 =
+            make_custom_plugin(&dir_com_v1, "indie.auto-com", "auto-com", "1.0.0", false);
+        let m_com_v2 =
+            make_custom_plugin(&dir_com_v2, "indie.auto-com", "auto-com", "1.1.0", false);
+
+        let zip_off_v1 = build_zip_vbxpkg(&dir_off_v1);
+        let zip_off_v2 = build_zip_vbxpkg(&dir_off_v2);
+        let zip_esc_v1 = build_zip_vbxpkg(&dir_esc_v1);
+        let zip_esc_v2 = build_zip_vbxpkg(&dir_esc_v2);
+        let zip_com_v1 = build_zip_vbxpkg(&dir_com_v1);
+        let zip_com_v2 = build_zip_vbxpkg(&dir_com_v2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let mk_item = |m_latest: &PluginManifest,
+                       tier: PluginTrustTier,
+                       v1_url: &str,
+                       v1_zip: &[u8],
+                       v2_url: &str,
+                       v2_zip: &[u8]| SignedCatalogItem {
+            entry: PluginMarketEntry {
+                plugin_id: m_latest.id.clone(),
+                slug: m_latest.slug.clone(),
+                name: m_latest.name.clone(),
+                name_locales: BTreeMap::new(),
+                publisher: m_latest.publisher.clone(),
+                trust_tier: tier,
+                category: m_latest.category,
+                description: m_latest.description.clone(),
+                description_locales: BTreeMap::new(),
+                latest_version: m_latest.version.clone(),
+                compatible_version: Some(m_latest.version.clone()),
+                min_vibex_version: m_latest.min_vibex_version.clone(),
+                repository_url: None,
+                homepage_url: None,
+                license: Some("MIT".to_owned()),
+                stars: 10,
+                downloads: 100,
+                has_native_ui: false,
+                has_themes: true,
+                has_mcp_servers: true,
+                updated_at_ms: now_ms,
+            },
+            manifest: m_latest.clone(),
+            icon_url: None,
+            readme_url: None,
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
+            versions: vec![
+                PluginMarketVersionInfo {
+                    version: "1.1.0".to_owned(),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    download_url: format!("{base_url}{v2_url}"),
+                    sha256: sha256_hex(v2_zip),
+                    size_bytes: v2_zip.len() as u64,
+                    published_at_ms: now_ms,
+                    compatible: true,
+                    withdrawn: false,
+                    release_notes: None,
+                },
+                PluginMarketVersionInfo {
+                    version: "1.0.0".to_owned(),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    download_url: format!("{base_url}{v1_url}"),
+                    sha256: sha256_hex(v1_zip),
+                    size_bytes: v1_zip.len() as u64,
+                    published_at_ms: now_ms - 10_000,
+                    compatible: true,
+                    withdrawn: false,
+                    release_notes: None,
+                },
+            ],
+        };
+
+        let catalog = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            entries: vec![
+                mk_item(
+                    &m_off_v2,
+                    PluginTrustTier::Official,
+                    "/off-1.0.0.vbxpkg",
+                    &zip_off_v1,
+                    "/off-1.1.0.vbxpkg",
+                    &zip_off_v2,
+                ),
+                mk_item(
+                    &m_esc_v2,
+                    PluginTrustTier::Verified,
+                    "/esc-1.0.0.vbxpkg",
+                    &zip_esc_v1,
+                    "/esc-1.1.0.vbxpkg",
+                    &zip_esc_v2,
+                ),
+                mk_item(
+                    &m_com_v2,
+                    PluginTrustTier::Community,
+                    "/com-1.0.0.vbxpkg",
+                    &zip_com_v1,
+                    "/com-1.1.0.vbxpkg",
+                    &zip_com_v2,
+                ),
+            ],
+        };
+        let cat_bytes = serde_json::to_vec(&catalog).unwrap();
+        let cat_sig = BASE64_STANDARD
+            .encode(signing.sign(&cat_bytes).to_bytes())
+            .into_bytes();
+        let adv = SignedAdvisoriesDocument {
+            schema_version: PLUGIN_ADVISORIES_SCHEMA_VERSION.to_owned(),
+            generated_at_ms: now_ms,
+            advisories: Vec::new(),
+        };
+        let adv_bytes = serde_json::to_vec(&adv).unwrap();
+        let adv_sig = BASE64_STANDARD
+            .encode(signing.sign(&adv_bytes).to_bytes())
+            .into_bytes();
+
+        let routes: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(BTreeMap::from([
+            ("/catalog.v1.json".to_owned(), cat_bytes),
+            ("/catalog.v1.json.sig".to_owned(), cat_sig),
+            ("/advisories.v1.json".to_owned(), adv_bytes),
+            ("/advisories.v1.json.sig".to_owned(), adv_sig),
+            ("/off-1.0.0.vbxpkg".to_owned(), zip_off_v1),
+            ("/off-1.1.0.vbxpkg".to_owned(), zip_off_v2),
+            ("/esc-1.0.0.vbxpkg".to_owned(), zip_esc_v1),
+            ("/esc-1.1.0.vbxpkg".to_owned(), zip_esc_v2),
+            ("/com-1.0.0.vbxpkg".to_owned(), zip_com_v1),
+            ("/com-1.1.0.vbxpkg".to_owned(), zip_com_v2),
+        ]));
+        let catalog_hits = Arc::new(AtomicUsize::new(0));
+        let routes_bg = routes.clone();
+        let hits_bg = catalog_hits.clone();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/catalog.v1.json" {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(body) = routes_bg.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_url], pub_b64);
+
+        // 0 plugins -> zero network requests.
+        let empty = svc.poll_and_apply_auto_updates().unwrap();
+        assert!(!empty.checked_remote);
+        assert_eq!(catalog_hits.load(Ordering::SeqCst), 0);
+
+        // Install v1.0.0 of all three plugins.
+        for id in [&m_off_v1.id, &m_esc_v1.id, &m_com_v1.id] {
+            svc.install_plugin(
+                PluginInstallRequest {
+                    plugin_id: Some(id.clone()),
+                    version: Some("1.0.0".to_owned()),
+                    source_uri: None,
+                    approved_permissions: vec!["workspace.read".to_owned(), "storage".to_owned()],
+                },
+                None,
+            )
+            .unwrap();
+        }
+
+        // Run background auto-update patrol.
+        let outcome = svc.poll_and_apply_auto_updates().unwrap();
+        assert!(outcome.checked_remote);
+        assert!(outcome.failed_updates.is_empty());
+        assert_eq!(outcome.applied_updates.len(), 1);
+        assert_eq!(outcome.applied_updates[0].plugin_id, m_off_v1.id);
+        assert_eq!(outcome.applied_updates[0].installed_version, "1.1.0");
+
+        // Escalating Verified plugin and Default-policy Community plugin stay pending on 1.0.0.
+        let pending_ids: Vec<&str> = outcome
+            .pending_candidates
+            .iter()
+            .map(|c| c.plugin_id.as_str())
+            .collect();
+        assert!(pending_ids.contains(&"acme.auto-esc"));
+        assert!(pending_ids.contains(&"indie.auto-com"));
+        assert_eq!(
+            svc.get_plugin_detail(&m_esc_v1.id)
+                .unwrap()
+                .plugin
+                .installed_version,
+            "1.0.0"
+        );
+        assert_eq!(
+            svc.get_plugin_detail(&m_com_v1.id)
+                .unwrap()
+                .plugin
+                .installed_version,
+            "1.0.0"
+        );
     }
 }

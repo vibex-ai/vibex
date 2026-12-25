@@ -283,6 +283,50 @@ fn render_published_row(
     let b_open = bridge;
     let repo_url = item.repository_url.clone();
 
+    let mut meta_parts = Vec::new();
+    if !item.latest_version.is_empty() {
+        meta_parts.push(format!("v{}", item.latest_version));
+    }
+    meta_parts.push(item.repository_url.clone());
+    meta_parts.push(format!("★ {}", format_compact_number(item.stars)));
+    if item.downloads > 0 {
+        meta_parts.push(format!(
+            "{} {}",
+            format_compact_number(item.downloads),
+            locale.tr("installs", "次安装", "次安裝")
+        ));
+    }
+    let meta_line = meta_parts.join(" · ");
+
+    let mut title_row = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(item.name.clone())
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        )
+        .child(status_pill(
+            i18n::plugin_visibility_label(item.visibility, locale),
+            vis_color,
+            false,
+            theme,
+        ));
+    if item.visibility == PluginVisibility::Public {
+        title_row = title_row.child(muted_pill(
+            if item.indexed {
+                locale.tr("Indexed", "已收录", "已收錄")
+            } else {
+                locale.tr("Pending index", "待收录", "待收錄")
+            },
+            false,
+            theme,
+        ));
+    }
+
     view()
         .w_full()
         .px(px(14.0))
@@ -297,35 +341,13 @@ fn render_published_row(
                 .min_w(px(0.0))
                 .flex_col()
                 .gap(px(4.0))
+                .child(title_row)
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(item.name.clone())
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .truncate(),
-                        )
-                        .child(status_pill(
-                            i18n::plugin_visibility_label(item.visibility, locale),
-                            vis_color,
-                            false,
-                            theme,
-                        )),
-                )
-                .child(
-                    text(format!(
-                        "{} · ★ {}",
-                        item.repository_url,
-                        format_compact_number(item.stars)
-                    ))
-                    .text_size(px(11.5))
-                    .font_family(SharedString::from("monospace"))
-                    .text_color(theme.fg_muted)
-                    .truncate(),
+                    text(meta_line)
+                        .text_size(px(11.5))
+                        .font_family(SharedString::from("monospace"))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
                 ),
         )
         .child(
@@ -493,7 +515,7 @@ pub fn render_create_with_ai_modal(
                 .child(text_field(
                     local.create_name,
                     "My Awesome Plugin",
-                    true,
+                    false,
                     false,
                     false,
                     None,
@@ -519,7 +541,7 @@ pub fn render_create_with_ai_modal(
                         "描述这个插件帮你解决什么问题",
                         "描述這個外掛幫你解決什麼問題",
                     ),
-                    true,
+                    false,
                     false,
                     false,
                     None,
@@ -961,7 +983,7 @@ pub fn render_publish_confirmation_modal(
                     "简要说明本版本新增内容或修复项",
                     "簡要說明本版本新增內容或修復項",
                 ),
-                true,
+                false,
                 false,
                 false,
                 None,

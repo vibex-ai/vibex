@@ -274,6 +274,20 @@ impl PluginSlotManager {
         }
     }
 
+    /// Pushes a `settings.changed` host event to every currently mounted view
+    /// owned by `plugin_id` so live panels refresh when settings or keychain
+    /// secrets are saved in Config Center.
+    pub fn notify_plugin_settings_changed(&self, plugin_id: &str, cx: &App) {
+        let payload = json!({ "pluginId": plugin_id });
+        for (key, mount) in &self.mounts {
+            if key.plugin_id.as_str() == plugin_id {
+                mount
+                    .read(cx)
+                    .push_host_event("settings.changed", payload.clone());
+            }
+        }
+    }
+
     /// Replaces the cached installed plugin inventory, updates local dev
     /// watchers, and disposes any mounted views for plugins that were disabled,
     /// uninstalled, or blocked by a security advisory.

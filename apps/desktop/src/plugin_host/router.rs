@@ -511,9 +511,14 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 call.reject("validation/missing_path: `path` string is required");
                 return;
             };
+            let ws_override = parse_workspace_id(call.data());
             let active_ws = active_workspace_snapshot(ctx);
-            if let Some(ws) = &active_ws {
-                // Always verify path confinement locally when root is known.
+            let targets_active = ws_override.is_none()
+                || active_ws
+                    .as_ref()
+                    .is_some_and(|ws| ws_override.as_ref() == Some(&ws.workspace_id));
+            if targets_active && let Some(ws) = &active_ws {
+                // Verify path confinement locally against the active workspace root.
                 match resolve_confined_workspace_path(&ws.root_path, &rel_path) {
                     Ok(confined) => {
                         if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
@@ -543,9 +548,8 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 return;
             }
 
-            let ws_id =
-                parse_workspace_id(call.data()).or_else(|| active_ws.map(|w| w.workspace_id));
-            let Some(workspace_id) = ws_id else {
+            let Some(workspace_id) = ws_override.or_else(|| active_ws.map(|w| w.workspace_id))
+            else {
                 call.reject("validation/workspace_missing: no active workspace");
                 return;
             };
@@ -587,8 +591,13 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 ));
                 return;
             }
+            let ws_override = parse_workspace_id(call.data());
             let active_ws = active_workspace_snapshot(ctx);
-            if let Some(ws) = &active_ws {
+            let targets_active = ws_override.is_none()
+                || active_ws
+                    .as_ref()
+                    .is_some_and(|ws| ws_override.as_ref() == Some(&ws.workspace_id));
+            if targets_active && let Some(ws) = &active_ws {
                 match resolve_confined_workspace_path(&ws.root_path, &rel_path) {
                     Ok(confined) => {
                         if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
@@ -622,9 +631,8 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 return;
             }
 
-            let ws_id =
-                parse_workspace_id(call.data()).or_else(|| active_ws.map(|w| w.workspace_id));
-            let Some(workspace_id) = ws_id else {
+            let Some(workspace_id) = ws_override.or_else(|| active_ws.map(|w| w.workspace_id))
+            else {
                 call.reject("validation/workspace_missing: no active workspace");
                 return;
             };

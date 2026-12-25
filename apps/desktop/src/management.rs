@@ -217,6 +217,11 @@ pub(crate) enum ManagementEvent {
     /// Installed plugins or their permissions/lifecycle changed and the
     /// desktop `PluginSlotManager` should synchronize active slots & watchers.
     PluginsCatalogChanged,
+    /// A plugin's non-secret settings or keychain secret references changed so
+    /// mounted `PluginViewMount`s for that plugin receive `settings.changed`.
+    PluginSettingsChanged {
+        plugin_id: String,
+    },
     /// A theme plugin was installed, toggled, uninstalled, previewed, or
     /// reverted so the workbench must refresh its window backdrop and Settings
     /// theme catalog cards.

@@ -18795,6 +18795,10 @@ impl VibexWorkbench {
                 ManagementEvent::PluginsCatalogChanged => {
                     this.refresh_plugin_slots(cx);
                 }
+                ManagementEvent::PluginSettingsChanged { plugin_id } => {
+                    this.plugin_slots
+                        .notify_plugin_settings_changed(plugin_id, cx);
+                }
                 ManagementEvent::ThemeAppearanceChanged
                 | ManagementEvent::ApplyPluginTheme { .. } => {}
                 ManagementEvent::RouteGroupOrderChanged {
@@ -18855,6 +18859,7 @@ impl VibexWorkbench {
                 ManagementEvent::OpenPluginView { plugin_id, view_id } => {
                     this.open_plugin_view_by_id(plugin_id, view_id, window, cx);
                 }
+                ManagementEvent::PluginSettingsChanged { .. } => {}
                 ManagementEvent::PluginsCatalogChanged
                 | ManagementEvent::ThemeAppearanceChanged => {
                     this.sync_workbench_window_backdrop(window, cx);
@@ -26725,18 +26730,17 @@ impl VibexWorkbench {
             },
         ));
 
-        let mut advisory_rx = runtime.subscribe_plugin_advisory_quarantines();
-        let advisory_home_dir = runtime.config().home_dir.clone();
-        let (advisory_signal_tx, mut advisory_signal_rx) = mpsc::channel(4);
-        let advisory_runner = gpui_tokio::Tokio::spawn(cx, async move {
+        let mut governance_rx = runtime.subscribe_plugin_governance_events();
+        let governance_home_dir = runtime.config().home_dir.clone();
+        let (governance_signal_tx, mut governance_signal_rx) = mpsc::channel(4);
+        let governance_runner = gpui_tokio::Tokio::spawn(cx, async move {
             loop {
-                match advisory_rx.recv().await {
-                    Ok(advisories) if !advisories.is_empty() => {
-                        if advisory_signal_tx.send(advisories).await.is_err() {
+                match governance_rx.recv().await {
+                    Ok(event) => {
+                        if governance_signal_tx.send(event).await.is_err() {
                             break;
                         }
                     }
-                    Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -26744,69 +26748,98 @@ impl VibexWorkbench {
         });
         self.plugin_advisory_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                while let Some(advisories) = advisory_signal_rx.recv().await {
-                    let home_dir = advisory_home_dir.clone();
+                while let Some(event) = governance_signal_rx.recv().await {
+                    let home_dir = governance_home_dir.clone();
                     if entity
                         .update(cx, |this, cx| {
-                            this.handle_plugin_advisory_quarantines(advisories, home_dir, cx)
+                            this.handle_plugin_governance_event(event, home_dir, cx)
                         })
                         .is_err()
                     {
                         break;
                     }
                 }
-                drop(advisory_signal_rx);
-                let _ = advisory_runner.await;
+                drop(governance_signal_rx);
+                let _ = governance_runner.await;
             },
         ));
     }
 
-    fn handle_plugin_advisory_quarantines(
+    fn handle_plugin_governance_event(
         &mut self,
-        advisories: Vec<vibex_core::PluginAdvisory>,
+        event: vibex_desktop_runtime::PluginGovernancePollEvent,
         home_dir: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if advisories.is_empty() {
-            return;
-        }
-        for advisory in &advisories {
-            self.plugin_slots.dispose_plugin(&advisory.plugin_id, cx);
-        }
-        self.refresh_plugin_slots(cx);
-        theme::reapply_installed_themes(&home_dir, None, cx);
-        self.reload_settings_theme_palette_cards(cx);
-        self.sync_workbench_window_backdrop_from_handle(cx);
-        self.management_view.update(cx, |management, cx| {
-            management.refresh_plugins_installed(cx)
-        });
+        let has_quarantines = !event.newly_quarantined.is_empty();
+        let has_updates = !event.applied_updates.is_empty();
 
-        let summary_list = advisories
-            .iter()
-            .map(|adv| format!("{} ({})", adv.plugin_id.as_str(), adv.advisory_id))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let title = locale::text(
-            "Plugin disabled by security advisory",
-            "安全通告已自动禁用插件",
-            "安全通告已自動停用外掛",
-        );
-        let body = format!("{summary_list} — {}", advisories[0].reason);
-        let message = format!("{title}: {body}");
-        if cx.active_window().is_some() {
-            let hint = hint_notification(NotificationType::Error, message.clone());
-            if self.push_hint_to_mounted_window(hint, false, cx) {
-                cx.notify();
-                return;
+        if has_quarantines {
+            for advisory in &event.newly_quarantined {
+                self.plugin_slots.dispose_plugin(&advisory.plugin_id, cx);
             }
         }
-        if self.ui_state.desktop_behavior.notifications_enabled {
-            cx.show_system_notification(SystemNotification {
-                tag: SharedString::from(format!("plugin-advisory:{}", advisories[0].advisory_id)),
-                title: SharedString::from(title),
-                body: SharedString::from(body),
-                actions: Vec::new(),
-            });
+        if has_quarantines || has_updates {
+            self.refresh_plugin_slots(cx);
+            theme::reapply_installed_themes(&home_dir, None, cx);
+            self.reload_settings_theme_palette_cards(cx);
+            self.sync_workbench_window_backdrop_from_handle(cx);
+        }
+
+        let pending_candidates = event.pending_candidates;
+        self.management_view.update(cx, |management, cx| {
+            management.apply_background_plugin_governance(
+                pending_candidates,
+                has_quarantines || has_updates,
+                cx,
+            );
+        });
+
+        if has_quarantines {
+            let summary_list = event
+                .newly_quarantined
+                .iter()
+                .map(|adv| format!("{} ({})", adv.plugin_id.as_str(), adv.advisory_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let title = locale::text(
+                "Plugin disabled by security advisory",
+                "安全通告已自动禁用插件",
+                "安全通告已自動停用外掛",
+            );
+            let body = format!("{summary_list} — {}", event.newly_quarantined[0].reason);
+            let message = format!("{title}: {body}");
+            if cx.active_window().is_some() {
+                let hint = hint_notification(NotificationType::Error, message);
+                let _ = self.push_hint_to_mounted_window(hint, false, cx);
+            } else if self.ui_state.desktop_behavior.notifications_enabled {
+                cx.show_system_notification(SystemNotification {
+                    tag: SharedString::from(format!(
+                        "plugin-advisory:{}",
+                        event.newly_quarantined[0].advisory_id
+                    )),
+                    title: SharedString::from(title),
+                    body: SharedString::from(body),
+                    actions: Vec::new(),
+                });
+            }
+        } else if has_updates {
+            let updated_list = event
+                .applied_updates
+                .iter()
+                .map(|p| format!("{} v{}", p.display_name, p.installed_version))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let title = locale::text(
+                "Plugins updated automatically",
+                "插件已自动更新",
+                "外掛已自動更新",
+            );
+            let message = format!("{title}: {updated_list}");
+            if cx.active_window().is_some() {
+                let hint = hint_notification(NotificationType::Info, message);
+                let _ = self.push_hint_to_mounted_window(hint, false, cx);
+            }
         }
         cx.notify();
     }

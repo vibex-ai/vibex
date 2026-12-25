@@ -117,7 +117,17 @@ struct GitHubRepoInfo {
     #[serde(default)]
     stargazers_count: u64,
     #[serde(default)]
+    #[allow(dead_code)]
     description: Option<String>,
+    #[serde(default)]
+    pushed_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubLatestReleaseTag {
+    tag_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,18 +420,27 @@ impl PluginConfigService {
     }
 
     /// Lists both saved local publish drafts and (when connected to GitHub) the
-    /// publisher's GitHub-hosted public & private Vibex plugin repositories.
+    /// publisher's GitHub-hosted public & private Vibex plugin repositories,
+    /// enriched with cached marketplace index stats, local drafts, and latest
+    /// release versions.
     pub fn list_published_plugins_full(&self) -> VibexResult<PublishedPluginsResponse> {
         let conn = self.open_migrated_db()?;
         let drafts = PluginRepository::list_published_drafts(&conn)?;
+        let installed = PluginRepository::list_plugins(&conn).unwrap_or_default();
         let account = self.get_publisher_account()?;
 
         let mut plugins = Vec::new();
-        if let (Some(acct), Some(token)) = (&account, self.read_publisher_token()?)
-            && let Ok(client) = self.build_github_client()
-            && let Ok(repos) = self.list_github_plugin_repos(&client, &token, &acct.handle)
-        {
-            plugins = repos;
+        if let (Some(acct), Some(token)) = (&account, self.read_publisher_token()?) {
+            let client = self.build_github_client()?;
+            let cached_market = self.cached_market_entries();
+            plugins = self.list_github_plugin_repos(
+                &client,
+                &token,
+                &acct.handle,
+                &drafts,
+                &installed,
+                cached_market.as_deref(),
+            )?;
         }
 
         Ok(PublishedPluginsResponse {
@@ -836,6 +855,9 @@ impl PluginConfigService {
         client: &Client,
         token: &str,
         handle: &str,
+        drafts: &[PluginPublishedDraft],
+        installed: &[vibex_core::InstalledPlugin],
+        cached_market: Option<&[vibex_core::PluginMarketEntry]>,
     ) -> VibexResult<Vec<PublishedPluginSummary>> {
         let url = format!(
             "{}/user/repos?per_page=100&sort=updated&affiliation=owner",
@@ -850,13 +872,38 @@ impl PluginConfigService {
                 VibexError::new(
                     ErrorCategory::Remote,
                     "plugin_published_list_failed",
-                    err.to_string(),
+                    format!("failed to load GitHub repositories: {err}"),
                 )
             })?;
+        if resp.status().as_u16() == 401 {
+            return Err(VibexError::provider(
+                "plugin_publisher_auth_expired",
+                "GitHub authorization expired or was revoked; sign in again to refresh published plugins",
+            ));
+        }
         if !resp.status().is_success() {
-            return Ok(Vec::new());
+            return Err(VibexError::provider(
+                "plugin_published_list_failed",
+                format!("GitHub /user/repos failed with HTTP {}", resp.status()),
+            ));
         }
         let repos: Vec<GitHubRepoInfo> = resp.json().unwrap_or_default();
+        let market_by_id: HashMap<&str, &vibex_core::PluginMarketEntry> = cached_market
+            .unwrap_or(&[])
+            .iter()
+            .map(|entry| (entry.plugin_id.as_str(), entry))
+            .collect();
+        let drafts_by_slug: HashMap<&str, &PluginPublishedDraft> = drafts
+            .iter()
+            .map(|draft| (draft.slug.as_str(), draft))
+            .collect();
+        let installed_by_id: HashMap<&str, &vibex_core::InstalledPlugin> = installed
+            .iter()
+            .map(|plugin| (plugin.plugin_id.as_str(), plugin))
+            .collect();
+
+        let owner = validate_github_owner(handle)?;
+        let mut release_lookups = 0usize;
         let mut out = Vec::new();
         for repo in repos {
             let has_pub = repo.topics.iter().any(|t| t == PLUGIN_GITHUB_TOPIC);
@@ -880,21 +927,91 @@ impl PluginConfigService {
             } else {
                 PluginVisibility::Unlisted
             };
+
+            let market_entry = market_by_id.get(plugin_id.as_str()).copied();
+            let local_plugin = installed_by_id.get(plugin_id.as_str()).copied();
+            let local_draft = drafts_by_slug.get(slug.as_str()).copied();
+
+            let name = market_entry
+                .map(|m| m.name.clone())
+                .or_else(|| local_plugin.map(|p| p.display_name.clone()))
+                .unwrap_or_else(|| humanize_plugin_slug(&slug));
+            let category = market_entry
+                .map(|m| m.category)
+                .or_else(|| local_plugin.map(|p| p.category))
+                .unwrap_or(PluginCategory::NativeUi);
+            let mut latest_version = market_entry
+                .map(|m| m.latest_version.clone())
+                .or_else(|| local_draft.map(|d| d.version.clone()))
+                .or_else(|| local_plugin.map(|p| p.installed_version.clone()))
+                .unwrap_or_default();
+            if latest_version.is_empty() && release_lookups < 8 {
+                release_lookups += 1;
+                if let Some(tag) =
+                    self.fetch_github_latest_release_version(client, token, owner, &repo.name)
+                {
+                    latest_version = tag;
+                }
+            }
+            let stars = repo
+                .stargazers_count
+                .max(market_entry.map_or(0, |m| m.stars));
+            let downloads = market_entry.map_or(0, |m| m.downloads);
+            let indexed = if cached_market.is_some() {
+                market_entry.is_some() && visibility == PluginVisibility::Public
+            } else {
+                visibility == PluginVisibility::Public
+            };
+            let updated_at_ms = repo
+                .pushed_at
+                .as_deref()
+                .and_then(parse_rfc3339_utc_ms)
+                .or_else(|| repo.updated_at.as_deref().and_then(parse_rfc3339_utc_ms))
+                .or_else(|| local_draft.map(|d| d.updated_at_ms))
+                .unwrap_or_else(unix_timestamp_ms);
+
             out.push(PublishedPluginSummary {
                 plugin_id,
-                slug: slug.clone(),
-                name: repo.description.unwrap_or(repo.name),
-                category: PluginCategory::NativeUi,
+                slug,
+                name,
+                category,
                 visibility,
-                latest_version: String::new(),
+                latest_version,
                 repository_url: repo.html_url,
-                stars: repo.stargazers_count,
-                downloads: 0,
-                indexed: visibility == PluginVisibility::Public,
-                updated_at_ms: unix_timestamp_ms(),
+                stars,
+                downloads,
+                indexed,
+                updated_at_ms,
             });
         }
         Ok(out)
+    }
+
+    fn fetch_github_latest_release_version(
+        &self,
+        client: &Client,
+        token: &str,
+        owner: &str,
+        repo_name: &str,
+    ) -> Option<String> {
+        let url = format!(
+            "{}/repos/{}/{}/releases/latest",
+            self.github_api_base().trim_end_matches('/'),
+            owner,
+            repo_name
+        );
+        let resp = client
+            .get(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: GitHubLatestReleaseTag = resp.json().ok()?;
+        let trimmed = parsed.tag_name.trim().trim_start_matches('v');
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
     fn ensure_github_repo(
@@ -1433,6 +1550,63 @@ fn collect_publishable_files(
     Ok(())
 }
 
+fn humanize_plugin_slug(slug: &str) -> String {
+    slug.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = first.to_uppercase().to_string();
+                    word.push_str(&chars.as_str().to_ascii_lowercase());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parses an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or fractional)
+/// into Unix epoch milliseconds without adding external time dependencies.
+fn parse_rfc3339_utc_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim().strip_suffix('Z')?;
+    let (date_part, time_part) = trimmed.split_once('T')?;
+    let mut date_iter = date_part.split('-');
+    let year: i64 = date_iter.next()?.parse().ok()?;
+    let month: u32 = date_iter.next()?.parse().ok()?;
+    let day: u32 = date_iter.next()?.parse().ok()?;
+    if date_iter.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let time_no_frac = time_part.split('.').next()?;
+    let mut time_iter = time_no_frac.split(':');
+    let hour: i64 = time_iter.next()?.parse().ok()?;
+    let minute: i64 = time_iter.next()?.parse().ok()?;
+    let second: i64 = time_iter.next()?.parse().ok()?;
+    if time_iter.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    // Howard Hinnant's proleptic Gregorian days-from-civil algorithm.
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+
+    let secs = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(secs.saturating_mul(1_000))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1529,6 +1703,20 @@ mod tests {
                     ("GET", p) if p.starts_with("/repos/octodev/vibex-plugin-") && !p.contains("/contents/") && !p.contains("/releases/") => {
                         ("404 Not Found", json!({ "message": "Not Found" }).to_string())
                     }
+                    ("GET", p) if p.starts_with("/user/repos") => (
+                        "200 OK",
+                        json!([{
+                            "name": "vibex-plugin-hello-panel",
+                            "html_url": format!("{base_for_thread}/octodev/vibex-plugin-hello-panel"),
+                            "private": false,
+                            "default_branch": "main",
+                            "topics": ["vibex-plugin"],
+                            "stargazers_count": 7,
+                            "description": "Long repository marketing description that must not replace plugin name",
+                            "pushed_at": "2026-03-15T10:30:00Z"
+                        }])
+                        .to_string(),
+                    ),
                     ("POST", "/user/repos") => (
                         "201 Created",
                         json!({
@@ -1679,6 +1867,18 @@ mod tests {
         assert_eq!(published.version, "1.0.0");
         assert_eq!(published.sha256, pack1.sha256);
         assert!(published.registry_pr_url.is_some());
+
+        // 3b. `list_my_published_plugins()` delegates to the real GitHub + draft
+        //     implementation, preserves a clean plugin title (never the repo
+        //     description), enriches latest_version, and parses pushed_at.
+        let listed = service.list_my_published_plugins().expect("list published");
+        assert_eq!(listed.account.as_ref().unwrap().handle, "octodev");
+        assert_eq!(listed.drafts.len(), 1);
+        assert_eq!(listed.plugins.len(), 1);
+        assert_eq!(listed.plugins[0].name, "Hello Panel");
+        assert_eq!(listed.plugins[0].latest_version, "1.0.0");
+        assert_eq!(listed.plugins[0].stars, 7);
+        assert_eq!(listed.plugins[0].updated_at_ms, 1_773_570_600_000);
 
         // 4. Toggle visibility to Private & withdraw v1.0.0
         let priv_summary = service

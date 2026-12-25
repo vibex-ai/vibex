@@ -110,8 +110,10 @@ impl PluginHost {
     }
 
     /// Synchronizes local development directory watchers for all enabled
-    /// `LocalDirectory` and `AiAuthored` plugins.
+    /// `LocalDirectory` and `AiAuthored` plugins, unwatching any disabled or
+    /// uninstalled plugins immediately.
     pub fn sync_dev_watchers(&mut self, installed: &[InstalledPlugin]) {
+        let mut active_watch_ids = std::collections::HashSet::new();
         for plugin in installed {
             let watchable = matches!(
                 plugin.source_kind,
@@ -122,6 +124,7 @@ impl PluginHost {
                 && let Some(dir) = plugin.source_uri.as_deref().map(Path::new)
                 && dir.is_dir()
             {
+                active_watch_ids.insert(plugin.plugin_id.as_str());
                 self.dev_watcher.watch_plugin(
                     plugin.plugin_id.clone(),
                     dir.to_path_buf(),
@@ -131,6 +134,7 @@ impl PluginHost {
                 self.dev_watcher.unwatch_plugin(&plugin.plugin_id);
             }
         }
+        self.dev_watcher.retain_plugins(&active_watch_ids);
     }
 
     /// Resolves the on-disk asset directory for an installed plugin when running

@@ -10,7 +10,7 @@
 //!   mounted views pause behind `PendingApproval` until the user explicitly
 //!   approves the delta.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -272,17 +272,32 @@ impl PluginDevWatcher {
         if !directory.is_dir() {
             return;
         }
-        self.ensure_started();
         let key = plugin_id.as_str().to_owned();
+        let existing_dir = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&key) {
+                if existing.directory == directory
+                    && existing.approved_manifest == approved_manifest
+                {
+                    return;
+                }
+                Some(existing.directory.clone())
+            } else {
+                None
+            }
+        };
+        self.ensure_started();
         let (last_digest, last_theme_digest) =
             compute_directory_digests(&directory, &approved_manifest);
-        let already_same_dir = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .get(&key)
-                .is_some_and(|existing| existing.directory == directory)
-        };
-        if !already_same_dir && let Some(watcher) = &mut self.watcher {
+        if let Some(prev_dir) = existing_dir.as_ref()
+            && prev_dir != &directory
+            && let Some(watcher) = &mut self.watcher
+        {
+            let _ = watcher.unwatch(prev_dir);
+        }
+        if existing_dir.as_ref() != Some(&directory)
+            && let Some(watcher) = &mut self.watcher
+        {
             let _ = watcher.watch(&directory, RecursiveMode::Recursive);
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -297,6 +312,28 @@ impl PluginDevWatcher {
                 pending_since: None,
             },
         );
+    }
+
+    /// Unwatches any previously tracked plugin IDs that are no longer in
+    /// `active_ids` (e.g. uninstalled or disabled local dev plugins).
+    pub fn retain_plugins(&mut self, active_ids: &HashSet<&str>) {
+        let removed_dirs: Vec<PathBuf> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let stale_keys: Vec<String> = guard
+                .keys()
+                .filter(|k| !active_ids.contains(k.as_str()))
+                .cloned()
+                .collect();
+            stale_keys
+                .into_iter()
+                .filter_map(|k| guard.remove(&k).map(|e| e.directory))
+                .collect()
+        };
+        if let Some(watcher) = &mut self.watcher {
+            for dir in removed_dirs {
+                let _ = watcher.unwatch(&dir);
+            }
+        }
     }
 
     pub fn unwatch_plugin(&mut self, plugin_id: &PluginId) {
@@ -437,5 +474,65 @@ mod tests {
             rx.try_recv(),
             Err(futures_channel::mpsc::TryRecvError::Closed)
         ));
+    }
+
+    #[test]
+    fn dev_watcher_retains_active_plugins_and_preserves_pending_debounce_on_resync() {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-watch-test-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "acme.watch-demo",
+            "slug": "watch-demo",
+            "name": "Watch Demo",
+            "version": "1.0.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "acme",
+            "license": "MIT",
+            "description": "demo",
+            "category": "native_ui",
+            "contributes": {},
+            "capabilities": { "storage": true }
+        }))
+        .expect("manifest");
+        let pid = manifest.id.clone();
+
+        let (tx, _rx) = futures_channel::mpsc::unbounded();
+        let mut watcher = PluginDevWatcher::start(tx);
+        watcher.watch_plugin(pid.clone(), dir.path().to_path_buf(), manifest.clone());
+        assert!(watcher.state.lock().unwrap().contains_key(pid.as_str()));
+
+        // Simulate an in-flight debounce timer and re-sync identical plugin state;
+        // watch_plugin must short-circuit without wiping pending_since.
+        let marked = Instant::now();
+        watcher
+            .state
+            .lock()
+            .unwrap()
+            .get_mut(pid.as_str())
+            .unwrap()
+            .pending_since = Some(marked);
+        watcher.watch_plugin(pid.clone(), dir.path().to_path_buf(), manifest);
+        assert_eq!(
+            watcher
+                .state
+                .lock()
+                .unwrap()
+                .get(pid.as_str())
+                .unwrap()
+                .pending_since,
+            Some(marked)
+        );
+
+        // Removing the plugin from the active set unwatches & prunes it cleanly.
+        let empty = HashSet::new();
+        watcher.retain_plugins(&empty);
+        assert!(!watcher.state.lock().unwrap().contains_key(pid.as_str()));
     }
 }

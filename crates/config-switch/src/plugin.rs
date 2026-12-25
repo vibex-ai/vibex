@@ -904,6 +904,13 @@ impl PluginConfigService {
                 let _ = delete_provider_secret(&secret.lookup_key);
                 PluginRepository::delete_secret_ref(&conn, &req.plugin_id, &secret.setting_key)?;
             }
+            let kv_file = self
+                .plugins_root()
+                .join("kv")
+                .join(format!("{}.json", req.plugin_id.as_str()));
+            if kv_file.is_file() {
+                let _ = fs::remove_file(&kv_file);
+            }
         }
         // Only remove Vibex-owned store files (never delete user local dev folders).
         if !matches!(
@@ -919,13 +926,7 @@ impl PluginConfigService {
     }
 
     pub fn list_my_published_plugins(&self) -> VibexResult<PublishedPluginsResponse> {
-        let conn = self.open_migrated_db()?;
-        let drafts = PluginRepository::list_published_drafts(&conn)?;
-        Ok(PublishedPluginsResponse {
-            account: None,
-            plugins: Vec::new(),
-            drafts,
-        })
+        self.list_published_plugins_full()
     }
 
     // -----------------------------------------------------------------------
@@ -2850,5 +2851,26 @@ mod ui_bundle_tests {
             .list_installed_plugins()
             .expect("list after re-enable");
         assert!(!after_reenable.idle_plugin_ids.contains(&plugin_id));
+    }
+
+    #[test]
+    fn uninstall_with_purge_settings_removes_plugin_kv_store_file() {
+        let (_dir, service, plugin_id, _plugin_dir) = make_service_and_plugin();
+        let kv_dir = service.plugins_root().join("kv");
+        fs::create_dir_all(&kv_dir).expect("kv dir");
+        let kv_path = kv_dir.join(format!("{}.json", plugin_id.as_str()));
+        fs::write(&kv_path, r#"{"token":"cached"}"#).expect("write kv");
+        assert!(kv_path.is_file());
+
+        service
+            .uninstall_plugin(PluginUninstallRequest {
+                plugin_id,
+                purge_settings: true,
+            })
+            .expect("uninstall");
+        assert!(
+            !kv_path.exists(),
+            "uninstall with purge_settings must remove plugin KV storage file"
+        );
     }
 }
