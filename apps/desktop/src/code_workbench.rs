@@ -700,6 +700,138 @@ pub(crate) enum CodeWorkbenchEvent {
     DeleteSideChatRequested {
         session_id: String,
     },
+    /// A workspace file buffer finished saving to the active backend.
+    FileSaved {
+        workspace_id: WorkspaceId,
+        path: String,
+    },
+    /// Open a workspace file using a plugin-contributed `CustomEditor`.
+    OpenPluginCustomEditor {
+        workspace_id: WorkspaceId,
+        plugin_id: vibex_core::PluginId,
+        editor_id: String,
+        path: String,
+    },
+    /// Execute a plugin-contributed `file_tree_context` command for a file/dir.
+    RunPluginFileMenuCommand {
+        workspace_id: WorkspaceId,
+        plugin_id: vibex_core::PluginId,
+        command_id: String,
+        path: String,
+        is_directory: bool,
+    },
+}
+
+/// Plugin custom editor registration synced from `PluginSlotManager`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginCustomEditorDescriptor {
+    pub plugin_id: vibex_core::PluginId,
+    pub plugin_name: String,
+    pub editor_id: String,
+    pub title: String,
+    pub file_patterns: Vec<String>,
+    pub priority: vibex_core::PluginCustomEditorPriority,
+}
+
+impl PluginCustomEditorDescriptor {
+    pub(crate) fn matches_path(&self, relative_path: &str) -> bool {
+        let normalized = relative_path.trim().replace('\\', "/");
+        let file_name = std::path::Path::new(&normalized)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&normalized);
+        self.file_patterns.iter().any(|pat| {
+            glob::Pattern::new(pat).is_ok_and(|g| g.matches(&normalized) || g.matches(file_name))
+        })
+    }
+}
+
+/// Plugin `file_tree_context` menu entry synced from `PluginSlotManager`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginFileMenuEntry {
+    pub plugin_id: vibex_core::PluginId,
+    pub command_id: String,
+    pub title: String,
+    pub when: Option<String>,
+}
+
+/// Snapshot of enabled plugin custom editors and file-tree context menu items
+/// mirrored into `CodeWorkbench` / `CodeRightRail`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PluginWorkbenchExtensionsSnapshot {
+    pub custom_editors: Vec<PluginCustomEditorDescriptor>,
+    pub file_tree_menus: Vec<PluginFileMenuEntry>,
+}
+
+impl PluginWorkbenchExtensionsSnapshot {
+    pub(crate) fn matching_custom_editors(
+        &self,
+        relative_path: &str,
+    ) -> Vec<&PluginCustomEditorDescriptor> {
+        let mut matched: Vec<&PluginCustomEditorDescriptor> = self
+            .custom_editors
+            .iter()
+            .filter(|e| e.matches_path(relative_path))
+            .collect();
+        matched.sort_by_key(|e| match e.priority {
+            vibex_core::PluginCustomEditorPriority::Default => 0u8,
+            vibex_core::PluginCustomEditorPriority::Option => 1u8,
+        });
+        matched
+    }
+
+    pub(crate) fn default_custom_editor(
+        &self,
+        relative_path: &str,
+    ) -> Option<&PluginCustomEditorDescriptor> {
+        self.matching_custom_editors(relative_path)
+            .into_iter()
+            .find(|e| e.priority == vibex_core::PluginCustomEditorPriority::Default)
+    }
+
+    pub(crate) fn matching_file_menus(
+        &self,
+        relative_path: &str,
+        is_directory: bool,
+    ) -> Vec<&PluginFileMenuEntry> {
+        self.file_tree_menus
+            .iter()
+            .filter(|entry| {
+                plugin_file_menu_matches_when(entry.when.as_deref(), relative_path, is_directory)
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn plugin_file_menu_matches_when(
+    when: Option<&str>,
+    relative_path: &str,
+    is_directory: bool,
+) -> bool {
+    let Some(expr) = when.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if expr.eq_ignore_ascii_case("explorerResourceIsFolder") {
+        return is_directory;
+    }
+    if expr.eq_ignore_ascii_case("!explorerResourceIsFolder") {
+        return !is_directory;
+    }
+    if let Some(expected_ext) = expr
+        .strip_prefix("resourceExtname ==")
+        .or_else(|| expr.strip_prefix("resourceExtname=="))
+        .map(|s| s.trim().trim_matches(|c| c == '\'' || c == '"'))
+    {
+        if is_directory {
+            return false;
+        }
+        let ext = std::path::Path::new(relative_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"));
+        return ext.is_some_and(|actual| actual.eq_ignore_ascii_case(expected_ext));
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -2321,6 +2453,7 @@ pub struct CodeWorkbench {
     /// Monotonic counter used for LRU eviction of inline UI browser surfaces.
     inline_ui_browser_seq: u64,
     workspace: Option<WorkbenchWorkspace>,
+    plugin_extensions: PluginWorkbenchExtensionsSnapshot,
     /// Whether the currently installed backend authority runs locally on this
     /// machine. When false (paired remote runtime), `local_workspace_root` must
     /// stay `None` even if an identical path happens to exist on local disk.
@@ -2692,6 +2825,7 @@ impl CodeWorkbench {
             deferred_adopted_tabs: Vec::new(),
             inline_ui_browser_seq: 0,
             workspace: None,
+            plugin_extensions: PluginWorkbenchExtensionsSnapshot::default(),
             is_local_authority: true,
             local_workspace_root: None,
             pending_workspace: None,
@@ -4873,6 +5007,56 @@ impl CodeWorkbench {
     /// The transport serving terminals for the current authority.
     pub(crate) fn terminal_surface_transport(&self) -> Option<TerminalSurfaceTransport> {
         self.terminal_transport.clone()
+    }
+
+    pub(crate) fn set_plugin_extensions(
+        &mut self,
+        extensions: PluginWorkbenchExtensionsSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_extensions == extensions {
+            return;
+        }
+        self.plugin_extensions = extensions;
+        cx.notify();
+    }
+
+    pub(crate) fn request_plugin_custom_editor(
+        &mut self,
+        plugin_id: vibex_core::PluginId,
+        editor_id: String,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.as_ref() else {
+            return;
+        };
+        cx.emit(CodeWorkbenchEvent::OpenPluginCustomEditor {
+            workspace_id: workspace.id.clone(),
+            plugin_id,
+            editor_id,
+            path,
+        });
+    }
+
+    pub(crate) fn request_plugin_file_menu_command(
+        &mut self,
+        plugin_id: vibex_core::PluginId,
+        command_id: String,
+        path: String,
+        is_directory: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.as_ref() else {
+            return;
+        };
+        cx.emit(CodeWorkbenchEvent::RunPluginFileMenuCommand {
+            workspace_id: workspace.id.clone(),
+            plugin_id,
+            command_id,
+            path,
+            is_directory,
+        });
     }
 
     pub(crate) fn set_local_authority(&mut self, is_local: bool, cx: &mut Context<Self>) {
@@ -8131,6 +8315,17 @@ impl CodeWorkbench {
         }
         if self.opens_in_browser(&path) {
             self.open_local_page(path, pane_id, window, cx);
+            return;
+        }
+        if let Some(workspace) = self.workspace.as_ref()
+            && let Some(editor) = self.plugin_extensions.default_custom_editor(&path)
+        {
+            cx.emit(CodeWorkbenchEvent::OpenPluginCustomEditor {
+                workspace_id: workspace.id.clone(),
+                plugin_id: editor.plugin_id.clone(),
+                editor_id: editor.editor_id.clone(),
+                path,
+            });
             return;
         }
         self.open_editor_tab_in_pane(path, pane_id, temporary, window, cx);
@@ -12307,6 +12502,7 @@ impl CodeWorkbench {
             return false;
         };
         let request_id = ticket.request_id;
+        let workspace_id_for_event = workspace.id.clone();
         let request = ticket.into_request(workspace.id);
         let task_path = path.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -12350,6 +12546,10 @@ impl CodeWorkbench {
                     this.conflict_diff_tasks.remove(&task_path);
                     this.editor_blames.remove(&task_path);
                     this.blame_tasks.remove(&task_path);
+                    cx.emit(CodeWorkbenchEvent::FileSaved {
+                        workspace_id: workspace_id_for_event.clone(),
+                        path: task_path.clone(),
+                    });
                 }
                 // An autosave only closes the gap it was scheduled for: edits
                 // made while the write was in flight stay unsaved and either
@@ -28526,10 +28726,31 @@ impl CodeRightRail {
         // from the menu instead of guessing.
         let browser_available = target.kind == FileEntryKind::File
             && crate::local_preview::renders_in_browser(&target.path);
-        let submenu_controller = controller;
-        let submenu_path = target.path;
+        let plugin_extensions = controller
+            .upgrade()
+            .map(|wb| wb.read(cx).plugin_extensions.clone())
+            .unwrap_or_default();
+        let target_is_dir = target.kind == FileEntryKind::Directory;
+        let plugin_custom_editors: Vec<PluginCustomEditorDescriptor> = if !target_is_dir {
+            plugin_extensions
+                .matching_custom_editors(&target.path)
+                .into_iter()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let plugin_file_menus: Vec<PluginFileMenuEntry> = plugin_extensions
+            .matching_file_menus(&target.path, target_is_dir)
+            .into_iter()
+            .cloned()
+            .collect();
+        let submenu_controller = controller.clone();
+        let submenu_path = target.path.clone();
         let target_kind = target.kind;
-        menu.submenu_with_icon(
+        let menu_plugin_controller = controller;
+        let menu_plugin_path = target.path;
+        let mut menu = menu.submenu_with_icon(
             Some(Icon::new(IconName::ExternalLink)),
             locale::text("Open In", "打开方式", "開啟方式"),
             window,
@@ -28579,7 +28800,38 @@ impl CodeRightRail {
                                 workbench.open_file(browser_path.clone(), false, window, cx)
                             });
                         }),
-                    )
+                    );
+                if !plugin_custom_editors.is_empty() {
+                    submenu = submenu
+                        .separator()
+                        .item(open_tool_menu_section_label(locale::text(
+                            "Plugin Editors",
+                            "插件编辑器",
+                            "外掛編輯器",
+                        )));
+                    for editor in &plugin_custom_editors {
+                        let plugin_ctrl = submenu_controller.clone();
+                        let plugin_path = submenu_path.clone();
+                        let plugin_id = editor.plugin_id.clone();
+                        let editor_id = editor.editor_id.clone();
+                        let label = format!("{} ({})", editor.title, editor.plugin_name);
+                        submenu = submenu.item(
+                            PopupMenuItem::new(label)
+                                .icon(Icon::default().path("icons/vibex/file-text.svg"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = plugin_ctrl.update(cx, |workbench, cx| {
+                                        workbench.request_plugin_custom_editor(
+                                            plugin_id.clone(),
+                                            editor_id.clone(),
+                                            plugin_path.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                }
+                submenu = submenu
                     .item(
                         PopupMenuItem::new(locale::text("Default App", "默认应用", "預設應用程式"))
                             .icon(IconName::ExternalLink)
@@ -28658,7 +28910,28 @@ impl CodeRightRail {
                 }
                 submenu
             },
-        )
+        );
+        if !plugin_file_menus.is_empty() {
+            menu = menu.separator();
+            for entry in plugin_file_menus {
+                let cmd_controller = menu_plugin_controller.clone();
+                let cmd_path = menu_plugin_path.clone();
+                let plugin_id = entry.plugin_id;
+                let command_id = entry.command_id;
+                menu = menu.item(PopupMenuItem::new(entry.title).on_click(move |_, _, cx| {
+                    let _ = cmd_controller.update(cx, |workbench, cx| {
+                        workbench.request_plugin_file_menu_command(
+                            plugin_id.clone(),
+                            command_id.clone(),
+                            cmd_path.clone(),
+                            target_is_dir,
+                            cx,
+                        );
+                    });
+                }));
+            }
+        }
+        menu
     }
 
     fn render_file_search_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -45697,5 +45970,62 @@ mod tests {
         assert!(source.contains("git-stash-push-toolbar"));
         assert!(source.contains("git-stashes-overflow"));
         assert!(source.contains("\"储藏\""));
+    }
+
+    #[test]
+    fn plugin_workbench_extensions_match_custom_editors_and_file_tree_menus() {
+        let snapshot = PluginWorkbenchExtensionsSnapshot {
+            custom_editors: vec![
+                PluginCustomEditorDescriptor {
+                    plugin_id: vibex_core::PluginId::parse("acme.option-csv").unwrap(),
+                    plugin_name: "CSV Option".to_owned(),
+                    editor_id: "opt".to_owned(),
+                    title: "Table Option".to_owned(),
+                    file_patterns: vec!["*.csv".to_owned()],
+                    priority: vibex_core::PluginCustomEditorPriority::Option,
+                },
+                PluginCustomEditorDescriptor {
+                    plugin_id: vibex_core::PluginId::parse("acme.default-csv").unwrap(),
+                    plugin_name: "CSV Default".to_owned(),
+                    editor_id: "def".to_owned(),
+                    title: "Table Default".to_owned(),
+                    file_patterns: vec!["*.csv".to_owned()],
+                    priority: vibex_core::PluginCustomEditorPriority::Default,
+                },
+            ],
+            file_tree_menus: vec![
+                PluginFileMenuEntry {
+                    plugin_id: vibex_core::PluginId::parse("acme.http").unwrap(),
+                    command_id: "run".to_owned(),
+                    title: "Send HTTP Request".to_owned(),
+                    when: Some("resourceExtname == .http".to_owned()),
+                },
+                PluginFileMenuEntry {
+                    plugin_id: vibex_core::PluginId::parse("acme.folder").unwrap(),
+                    command_id: "inspect".to_owned(),
+                    title: "Inspect Folder".to_owned(),
+                    when: Some("explorerResourceIsFolder".to_owned()),
+                },
+            ],
+        };
+
+        let matched = snapshot.matching_custom_editors("data/report.csv");
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].editor_id, "def");
+        assert_eq!(
+            snapshot
+                .default_custom_editor("data/report.csv")
+                .map(|e| e.editor_id.as_str()),
+            Some("def")
+        );
+        assert!(snapshot.default_custom_editor("src/main.rs").is_none());
+
+        let http_menus = snapshot.matching_file_menus("api/users.http", false);
+        assert_eq!(http_menus.len(), 1);
+        assert_eq!(http_menus[0].command_id, "run");
+
+        let dir_menus = snapshot.matching_file_menus("api", true);
+        assert_eq!(dir_menus.len(), 1);
+        assert_eq!(dir_menus[0].command_id, "inspect");
     }
 }

@@ -365,8 +365,12 @@ pub struct PendingPluginInstallReview {
 }
 
 /// Sharded Plugins & Marketplace state pushed from the desktop runtime host.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PluginsSlice {
+    /// `true` when managing the embedded local runtime; `false` when driving a
+    /// paired remote or external runtime (disables host-local folder pickers,
+    /// AI scaffolding, local-folder publishing, and loopback OAuth).
+    pub is_local_authority: bool,
     pub sub_view: PluginsSubView,
     pub loading: bool,
     pub busy_action: Option<String>,
@@ -408,6 +412,55 @@ pub struct PluginsSlice {
     pub create_ai_modal_open: bool,
     pub device_auth: Option<PluginDeviceAuthView>,
     pub publish_modal: Option<PluginPublishModalState>,
+}
+
+impl Default for PluginsSlice {
+    fn default() -> Self {
+        Self {
+            is_local_authority: true,
+            sub_view: PluginsSubView::default(),
+            loading: false,
+            busy_action: None,
+            busy_plugin_id: None,
+            busy_message: None,
+            error: None,
+            notice: None,
+            installed: Vec::new(),
+            advisories: Vec::new(),
+            idle_plugin_ids: Vec::new(),
+            update_candidates: Vec::new(),
+            market_entries: Vec::new(),
+            market_total: 0,
+            market_has_more: false,
+            market_next_cursor: None,
+            market_catalog_generated_at_ms: None,
+            market_stale: false,
+            market_loading: false,
+            market_loading_more: false,
+            market_error: None,
+            market_query_nonce: 0,
+            market_query_seed: String::new(),
+            market_category: None,
+            market_official_only: false,
+            market_sort: PluginMarketSort::default(),
+            selected_detail_id: None,
+            installed_detail: None,
+            market_detail: None,
+            detail_loading: false,
+            pending_install_review: None,
+            pending_update_review: None,
+            import_modal_open: false,
+            import_path_nonce: 0,
+            import_path_seed: String::new(),
+            import_report: None,
+            published: None,
+            theme_preview: None,
+            runtime_diagnostics: None,
+            create_ai_modal_open: false,
+            device_auth: None,
+            publish_modal: None,
+        }
+    }
 }
 
 // ── Agents Section Projections (Phase 2) ─────────────────────────────────────
@@ -3269,5 +3322,22 @@ pub fn reasoning_effort_label(effort: ProviderReasoningEffortLevel) -> &'static 
         ProviderReasoningEffortLevel::High => "high",
         ProviderReasoningEffortLevel::Xhigh => "xhigh",
         ProviderReasoningEffortLevel::Max => "max",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PluginsSlice;
+
+    #[test]
+    fn plugins_slice_defaults_to_local_authority_and_supports_remote_flag() {
+        let local = PluginsSlice::default();
+        assert!(local.is_local_authority);
+
+        let remote = PluginsSlice {
+            is_local_authority: false,
+            ..PluginsSlice::default()
+        };
+        assert!(!remote.is_local_authority);
     }
 }

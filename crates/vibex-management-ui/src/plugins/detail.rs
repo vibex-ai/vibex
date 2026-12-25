@@ -195,6 +195,7 @@ pub fn render_plugin_detail_workbench(
         ),
         PluginDetailTab::Settings => render_settings_tab(
             installed_detail.expect("settings tab requires installed detail"),
+            plugins.is_local_authority,
             local,
             locale,
             theme,
@@ -946,6 +947,7 @@ fn render_overview_tab(
 
 fn render_settings_tab(
     detail: &PluginDetailResponse,
+    is_local: bool,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
@@ -1058,7 +1060,14 @@ fn render_settings_tab(
             .as_ref()
             .and_then(|s| s.account_label.as_deref())
             .filter(|s| !s.trim().is_empty());
-        let subtitle = if connected {
+        let subtitle = if !is_local {
+            locale.tr_fmt(
+                "Browser OAuth authorization for {provider} is only available on a local Vibex runtime. You can still configure an API token below.",
+                "{provider} 的浏览器 OAuth 授权仅支持本地 Vibex 运行时；你仍可在下方手动配置 API Token。",
+                "{provider} 的瀏覽器 OAuth 授權僅支援本機 Vibex 執行環境；你仍可在下方手動設定 API Token。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        } else if connected {
             match account_label {
                 Some(label) => locale.tr_fmt(
                     "Connected as {label}. OAuth tokens are stored in your OS Keychain and injected only by the host proxy.",
@@ -1100,7 +1109,7 @@ fn render_settings_tab(
                 .child(secondary_btn(
                     locale.tr("Disconnect", "断开连接", "中斷連線"),
                     None,
-                    false,
+                    !is_local,
                     false,
                     28.0,
                     theme,
@@ -1120,7 +1129,7 @@ fn render_settings_tab(
                     &[("provider", oauth.provider_name.clone())],
                 ),
                 Some(icons::check()),
-                false,
+                !is_local,
                 28.0,
                 theme,
                 move || {

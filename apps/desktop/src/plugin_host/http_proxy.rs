@@ -20,7 +20,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use url::Url;
 use vibex_config_switch::PluginConfigService;
-use vibex_core::{PluginId, is_valid_plugin_public_https_url};
+use vibex_core::{PluginId, PluginOAuthContribution, is_valid_plugin_public_https_url};
 
 use super::sandbox::EffectivePluginGrants;
 
@@ -28,6 +28,32 @@ const MAX_PROXY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROXY_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const MAX_TIMEOUT_MS: u64 = 30_000;
+
+/// Matches `host` against an exact host or leading-wildcard pattern (`*.example.com`).
+///
+/// Security guards:
+/// - Bare `*` and TLD-only wildcards such as `*.com` (suffix without `.`) are rejected.
+/// - `*.example.com` matches `api.example.com` and `a.b.example.com`, but NEVER
+///   matches bare `example.com` or suffix-spoofed `evilexample.com`.
+pub fn host_matches_pattern(pattern: &str, host: &str) -> bool {
+    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let target = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if pat.is_empty() || target.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        if suffix.is_empty() || !suffix.contains('.') || suffix.contains('*') {
+            return false;
+        }
+        return target.len() > suffix.len() + 1
+            && target.ends_with(suffix)
+            && target.as_bytes()[target.len() - suffix.len() - 1] == b'.';
+    }
+    if pat.contains('*') {
+        return false;
+    }
+    pat == target
+}
 
 /// Checks whether `(host, method, path)` is permitted by `grants`.
 pub fn is_http_request_allowed(
@@ -41,12 +67,12 @@ pub fn is_http_request_allowed(
     if grants
         .allowed_http_hosts
         .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(&host_lc))
+        .any(|allowed| host_matches_pattern(allowed, &host_lc))
     {
         return true;
     }
     for rule in &grants.allowed_http_rules {
-        if !rule.host.eq_ignore_ascii_case(&host_lc) {
+        if !host_matches_pattern(&rule.host, &host_lc) {
             continue;
         }
         let method_ok = rule.methods.is_empty()
@@ -76,6 +102,7 @@ pub async fn execute_plugin_http_request(
     home_dir: Option<&Path>,
     plugin_id: &PluginId,
     grants: &EffectivePluginGrants,
+    oauth: Option<&PluginOAuthContribution>,
     params: &Value,
 ) -> Result<Value, String> {
     let raw_url = params
@@ -111,6 +138,19 @@ pub async fn execute_plugin_http_request(
             "permission/plugin_network_denied: `{method_str} {host}{}` is not allowed by approved network capabilities",
             parsed.path()
         ));
+    }
+
+    let uses_oauth = params
+        .get("headers")
+        .and_then(Value::as_object)
+        .is_some_and(|headers| {
+            headers
+                .values()
+                .filter_map(Value::as_str)
+                .any(|v| v.contains("${oauth:"))
+        });
+    if uses_oauth && let (Some(dir), Some(oauth_cfg)) = (home_dir, oauth) {
+        super::oauth::ensure_fresh_plugin_oauth_access_token(dir, plugin_id, oauth_cfg).await?;
     }
 
     let service = home_dir.map(|dir| PluginConfigService::new(dir, dir.join("vibex.db")));
@@ -253,4 +293,79 @@ pub async fn execute_plugin_http_request(
         "body": text,
         "json": parsed_json,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use vibex_core::PluginHttpRule;
+
+    #[test]
+    fn host_matches_pattern_handles_exact_and_safe_wildcards() {
+        assert!(host_matches_pattern("api.github.com", "API.GITHUB.COM"));
+        assert!(host_matches_pattern("*.github.com", "api.github.com"));
+        assert!(host_matches_pattern(
+            "*.github.com",
+            "uploads.api.github.com"
+        ));
+
+        // Must NOT match bare domain, suffix spoof, or TLD/broad wildcards.
+        assert!(!host_matches_pattern("*.github.com", "github.com"));
+        assert!(!host_matches_pattern("*.github.com", "evilgithub.com"));
+        assert!(!host_matches_pattern("*.com", "api.com"));
+        assert!(!host_matches_pattern("*", "api.github.com"));
+        assert!(!host_matches_pattern("api.*.com", "api.github.com"));
+    }
+
+    #[test]
+    fn is_http_request_allowed_respects_wildcard_rules_methods_and_prefixes() {
+        let grants = EffectivePluginGrants {
+            clipboard: false,
+            notifications: false,
+            max_windows: 0,
+            allowed_host_rpcs: BTreeSet::new(),
+            allowed_http_hosts: vec!["*.linear.app".to_owned()],
+            allowed_http_rules: vec![PluginHttpRule {
+                host: "*.github.com".to_owned(),
+                methods: vec!["GET".to_owned(), "POST".to_owned()],
+                path_prefixes: vec!["/repos/".to_owned()],
+            }],
+            allowed_sockets: Vec::new(),
+            allowed_open_url_schemes: Vec::new(),
+            has_own_mcp_servers: false,
+            granted_keys: BTreeSet::new(),
+        };
+
+        assert!(is_http_request_allowed(
+            &grants,
+            "api.linear.app",
+            "POST",
+            "/graphql"
+        ));
+        assert!(!is_http_request_allowed(
+            &grants,
+            "linear.app",
+            "POST",
+            "/graphql"
+        ));
+        assert!(is_http_request_allowed(
+            &grants,
+            "api.github.com",
+            "GET",
+            "/repos/vibex/vibex"
+        ));
+        assert!(!is_http_request_allowed(
+            &grants,
+            "api.github.com",
+            "DELETE",
+            "/repos/vibex/vibex"
+        ));
+        assert!(!is_http_request_allowed(
+            &grants,
+            "api.github.com",
+            "GET",
+            "/user"
+        ));
+    }
 }

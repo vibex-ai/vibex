@@ -18852,6 +18852,51 @@ impl VibexWorkbench {
                 CodeWorkbenchEvent::DeleteSideChatRequested { session_id } => {
                     this.confirm_or_delete_side_chat(session_id, window, cx);
                 }
+                CodeWorkbenchEvent::FileSaved { workspace_id, path } => {
+                    this.dispatch_plugin_hook_event(
+                        "file.saved",
+                        serde_json::json!({
+                            "workspaceId": workspace_id.as_str(),
+                            "path": path,
+                        }),
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::OpenPluginCustomEditor {
+                    workspace_id,
+                    plugin_id,
+                    editor_id,
+                    path,
+                } => {
+                    this.open_custom_editor_for_file(
+                        plugin_id.clone(),
+                        editor_id.clone(),
+                        workspace_id.clone(),
+                        path.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::RunPluginFileMenuCommand {
+                    workspace_id,
+                    plugin_id,
+                    command_id,
+                    path,
+                    is_directory,
+                } => {
+                    this.dispatch_plugin_command(
+                        plugin_id,
+                        command_id,
+                        serde_json::json!({
+                            "workspaceId": workspace_id.as_str(),
+                            "path": path,
+                            "isDirectory": is_directory,
+                        }),
+                        window,
+                        cx,
+                    );
+                }
             },
         ));
         agent_subscriptions.push(cx.subscribe(
@@ -20073,6 +20118,17 @@ impl VibexWorkbench {
 
     pub(crate) fn plugin_right_rail_open(&self) -> bool {
         self.right_rail_panel_open()
+    }
+
+    pub(crate) fn plugin_settings_open(&self) -> bool {
+        self.settings_open
+    }
+
+    pub(crate) fn sync_code_workbench_plugin_extensions(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.plugin_slots.workbench_extensions_snapshot();
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.set_plugin_extensions(snapshot, cx);
+        });
     }
 
     /// Synchronizes live workspace, session, and theme snapshots into
@@ -33590,6 +33646,7 @@ impl VibexWorkbench {
         self.computer_panel_active = false;
         self.drop_embedded_phone_panel(true);
         self.plugin_slots.clear_all_for_authority_switch(cx);
+        self.sync_code_workbench_plugin_extensions(cx);
         self.sessions.clear();
         self.delegated_sessions.clear();
         self.side_chat_sessions_by_id.clear();
@@ -55386,11 +55443,32 @@ impl VibexWorkbench {
                 // repaint decide whether a countdown started. The sync only
                 // reads cached state and probes on a backoff, so an ordinary
                 // field change costs a couple of map lookups.
+                let turn_completed_hook_payload = (!hidden
+                    && previous_session.is_some_and(|existing| {
+                        existing.display_state() == AgentSessionState::Running
+                    })
+                    && matches!(
+                        session.display_state(),
+                        AgentSessionState::Idle
+                            | AgentSessionState::NeedsInput
+                            | AgentSessionState::Error
+                    ))
+                .then(|| {
+                    serde_json::json!({
+                        "sessionId": session.id.as_str(),
+                        "workspaceId": session.workspace_id.as_str(),
+                        "state": format!("{:?}", session.display_state()),
+                    })
+                });
                 let turn_revision_changed = !hidden
                     && previous_session.is_none_or(|existing| {
                         existing.state != session.state
                             || existing.updated_at_ms != session.updated_at_ms
                     });
+                if let Some(payload) = turn_completed_hook_payload {
+                    self.plugin_slots
+                        .enqueue_hook_event("session.turnCompleted", payload);
+                }
                 let bot_topic_changed =
                     !hidden && self.bot_shell.sync_home_session_snapshot(&session);
                 // A terminal turn that ended while the reader was elsewhere
@@ -82229,6 +82307,7 @@ impl VibexWorkbench {
         }
         self.settings_open = false;
         self.settings_snapshot = None;
+        self.plugin_slots.active_settings_page = None;
         self.settings_view.update(cx, |settings, _cx| {
             // Freeze NSH snapshot pushes while the dialog's exit animation
             // finishes so clearing undo/notes never flashes the fading surface.
@@ -82299,6 +82378,7 @@ impl VibexWorkbench {
                 settings_focus_handle.focus(window, cx);
             }
             let on_close = workbench.clone();
+            let workbench_for_content = workbench.clone();
             let is_dark = cx.theme().is_dark();
             let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
             let settings_for_content = settings.clone();
@@ -82332,7 +82412,31 @@ impl VibexWorkbench {
                         this.finish_settings_close(cx);
                     });
                 })
-                .content(move |content, _, _| content.min_h_0().child(settings_for_content.clone()))
+                .content(move |content, _, cx| {
+                    let plugin_page = workbench_for_content.upgrade().and_then(|wb| {
+                        wb.read(cx)
+                            .plugin_slots
+                            .render_settings_plugin_page(workbench_for_content.clone(), cx)
+                    });
+                    if let Some(page) = plugin_page {
+                        return content.min_h_0().child(page);
+                    }
+                    let plugin_bar = workbench_for_content.upgrade().and_then(|wb| {
+                        wb.read(cx)
+                            .plugin_slots
+                            .render_settings_plugin_pages_bar(workbench_for_content.clone(), cx)
+                    });
+                    if let Some(bar) = plugin_bar {
+                        content.min_h_0().child(
+                            v_flex()
+                                .size_full()
+                                .child(div().flex_1().min_h_0().child(settings_for_content.clone()))
+                                .child(bar),
+                        )
+                    } else {
+                        content.min_h_0().child(settings_for_content.clone())
+                    }
+                })
         });
         cx.notify();
     }

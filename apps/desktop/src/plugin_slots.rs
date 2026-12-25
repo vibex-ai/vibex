@@ -314,36 +314,79 @@ impl PluginSlotManager {
         self.push_matching_event_hooks("session.changed", &event_payload, cx);
     }
 
-    fn push_matching_event_hooks(&self, event_name: &str, payload: &serde_json::Value, cx: &App) {
-        if crate::is_safe_mode() {
+    fn push_matching_event_hooks(&self, event_name: &str, payload: &serde_json::Value, _cx: &App) {
+        self.enqueue_hook_event(event_name, payload.clone());
+    }
+
+    /// Enqueues a declarative `contributes.hooks` event onto the UI host
+    /// channel when at least one enabled plugin subscribes to `event_name`.
+    pub fn enqueue_hook_event(&self, event_name: &str, payload: serde_json::Value) {
+        if crate::is_safe_mode() || self.loaded_hooks.is_empty() {
             return;
         }
-        for (plugin_id_str, rules) in &self.loaded_hooks {
-            for rule in rules {
-                if rule.event != event_name {
+        let has_match = self
+            .loaded_hooks
+            .values()
+            .any(|rules| rules.iter().any(|rule| rule.event == event_name));
+        if !has_match {
+            return;
+        }
+        let _ = self
+            .host
+            .ui_tx
+            .unbounded_send(PluginUiHostAction::TriggerHook {
+                event_name: event_name.to_owned(),
+                payload,
+            });
+    }
+
+    /// Builds the lightweight custom-editor and `file_tree_context` menu
+    /// projection mirrored into `CodeWorkbench` / `CodeRightRail`.
+    pub(crate) fn workbench_extensions_snapshot(
+        &self,
+    ) -> crate::code_workbench::PluginWorkbenchExtensionsSnapshot {
+        if crate::is_safe_mode() {
+            return crate::code_workbench::PluginWorkbenchExtensionsSnapshot::default();
+        }
+        let mut custom_editors = Vec::new();
+        let mut file_tree_menus = Vec::new();
+        for plugin in &self.installed {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+                continue;
+            }
+            for editor in &plugin.manifest.contributes.custom_editors {
+                custom_editors.push(crate::code_workbench::PluginCustomEditorDescriptor {
+                    plugin_id: plugin.plugin_id.clone(),
+                    plugin_name: plugin.display_name.clone(),
+                    editor_id: editor.id.clone(),
+                    title: editor.title.clone(),
+                    file_patterns: editor.file_patterns.clone(),
+                    priority: editor.priority,
+                });
+            }
+            for menu in &plugin.manifest.contributes.menus {
+                if !menu.location.eq_ignore_ascii_case("file_tree_context") {
                     continue;
                 }
-                for (key, mount) in &self.mounts {
-                    if key.plugin_id.as_str() != plugin_id_str {
-                        continue;
-                    }
-                    if let Some(target_view) = rule.view_id.as_deref()
-                        && key.view_id != target_view
-                    {
-                        continue;
-                    }
-                    mount.read(cx).push_host_event(
-                        "hook.triggered",
-                        json!({
-                            "event": event_name,
-                            "commandId": rule.command,
-                            "viewId": rule.view_id,
-                            "toastMessage": rule.toast_message,
-                            "payload": payload,
-                        }),
-                    );
-                }
+                let title = plugin
+                    .manifest
+                    .contributes
+                    .commands
+                    .iter()
+                    .find(|c| c.id == menu.command)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| menu.command.clone());
+                file_tree_menus.push(crate::code_workbench::PluginFileMenuEntry {
+                    plugin_id: plugin.plugin_id.clone(),
+                    command_id: menu.command.clone(),
+                    title,
+                    when: menu.when.clone(),
+                });
             }
+        }
+        crate::code_workbench::PluginWorkbenchExtensionsSnapshot {
+            custom_editors,
+            file_tree_menus,
         }
     }
 
@@ -1540,14 +1583,119 @@ impl PluginSlotManager {
         )
     }
 
-    /// Renders the active `SettingsPage` plugin view when opened.
+    /// Renders the active `SettingsPage` plugin view with a back-to-settings
+    /// header when opened inside the Settings dialog.
     pub fn render_settings_plugin_page(
         &self,
-        _cx: &mut Context<VibexWorkbench>,
+        workbench: gpui::WeakEntity<VibexWorkbench>,
+        cx: &App,
     ) -> Option<AnyElement> {
         let key = self.active_settings_page.as_ref()?;
         let mount = self.mounts.get(key)?.clone();
-        Some(div().size_full().child(mount).into_any_element())
+        let theme = cx.theme();
+        let page_title = self
+            .find_enabled_view(&key.plugin_id, &key.view_id)
+            .map(|(plugin, view)| format!("{} · {}", plugin.display_name, view.title))
+            .unwrap_or_else(|| key.view_id.clone());
+        let back_wb = workbench;
+        Some(
+            v_flex()
+                .size_full()
+                .bg(theme.background)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(40.0))
+                        .px(px(14.0))
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    Button::new("plugin-settings-page-back")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(locale::text(
+                                            "Back to Settings",
+                                            "返回设置",
+                                            "返回設定",
+                                        ))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = back_wb.update(cx, |this, cx| {
+                                                if let Some(active) =
+                                                    this.plugin_slots.active_settings_page.take()
+                                                    && let Some(m) =
+                                                        this.plugin_slots.mounts.get(&active)
+                                                {
+                                                    m.update(cx, |m, cx| m.set_visible(false, cx));
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child(page_title),
+                                ),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().size_full().child(mount))
+                .into_any_element(),
+        )
+    }
+
+    /// Renders a compact footer strip inside the Settings dialog listing any
+    /// enabled `SettingsPage` plugin views so users can open them in place.
+    pub fn render_settings_plugin_pages_bar(
+        &self,
+        workbench: gpui::WeakEntity<VibexWorkbench>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let entries = self.entries_for_slot(PluginSlotKind::SettingsPage);
+        if entries.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let mut row = h_flex()
+            .w_full()
+            .px(px(16.0))
+            .py(px(8.0))
+            .items_center()
+            .gap(px(8.0))
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(locale::text("Plugin settings:", "插件设置：", "外掛設定：")),
+            );
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let wb = workbench.clone();
+            let pid = entry.key.plugin_id.as_str().to_owned();
+            let vid = entry.key.view_id.clone();
+            let label = format!("{} · {}", entry.plugin_name, entry.view_title);
+            row = row.child(
+                Button::new(("plugin-settings-entry", idx))
+                    .ghost()
+                    .xsmall()
+                    .label(label)
+                    .on_click(move |_, window, cx| {
+                        let _ = wb.update(cx, |this, cx| {
+                            this.open_plugin_view_by_id(&pid, &vid, window, cx);
+                        });
+                    }),
+            );
+        }
+        Some(row.into_any_element())
     }
 }
 
@@ -1771,6 +1919,7 @@ impl VibexWorkbench {
                         return;
                     }
                     let changed_plugins = this.plugin_slots.sync_installed(plugins, grants, cx);
+                    this.sync_code_workbench_plugin_extensions(cx);
                     if !changed_plugins.is_empty() {
                         let keys_to_reload: Vec<PluginSlotKey> = this
                             .plugin_slots
@@ -1888,22 +2037,37 @@ impl VibexWorkbench {
                 }
             }
             PluginSlotKind::SettingsPage => {
-                // Mount SettingsPage inside a bounded floating settings panel
-                // when opened directly from Config Center so it is immediately
-                // interactive without colliding with native Settings sections.
-                if let Err(err) = self.plugin_slots.open_floating_window(
-                    key.clone(),
-                    None,
-                    Some(640.0),
-                    Some(520.0),
-                    backend,
-                    tokio_handle,
-                    reduced_motion,
-                    cx,
-                ) {
-                    window.push_notification((NotificationType::Warning, err), cx);
+                if self.plugin_settings_open() {
+                    if let Some(mount) = self.plugin_slots.ensure_mount(
+                        &key,
+                        backend,
+                        tokio_handle,
+                        reduced_motion,
+                        window,
+                        cx,
+                    ) {
+                        self.plugin_slots.active_settings_page = Some(key);
+                        mount.update(cx, |m, cx| m.set_visible(true, cx));
+                        cx.notify();
+                    }
                 } else {
-                    self.plugin_slots.active_settings_page = Some(key);
+                    // Mount SettingsPage inside a bounded floating settings panel
+                    // when opened directly from Config Center so it is immediately
+                    // interactive without opening the full Settings dialog.
+                    if let Err(err) = self.plugin_slots.open_floating_window(
+                        key.clone(),
+                        None,
+                        Some(640.0),
+                        Some(520.0),
+                        backend,
+                        tokio_handle,
+                        reduced_motion,
+                        cx,
+                    ) {
+                        window.push_notification((NotificationType::Warning, err), cx);
+                    } else {
+                        self.plugin_slots.active_settings_page = Some(key);
+                    }
                 }
             }
             PluginSlotKind::StatusBar => {
@@ -2768,6 +2932,12 @@ fn rasterize_svg_plugin_icon(bytes: &[u8], max_edge: u32) -> Option<Arc<RenderIm
                 {
                     *channel = unpremultiplied.min(255) as u8;
                 }
+            }
+            PluginUiHostAction::TriggerHook {
+                event_name,
+                payload,
+            } => {
+                self.dispatch_plugin_hook_event(&event_name, payload, window, cx);
             }
         }
         pixel.swap(0, 2);

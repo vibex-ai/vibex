@@ -39,6 +39,7 @@ pub fn render_published_workbench(
     let published_list = published_resp.map(|p| p.plugins.as_slice()).unwrap_or(&[]);
     let drafts = published_resp.map(|p| p.drafts.as_slice()).unwrap_or(&[]);
 
+    let is_local = snap.plugins.is_local_authority;
     let b_pub = bridge.clone();
     let b_ai = bridge.clone();
     let trailing = view()
@@ -48,7 +49,7 @@ pub fn render_published_workbench(
         .child(secondary_btn(
             locale.tr("Create with AI", "用 AI 创建插件", "用 AI 建立外掛"),
             Some(icons::sparkles()),
-            false,
+            !is_local,
             true,
             28.0,
             theme,
@@ -57,7 +58,7 @@ pub fn render_published_workbench(
         .child(accent_cta_btn(
             locale.tr("Publish plugin", "发布插件", "發佈外掛"),
             Some(icons::upload()),
-            false,
+            !is_local,
             28.0,
             theme,
             move || b_pub.send(ManagementCommand::OpenPluginPublishModal { source_dir: None }),
@@ -66,6 +67,20 @@ pub fn render_published_workbench(
 
     let dock = workbench_toolbar_dock(switcher, trailing);
     let mut body = view().w_full().flex_col().gap(px(16.0)).child(dock);
+
+    if !is_local {
+        body = body.child(callout_banner(
+            icons::info(),
+            locale.tr(
+                "Connected to a remote runtime: publishing from a local directory requires a local Vibex runtime. You can still view published plugins, change visibility, unlist, or withdraw versions here.",
+                "当前连接的是远程运行时：从本地目录打包发布仅支持本地 Vibex 运行时；远程模式下仍可查看已发布列表、修改可见性、下架或撤回版本。",
+                "目前連線的是遠端執行階段：從本機資料夾打包發佈僅支援本機 Vibex 執行階段；遠端模式下仍可檢視已發佈清單、修改可見性、下架或撤回版本。",
+            ),
+            theme.info,
+            None,
+            theme,
+        ));
+    }
 
     // GitHub Publisher account card (Device Flow, zero Vibex server).
     let account_card = if let Some(acct) = account {
@@ -152,17 +167,19 @@ pub fn render_published_workbench(
                     )
                     .to_string(),
             ),
-            Some(secondary_btn(
-                locale.tr("Publish local folder", "发布本地插件目录", "發佈本機外掛資料夾"),
-                Some(icons::folder()),
-                false,
-                false,
-                30.0,
-                theme,
-                move || {
-                    b_start.send(ManagementCommand::OpenPluginPublishModal { source_dir: None })
-                },
-            )),
+            is_local.then(|| {
+                secondary_btn(
+                    locale.tr("Publish local folder", "发布本地插件目录", "發佈本機外掛資料夾"),
+                    Some(icons::folder()),
+                    false,
+                    false,
+                    30.0,
+                    theme,
+                    move || {
+                        b_start.send(ManagementCommand::OpenPluginPublishModal { source_dir: None })
+                    },
+                )
+            }),
             theme,
         ));
     } else if !published_list.is_empty() {
@@ -230,7 +247,7 @@ pub fn render_published_workbench(
                             .child(secondary_btn(
                                 locale.tr("Publish", "继续发布", "繼續發佈"),
                                 None,
-                                false,
+                                !is_local,
                                 false,
                                 26.0,
                                 theme,

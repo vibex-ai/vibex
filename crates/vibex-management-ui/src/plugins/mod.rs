@@ -374,6 +374,7 @@ fn render_plugins_overview(
             .to_string()
     });
 
+    let is_local = plugins.is_local_authority;
     let b_import = bridge.clone();
     let b_create = bridge.clone();
     let header = workbench_section_header(
@@ -382,11 +383,19 @@ fn render_plugins_overview(
         vec![
             view()
                 .tooltip(tonal_tooltip(
-                    locale.tr(
-                        "Import local folder, .vbxpkg archive, or link",
-                        "导入本地目录、.vbxpkg 压缩包或链接",
-                        "匯入本機資料夾、.vbxpkg 壓縮檔或連結",
-                    ),
+                    if is_local {
+                        locale.tr(
+                            "Import local folder, .vbxpkg archive, or link",
+                            "导入本地目录、.vbxpkg 压缩包或链接",
+                            "匯入本機資料夾、.vbxpkg 壓縮檔或連結",
+                        )
+                    } else {
+                        locale.tr(
+                            "Install plugin from a public https:// .vbxpkg URL",
+                            "通过公开 https:// .vbxpkg 链接安装插件",
+                            "透過公開 https:// .vbxpkg 連結安裝外掛",
+                        )
+                    },
                     theme,
                 ))
                 .child(secondary_btn(
@@ -399,14 +408,32 @@ fn render_plugins_overview(
                     move || b_import.send(ManagementCommand::OpenPluginImportModal),
                 ))
                 .into_element(),
-            accent_cta_btn(
-                locale.tr("Create with AI", "用 AI 创建插件", "用 AI 建立外掛"),
-                Some(icons::sparkles()),
-                false,
-                30.0,
-                theme,
-                move || b_create.send(ManagementCommand::StartCreatePluginWithAi),
-            ),
+            view()
+                .tooltip(tonal_tooltip(
+                    if is_local {
+                        locale.tr(
+                            "Scaffold a new plugin locally with AI",
+                            "用 AI 在本地生成新插件脚手架",
+                            "用 AI 在本機建立新外掛範本",
+                        )
+                    } else {
+                        locale.tr(
+                            "Creating a plugin with AI requires a local Vibex runtime",
+                            "用 AI 创建插件仅支持本地 Vibex 运行时",
+                            "用 AI 建立外掛僅支援本機 Vibex 執行階段",
+                        )
+                    },
+                    theme,
+                ))
+                .child(accent_cta_btn(
+                    locale.tr("Create with AI", "用 AI 创建插件", "用 AI 建立外掛"),
+                    Some(icons::sparkles()),
+                    !is_local,
+                    30.0,
+                    theme,
+                    move || b_create.send(ManagementCommand::StartCreatePluginWithAi),
+                ))
+                .into_element(),
         ],
         theme,
     );
@@ -744,13 +771,20 @@ fn render_discover_view(
                     "暫無符合條件的公開外掛",
                 ),
                 Some(
-                    locale
-                        .tr(
+                    if plugins.is_local_authority {
+                        locale.tr(
                             "Adjust filters or import a local folder / .vbxpkg archive directly.",
                             "可调整筛选条件，或直接导入本地插件目录 / .vbxpkg 安装包。",
                             "可調整篩選條件，或直接匯入本機外掛資料夾 / .vbxpkg 安裝包。",
                         )
-                        .to_string(),
+                    } else {
+                        locale.tr(
+                            "Adjust filters or install from a public https:// .vbxpkg release link.",
+                            "可调整筛选条件，或直接通过公开 https:// .vbxpkg 发布链接安装。",
+                            "可調整篩選條件，或直接透過公開 https:// .vbxpkg 發佈連結安裝。",
+                        )
+                    }
+                    .to_string(),
                 ),
                 Some(secondary_btn(
                     locale.tr("Import plugin", "导入插件", "匯入外掛"),
@@ -1750,26 +1784,33 @@ fn render_import_modal(
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
+    let is_local = snap.plugins.is_local_authority;
     let b_close = bridge.clone();
     let b_folder = bridge.clone();
     let b_archive = bridge.clone();
     let b_check = bridge.clone();
     let b_install = bridge.clone();
 
-    let mut body = view()
-        .w_full()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            text(locale.tr(
+    let mut body = view().w_full().flex_col().gap(px(12.0)).child(
+        text(if is_local {
+            locale.tr(
                 "Load a local plugin directory, a .vbxpkg package archive, or a public https:// release URL.",
                 "加载本地插件目录、.vbxpkg 压缩包，或粘贴公开 https:// 发布链接。",
                 "載入本機外掛資料夾、.vbxpkg 壓縮檔，或貼上公開 https:// 發佈連結。",
-            ))
-            .text_size(px(12.5))
-            .text_color(theme.fg_secondary),
-        )
-        .child(
+            )
+        } else {
+            locale.tr(
+                "Connected to a remote runtime. Paste a public https:// .vbxpkg release URL to install on the host.",
+                "当前连接的是远程运行时，请粘贴公开 https:// .vbxpkg 发布链接以在宿主机安装（远程不支持选择本地目录或本地文件）。",
+                "目前連線的是遠端執行階段，請貼上公開 https:// .vbxpkg 發佈連結以在主機安裝（遠端不支援選擇本機資料夾或本機檔案）。",
+            )
+        })
+        .text_size(px(12.5))
+        .text_color(theme.fg_secondary),
+    );
+
+    if is_local {
+        body = body.child(
             view()
                 .flex_row()
                 .items_center()
@@ -1784,7 +1825,11 @@ fn render_import_modal(
                     move || b_folder.send(ManagementCommand::PickLocalPluginFolder),
                 ))
                 .child(secondary_btn(
-                    locale.tr("Select .vbxpkg archive", "选择 .vbxpkg 压缩包", "選擇 .vbxpkg 壓縮檔"),
+                    locale.tr(
+                        "Select .vbxpkg archive",
+                        "选择 .vbxpkg 压缩包",
+                        "選擇 .vbxpkg 壓縮檔",
+                    ),
                     Some(icons::archive()),
                     false,
                     true,
@@ -1792,21 +1837,31 @@ fn render_import_modal(
                     theme,
                     move || b_archive.send(ManagementCommand::PickLocalPluginArchive),
                 )),
-        )
-        .child(text_field(
-            local.import_path_input,
+        );
+    }
+
+    body = body.child(text_field(
+        local.import_path_input,
+        if is_local {
             locale.tr(
                 "/path/to/plugin-dir or https://.../plugin-1.0.0.vbxpkg",
                 "/本地/插件路径 或 https://.../plugin-1.0.0.vbxpkg",
                 "/本機/外掛路徑 或 https://.../plugin-1.0.0.vbxpkg",
-            ),
-            true,
-            false,
-            true,
-            None,
-            theme,
-            move |val| local.import_path_input.set(val),
-        ));
+            )
+        } else {
+            locale.tr(
+                "https://.../plugin-1.0.0.vbxpkg",
+                "https://.../plugin-1.0.0.vbxpkg",
+                "https://.../plugin-1.0.0.vbxpkg",
+            )
+        },
+        true,
+        false,
+        true,
+        None,
+        theme,
+        move |val| local.import_path_input.set(val),
+    ));
 
     if let Some(report) = snap.plugins.import_report.as_ref() {
         let mut rep_col = view().w_full().flex_col().gap(px(6.0)).child(
@@ -1862,21 +1917,14 @@ fn render_import_modal(
     }
 
     let path_trimmed = local.import_path_input.get().trim().to_string();
-    let can_submit = !path_trimmed.is_empty();
+    let can_submit = if is_local {
+        !path_trimmed.is_empty()
+    } else {
+        vibex_core::is_valid_plugin_public_https_url(&path_trimmed)
+    };
     let b_cancel = bridge;
-    let footer = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(20.0))
-        .py(px(14.0))
-        .border_t_1()
-        .border_color(theme.divider_border)
-        .bg(theme.footer_bg())
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(secondary_btn(
+    let footer_leading = if is_local {
+        secondary_btn(
             locale.tr("Validate package", "运行校验", "執行驗證"),
             Some(icons::shield_check()),
             !can_submit,
@@ -1889,7 +1937,23 @@ fn render_import_modal(
                     b_check.send(ManagementCommand::CheckLocalPlugin { directory: dir });
                 }
             },
-        ))
+        )
+    } else {
+        view().into_element()
+    };
+    let footer = view()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(20.0))
+        .py(px(14.0))
+        .border_t_1()
+        .border_color(theme.divider_border)
+        .bg(theme.footer_bg())
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(footer_leading)
         .child(
             view()
                 .flex_row()

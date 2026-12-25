@@ -121,6 +121,7 @@ impl ManagementCenter {
     pub(super) fn build_plugins_slice(&self) -> PluginsSlice {
         let p = &self.plugins;
         PluginsSlice {
+            is_local_authority: self.runtime.is_some(),
             sub_view: p.sub_view,
             loading: p.loading,
             busy_action: p.busy_action.clone(),

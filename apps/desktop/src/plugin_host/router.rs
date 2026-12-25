@@ -172,6 +172,12 @@ pub enum PluginUiHostAction {
         command_id: String,
         title: String,
     },
+    /// Triggers declarative `contributes.hooks` rules on the main window
+    /// (allowing hooks to fire cleanly without double-borrowing `VibexWorkbench`).
+    TriggerHook {
+        event_name: String,
+        payload: Value,
+    },
 }
 
 /// Namespaced, bounded JSON KV storage strictly isolated per `plugin_id`.
@@ -491,6 +497,12 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .get("path")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            if let Some(rel) = requested_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !vibex_core::is_safe_plugin_relative_path(rel)
+            {
+                call.reject("permission/plugin_capability_denied: unsafe workspace relative path");
+                return;
+            }
             let ws_override = parse_workspace_id(call.data());
             let active_ws = active_workspace_snapshot(ctx);
             if let (Some(backend), Some(handle)) = (&ctx.backend, &ctx.tokio_handle) {
@@ -569,35 +581,36 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 || active_ws
                     .as_ref()
                     .is_some_and(|ws| ws_override.as_ref() == Some(&ws.workspace_id));
-            if targets_active && let Some(ws) = &active_ws {
-                // Verify path confinement locally against the active workspace root.
-                match resolve_confined_workspace_path(&ws.root_path, &rel_path) {
-                    Ok(confined) => {
-                        if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
-                            match read_confined_utf8(&confined) {
-                                Ok(content) => {
-                                    call.resolve(json!({ "path": rel_path, "content": content }))
-                                }
-                                Err(msg) => call.reject(msg),
+            let is_local_authority = ctx.home_dir.is_some() || ctx.backend.is_none();
+            match validate_workspace_relative_path(
+                is_local_authority,
+                targets_active,
+                active_ws.as_ref(),
+                &rel_path,
+            ) {
+                Ok(Some(confined)) => {
+                    if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
+                        match read_confined_utf8(&confined) {
+                            Ok(content) => {
+                                call.resolve(json!({ "path": rel_path, "content": content }))
                             }
-                            return;
+                            Err(msg) => call.reject(msg),
                         }
-                    }
-                    Err(err) => {
-                        ctx.diagnostics.record(
-                            &ctx.plugin_id,
-                            PluginDiagnosticLevel::RpcDenied,
-                            "workspace.readFile",
-                            &err.code,
-                            &err.message,
-                        );
-                        call.reject(format!("{}: {}", err.code, err.message));
                         return;
                     }
                 }
-            } else if !vibex_core::is_safe_plugin_relative_path(&rel_path) {
-                call.reject("permission/plugin_capability_denied: unsafe workspace relative path");
-                return;
+                Ok(None) => {}
+                Err((code, message)) => {
+                    ctx.diagnostics.record(
+                        &ctx.plugin_id,
+                        PluginDiagnosticLevel::RpcDenied,
+                        "workspace.readFile",
+                        &code,
+                        &message,
+                    );
+                    call.reject(format!("{code}: {message}"));
+                    return;
+                }
             }
 
             let Some(workspace_id) = ws_override.or_else(|| active_ws.map(|w| w.workspace_id))
@@ -649,38 +662,40 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 || active_ws
                     .as_ref()
                     .is_some_and(|ws| ws_override.as_ref() == Some(&ws.workspace_id));
-            if targets_active && let Some(ws) = &active_ws {
-                match resolve_confined_workspace_path(&ws.root_path, &rel_path) {
-                    Ok(confined) => {
-                        if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
-                            if let Some(parent) = confined.parent()
-                                && let Err(err) = fs::create_dir_all(parent)
-                            {
-                                call.reject(format!("storage/write_failed: {err}"));
-                                return;
-                            }
-                            match fs::write(&confined, content.as_bytes()) {
-                                Ok(()) => call.resolve(json!({ "ok": true, "path": rel_path })),
-                                Err(err) => call.reject(format!("storage/write_failed: {err}")),
-                            }
+            let is_local_authority = ctx.home_dir.is_some() || ctx.backend.is_none();
+            match validate_workspace_relative_path(
+                is_local_authority,
+                targets_active,
+                active_ws.as_ref(),
+                &rel_path,
+            ) {
+                Ok(Some(confined)) => {
+                    if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
+                        if let Some(parent) = confined.parent()
+                            && let Err(err) = fs::create_dir_all(parent)
+                        {
+                            call.reject(format!("storage/write_failed: {err}"));
                             return;
                         }
-                    }
-                    Err(err) => {
-                        ctx.diagnostics.record(
-                            &ctx.plugin_id,
-                            PluginDiagnosticLevel::RpcDenied,
-                            "workspace.writeFile",
-                            &err.code,
-                            &err.message,
-                        );
-                        call.reject(format!("{}: {}", err.code, err.message));
+                        match fs::write(&confined, content.as_bytes()) {
+                            Ok(()) => call.resolve(json!({ "ok": true, "path": rel_path })),
+                            Err(err) => call.reject(format!("storage/write_failed: {err}")),
+                        }
                         return;
                     }
                 }
-            } else if !vibex_core::is_safe_plugin_relative_path(&rel_path) {
-                call.reject("permission/plugin_capability_denied: unsafe workspace relative path");
-                return;
+                Ok(None) => {}
+                Err((code, message)) => {
+                    ctx.diagnostics.record(
+                        &ctx.plugin_id,
+                        PluginDiagnosticLevel::RpcDenied,
+                        "workspace.writeFile",
+                        &code,
+                        &message,
+                    );
+                    call.reject(format!("{code}: {message}"));
+                    return;
+                }
             }
 
             let Some(workspace_id) = ws_override.or_else(|| active_ws.map(|w| w.workspace_id))
@@ -726,9 +741,15 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .and_then(Value::as_u64)
                 .map(|v| v as u32);
             let active_ws = active_workspace_snapshot(ctx);
+            let is_local_authority = ctx.home_dir.is_some() || ctx.backend.is_none();
             if let Some(ws) = &active_ws {
-                if let Err(err) = resolve_confined_workspace_path(&ws.root_path, &rel_path) {
-                    call.reject(format!("{}: {}", err.code, err.message));
+                if let Err((code, message)) = validate_workspace_relative_path(
+                    is_local_authority,
+                    true,
+                    Some(ws),
+                    &rel_path,
+                ) {
+                    call.reject(format!("{code}: {message}"));
                     return;
                 }
                 ctx.emit_ui_action(PluginUiHostAction::OpenFileAt {
@@ -1500,10 +1521,17 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
             let home_dir = ctx.home_dir.clone();
             let plugin_id = ctx.plugin_id.clone();
             let grants = ctx.grants.clone();
+            let oauth = ctx.manifest.contributes.oauth.clone();
             let params = call.data().clone();
             handle.spawn(async move {
-                match execute_plugin_http_request(home_dir.as_deref(), &plugin_id, &grants, &params)
-                    .await
+                match execute_plugin_http_request(
+                    home_dir.as_deref(),
+                    &plugin_id,
+                    &grants,
+                    oauth.as_ref(),
+                    &params,
+                )
+                .await
                 {
                     Ok(value) => call.resolve(value),
                     Err(err) => call.reject(err),
@@ -1620,6 +1648,29 @@ fn parse_workspace_id(data: &Value) -> Option<WorkspaceId> {
         .and_then(|s| WorkspaceId::parse(s).ok())
 }
 
+fn validate_workspace_relative_path(
+    is_local_authority: bool,
+    targets_active: bool,
+    active_ws: Option<&PluginWorkspaceSnapshot>,
+    rel_path: &str,
+) -> Result<Option<PathBuf>, (String, String)> {
+    if is_local_authority
+        && targets_active
+        && let Some(ws) = active_ws
+    {
+        resolve_confined_workspace_path(&ws.root_path, rel_path)
+            .map(Some)
+            .map_err(|err| (err.code, err.message))
+    } else if vibex_core::is_safe_plugin_relative_path(rel_path) {
+        Ok(None)
+    } else {
+        Err((
+            "permission/plugin_capability_denied".to_owned(),
+            "unsafe workspace relative path".to_owned(),
+        ))
+    }
+}
+
 fn read_confined_utf8(path: &std::path::Path) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|err| format!("storage/read_failed: {err}"))?;
     if !meta.is_file() {
@@ -1633,4 +1684,36 @@ fn read_confined_utf8(path: &std::path::Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|err| format!("storage/read_failed: {err}"))?;
     String::from_utf8(bytes)
         .map_err(|err| format!("validation/not_utf8: file is not valid UTF-8: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_authority_workspace_paths_skip_local_canonicalize_while_rejecting_traversal() {
+        let remote_ws = PluginWorkspaceSnapshot {
+            workspace_id: WorkspaceId::new(),
+            project_name: "remote-linux-repo".to_owned(),
+            root_path: PathBuf::from("/nonexistent-remote-host-only/repo"),
+        };
+
+        // Remote authority accepts safe relative paths without touching client disk.
+        let ok = validate_workspace_relative_path(false, true, Some(&remote_ws), "src/main.rs");
+        assert_eq!(ok, Ok(None));
+
+        // Remote authority still rejects path traversal and absolute paths.
+        assert!(
+            validate_workspace_relative_path(false, true, Some(&remote_ws), "../etc/passwd")
+                .is_err()
+        );
+        assert!(
+            validate_workspace_relative_path(false, true, Some(&remote_ws), "/etc/passwd").is_err()
+        );
+
+        // Local authority still runs local disk canonicalize and fails if root is absent.
+        assert!(
+            validate_workspace_relative_path(true, true, Some(&remote_ws), "src/main.rs").is_err()
+        );
+    }
 }
