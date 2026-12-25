@@ -1277,9 +1277,14 @@ impl ManagementCenter {
         }
     }
 
-    /// Clears cached data from the previous authority so switching instances
-    /// never lingers on stale UI before the next refresh starts.
+    /// Clears cached data, in-flight tasks, and transient modals from the
+    /// previous authority across every Config Center section so switching
+    /// instances never leaks stale UI or lets an older authority's async reply
+    /// overwrite the newly bound instance.
     fn reset_for_instance_switch(&mut self, cx: &mut Context<Self>) {
+        if self.plugins.theme_preview.is_some() {
+            self.revert_plugin_theme_preview(None, cx);
+        }
         self.generation = self.generation.saturating_add(1);
         self.refresh_pending = false;
         self.refresh_stage = ManagementRefreshStage::Idle;
@@ -1293,32 +1298,147 @@ impl ManagementCenter {
         self.refresh_task = None;
         self.mutation = None;
         self.mutation_task = None;
+        self.agent_mutations.clear();
+        self.agent_mutation_tasks.clear();
+        self.agent_install_refresh_task = None;
+        self.agent_install_trackers.clear();
+        self.discover_agents_after_refresh = false;
+        self.custom_agent_editor_open = false;
+
+        // Core snapshot & Providers / Gateway state
         self.snapshot = ProviderCenterSnapshot::default();
         self.provider_profiles.clear();
         self.model_provider_agent_ids.clear();
+        self.native_import_preview = None;
         self.agent_profile_states.clear();
+        self.provider_display_order.clear();
         self.projection_states.clear();
         self.health_summaries.clear();
         self.gateway = vibex_core::GatewaySnapshot::default();
+        self.gateway_requests.clear();
+        self.gateway_traffic_requests.clear();
+        self.gateway_requests_has_more = false;
+        self.gateway_requests_loading = false;
+        self.gateway_requests_generation = self.gateway_requests_generation.saturating_add(1);
+        self.gateway_inflight.clear();
+        self.gateway_route_pinned = None;
+        self.gateway_route_trails.clear();
+        self.gateway_requests_reload_task = None;
+        self.gateway_request_load_task = None;
+        self.gateway_failover_prompt = None;
+        self.gateway_token_limit_error = None;
+        self.gateway_refresh_task = None;
+        self.gateway_name_editing = false;
+        self.gateway_name_error = None;
         self.providers.clear();
         self.provider_bindings.clear();
         self.model_routes.clear();
         self.agent_model_route_bindings.clear();
         self.agent_model_source_defaults.clear();
         self.selected_global_provider_id = None;
-        self.nsh.agent_detail_open = false;
-        self.nsh.agent_provider_modal.open = false;
-        self.nsh.native_import_modal_open = false;
-        self.plugins.reset();
+        self.selected_global_route_id = None;
+        self.selected_agent_id = None;
+        self.selected_provider_profile_id = None;
+        self.selected_agent_route_id = None;
+        self.selected_mcp_id = None;
+        self.selected_skill_id = None;
+        self.selected_prompt_id = None;
+        self.catalog_status = None;
+        self.revealed_provider_keys.clear();
+        self.revealing_provider_key = None;
+        self.provider_key_reveal_task = None;
         self.profile_secret_task = None;
         self.provider_create_page_open = false;
         self.route_group_page_open = false;
+        self.provider_model_edit_id = None;
+        self.provider_model_capability_task = None;
+        self.provider_endpoint_probes = None;
+        self.provider_endpoint_probes_profile = None;
+        self.model_capability_suggestion = None;
+        self.model_capability_task = None;
         self.pending_provider_bindings.clear();
         self.pending_provider_unbinds.clear();
         self.pending_provider_deletes.clear();
+        self.workspace_selecting = false;
+        self.workspace_selected_providers.clear();
+        self.workspace_selected_routes.clear();
+        self.native_import_picker = None;
+        self.native_import_empty_note = None;
+        self.native_import_generation = self.native_import_generation.wrapping_add(1);
+        self.native_import_target = None;
+
+        // MCP / Skill / Prompt transient editors, discoveries, and markets
+        self.mcp_import_open = false;
+        self.mcp_editor_open = false;
+        self.editing_mcp_server_id = None;
+        self.mcp_discovery = None;
+        self.mcp_validation = None;
+        self.mcp_market_entries.clear();
+        self.mcp_market_total = 0;
+        self.mcp_market_page = 1;
+        self.mcp_market_has_more = false;
+        self.mcp_market_next_cursor = None;
+        self.mcp_market_icon_pending.clear();
+        self.mcp_market_loading = false;
+        self.mcp_market_error = None;
+        self.mcp_market_generation = self.mcp_market_generation.wrapping_add(1);
+        self.cancel_mcp_market_auto_search();
+        self.mcp_market_install_target = None;
+
+        self.skill_import_open = false;
+        self.skill_editor_open = false;
+        self.editing_skill_id = None;
+        self.skill_discovery = None;
+        self.skill_validation = None;
+        self.skill_market_entries.clear();
+        self.skill_market_page = 1;
+        self.skill_market_loading = false;
+        self.skill_market_error = None;
+        self.skill_market_generation = self.skill_market_generation.wrapping_add(1);
+        self.cancel_skill_market_auto_search();
+        self.skill_market_next_cursor = None;
+        self.skill_market_loading_more = false;
+        self.skill_market_install_target = None;
+        self.skill_market_document = None;
+        self.skill_market_preview_loading = false;
+        self.skill_market_install_armed = false;
+        self.skill_market_icon_pending.clear();
+
+        // Plugins & NSH bridge caches / modals
+        self.plugins.reset_for_instance_switch();
+        self.nsh.agent_detail_open = false;
+        self.nsh.agent_provider_modal.open = false;
+        self.nsh.native_import_modal_open = false;
+        self.nsh.auth_terminal_modal_open = false;
+        self.nsh.last_auth_terminal_id = None;
+        self.nsh.model_import_modal = None;
+        self.nsh.model_import_catalog.clear();
+        self.nsh.create_preset_id = None;
+        self.nsh.create_fetching_models = false;
+        self.nsh.create_fetch_generation = self.nsh.create_fetch_generation.wrapping_add(1);
+        self.nsh.create_fetched_models.clear();
+        self.nsh.market_icon_data_uris.clear();
+        self.nsh.bump_prompt_editor();
+
+        // Agent authentication flows
         self.agent_auth_generation = self.agent_auth_generation.saturating_add(1);
         self.agent_auth_task = None;
+        self.agent_auth_operations.clear();
+        self.agent_auth_operation_tasks.clear();
+        self.agent_auth_cancel_tasks.clear();
+        self.agent_auth_terminal_monitor_task = None;
         self.clear_agent_auth_terminal(cx);
+        self.agent_auth_terminal_surface = None;
+        self.agent_auth_terminal_surface_pending = None;
+        self.agent_auth_terminal_surface_task = None;
+        self.agent_auth_browser_handoff_task = None;
+        self.agent_auth_browser_handoff = None;
+        self.agent_auth_browser_handoff_operation_id = None;
+        self.agent_auth_callback_bridge = None;
+        self.agent_auth_callback_bridge_error = None;
+        self.agent_auth_callback_submitting = false;
+        self.agent_auth_callback_submit_task = None;
+        self.agent_auth_callback_submit_error = None;
         self.agent_auth_scope = None;
         self.agent_auth_catalog = None;
         self.agent_auth_context = None;
@@ -1328,10 +1448,41 @@ impl ManagementCenter {
         self.agent_auth_error = None;
         self.agent_auth_inputs.clear();
         self.agent_auth_clear_values.clear();
+
         self.error = None;
         self.notice = None;
         self.nsh.clear_inline_feedback();
         cx.notify();
+    }
+
+    /// Re-hydrates all Config Center data for the newly bound authority:
+    /// core Agents/Providers/MCP/Skills/Prompts snapshot, installed plugin
+    /// state (for nav badges & Discover installed status), plus whichever
+    /// secondary view is currently active on screen.
+    fn rehydrate_for_bound_authority(&mut self, cx: &mut Context<Self>) {
+        self.refresh(cx);
+        match self.navigation.active {
+            ManagementSection::Plugins => self.open_plugins_section(cx),
+            ManagementSection::Mcp => {
+                self.refresh_plugins_installed(cx);
+                if self.mcp_market_open {
+                    self.open_mcp_market(cx);
+                }
+            }
+            ManagementSection::Skills => {
+                self.refresh_plugins_installed(cx);
+                if self.skill_market_open {
+                    self.open_skill_market(cx);
+                }
+            }
+            ManagementSection::PromptsHooks => {
+                self.refresh_plugins_installed(cx);
+                self.nsh.bump_prompt_editor();
+            }
+            _ => {
+                self.refresh_plugins_installed(cx);
+            }
+        }
     }
 
     /// Records the local desktop home directory so live theme try-on previews
@@ -1354,7 +1505,7 @@ impl ManagementCenter {
         )));
         self.backend = Some(backend);
         self.reset_for_instance_switch(cx);
-        self.refresh(cx);
+        self.rehydrate_for_bound_authority(cx);
     }
 
     /// Adopt the shared Agent ordering maintained by the workbench so the
@@ -1505,7 +1656,7 @@ impl ManagementCenter {
         self.error = None;
         self.notice = None;
         if runtime_changed || (self.snapshot.agents.is_empty() && !self.loading) {
-            self.refresh(cx);
+            self.rehydrate_for_bound_authority(cx);
         }
     }
 
@@ -1537,7 +1688,7 @@ impl ManagementCenter {
         self.clear_agent_auth_terminal(cx);
         self.nsh.stop(cx);
         self.nsh.market_icon_data_uris.clear();
-        self.plugins.reset();
+        self.plugins.reset_for_instance_switch();
         self.runtime = None;
         self.backend = None;
         self.generation = self.generation.saturating_add(1);
@@ -1621,10 +1772,33 @@ impl ManagementCenter {
         mode: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        self.set_pairing_context_inner(workspace, workspace_id, session_id, mode, true, cx);
+    }
+
+    pub fn set_pairing_context_without_refresh(
+        &mut self,
+        workspace: Option<String>,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        session_id: Option<String>,
+        mode: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_pairing_context_inner(workspace, workspace_id, session_id, mode, false, cx);
+    }
+
+    fn set_pairing_context_inner(
+        &mut self,
+        workspace: Option<String>,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        session_id: Option<String>,
+        mode: impl Into<String>,
+        refresh_if_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
         let default_scope_changed = self.pairing_workspace_id != workspace_id;
         self.pairing = PairingContextProjection::new(workspace, session_id, mode);
         self.pairing_workspace_id = workspace_id;
-        if default_scope_changed && self.runtime.is_some() {
+        if refresh_if_changed && default_scope_changed && self.backend.is_some() {
             self.refresh(cx);
         } else {
             cx.notify();
@@ -3666,6 +3840,12 @@ impl ManagementCenter {
     pub fn trigger_manual_refresh(&mut self, cx: &mut Context<Self>) {
         self.nsh.clear_inline_feedback();
         self.refresh(cx);
+        self.refresh_plugins_installed(cx);
+        if self.navigation.active == ManagementSection::Plugins
+            && self.plugins.sub_view == vibex_management_ui::PluginsSubView::Discover
+        {
+            self.search_plugin_market_inner(false, true, cx);
+        }
         cx.notify();
     }
 
@@ -19036,6 +19216,62 @@ mod auto_include_tests {
             );
             assert!(!center.details_ready);
             assert!(center.refresh_task.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn reset_for_instance_switch_preserves_diagnostics_bumps_generations_and_clears_section_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        center.update(cx, |center, cx| {
+            let diagnostics = crate::plugin_host::PluginDiagnosticsRegistry::default();
+            center.set_plugin_diagnostics(diagnostics);
+            center.plugins.sub_view = vibex_management_ui::PluginsSubView::Installed;
+            center.plugins.initialized = true;
+            center.plugins.error = Some("old instance error".to_owned());
+            center.nsh.market_icon_data_uris.insert(
+                "plugin:old".to_owned(),
+                "data:image/svg+xml;base64,AA==".to_owned(),
+            );
+            center.gateway_requests_loading = true;
+            center.mcp_market_loading = true;
+            center.skill_market_loading = true;
+            center.mcp_editor_open = true;
+            center.skill_editor_open = true;
+
+            let prev_auth_gen = center.plugins.authority_generation;
+            let prev_market_gen = center.plugins.market_generation;
+            let prev_mcp_gen = center.mcp_market_generation;
+            let prev_skill_gen = center.skill_market_generation;
+            let prev_gw_gen = center.gateway_requests_generation;
+
+            center.reset_for_instance_switch(cx);
+
+            assert!(
+                center.plugins.diagnostics.is_some(),
+                "host diagnostics registry must survive instance switches"
+            );
+            assert_eq!(
+                center.plugins.sub_view,
+                vibex_management_ui::PluginsSubView::Installed,
+                "active plugins sub-view must stay on the tab the user was inspecting"
+            );
+            assert!(!center.plugins.initialized);
+            assert!(center.plugins.error.is_none());
+            assert!(center.nsh.market_icon_data_uris.is_empty());
+            assert!(center.plugins.authority_generation > prev_auth_gen);
+            assert!(center.plugins.market_generation > prev_market_gen);
+            assert!(center.mcp_market_generation > prev_mcp_gen);
+            assert!(center.skill_market_generation > prev_skill_gen);
+            assert!(center.gateway_requests_generation > prev_gw_gen);
+            assert!(!center.gateway_requests_loading);
+            assert!(!center.mcp_market_loading);
+            assert!(!center.skill_market_loading);
+            assert!(!center.mcp_editor_open);
+            assert!(!center.skill_editor_open);
         });
     }
 }

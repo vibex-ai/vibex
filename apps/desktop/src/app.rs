@@ -19037,11 +19037,15 @@ impl VibexWorkbench {
                 ManagementEvent::OpenComputerSettings => {}
                 ManagementEvent::OpenPluginView { .. } => {}
                 ManagementEvent::PluginsCatalogChanged => {
-                    this.refresh_plugin_slots(cx);
+                    if this.management_matches_active_authority() {
+                        this.refresh_plugin_slots(cx);
+                    }
                 }
                 ManagementEvent::PluginSettingsChanged { plugin_id } => {
-                    this.plugin_slots
-                        .notify_plugin_settings_changed(plugin_id, cx);
+                    if this.management_matches_active_authority() {
+                        this.plugin_slots
+                            .notify_plugin_settings_changed(plugin_id, cx);
+                    }
                 }
                 ManagementEvent::ThemeAppearanceChanged
                 | ManagementEvent::ApplyPluginTheme { .. } => {}
@@ -27146,13 +27150,15 @@ impl VibexWorkbench {
         }
 
         let pending_candidates = event.pending_candidates;
-        self.management_view.update(cx, |management, cx| {
-            management.apply_background_plugin_governance(
-                pending_candidates,
-                has_quarantines || has_updates,
-                cx,
-            );
-        });
+        if self.management_targets_local_runtime() {
+            self.management_view.update(cx, |management, cx| {
+                management.apply_background_plugin_governance(
+                    pending_candidates,
+                    has_quarantines || has_updates,
+                    cx,
+                );
+            });
+        }
 
         if has_quarantines {
             let summary_list = event
@@ -38332,6 +38338,20 @@ impl VibexWorkbench {
         }
     }
 
+    fn management_matches_active_authority(&self) -> bool {
+        let config_target = self
+            .config_bound_runtime_id
+            .as_deref()
+            .unwrap_or(LOCAL_RUNTIME_ID);
+        config_target == self.runtime_registry.active_runtime_id()
+    }
+
+    fn management_targets_local_runtime(&self) -> bool {
+        self.config_bound_runtime_id
+            .as_deref()
+            .is_none_or(|id| id == LOCAL_RUNTIME_ID)
+    }
+
     /// Rebinds Management Center, Forge Hub, and Instance-Scoped Settings
     /// subviews to the currently resolved configuration target runtime.
     fn sync_config_target_views(&mut self, cx: &mut Context<Self>) {
@@ -38355,29 +38375,33 @@ impl VibexWorkbench {
                     Some(Arc::new(facade.clone())),
                     self.plugin_tokio_handle(cx),
                 );
+                self.config_bound_runtime_id = binding_key;
+                self.sync_management_pairing_context_inner(false, cx);
                 self.management_view
                     .update(cx, |management, cx| management.set_runtime(runtime, cx));
                 self.forge_hub_view
                     .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
-                self.config_bound_runtime_id = binding_key;
             } else if let Some(facade) = self.backend_facade_for_runtime(LOCAL_RUNTIME_ID) {
+                self.config_bound_runtime_id = binding_key;
+                self.sync_management_pairing_context_inner(false, cx);
                 self.management_view.update(cx, |management, cx| {
                     management.set_backend(facade.clone(), cx)
                 });
                 self.forge_hub_view
                     .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
-                self.config_bound_runtime_id = binding_key;
             }
         } else if let Some(facade) = self.backend_facade_for_runtime(&target_id) {
+            self.config_bound_runtime_id = binding_key;
+            self.sync_management_pairing_context_inner(false, cx);
             self.management_view.update(cx, |management, cx| {
                 management.set_backend(facade.clone(), cx)
             });
             self.forge_hub_view
                 .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
-            self.config_bound_runtime_id = binding_key;
         }
 
         if self.config_bound_runtime_id.as_deref() == Some(target_id.as_str()) {
+            self.sync_agent_tool_state(cx);
             // `sync_config_target_views` can run while `FoundationSettings` is
             // already leased on the call stack (e.g. navigating from Settings
             // to Management Center), so defer the settings refresh until the
@@ -55912,27 +55936,33 @@ impl VibexWorkbench {
                             self.reload_settings_theme_palette_cards(cx);
                             self.sync_workbench_window_backdrop_from_handle(cx);
                         }
-                        self.management_view.update(cx, |management, cx| {
-                            management.refresh_plugins_from_runtime_event(true, cx);
-                        });
+                        if self.management_matches_active_authority() {
+                            self.management_view.update(cx, |management, cx| {
+                                management.refresh_plugins_from_runtime_event(true, cx);
+                            });
+                        }
                     }
                     vibex_core::RemotePluginChangedEvent::SettingsChanged { plugin_id } => {
                         self.plugin_slots
                             .notify_plugin_settings_changed(plugin_id.as_str(), cx);
-                        self.management_view.update(cx, |management, cx| {
-                            management.refresh_plugins_from_runtime_event(false, cx);
-                        });
+                        if self.management_matches_active_authority() {
+                            self.management_view.update(cx, |management, cx| {
+                                management.refresh_plugins_from_runtime_event(false, cx);
+                            });
+                        }
                     }
                 }
                 false
             }
             DesktopEvent::ModelGateway(event) => {
                 // Only the Config Center draws a running request, so the work
-                // is forwarded there and the workbench itself does not repaint:
-                // a request starting is not a reason to redraw the timeline.
-                self.management_view.update(cx, |management, cx| {
-                    management.apply_gateway_event(event.clone(), cx)
-                });
+                // is forwarded there only when Config Center targets the same
+                // authority that emitted this event.
+                if self.management_matches_active_authority() {
+                    self.management_view.update(cx, |management, cx| {
+                        management.apply_gateway_event(event.clone(), cx)
+                    });
+                }
                 // A failover prompt is the one gateway event the conversation
                 // itself has to show: it is a question about the turn that is
                 // running, and its answer decides how that turn is served.
@@ -80211,31 +80241,46 @@ impl VibexWorkbench {
     }
 
     fn sync_management_pairing_context(&mut self, cx: &mut Context<Self>) {
-        let context = self
-            .selected_session()
-            .map(|session| {
-                (
-                    Some(session.workspace_root.clone()),
-                    Some(session.workspace_id.clone()),
-                    Some(session.id.as_str().to_string()),
-                    session.workspace_mode,
-                )
-            })
-            .or_else(|| {
-                let selected_workspace_id =
-                    self.ui_state.workbench.selected_workspace_id.as_deref()?;
-                self.workspaces
-                    .iter()
-                    .find(|(_, workspace)| workspace.id.as_str() == selected_workspace_id)
-                    .map(|(_, workspace)| {
-                        (
-                            Some(workspace.root_path.clone()),
-                            Some(workspace.id.clone()),
-                            None,
-                            workspace.mode,
-                        )
-                    })
-            });
+        self.sync_management_pairing_context_inner(true, cx);
+    }
+
+    fn sync_management_pairing_context_inner(
+        &mut self,
+        refresh_if_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // A focal session's workspace ID belongs to the workbench's active
+        // authority; when Config Center is targeting a different instance, use
+        // that target instance's global scope instead of sending a foreign
+        // workspace ID across authorities.
+        let context = if self.management_matches_active_authority() {
+            self.selected_session()
+                .map(|session| {
+                    (
+                        Some(session.workspace_root.clone()),
+                        Some(session.workspace_id.clone()),
+                        Some(session.id.as_str().to_string()),
+                        session.workspace_mode,
+                    )
+                })
+                .or_else(|| {
+                    let selected_workspace_id =
+                        self.ui_state.workbench.selected_workspace_id.as_deref()?;
+                    self.workspaces
+                        .iter()
+                        .find(|(_, workspace)| workspace.id.as_str() == selected_workspace_id)
+                        .map(|(_, workspace)| {
+                            (
+                                Some(workspace.root_path.clone()),
+                                Some(workspace.id.clone()),
+                                None,
+                                workspace.mode,
+                            )
+                        })
+                })
+        } else {
+            None
+        };
         let (workspace, workspace_id, session_id, workspace_mode) =
             context.unwrap_or((None, None, None, WorkspaceMode::CurrentCheckout));
         let mode = match workspace_mode {
@@ -80243,7 +80288,17 @@ impl VibexWorkbench {
             WorkspaceMode::VibexWorktree => "vibex_worktree",
         };
         self.management_view.update(cx, |management, cx| {
-            management.set_pairing_context(workspace, workspace_id, session_id, mode, cx)
+            if refresh_if_changed {
+                management.set_pairing_context(workspace, workspace_id, session_id, mode, cx);
+            } else {
+                management.set_pairing_context_without_refresh(
+                    workspace,
+                    workspace_id,
+                    session_id,
+                    mode,
+                    cx,
+                );
+            }
         });
     }
 

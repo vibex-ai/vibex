@@ -38,6 +38,9 @@ use crate::plugin_host::PluginDiagnosticsRegistry;
 #[derive(Default)]
 pub(super) struct PluginCenterHostState {
     pub initialized: bool,
+    /// Monotonic generation bumped on every authority/instance switch so
+    /// in-flight async callbacks from a previous instance are dropped.
+    pub authority_generation: u64,
     pub diagnostics: Option<PluginDiagnosticsRegistry>,
     pub sub_view: PluginsSubView,
     pub loading: bool,
@@ -86,14 +89,37 @@ pub(super) struct PluginCenterHostState {
     pub pending_publish_after_auth: Option<Option<String>>,
     pub icon_requested: BTreeSet<String>,
     pub installed_task: Option<Task<()>>,
+    pub published_task: Option<Task<()>>,
     pub market_task: Option<Task<()>>,
     pub detail_task: Option<Task<()>>,
     pub action_task: Option<Task<()>>,
 }
 
 impl PluginCenterHostState {
-    pub fn reset(&mut self) {
-        *self = Self::default();
+    /// Clears all authority-scoped plugin state while preserving host-level
+    /// wiring (`diagnostics`, active `sub_view`) and monotonically bumping
+    /// generation counters so in-flight responses from the previous authority
+    /// cannot race into the newly bound authority.
+    pub fn reset_for_instance_switch(&mut self) {
+        let diagnostics = self.diagnostics.clone();
+        let sub_view = self.sub_view;
+        let next_authority_gen = self.authority_generation.wrapping_add(1);
+        let next_market_gen = self.market_generation.wrapping_add(1);
+        let next_query_nonce = self.market_query_nonce.wrapping_add(1);
+        let next_review_nonce = self.install_review_nonce.wrapping_add(1);
+        let next_import_nonce = self.import_path_nonce.wrapping_add(1);
+        let next_publish_nonce = self.publish_modal_nonce.wrapping_add(1);
+        *self = Self {
+            authority_generation: next_authority_gen,
+            diagnostics,
+            sub_view,
+            market_generation: next_market_gen,
+            market_query_nonce: next_query_nonce,
+            install_review_nonce: next_review_nonce,
+            import_path_nonce: next_import_nonce,
+            publish_modal_nonce: next_publish_nonce,
+            ..Self::default()
+        };
     }
 }
 
@@ -115,6 +141,11 @@ impl ManagementCenter {
             self.plugins.initialized = true;
             self.search_plugin_market(false, cx);
             self.refresh_published_plugins(cx);
+        } else if self.plugins.sub_view == PluginsSubView::Discover
+            && self.plugins.market_entries.is_empty()
+            && !self.plugins.market_loading
+        {
+            self.search_plugin_market(false, cx);
         }
     }
 
@@ -250,6 +281,7 @@ impl ManagementCenter {
                 None
             }
             ManagementCommand::RefreshPluginMarket => {
+                self.refresh_plugins_installed(cx);
                 self.search_plugin_market_inner(false, true, cx);
                 None
             }
@@ -649,6 +681,7 @@ impl ManagementCenter {
             return;
         };
         let target_id = plugin_id_str.to_owned();
+        let auth_gen = self.plugins.authority_generation;
         self.plugins.detail_task = Some(cx.spawn(async move |this, cx| {
             let detail = management_off_thread(cx, async move {
                 backend
@@ -658,7 +691,9 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if this.plugins.selected_detail_id.as_deref() != Some(target_id.as_str()) {
+                if this.plugins.authority_generation != auth_gen
+                    || this.plugins.selected_detail_id.as_deref() != Some(target_id.as_str())
+                {
                     return;
                 }
                 match detail {
@@ -678,6 +713,7 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let auth_gen = self.plugins.authority_generation;
         self.plugins.loading = true;
         cx.notify();
         self.plugins.installed_task = Some(cx.spawn(async move |this, cx| {
@@ -686,6 +722,9 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                if this.plugins.authority_generation != auth_gen {
+                    return;
+                }
                 this.plugins.loading = false;
                 match result {
                     Ok(resp) => {
@@ -709,12 +748,16 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        cx.spawn(async move |this, cx| {
+        let auth_gen = self.plugins.authority_generation;
+        self.plugins.published_task = Some(cx.spawn(async move |this, cx| {
             let result = management_off_thread(cx, async move {
                 backend.plugin().list_my_published_plugins().await
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                if this.plugins.authority_generation != auth_gen {
+                    return;
+                }
                 match result {
                     Ok(resp) => {
                         this.plugins.published = Some(resp);
@@ -727,15 +770,14 @@ impl ManagementCenter {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn search_plugin_market(&mut self, append: bool, cx: &mut Context<Self>) {
         self.search_plugin_market_inner(append, false, cx);
     }
 
-    fn search_plugin_market_inner(
+    pub(super) fn search_plugin_market_inner(
         &mut self,
         append: bool,
         force_refresh: bool,
@@ -747,6 +789,7 @@ impl ManagementCenter {
         if append && (!self.plugins.market_has_more || self.plugins.market_loading_more) {
             return;
         }
+        let auth_gen = self.plugins.authority_generation;
         self.plugins.market_generation = self.plugins.market_generation.wrapping_add(1);
         let generation = self.plugins.market_generation;
         if append {
@@ -786,7 +829,9 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if this.plugins.market_generation != generation {
+                if this.plugins.authority_generation != auth_gen
+                    || this.plugins.market_generation != generation
+                {
                     return;
                 }
                 this.plugins.market_loading = false;
@@ -821,6 +866,7 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let auth_gen = self.plugins.authority_generation;
         for plugin_id in plugin_ids {
             let key = format!("plugin:{}", plugin_id.as_str());
             if self.nsh.market_icon_data_uris.contains_key(&key)
@@ -841,6 +887,9 @@ impl ManagementCenter {
                     let data_uri =
                         format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&icon.bytes));
                     let _ = this.update(cx, |this, cx| {
+                        if this.plugins.authority_generation != auth_gen {
+                            return;
+                        }
                         this.nsh.market_icon_data_uris.insert(key, data_uri);
                         cx.notify();
                     });
@@ -877,6 +926,7 @@ impl ManagementCenter {
         cx.notify();
 
         let preferred_locale = Some(crate::locale::current_locale().tag().to_owned());
+        let auth_gen = self.plugins.authority_generation;
         self.plugins.detail_task = Some(cx.spawn(async move |this, cx| {
             // Phase 1: Resolve local installed plugin detail immediately (~1ms
             // from SQLite + local disk) so installed plugin pages render
@@ -895,7 +945,10 @@ impl ManagementCenter {
             if let Ok(inst) = local_res {
                 let mut still_selected = false;
                 let _ = this.update(cx, |this, cx| {
-                    if this.plugins.selected_detail_id.as_deref() != Some(plugin_id_str.as_str()) {
+                    if this.plugins.authority_generation != auth_gen
+                        || this.plugins.selected_detail_id.as_deref()
+                            != Some(plugin_id_str.as_str())
+                    {
                         return;
                     }
                     still_selected = true;
@@ -926,7 +979,9 @@ impl ManagementCenter {
             .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.plugins.selected_detail_id.as_deref() != Some(plugin_id_str.as_str()) {
+                if this.plugins.authority_generation != auth_gen
+                    || this.plugins.selected_detail_id.as_deref() != Some(plugin_id_str.as_str())
+                {
                     return;
                 }
                 this.plugins.detail_loading = false;
@@ -2524,6 +2579,7 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let auth_gen = self.plugins.authority_generation;
         cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
                 backend
@@ -2535,6 +2591,9 @@ impl ManagementCenter {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                if this.plugins.authority_generation != auth_gen {
+                    return;
+                }
                 if let Ok(status) = res {
                     if status.state == PluginPublisherDeviceAuthState::Authorized {
                         this.plugins.device_auth = None;
