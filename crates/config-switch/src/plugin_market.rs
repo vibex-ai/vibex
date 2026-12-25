@@ -52,6 +52,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const ARCHIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SEARCH_LIMIT: usize = 50;
 const CATALOG_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
+const STALE_FALLBACK_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 const ADVISORY_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -186,8 +187,8 @@ impl PluginConfigService {
         &self,
         req: PluginMarketSearchRequest,
     ) -> VibexResult<PluginMarketSearchResponse> {
-        let loaded = self.load_verified_catalog_cached(false)?;
-        let _ = self.refresh_advisories_and_quarantine_cached(false);
+        let loaded = self.load_verified_catalog_cached(req.force_refresh)?;
+        let _ = self.refresh_advisories_and_quarantine_cached(req.force_refresh);
 
         let query_lower = req.query.trim().to_ascii_lowercase();
         let publisher_filter = req
@@ -1738,7 +1739,12 @@ impl PluginConfigService {
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         if !force_refresh
             && let Some(cached) = &guard.catalog
-            && cached.fetched_at.elapsed() < CATALOG_MEMORY_CACHE_TTL
+            && cached.fetched_at.elapsed()
+                < if cached.stale {
+                    STALE_FALLBACK_RETRY_BACKOFF
+                } else {
+                    CATALOG_MEMORY_CACHE_TTL
+                }
         {
             return Ok(LoadedCatalog {
                 doc: cached.doc.clone(),
@@ -3652,6 +3658,21 @@ mod tests {
         );
         assert_eq!(advisory_hits.load(Ordering::SeqCst), 1);
 
+        // 3b. Explicit `force_refresh: true` bypasses the in-memory TTL cache and fetches fresh data.
+        let forced = svc
+            .search_plugin_market(PluginMarketSearchRequest {
+                force_refresh: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!forced.catalog_stale);
+        assert_eq!(
+            catalog_hits.load(Ordering::SeqCst),
+            2,
+            "force_refresh must bypass the in-memory TTL cache"
+        );
+        assert_eq!(advisory_hits.load(Ordering::SeqCst), 2);
+
         // 4. Fail-closed install: empty `approved_permissions` denies all capabilities.
         svc.install_plugin(
             PluginInstallRequest {
@@ -3727,8 +3748,8 @@ mod tests {
 
         // 7. Explicit `check_plugin_updates()` forces a fresh catalog & advisory check.
         let _ = svc.check_plugin_updates().unwrap();
-        assert_eq!(catalog_hits.load(Ordering::SeqCst), 2);
-        assert_eq!(advisory_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(catalog_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(advisory_hits.load(Ordering::SeqCst), 3);
     }
 
     #[test]

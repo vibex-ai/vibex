@@ -54,6 +54,7 @@ pub(super) struct PluginCenterHostState {
     pub market_total: usize,
     pub market_has_more: bool,
     pub market_next_cursor: Option<String>,
+    pub market_catalog_generated_at_ms: Option<i64>,
     pub market_stale: bool,
     pub market_loading: bool,
     pub market_loading_more: bool,
@@ -135,6 +136,7 @@ impl ManagementCenter {
             market_total: p.market_total,
             market_has_more: p.market_has_more,
             market_next_cursor: p.market_next_cursor.clone(),
+            market_catalog_generated_at_ms: p.market_catalog_generated_at_ms,
             market_stale: p.market_stale,
             market_loading: p.market_loading,
             market_loading_more: p.market_loading_more,
@@ -244,6 +246,10 @@ impl ManagementCenter {
                 self.plugins.market_official_only = official_only;
                 self.plugins.market_sort = sort;
                 self.search_plugin_market(false, cx);
+                None
+            }
+            ManagementCommand::RefreshPluginMarket => {
+                self.search_plugin_market_inner(false, true, cx);
                 None
             }
             ManagementCommand::LoadMorePluginMarket => {
@@ -722,6 +728,15 @@ impl ManagementCenter {
     }
 
     fn search_plugin_market(&mut self, append: bool, cx: &mut Context<Self>) {
+        self.search_plugin_market_inner(append, false, cx);
+    }
+
+    fn search_plugin_market_inner(
+        &mut self,
+        append: bool,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -758,6 +773,7 @@ impl ManagementCenter {
             } else {
                 None
             },
+            force_refresh,
         };
         cx.notify();
         self.plugins.market_task = Some(cx.spawn(async move |this, cx| {
@@ -783,6 +799,7 @@ impl ManagementCenter {
                         this.plugins.market_total = resp.total_matches;
                         this.plugins.market_has_more = resp.has_more;
                         this.plugins.market_next_cursor = resp.next_cursor;
+                        this.plugins.market_catalog_generated_at_ms = resp.catalog_generated_at_ms;
                         this.plugins.market_stale = resp.catalog_stale;
                         this.plugins.market_error = None;
                         this.fetch_plugin_market_icons(ids_to_fetch, cx);

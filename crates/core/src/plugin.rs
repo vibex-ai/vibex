@@ -1773,6 +1773,10 @@ pub struct PluginMarketSearchRequest {
     pub offset: usize,
     #[serde(default)]
     pub cursor: Option<String>,
+    /// When true, bypasses the in-memory marketplace catalog cache and forces
+    /// a fresh signed catalog fetch from configured endpoints.
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

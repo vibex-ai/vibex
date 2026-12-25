@@ -557,6 +557,23 @@ fn render_discover_view(
         },
     );
 
+    let b_refresh = bridge.clone();
+    let refresh_btn = ghost_btn(
+        if plugins.market_loading {
+            locale.tr("Refreshing...", "刷新中...", "重新整理中...")
+        } else {
+            locale.tr("Refresh", "刷新", "重新整理")
+        },
+        Some(icons::refresh()),
+        false,
+        plugins.market_loading,
+        28.0,
+        theme,
+        move || {
+            b_refresh.send(ManagementCommand::RefreshPluginMarket);
+        },
+    );
+
     let left_controls = view()
         .flex_row()
         .flex_wrap()
@@ -566,6 +583,7 @@ fn render_discover_view(
         .child(toolbar_divider(theme))
         .child(trust_toggle)
         .child(sort_btn)
+        .child(refresh_btn)
         .into_element();
 
     let b_search = bridge.clone();
@@ -657,31 +675,54 @@ fn render_discover_view(
             Some(secondary_btn(
                 locale.tr("Retry", "重试", "重試"),
                 Some(icons::refresh()),
-                false,
+                plugins.market_loading,
                 false,
                 26.0,
                 theme,
                 move || {
-                    b_retry.send(ManagementCommand::SearchPluginMarket {
-                        query: local.market_query.get_untracked(),
-                        category: cur_category,
-                        official_only: cur_official,
-                        sort: cur_sort,
-                    });
+                    b_retry.send(ManagementCommand::RefreshPluginMarket);
                 },
             )),
             theme,
         ));
     } else if plugins.market_stale {
-        body = body.child(callout_banner(
-            icons::info(),
+        let b_stale_refresh = bridge.clone();
+        let over_48h = plugins.market_catalog_generated_at_ms.is_some_and(|ts| {
+            vibex_core::unix_timestamp_ms().saturating_sub(ts)
+                > vibex_core::PLUGIN_CATALOG_MAX_AGE_MS
+        });
+        let stale_message = if over_48h {
             locale.tr(
                 "Showing cached signed catalog (last refresh was over 48 hours ago)",
                 "当前显示本地缓存的签名目录（距上次刷新已超过 48 小时）",
                 "目前顯示本機快取的簽章目錄（距上次重新整理已超過 48 小時）",
-            ),
+            )
+        } else {
+            locale.tr(
+                "Showing locally cached signed catalog; newer plugins may be available",
+                "当前显示本地缓存的签名目录，可能不是最新列表",
+                "目前顯示本機快取的簽章目錄，可能不是最新清單",
+            )
+        };
+        body = body.child(callout_banner(
+            icons::info(),
+            stale_message,
             theme.warning,
-            None,
+            Some(secondary_btn(
+                if plugins.market_loading {
+                    locale.tr("Refreshing...", "刷新中...", "重新整理中...")
+                } else {
+                    locale.tr("Refresh catalog", "刷新目录", "重新整理目錄")
+                },
+                Some(icons::refresh()),
+                plugins.market_loading,
+                false,
+                26.0,
+                theme,
+                move || {
+                    b_stale_refresh.send(ManagementCommand::RefreshPluginMarket);
+                },
+            )),
             theme,
         ));
     }

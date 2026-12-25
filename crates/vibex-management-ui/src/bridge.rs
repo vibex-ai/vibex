@@ -382,6 +382,7 @@ pub struct PluginsSlice {
     pub market_total: usize,
     pub market_has_more: bool,
     pub market_next_cursor: Option<String>,
+    pub market_catalog_generated_at_ms: Option<i64>,
     pub market_stale: bool,
     pub market_loading: bool,
     pub market_loading_more: bool,
@@ -2398,6 +2399,7 @@ pub enum ManagementCommand {
         official_only: bool,
         sort: PluginMarketSort,
     },
+    RefreshPluginMarket,
     LoadMorePluginMarket,
     OpenPluginDetail {
         plugin_id: String,
