@@ -13,7 +13,7 @@
 //! the workbench paints the theme's own page color again.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write as _;
+use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -223,6 +223,109 @@ pub(crate) fn import(source: &Path, home: &Path) -> Result<String, String> {
     )
 }
 
+/// A `Read + Seek` wrapper that caps reads at a fixed byte offset from 0 so
+/// decoders cannot read unboundedly if an open file grows concurrently.
+struct BoundedSeekReader<R> {
+    inner: R,
+    pos: u64,
+    limit: u64,
+}
+
+impl<R> BoundedSeekReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            pos: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for BoundedSeekReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.pos);
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let max_len = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let read = self.inner.read(&mut buf[..max_len])?;
+        self.pos = self.pos.saturating_add(read as u64);
+        Ok(read)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for BoundedSeekReader<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            std::io::SeekFrom::Start(offset) => offset,
+            std::io::SeekFrom::Current(delta) => {
+                self.pos.checked_add_signed(delta).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    )
+                })?
+            }
+            std::io::SeekFrom::End(delta) => {
+                let raw_end = self.inner.seek(std::io::SeekFrom::End(0))?;
+                let bounded_end = raw_end.min(self.limit);
+                bounded_end.checked_add_signed(delta).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    )
+                })?
+            }
+        };
+        let actual = self.inner.seek(std::io::SeekFrom::Start(next))?;
+        self.pos = actual;
+        Ok(actual)
+    }
+}
+
+fn open_verified_source_file(source: &Path) -> Result<std::fs::File, String> {
+    let pre_meta = std::fs::metadata(source)
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    if !pre_meta.is_file() {
+        return Err("the selected path is not a file".to_string());
+    }
+    if pre_meta.len() > BACKGROUND_IMAGE_MAX_SOURCE_BYTES {
+        return Err("the selected image is larger than 32 MB".to_string());
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(source)
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    if !opened_meta.is_file() {
+        return Err("the selected path is not a file".to_string());
+    }
+    if opened_meta.len() > BACKGROUND_IMAGE_MAX_SOURCE_BYTES {
+        return Err("the selected image is larger than 32 MB".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_meta.dev(), pre_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(
+                "could not read the selected file: source changed during import".to_string(),
+            );
+        }
+    }
+    Ok(file)
+}
+
 fn import_with_limits(
     source: &Path,
     home: &Path,
@@ -231,19 +334,13 @@ fn import_with_limits(
     downscale_max_edge: u32,
     max_decode_pixels: u64,
 ) -> Result<String, String> {
-    let metadata = std::fs::metadata(source)
-        .map_err(|error| format!("could not read the selected file: {error}"))?;
-    if !metadata.is_file() {
-        return Err("the selected path is not a file".to_string());
-    }
-    if metadata.len() > BACKGROUND_IMAGE_MAX_SOURCE_BYTES {
-        return Err("the selected image is larger than 32 MB".to_string());
-    }
-    let file = std::fs::File::open(source)
-        .map_err(|error| format!("could not read the selected file: {error}"))?;
-    let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
-        .with_guessed_format()
-        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    let mut file = open_verified_source_file(source)?;
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(BoundedSeekReader::new(
+        &mut file,
+        BACKGROUND_IMAGE_MAX_SOURCE_BYTES,
+    )))
+    .with_guessed_format()
+    .map_err(|error| format!("could not read the selected file: {error}"))?;
     reader.limits(decode_limits());
     let Some(format) = reader.format() else {
         return Err("choose a PNG, JPEG, WebP, GIF, BMP, or TIFF image".to_string());
@@ -261,7 +358,15 @@ fn import_with_limits(
         return Err("the selected image dimensions are too large".to_string());
     }
 
-    let animated_frames = animation_frames(source, format);
+    file.rewind()
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    let animated_frames = animation_frames_from_reader(
+        std::io::BufReader::new(BoundedSeekReader::new(
+            &mut file,
+            BACKGROUND_IMAGE_MAX_SOURCE_BYTES,
+        )),
+        format,
+    );
     if let Some(frames) = animated_frames {
         let total = pixels.checked_mul(u64::from(frames));
         if width > max_stored_edge
@@ -279,13 +384,28 @@ fn import_with_limits(
     let needs_downscale = animated_frames.is_none()
         && (pixels > max_stored_pixels || width > max_stored_edge || height > max_stored_edge);
     if needs_downscale {
-        let (encoded, stored_extension) = decode_and_downscale(source, format, downscale_max_edge)?;
+        file.rewind()
+            .map_err(|error| format!("could not read the selected file: {error}"))?;
+        let (encoded, stored_extension) = decode_and_downscale_from_reader(
+            std::io::BufReader::new(BoundedSeekReader::new(
+                &mut file,
+                BACKGROUND_IMAGE_MAX_SOURCE_BYTES,
+            )),
+            format,
+            downscale_max_edge,
+        )?;
         let digest = format!("{:x}", Sha256::digest(&encoded));
         return install_bytes(home, &digest, stored_extension, &encoded);
     }
 
-    let digest = file_digest(source)?;
-    install_copy(home, &digest, extension, source)
+    file.rewind()
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    install_copy_from_reader(
+        home,
+        extension,
+        &mut file,
+        BACKGROUND_IMAGE_MAX_SOURCE_BYTES,
+    )
 }
 
 fn decode_limits() -> image::Limits {
@@ -294,35 +414,61 @@ fn decode_limits() -> image::Limits {
     limits
 }
 
-fn install_copy(
+fn install_copy_from_reader<R: std::io::Read>(
     home: &Path,
-    digest: &str,
     extension: &str,
-    source: &Path,
+    reader: &mut R,
+    max_source_bytes: u64,
 ) -> Result<String, String> {
-    let file_name = format!("{digest}.{extension}");
     let directory = home.join(BACKGROUND_IMAGE_DIRECTORY);
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("could not create background image storage: {error}"))?;
-    let destination = directory.join(&file_name);
-    if !is_non_empty_file(&destination) {
-        let (temporary, mut dest_file) = create_unique_sibling_temp(&directory, digest)
+    let (temporary, mut dest_file) = create_unique_sibling_temp(&directory, "import")
+        .map_err(|error| format!("could not store the background image: {error}"))?;
+
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut buffer = [0u8; 64 * 1024];
+    let copy_result: Result<(), String> = (|| {
+        loop {
+            let read = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(format!("could not read the selected file: {error}")),
+            };
+            total_bytes = total_bytes.saturating_add(read as u64);
+            if total_bytes > max_source_bytes {
+                return Err("the selected image is larger than 32 MB".to_string());
+            }
+            let chunk = &buffer[..read];
+            hasher.update(chunk);
+            dest_file
+                .write_all(chunk)
+                .map_err(|error| format!("could not store the background image: {error}"))?;
+        }
+        if total_bytes == 0 {
+            return Err("could not read the selected file: source became empty".to_string());
+        }
+        dest_file
+            .sync_all()
             .map_err(|error| format!("could not store the background image: {error}"))?;
-        let copy_result = (|| -> std::io::Result<()> {
-            let mut src_file = std::fs::File::open(source)?;
-            std::io::copy(&mut src_file, &mut dest_file)?;
-            dest_file.sync_all()?;
-            Ok(())
-        })();
-        drop(dest_file);
-        if let Err(error) = copy_result {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(format!("could not store the background image: {error}"));
-        }
-        if let Err(error) = rename_replacing_file(&temporary, &destination) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(format!("could not install the background image: {error}"));
-        }
+        Ok(())
+    })();
+    drop(dest_file);
+    if let Err(error) = copy_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    let digest = format!("{:x}", hasher.finalize());
+    let file_name = format!("{digest}.{extension}");
+    let destination = directory.join(&file_name);
+    if is_non_empty_file(&destination) {
+        let _ = std::fs::remove_file(&temporary);
+    } else if let Err(error) = rename_replacing_file(&temporary, &destination) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("could not install the background image: {error}"));
     }
     Ok(file_name)
 }
@@ -357,16 +503,14 @@ fn install_bytes(
     Ok(file_name)
 }
 
-fn decode_and_downscale(
-    source: &Path,
+fn decode_and_downscale_from_reader<R: std::io::BufRead + std::io::Seek>(
+    buffered: R,
     format: image::ImageFormat,
     max_edge: u32,
 ) -> Result<(Vec<u8>, &'static str), String> {
     use image::ImageDecoder as _;
 
-    let file = std::fs::File::open(source)
-        .map_err(|error| format!("could not read the selected file: {error}"))?;
-    let mut reader = image::ImageReader::with_format(std::io::BufReader::new(file), format);
+    let mut reader = image::ImageReader::with_format(buffered, format);
     reader.limits(decode_limits());
 
     let mut decoder = reader
@@ -430,10 +574,12 @@ fn encode_downscaled(image: &image::DynamicImage) -> Result<(Vec<u8>, &'static s
 /// and reports `None`. The frames are decoded to count them, on the import's
 /// own task rather than the UI thread, and each one is dropped as it is
 /// counted.
-fn animation_frames(source: &Path, format: image::ImageFormat) -> Option<u32> {
+fn animation_frames_from_reader<R: std::io::BufRead + std::io::Seek>(
+    reader: R,
+    format: image::ImageFormat,
+) -> Option<u32> {
     use image::AnimationDecoder as _;
 
-    let reader = std::io::BufReader::new(std::fs::File::open(source).ok()?);
     let frames = match format {
         image::ImageFormat::Gif => image::codecs::gif::GifDecoder::new(reader)
             .ok()?
@@ -451,8 +597,14 @@ fn animation_frames(source: &Path, format: image::ImageFormat) -> Option<u32> {
     (frames > 1).then(|| u32::try_from(frames).ok()).flatten()
 }
 
+fn animation_frames(source: &Path, format: image::ImageFormat) -> Option<u32> {
+    let file = std::fs::File::open(source).ok()?;
+    animation_frames_from_reader(std::io::BufReader::new(file), format)
+}
+
 /// The SHA-256 of a file's bytes, read in chunks so a large wallpaper never has
 /// to be held in memory to be named.
+#[cfg(test)]
 fn file_digest(source: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(source)
         .map_err(|error| format!("could not read the selected file: {error}"))?;
@@ -1597,5 +1749,70 @@ mod tests {
                 "unexpected leftover temp file in backgrounds/blur/: {name}"
             );
         }
+    }
+
+    #[test]
+    fn install_copy_from_reader_bounds_growth_hashes_identically_and_cleans_temps() {
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = write_png(source_dir.path(), "wallpaper.png", 64, 40);
+        let raw_bytes = std::fs::read(&source).unwrap();
+        let expected_digest = file_digest(&source).unwrap();
+
+        // In-bounds streaming copy produces byte-identical content-addressed output.
+        let mut cursor = std::io::Cursor::new(raw_bytes.clone());
+        let file_name =
+            install_copy_from_reader(home.path(), "png", &mut cursor, raw_bytes.len() as u64)
+                .expect("exact-size stream copy should succeed");
+        assert_eq!(file_name, format!("{expected_digest}.png"));
+        assert_eq!(
+            std::fs::read(path(home.path(), &file_name)).unwrap(),
+            raw_bytes
+        );
+
+        // Re-importing identical content cleans up its sibling temp file.
+        let mut second_cursor = std::io::Cursor::new(raw_bytes.clone());
+        let reimported = install_copy_from_reader(
+            home.path(),
+            "png",
+            &mut second_cursor,
+            raw_bytes.len() as u64,
+        )
+        .expect("re-import of identical bytes should succeed");
+        assert_eq!(reimported, file_name);
+
+        // A stream that grows past max_source_bytes mid-read is rejected and leaves zero .tmp files.
+        let oversized = vec![0xABu8; 4096];
+        let mut oversized_cursor = std::io::Cursor::new(oversized);
+        let err = install_copy_from_reader(home.path(), "png", &mut oversized_cursor, 1024)
+            .expect_err("oversized stream must fail");
+        assert_eq!(err, "the selected image is larger than 32 MB");
+
+        let bg_dir = home.path().join(BACKGROUND_IMAGE_DIRECTORY);
+        for entry in std::fs::read_dir(&bg_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp"),
+                "unexpected leftover temp file in backgrounds/: {name}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn import_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let fifo_path = source_dir.path().join("wallpaper.png");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo CString");
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo should succeed");
+
+        let err = import(&fifo_path, home.path()).expect_err("FIFO must be rejected");
+        assert_eq!(err, "the selected path is not a file");
+        assert!(!home.path().join(BACKGROUND_IMAGE_DIRECTORY).exists());
     }
 }

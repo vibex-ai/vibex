@@ -81,6 +81,68 @@ const MARKET_AUTO_SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 static MANAGEMENT_JSON_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_MANAGEMENT_JSON_TEMP_ATTEMPTS: usize = 64;
+const MAX_MANAGEMENT_PREFS_JSON_BYTES: usize = 1024 * 1024;
+
+fn read_management_json_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to read non-regular management JSON file {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "refusing to read non-regular management JSON file {}",
+                path.display()
+            ),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "management JSON file {} exceeds {max_bytes}-byte limit",
+                path.display()
+            ),
+        ));
+    }
+
+    let initial_capacity = (meta.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "management JSON file {} exceeds {max_bytes}-byte limit",
+                path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
 
 fn create_unique_private_management_temp(
     path: &Path,
@@ -8516,7 +8578,7 @@ impl ManagementCenter {
                 .config()
                 .home_dir
                 .join("management-provider-favorites.json");
-            if let Ok(bytes) = std::fs::read(&path)
+            if let Ok(bytes) = read_management_json_bounded(&path, MAX_MANAGEMENT_PREFS_JSON_BYTES)
                 && let Ok(ids) = serde_json::from_slice::<Vec<String>>(&bytes)
             {
                 self.provider_favorites = ids.into_iter().collect();
@@ -8554,7 +8616,7 @@ impl ManagementCenter {
                 .config()
                 .home_dir
                 .join("management-provider-preset-dismissals.json");
-            if let Ok(bytes) = std::fs::read(&path)
+            if let Ok(bytes) = read_management_json_bounded(&path, MAX_MANAGEMENT_PREFS_JSON_BYTES)
                 && let Ok(ids) = serde_json::from_slice::<Vec<String>>(&bytes)
             {
                 self.dismissed_user_presets = ids.into_iter().collect();
@@ -19531,6 +19593,57 @@ mod auto_include_tests {
                     & 0o777,
                 0o600
             );
+        }
+    }
+
+    #[test]
+    fn read_management_json_bounded_validates_files_size_dirs_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("management-provider-favorites.json");
+        let payload = br#"["provider-a","provider-b"]"#;
+        write_management_json_atomic(&target, payload).expect("write valid management json");
+
+        let read_back = read_management_json_bounded(&target, MAX_MANAGEMENT_PREFS_JSON_BYTES)
+            .expect("valid regular file should be read");
+        assert_eq!(read_back, payload);
+
+        // Exact limit succeeds, limit - 1 fails with InvalidData.
+        assert_eq!(
+            read_management_json_bounded(&target, payload.len()).expect("exact limit succeeds"),
+            payload
+        );
+        let oversized_err = read_management_json_bounded(&target, payload.len() - 1)
+            .expect_err("oversized management JSON must be rejected");
+        assert_eq!(oversized_err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Directories are rejected.
+        let sub_dir = dir.path().join("not-a-file.json");
+        std::fs::create_dir(&sub_dir).expect("create directory");
+        let dir_err = read_management_json_bounded(&sub_dir, MAX_MANAGEMENT_PREFS_JSON_BYTES)
+            .expect_err("directory must be rejected");
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidData);
+
+        // On Linux, symlinks fail via O_NOFOLLOW and FIFOs fail via O_NONBLOCK without hanging.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let link_path = dir.path().join("favorites-link.json");
+            std::os::unix::fs::symlink(&target, &link_path).expect("create symlink");
+            assert!(
+                read_management_json_bounded(&link_path, MAX_MANAGEMENT_PREFS_JSON_BYTES).is_err(),
+                "symlink must be rejected via O_NOFOLLOW"
+            );
+
+            let fifo_path = dir.path().join("favorites.fifo");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo CString");
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            let fifo_err =
+                read_management_json_bounded(&fifo_path, MAX_MANAGEMENT_PREFS_JSON_BYTES)
+                    .expect_err("FIFO must be rejected without blocking");
+            assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidData);
         }
     }
 }

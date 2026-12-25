@@ -2,16 +2,19 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import console from "node:console";
 import {
+  closeSync,
   copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
-  writeFileSync
+  writeFileSync,
+  writeSync
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
@@ -166,25 +169,147 @@ export function verifyPrepared(output, manifest) {
   return isRegularFile(join(output, "PDFIUM-NOTICE.md"));
 }
 
-async function download(url, destination, expectedBytes) {
-  const response = await fetch(url, {
+async function cancelResponseBody(body) {
+  if (!body || typeof body.cancel !== "function") return;
+  try {
+    await body.cancel();
+  } catch {
+    // Ignore cancellation errors while aborting an already-rejected response.
+  }
+}
+
+function toBufferChunk(chunk) {
+  if (Buffer.isBuffer(chunk)) return chunk;
+  if (chunk instanceof Uint8Array) {
+    return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  return Buffer.from(chunk);
+}
+
+function writeAllSync(fd, chunk) {
+  let offset = 0;
+  while (offset < chunk.length) {
+    offset += writeSync(fd, chunk, offset, chunk.length - offset);
+  }
+}
+
+export async function downloadArchiveBounded(
+  url,
+  destination,
+  expectedBytes,
+  { fetchImpl = fetch, maxCeilingBytes = Math.max(expectedBytes, 16 * 1024 * 1024) } = {}
+) {
+  if (!Number.isFinite(maxCeilingBytes) || maxCeilingBytes < 0) {
+    fail("PDFium download requires a valid non-negative byte ceiling");
+  }
+  const response = await fetchImpl(url, {
     redirect: "follow",
     signal: AbortSignal.timeout(180_000)
   });
-  if (!response.ok) fail(`PDFium download returned HTTP ${response.status}`);
-  const content = Buffer.from(await response.arrayBuffer());
-  if (content.length > Math.max(expectedBytes, 16 * 1024 * 1024)) {
-    fail("PDFium download exceeded the bounded archive size");
+  if (!response.ok) {
+    await cancelResponseBody(response.body);
+    fail(`PDFium download returned HTTP ${response.status}`);
   }
-  writeFileSync(destination, content, { flag: "wx" });
+  if (
+    typeof url === "string" &&
+    url.toLowerCase().startsWith("https://") &&
+    typeof response.url === "string" &&
+    response.url.length > 0 &&
+    !response.url.toLowerCase().startsWith("https://")
+  ) {
+    await cancelResponseBody(response.body);
+    fail(`PDFium download refused non-HTTPS redirect destination: ${response.url}`);
+  }
+
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  if (contentLengthHeader !== null && contentLengthHeader !== undefined) {
+    const trimmed = String(contentLengthHeader).trim();
+    if (trimmed.length > 0) {
+      const declaredBytes = Number(trimmed);
+      if (Number.isFinite(declaredBytes) && declaredBytes > maxCeilingBytes) {
+        await cancelResponseBody(response.body);
+        fail("PDFium download exceeded the bounded archive size");
+      }
+    }
+  }
+
+  if (!response.body) {
+    fail("PDFium download returned an empty response body");
+  }
+
+  const fd = openSync(destination, "wx");
+  let closed = false;
+  let totalBytes = 0;
+  const reader = typeof response.body.getReader === "function" ? response.body.getReader() : null;
+  try {
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = toBufferChunk(value);
+        totalBytes += chunk.length;
+        if (totalBytes > maxCeilingBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancellation errors on overflow abort.
+          }
+          fail("PDFium download exceeded the bounded archive size");
+        }
+        writeAllSync(fd, chunk);
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore lock release errors on completed streams.
+      }
+    } else {
+      for await (const rawChunk of response.body) {
+        const chunk = toBufferChunk(rawChunk);
+        totalBytes += chunk.length;
+        if (totalBytes > maxCeilingBytes) {
+          await cancelResponseBody(response.body);
+          fail("PDFium download exceeded the bounded archive size");
+        }
+        writeAllSync(fd, chunk);
+      }
+    }
+    closeSync(fd);
+    closed = true;
+  } catch (error) {
+    if (!closed) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore cancel errors during cleanup.
+      }
+    }
+    rmSync(destination, { force: true });
+    throw error;
+  }
+}
+
+async function download(url, destination, expectedBytes) {
+  await downloadArchiveBounded(url, destination, expectedBytes);
 }
 
 function extractArchive(archive, output) {
-  const result = spawnSync("tar", ["-xzf", archive, "-C", output], {
-    cwd: ROOT,
-    encoding: "utf8",
-    timeout: 60_000
-  });
+  const result = spawnSync(
+    "tar",
+    ["--no-same-owner", "--no-same-permissions", "-xzf", archive, "-C", output],
+    {
+      cwd: ROOT,
+      encoding: "utf8",
+      timeout: 60_000
+    }
+  );
   if (result.error) fail(`tar failed to start: ${result.error.message}`);
   if (result.status !== 0) fail(`tar extraction failed: ${result.stderr ?? "unknown error"}`);
 }

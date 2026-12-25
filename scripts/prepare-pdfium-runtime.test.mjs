@@ -5,13 +5,25 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
 import test from "node:test";
 
-import { stagePreparedOutput, verifyPrepared } from "./prepare-pdfium-runtime.mjs";
+import {
+  downloadArchiveBounded,
+  stagePreparedOutput,
+  verifyPrepared
+} from "./prepare-pdfium-runtime.mjs";
 
 function sha256(content) {
   return createHash("sha256").update(content).digest("hex");
@@ -181,4 +193,175 @@ test("stagePreparedOutput swaps verified stage atomically and preserves existing
   });
   assert.equal(verifyPrepared(output, manifest), true);
   assert.deepEqual(readdirSync(root).sort(), ["linux-x86_64"]);
+});
+
+test("downloadArchiveBounded streams an in-bounds payload atomically via wx", async (t) => {
+  const root = mkdtempSync(join(resolveTestTempRoot(), "vibex-pdfium-download-test-"));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const chunks = [Buffer.from("hello-"), Buffer.from("pdfium-"), Buffer.from("archive")];
+  const expected = Buffer.concat(chunks);
+  const destination = join(root, "pdfium.tgz");
+
+  const body = new globalThis.ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(chunk);
+      }
+      controller.close();
+    }
+  });
+
+  await downloadArchiveBounded("https://example.invalid/pdfium.tgz", destination, expected.length, {
+    maxCeilingBytes: expected.length,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      url: "https://cdn.example.invalid/pdfium.tgz",
+      headers: new globalThis.Headers({ "content-length": String(expected.length) }),
+      body
+    })
+  });
+
+  assert.deepEqual(readFileSync(destination), expected);
+
+  // Calling again on an existing destination must fail via wx without deleting it.
+  await assert.rejects(
+    () =>
+      downloadArchiveBounded("https://example.invalid/pdfium.tgz", destination, expected.length, {
+        maxCeilingBytes: expected.length,
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          url: "https://cdn.example.invalid/pdfium.tgz",
+          headers: new globalThis.Headers({ "content-length": String(expected.length) }),
+          body: new globalThis.ReadableStream({
+            start(controller) {
+              controller.enqueue(Buffer.from("overwrite"));
+              controller.close();
+            }
+          })
+        })
+      }),
+    { code: "EEXIST" }
+  );
+  assert.deepEqual(readFileSync(destination), expected);
+});
+
+test("downloadArchiveBounded rejects oversized Content-Length before reading body or creating destination", async (t) => {
+  const root = mkdtempSync(join(resolveTestTempRoot(), "vibex-pdfium-cl-test-"));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const destination = join(root, "oversized.tgz");
+  let pulled = false;
+  let cancelled = false;
+  const body = new globalThis.ReadableStream(
+    {
+      pull() {
+        pulled = true;
+      },
+      cancel() {
+        cancelled = true;
+      }
+    },
+    { highWaterMark: 0 }
+  );
+
+  await assert.rejects(
+    () =>
+      downloadArchiveBounded("https://example.invalid/oversized.tgz", destination, 64, {
+        maxCeilingBytes: 64,
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          url: "https://cdn.example.invalid/oversized.tgz",
+          headers: new globalThis.Headers({ "content-length": "65" }),
+          body
+        })
+      }),
+    /exceeded the bounded archive size/
+  );
+
+  assert.equal(pulled, false);
+  assert.equal(cancelled, true);
+  assert.equal(existsSync(destination), false);
+});
+
+test("downloadArchiveBounded aborts chunked stream overflow mid-transfer and removes partial file", async (t) => {
+  const root = mkdtempSync(join(resolveTestTempRoot(), "vibex-pdfium-stream-test-"));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const destination = join(root, "chunked-overflow.tgz");
+  let chunksPulled = 0;
+  let cancelled = false;
+  const body = new globalThis.ReadableStream(
+    {
+      pull(controller) {
+        chunksPulled += 1;
+        controller.enqueue(Buffer.alloc(32, chunksPulled));
+      },
+      cancel() {
+        cancelled = true;
+      }
+    },
+    { highWaterMark: 0 }
+  );
+
+  await assert.rejects(
+    () =>
+      downloadArchiveBounded("https://example.invalid/chunked.tgz", destination, 64, {
+        maxCeilingBytes: 64,
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          url: "https://cdn.example.invalid/chunked.tgz",
+          headers: new globalThis.Headers(),
+          body
+        })
+      }),
+    /exceeded the bounded archive size/
+  );
+
+  assert.equal(cancelled, true);
+  assert.equal(chunksPulled, 3);
+  assert.equal(existsSync(destination), false);
+});
+
+test("downloadArchiveBounded rejects HTTPS-to-HTTP redirect downgrade before creating destination", async (t) => {
+  const root = mkdtempSync(join(resolveTestTempRoot(), "vibex-pdfium-downgrade-test-"));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const destination = join(root, "downgraded.tgz");
+  let cancelled = false;
+  const body = new globalThis.ReadableStream({
+    cancel() {
+      cancelled = true;
+    }
+  });
+
+  await assert.rejects(
+    () =>
+      downloadArchiveBounded("https://example.invalid/pdfium.tgz", destination, 64, {
+        maxCeilingBytes: 64,
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          url: "http://insecure.example.invalid/pdfium.tgz",
+          headers: new globalThis.Headers({ "content-length": "16" }),
+          body
+        })
+      }),
+    /non-HTTPS redirect/
+  );
+
+  assert.equal(cancelled, true);
+  assert.equal(existsSync(destination), false);
 });

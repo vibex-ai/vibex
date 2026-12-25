@@ -43,6 +43,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// is several times a full-screen screenshot and still a hard ceiling.
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
+/// The most bytes one request body may carry when materialized for reqwest.
+const MAX_REQUEST_BODY_BYTES: usize = MAX_RESPONSE_BYTES;
+
 /// The redirects a follow-all request may take before it gives up.
 const MAX_REDIRECTS: usize = 10;
 
@@ -102,9 +105,86 @@ impl Drop for ReqwestHttpClient {
     }
 }
 
+fn is_local_or_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || a == 0
+        || ip.is_broadcast()
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_local_or_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_local_or_private_ipv4(v4);
+    }
+    let first = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+}
+
+fn is_local_or_private_host(url: &reqwest::Url) -> bool {
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    if let Some(v6_str) = raw_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return v6_str
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(is_local_or_private_ipv6);
+    }
+    if let Ok(v4) = raw_host.parse::<std::net::Ipv4Addr>() {
+        return is_local_or_private_ipv4(v4);
+    }
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || matches!(
+            host.as_str(),
+            "metadata.google.internal" | "metadata.goog" | "instance-data"
+        )
+}
+
+fn desktop_http_redirect_allowed(
+    previous: &[reqwest::Url],
+    target: &reqwest::Url,
+) -> Result<(), &'static str> {
+    if previous.len() > MAX_REDIRECTS {
+        return Err("too many redirects");
+    }
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("unsupported redirect scheme");
+    }
+    if target.host_str().is_none_or(str::is_empty) {
+        return Err("redirect target is missing a host");
+    }
+    if previous.iter().any(|prev| prev.scheme() == "https") && target.scheme() == "http" {
+        return Err("HTTPS-to-HTTP redirect downgrade blocked");
+    }
+    if previous.iter().any(|prev| !is_local_or_private_host(prev))
+        && is_local_or_private_host(target)
+    {
+        return Err("cross-network redirect to local or private host blocked");
+    }
+    Ok(())
+}
+
+fn desktop_http_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match desktop_http_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
 fn client_with_redirects(user_agent: &HeaderValue, follow: bool) -> reqwest::Client {
     let policy = if follow {
-        reqwest::redirect::Policy::limited(MAX_REDIRECTS)
+        desktop_http_redirect_policy()
     } else {
         reqwest::redirect::Policy::none()
     };
@@ -180,7 +260,15 @@ async fn execute(
         .with_context(|| format!("fetching {uri}"))?;
     let status = StatusCode::from_u16(response.status().as_u16())?;
     let headers = response.headers().clone();
-    let mut body = Vec::new();
+    if let Some(content_len) = response.content_length()
+        && content_len > MAX_RESPONSE_BYTES as u64
+    {
+        bail!("{uri} exceeds the {MAX_RESPONSE_BYTES}-byte response limit");
+    }
+    let initial_capacity = response.content_length().map_or(0, |len| {
+        len.min(MAX_RESPONSE_BYTES as u64).min(64 * 1024) as usize
+    });
+    let mut body = Vec::with_capacity(initial_capacity);
     let mut chunks = response.bytes_stream();
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.with_context(|| format!("reading {uri}"))?;
@@ -214,13 +302,22 @@ fn follows_redirects(extensions: &Extensions) -> bool {
 async fn read_request_body(body: AsyncBody) -> Result<Vec<u8>> {
     match body.0 {
         Inner::Empty => Ok(Vec::new()),
-        Inner::Bytes(cursor) => Ok(cursor.into_inner().to_vec()),
+        Inner::Bytes(cursor) => {
+            if cursor.get_ref().len() > MAX_REQUEST_BODY_BYTES {
+                bail!("request body exceeds the {MAX_REQUEST_BODY_BYTES}-byte limit");
+            }
+            Ok(cursor.into_inner().to_vec())
+        }
         Inner::AsyncReader(mut reader) => {
             let mut bytes = Vec::new();
-            reader
+            (&mut reader)
+                .take(MAX_REQUEST_BODY_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
                 .await
                 .context("reading the request body")?;
+            if bytes.len() > MAX_REQUEST_BODY_BYTES {
+                bail!("request body exceeds the {MAX_REQUEST_BODY_BYTES}-byte limit");
+            }
             Ok(bytes)
         }
     }
@@ -324,5 +421,279 @@ mod tests {
             .err()
             .expect("a scheme-less destination cannot be fetched");
         assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn classifies_local_private_metadata_and_public_hosts_and_blocks_unsafe_redirects() {
+        for local in [
+            "http://localhost/image.png",
+            "http://sub.localhost:8080/image.png",
+            "http://localhost./image.png",
+            "http://printer.local/image.png",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.goog/computeMetadata/v1/",
+            "http://instance-data/latest/meta-data/",
+            "http://127.0.0.1:8080/image.png",
+            "http://127.255.0.1/image.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/image.png",
+            "http://172.16.0.1/image.png",
+            "http://172.31.255.254/image.png",
+            "http://192.168.1.1/image.png",
+            "http://100.64.0.1/image.png",
+            "http://100.127.255.254/image.png",
+            "http://0.0.0.0/image.png",
+            "http://0.1.2.3/image.png",
+            "http://255.255.255.255/image.png",
+            "http://[::1]:3000/image.png",
+            "http://[::]/image.png",
+            "http://[fc00::1]/image.png",
+            "http://[fd12:3456::1]/image.png",
+            "http://[fe80::1]/image.png",
+            "http://[::ffff:127.0.0.1]/image.png",
+            "http://[::ffff:169.254.169.254]/image.png",
+            "http://[::ffff:10.0.0.1]/image.png",
+        ] {
+            let parsed = reqwest::Url::parse(local).expect(local);
+            assert!(
+                is_local_or_private_host(&parsed),
+                "expected {local} to be classified as local/private"
+            );
+        }
+
+        for public in [
+            "https://cdn.example.com/assets/image.png",
+            "https://1.1.1.1/image.png",
+            "https://8.8.8.8/image.png",
+            "https://172.32.0.1/image.png",
+            "https://100.63.255.255/image.png",
+            "https://100.128.0.1/image.png",
+            "https://[2606:4700:4700::1111]/image.png",
+            "https://[::ffff:1.1.1.1]/image.png",
+        ] {
+            let parsed = reqwest::Url::parse(public).expect(public);
+            assert!(
+                !is_local_or_private_host(&parsed),
+                "expected {public} to be classified as public"
+            );
+        }
+
+        let public_a = reqwest::Url::parse("https://assets.example.com/a.png").unwrap();
+        let public_b = reqwest::Url::parse("https://cdn.example.org/b.png").unwrap();
+        let public_http = reqwest::Url::parse("http://cdn.example.org/b.png").unwrap();
+        let local_a = reqwest::Url::parse("http://127.0.0.1:8080/a.png").unwrap();
+        let local_b = reqwest::Url::parse("http://127.0.0.1:8080/b.png").unwrap();
+        let local_https = reqwest::Url::parse("https://127.0.0.1:8443/b.png").unwrap();
+        let aws_meta = reqwest::Url::parse("https://169.254.169.254/latest/meta-data/").unwrap();
+        let gcp_meta =
+            reqwest::Url::parse("https://metadata.google.internal/computeMetadata/v1/").unwrap();
+        let mapped_v6 = reqwest::Url::parse("https://[::ffff:127.0.0.1]:8443/secret").unwrap();
+        let file_url = reqwest::Url::parse("file:///etc/passwd").unwrap();
+        let ftp_url = reqwest::Url::parse("ftp://files.example.com/a.bin").unwrap();
+
+        // Allowed: public HTTPS -> public HTTPS CDN and local -> local redirects.
+        assert!(desktop_http_redirect_allowed(std::slice::from_ref(&public_a), &public_b).is_ok());
+        assert!(desktop_http_redirect_allowed(std::slice::from_ref(&local_a), &local_b).is_ok());
+        assert!(
+            desktop_http_redirect_allowed(std::slice::from_ref(&local_a), &local_https).is_ok()
+        );
+
+        // Blocked: HTTPS -> HTTP protocol downgrade.
+        assert!(
+            desktop_http_redirect_allowed(std::slice::from_ref(&public_a), &public_http).is_err()
+        );
+        assert!(
+            desktop_http_redirect_allowed(std::slice::from_ref(&local_https), &local_b).is_err()
+        );
+
+        // Blocked: public -> loopback / cloud metadata / IPv4-mapped IPv6.
+        assert!(
+            desktop_http_redirect_allowed(std::slice::from_ref(&public_a), &local_https).is_err()
+        );
+        assert!(desktop_http_redirect_allowed(std::slice::from_ref(&public_a), &aws_meta).is_err());
+        assert!(desktop_http_redirect_allowed(std::slice::from_ref(&public_a), &gcp_meta).is_err());
+        assert!(
+            desktop_http_redirect_allowed(std::slice::from_ref(&public_a), &mapped_v6).is_err()
+        );
+        assert!(
+            desktop_http_redirect_allowed(&[local_a.clone(), public_a.clone()], &local_https)
+                .is_err()
+        );
+
+        // Blocked: non-http(s) schemes.
+        assert!(desktop_http_redirect_allowed(std::slice::from_ref(&public_a), &file_url).is_err());
+        assert!(desktop_http_redirect_allowed(std::slice::from_ref(&public_a), &ftp_url).is_err());
+
+        // Hop cap: MAX_REDIRECTS previous entries allowed, MAX_REDIRECTS + 1 rejected.
+        let at_limit = vec![public_a.clone(); MAX_REDIRECTS];
+        assert!(desktop_http_redirect_allowed(&at_limit, &public_b).is_ok());
+        let over_limit = vec![public_a; MAX_REDIRECTS + 1];
+        assert!(desktop_http_redirect_allowed(&over_limit, &public_b).is_err());
+    }
+
+    #[tokio::test]
+    async fn blocks_public_to_loopback_redirect_without_connecting_to_loopback_target() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let secret_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secret_addr = secret_listener.local_addr().unwrap();
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let secret_hits_clone = Arc::clone(&secret_hits);
+        let secret_server = tokio::spawn(async move {
+            while secret_listener.accept().await.is_ok() {
+                secret_hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = origin_listener.accept().await {
+                let mut req = [0u8; 2048];
+                let _ = socket.read(&mut req).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{secret_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .resolve("assets.example.com", origin_addr)
+            .redirect(desktop_http_redirect_policy())
+            .build()
+            .unwrap();
+        let err = client
+            .get(format!(
+                "http://assets.example.com:{}/image.png",
+                origin_addr.port()
+            ))
+            .send()
+            .await
+            .expect_err("public -> loopback 302 redirect must be blocked");
+        assert!(err.is_redirect(), "expected redirect error, got {err}");
+        assert_eq!(
+            secret_hits.load(Ordering::SeqCst),
+            0,
+            "blocked redirect must never connect to loopback target"
+        );
+        origin_server.abort();
+        secret_server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_content_length_before_streaming_body() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let declared_len = MAX_RESPONSE_BYTES as u64 + 1;
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 2048];
+                let _ = socket.read(&mut req).await;
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(headers.as_bytes()).await;
+                let _ = socket.flush().await;
+                // Deliberately send zero body bytes and hold the socket open until
+                // the client drops it after rejecting Content-Length up front.
+                let mut drain = [0u8; 64];
+                let _ = socket.read(&mut drain).await;
+            }
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            ReqwestHttpClient::new().get(&format!("http://{address}/huge.png"), ().into(), true),
+        )
+        .await
+        .expect("oversized Content-Length must fail immediately without waiting for body");
+        let err = result
+            .err()
+            .expect("oversized Content-Length response must be rejected");
+        assert!(
+            err.to_string().contains("response limit"),
+            "unexpected error: {err}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_request_body_rejects_oversized_bytes_and_async_readers() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+
+        struct CountingZeroReader {
+            remaining: usize,
+            read_bytes: Arc<AtomicUsize>,
+        }
+
+        impl futures_util::AsyncRead for CountingZeroReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.remaining == 0 {
+                    return Poll::Ready(Ok(0));
+                }
+                let n = self.remaining.min(buf.len());
+                buf[..n].fill(0);
+                self.remaining -= n;
+                self.read_bytes.fetch_add(n, Ordering::SeqCst);
+                Poll::Ready(Ok(n))
+            }
+        }
+
+        // In-bounds buffers and async readers succeed.
+        assert_eq!(
+            read_request_body(AsyncBody::from(b"hello".to_vec()))
+                .await
+                .unwrap(),
+            b"hello"
+        );
+        let small_read = Arc::new(AtomicUsize::new(0));
+        let small_body = read_request_body(AsyncBody::from_reader(CountingZeroReader {
+            remaining: 128,
+            read_bytes: Arc::clone(&small_read),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(small_body.len(), 128);
+
+        // Oversized Bytes body is rejected before copying.
+        let oversized_bytes_err =
+            read_request_body(AsyncBody::from(vec![0u8; MAX_REQUEST_BODY_BYTES + 1]))
+                .await
+                .expect_err("oversized Bytes body must fail");
+        assert!(
+            oversized_bytes_err.to_string().contains("limit"),
+            "unexpected error: {oversized_bytes_err}"
+        );
+
+        // Oversized AsyncReader is bounded and never drained past MAX_REQUEST_BODY_BYTES + 1.
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let oversized_reader_err = read_request_body(AsyncBody::from_reader(CountingZeroReader {
+            remaining: MAX_REQUEST_BODY_BYTES + 4 * 1024 * 1024,
+            read_bytes: Arc::clone(&pulled),
+        }))
+        .await
+        .expect_err("oversized AsyncReader body must fail");
+        assert!(
+            oversized_reader_err.to_string().contains("limit"),
+            "unexpected error: {oversized_reader_err}"
+        );
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            MAX_REQUEST_BODY_BYTES + 1,
+            "oversized AsyncReader must stop reading immediately past the limit"
+        );
     }
 }
