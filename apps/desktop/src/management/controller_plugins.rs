@@ -858,32 +858,28 @@ impl ManagementCenter {
         let Ok(plugin_id) = PluginId::parse(plugin_id_str.clone()) else {
             return;
         };
-        self.plugins.selected_detail_id = Some(plugin_id_str);
-        self.plugins.detail_loading = true;
-        self.plugins.installed_detail = None;
-        self.plugins.market_detail = None;
+        let same_plugin = self.plugins.selected_detail_id.as_deref() == Some(plugin_id_str.as_str());
+        let has_existing_data =
+            self.plugins.installed_detail.is_some() || self.plugins.market_detail.is_some();
+        self.plugins.selected_detail_id = Some(plugin_id_str.clone());
+        if !same_plugin || !has_existing_data {
+            self.plugins.detail_loading = true;
+            self.plugins.installed_detail = None;
+            self.plugins.market_detail = None;
+        }
         self.plugins.error = None;
         cx.notify();
 
-        let is_installed = self
-            .plugins
-            .installed
-            .iter()
-            .any(|p| p.plugin_id == plugin_id);
         let preferred_locale = Some(crate::locale::current_locale().tag().to_owned());
         self.plugins.detail_task = Some(cx.spawn(async move |this, cx| {
             let id_inst = plugin_id.clone();
             let id_mkt = plugin_id.clone();
             let result = management_off_thread(cx, async move {
-                let installed_res = if is_installed {
-                    backend
-                        .plugin()
-                        .get_plugin_detail(PluginDetailRequest { plugin_id: id_inst })
-                        .await
-                        .ok()
-                } else {
-                    None
-                };
+                let installed_res = backend
+                    .plugin()
+                    .get_plugin_detail(PluginDetailRequest { plugin_id: id_inst })
+                    .await
+                    .ok();
                 let market_res = backend
                     .plugin()
                     .get_plugin_market_detail(PluginMarketDetailRequest {
@@ -897,10 +893,15 @@ impl ManagementCenter {
             .await;
 
             let _ = this.update(cx, |this, cx| {
+                if this.plugins.selected_detail_id.as_deref() != Some(plugin_id_str.as_str()) {
+                    return;
+                }
                 this.plugins.detail_loading = false;
                 if let Ok((inst, mkt)) = result {
                     this.plugins.installed_detail = inst;
-                    this.plugins.market_detail = mkt;
+                    if mkt.is_some() || this.plugins.market_detail.is_none() {
+                        this.plugins.market_detail = mkt;
+                    }
                 }
                 cx.notify();
             });
@@ -1189,7 +1190,7 @@ impl ManagementCenter {
         cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
-                backend
+                let installed = backend
                     .plugin()
                     .install_plugin(MutationRequest::new(PluginInstallRequest {
                         plugin_id: parsed_id,
@@ -1197,13 +1198,21 @@ impl ManagementCenter {
                         source_uri,
                         approved_permissions,
                     }))
+                    .await?;
+                let installed_detail = backend
+                    .plugin()
+                    .get_plugin_detail(PluginDetailRequest {
+                        plugin_id: installed.plugin_id.clone(),
+                    })
                     .await
+                    .ok();
+                Ok((installed, installed_detail))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 this.clear_plugin_busy();
                 match res {
-                    Ok(installed) => {
+                    Ok((installed, installed_detail)) => {
                         let was_previewing = this
                             .plugins
                             .theme_preview
@@ -1213,6 +1222,16 @@ impl ManagementCenter {
                         this.plugins.import_modal_open = false;
                         this.plugins.import_report = None;
                         this.plugins.theme_preview = None;
+                        if let Some(existing) = this
+                            .plugins
+                            .installed
+                            .iter_mut()
+                            .find(|p| p.plugin_id == installed.plugin_id)
+                        {
+                            *existing = installed.clone();
+                        } else {
+                            this.plugins.installed.push(installed.clone());
+                        }
                         this.reload_desktop_plugin_themes(None, cx);
                         if should_apply_theme && !installed.manifest.contributes.themes.is_empty() {
                             let (light_id, dark_id) =
@@ -1241,16 +1260,21 @@ impl ManagementCenter {
                                 .replace("{version}", &installed.installed_version),
                             );
                         }
-                        this.refresh_plugins_installed(cx);
                         if this.plugins.selected_detail_id.as_deref()
                             == Some(installed.plugin_id.as_str())
                         {
-                            this.open_plugin_detail(
-                                installed.plugin_id.as_str().to_owned(),
-                                false,
-                                cx,
-                            );
+                            this.plugins.detail_loading = false;
+                            if let Some(detail) = installed_detail {
+                                this.plugins.installed_detail = Some(detail);
+                            } else {
+                                this.open_plugin_detail(
+                                    installed.plugin_id.as_str().to_owned(),
+                                    false,
+                                    cx,
+                                );
+                            }
                         }
+                        this.refresh_plugins_installed(cx);
                         this.refresh(cx);
                     }
                     Err(err) => this.plugins.error = Some(err.message),
