@@ -11,6 +11,7 @@
 //! layered UI swatches so every built-in and custom theme stays scannable.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, ClickEvent, Hsla, IntoElement, MouseButton, Role, SharedString,
@@ -26,7 +27,7 @@ use gpui_component::{
 };
 use vibex_desktop_model::{ThemeMode, ThemeSelection};
 use vibex_ui::{
-    GpuiThemeDefinition, GpuiThemeMode, ThemeOrigin, resolve_selection, theme_origin, themes_for,
+    GpuiThemeMode, ThemeDefinition, ThemeOrigin, resolve_selection, theme_origin, themes_for,
 };
 
 use crate::theme;
@@ -39,12 +40,12 @@ const SWATCH_RADIUS: f32 = 4.0;
 const SWATCH_BAND_WIDTH: f32 = 3.0;
 
 /// The theme `mode` currently resolves to.
-fn selected_theme(selection: &ThemeSelection, mode: GpuiThemeMode) -> &'static GpuiThemeDefinition {
+fn selected_theme(selection: &ThemeSelection, mode: GpuiThemeMode) -> Arc<ThemeDefinition> {
     resolve_selection(selection, mode)
 }
 
 /// One palette swatch: the theme's background, raised surface, and accent.
-fn swatch(theme_definition: &GpuiThemeDefinition) -> AnyElement {
+fn swatch(theme_definition: &ThemeDefinition) -> AnyElement {
     let token = |name: &str| theme::semantic_color_for(theme_definition, name);
     let background = token("background");
     let surface = token("card");
@@ -73,16 +74,14 @@ fn swatch(theme_definition: &GpuiThemeDefinition) -> AnyElement {
 /// reads as the committed value; the swatch is presentation only.
 #[derive(Clone)]
 pub struct ThemeOption {
-    definition: &'static GpuiThemeDefinition,
+    definition: Arc<ThemeDefinition>,
     id: String,
 }
 
 impl ThemeOption {
-    fn new(definition: &'static GpuiThemeDefinition) -> Self {
-        Self {
-            definition,
-            id: definition.id.to_string(),
-        }
+    fn new(definition: Arc<ThemeDefinition>) -> Self {
+        let id = definition.id.to_string();
+        Self { definition, id }
     }
 }
 
@@ -90,15 +89,15 @@ impl SearchableListItem for ThemeOption {
     type Value = String;
 
     fn title(&self) -> SharedString {
-        SharedString::from(self.definition.name)
+        SharedString::from(self.definition.name.clone())
     }
 
     fn display_title(&self) -> Option<AnyElement> {
-        Some(theme_option_row(self.definition))
+        Some(theme_option_row(&self.definition))
     }
 
     fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        theme_option_row(self.definition)
+        theme_option_row(&self.definition)
     }
 
     fn value(&self) -> &Self::Value {
@@ -107,11 +106,11 @@ impl SearchableListItem for ThemeOption {
 }
 
 /// A dropdown row: the palette swatch, then the theme's name.
-fn theme_option_row(definition: &'static GpuiThemeDefinition) -> AnyElement {
+fn theme_option_row(definition: &ThemeDefinition) -> AnyElement {
     h_flex()
         .gap_2()
         .child(swatch(definition))
-        .child(div().child(definition.name))
+        .child(div().child(definition.name.clone()))
         .into_any_element()
 }
 
@@ -216,7 +215,7 @@ fn preview_bar(width: f32, metrics: FaceMetrics, color: Hsla) -> AnyElement {
 /// A miniature Vibex workbench rendered in `definition`'s palette:
 /// sidebar rail on the left, header strip + conversation cards + bottom
 /// composer with accent send pill on the right.
-fn preview_face(definition: &'static GpuiThemeDefinition, metrics: FaceMetrics) -> AnyElement {
+fn preview_face(definition: &ThemeDefinition, metrics: FaceMetrics) -> AnyElement {
     let token = |name: &str| theme::semantic_color_for(definition, name);
     let background = token("background");
     let sidebar = token("sidebar");
@@ -360,8 +359,8 @@ fn preview_face(definition: &'static GpuiThemeDefinition, metrics: FaceMetrics) 
 /// One coherent miniature Vibex workbench split down the middle between the
 /// light palette (left) and dark palette (right) for the System mode card.
 fn split_preview_face(
-    light: &'static GpuiThemeDefinition,
-    dark: &'static GpuiThemeDefinition,
+    light: &ThemeDefinition,
+    dark: &ThemeDefinition,
     metrics: FaceMetrics,
 ) -> AnyElement {
     let light_token = |name: &str| theme::semantic_color_for(light, name);
@@ -598,10 +597,10 @@ fn split_preview_face(
 ///
 /// Light and dark paint their own slot. System paints both, because following
 /// the platform means either appearance can be the one on screen.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ModePalettes {
-    primary: &'static GpuiThemeDefinition,
-    secondary: Option<&'static GpuiThemeDefinition>,
+    primary: Arc<ThemeDefinition>,
+    secondary: Option<Arc<ThemeDefinition>>,
 }
 
 fn mode_palettes(selection: &ThemeSelection, mode: ThemeMode) -> ModePalettes {
@@ -626,10 +625,10 @@ fn mode_palettes(selection: &ThemeSelection, mode: ThemeMode) -> ModePalettes {
 fn mode_preview(selection: &ThemeSelection, mode: ThemeMode, scale: f32) -> AnyElement {
     let palettes = mode_palettes(selection, mode);
     let metrics = FULL_FACE.scaled(scale);
-    let Some(secondary) = palettes.secondary else {
-        return preview_face(palettes.primary, metrics);
+    let Some(secondary) = palettes.secondary.as_deref() else {
+        return preview_face(&palettes.primary, metrics);
     };
-    split_preview_face(palettes.primary, secondary, metrics)
+    split_preview_face(&palettes.primary, secondary, metrics)
 }
 
 /// The localized names painted inside the three appearance cards.
@@ -831,8 +830,8 @@ const PAIRED_THEME_FAMILIES: &[(&str, &str, &str, &str)] = &[
 pub struct ThemePaletteCard {
     pub id: String,
     pub name: String,
-    pub light: Option<&'static GpuiThemeDefinition>,
-    pub dark: Option<&'static GpuiThemeDefinition>,
+    pub light: Option<Arc<ThemeDefinition>>,
+    pub dark: Option<Arc<ThemeDefinition>>,
 }
 
 /// Builds the ordered catalog of theme palette cards covering every theme in
@@ -843,23 +842,25 @@ pub struct ThemePaletteCard {
 /// combined Light/Dark cards and placed ahead of built-in themes so installed
 /// themes are immediately reachable without expanding the full grid.
 pub fn theme_palette_catalog() -> Vec<ThemePaletteCard> {
-    let entries: Vec<(&'static GpuiThemeDefinition, ThemeOrigin)> =
-        themes_for(GpuiThemeMode::Light)
-            .chain(themes_for(GpuiThemeMode::Dark))
-            .map(|def| (def, theme_origin(def.id).unwrap_or(ThemeOrigin::BuiltIn)))
-            .collect();
+    let entries: Vec<(Arc<ThemeDefinition>, ThemeOrigin)> = themes_for(GpuiThemeMode::Light)
+        .chain(themes_for(GpuiThemeMode::Dark))
+        .map(|def| {
+            let origin = theme_origin(&def.id).unwrap_or(ThemeOrigin::BuiltIn);
+            (def, origin)
+        })
+        .collect();
     build_theme_palette_catalog(&entries)
 }
 
 fn build_theme_palette_catalog(
-    entries: &[(&'static GpuiThemeDefinition, ThemeOrigin)],
+    entries: &[(Arc<ThemeDefinition>, ThemeOrigin)],
 ) -> Vec<ThemePaletteCard> {
-    let mut light_all = Vec::new();
-    let mut dark_all = Vec::new();
-    for &(def, _) in entries {
+    let mut light_all: Vec<Arc<ThemeDefinition>> = Vec::new();
+    let mut dark_all: Vec<Arc<ThemeDefinition>> = Vec::new();
+    for (def, _) in entries {
         match def.mode {
-            GpuiThemeMode::Light => light_all.push(def),
-            GpuiThemeMode::Dark => dark_all.push(def),
+            GpuiThemeMode::Light => light_all.push(Arc::clone(def)),
+            GpuiThemeMode::Dark => dark_all.push(Arc::clone(def)),
         }
     }
 
@@ -868,20 +869,14 @@ fn build_theme_palette_catalog(
         .flat_map(|&(_, _, l, d)| [l, d])
         .collect();
 
-    let mut used: HashSet<&'static str> = HashSet::new();
+    let mut used: HashSet<String> = HashSet::new();
     let mut cards = Vec::new();
 
     // 1. Installed plugin themes first, grouped per plugin so paired Light &
     //    Dark variants combine into one dual-swatch card just like built-ins.
+    type PluginThemeGroup = (String, Vec<Arc<ThemeDefinition>>, Vec<Arc<ThemeDefinition>>);
     let mut plugin_order: Vec<String> = Vec::new();
-    let mut plugin_groups: BTreeMap<
-        String,
-        (
-            String,
-            Vec<&'static GpuiThemeDefinition>,
-            Vec<&'static GpuiThemeDefinition>,
-        ),
-    > = BTreeMap::new();
+    let mut plugin_groups: BTreeMap<String, PluginThemeGroup> = BTreeMap::new();
     for (def, origin) in entries {
         if let ThemeOrigin::Plugin {
             plugin_id,
@@ -896,8 +891,8 @@ fn build_theme_palette_catalog(
                 .entry(plugin_id.clone())
                 .or_insert_with(|| (plugin_slug.clone(), Vec::new(), Vec::new()));
             match def.mode {
-                GpuiThemeMode::Light => entry.1.push(*def),
-                GpuiThemeMode::Dark => entry.2.push(*def),
+                GpuiThemeMode::Light => entry.1.push(Arc::clone(def)),
+                GpuiThemeMode::Dark => entry.2.push(Arc::clone(def)),
             }
         }
     }
@@ -908,11 +903,11 @@ fn build_theme_palette_catalog(
         };
         let paired_cards = pair_custom_theme_group(&plugin_slug, &lights, &darks, true);
         for card in paired_cards {
-            if let Some(def) = card.light {
-                used.insert(def.id);
+            if let Some(def) = &card.light {
+                used.insert(def.id.to_string());
             }
-            if let Some(def) = card.dark {
-                used.insert(def.id);
+            if let Some(def) = &card.dark {
+                used.insert(def.id.to_string());
             }
             cards.push(card);
         }
@@ -924,35 +919,35 @@ fn build_theme_palette_catalog(
     let mut user_darks = Vec::new();
     for (def, origin) in entries {
         if matches!(origin, ThemeOrigin::UserFile)
-            && !builtin_family_ids.contains(def.id)
-            && !used.contains(def.id)
+            && !builtin_family_ids.contains(def.id.as_ref())
+            && !used.contains(def.id.as_ref())
         {
             match def.mode {
-                GpuiThemeMode::Light => user_lights.push(*def),
-                GpuiThemeMode::Dark => user_darks.push(*def),
+                GpuiThemeMode::Light => user_lights.push(Arc::clone(def)),
+                GpuiThemeMode::Dark => user_darks.push(Arc::clone(def)),
             }
         }
     }
     for card in pair_custom_theme_group("", &user_lights, &user_darks, false) {
-        if let Some(def) = card.light {
-            used.insert(def.id);
+        if let Some(def) = &card.light {
+            used.insert(def.id.to_string());
         }
-        if let Some(def) = card.dark {
-            used.insert(def.id);
+        if let Some(def) = &card.dark {
+            used.insert(def.id.to_string());
         }
         cards.push(card);
     }
 
     // 3. Built-in paired families in authored order.
     for &(slug, family_name, light_id, dark_id) in PAIRED_THEME_FAMILIES {
-        let light = light_all.iter().copied().find(|def| def.id == light_id);
-        let dark = dark_all.iter().copied().find(|def| def.id == dark_id);
+        let light = light_all.iter().find(|def| def.id == light_id).cloned();
+        let dark = dark_all.iter().find(|def| def.id == dark_id).cloned();
         if light.is_some() || dark.is_some() {
-            if let Some(def) = light {
-                used.insert(def.id);
+            if let Some(def) = &light {
+                used.insert(def.id.to_string());
             }
-            if let Some(def) = dark {
-                used.insert(def.id);
+            if let Some(def) = &dark {
+                used.insert(def.id.to_string());
             }
             cards.push(ThemePaletteCard {
                 id: slug.to_string(),
@@ -965,7 +960,7 @@ fn build_theme_palette_catalog(
 
     // 4. Any remaining standalone built-in themes.
     for def in light_all {
-        if used.insert(def.id) {
+        if used.insert(def.id.to_string()) {
             cards.push(ThemePaletteCard {
                 id: def.id.to_string(),
                 name: def.name.to_string(),
@@ -976,7 +971,7 @@ fn build_theme_palette_catalog(
     }
 
     for def in dark_all {
-        if used.insert(def.id) {
+        if used.insert(def.id.to_string()) {
             cards.push(ThemePaletteCard {
                 id: def.id.to_string(),
                 name: def.name.to_string(),
@@ -993,35 +988,34 @@ fn build_theme_palette_catalog(
 /// theme set) into combined dual-swatch cards.
 fn pair_custom_theme_group(
     plugin_slug: &str,
-    lights: &[&'static GpuiThemeDefinition],
-    darks: &[&'static GpuiThemeDefinition],
+    lights: &[Arc<ThemeDefinition>],
+    darks: &[Arc<ThemeDefinition>],
     zip_unmatched_within_plugin: bool,
 ) -> Vec<ThemePaletteCard> {
-    let mut paired: Vec<(
-        Option<&'static GpuiThemeDefinition>,
-        Option<&'static GpuiThemeDefinition>,
-    )> = Vec::new();
+    type ThemePairSlot = (Option<Arc<ThemeDefinition>>, Option<Arc<ThemeDefinition>>);
+    let mut paired: Vec<ThemePairSlot> = Vec::new();
     let mut dark_used = vec![false; darks.len()];
     let mut unmatched_lights = Vec::new();
 
     // Pass 1: exact stem match after stripping mode suffix ("Ocean Light" <-> "Ocean Dark").
-    for &light in lights {
-        let light_stem = normalized_theme_stem(light.name, light.id);
+    for light in lights {
+        let light_stem = normalized_theme_stem(&light.name, &light.id);
         if let Some(dark_idx) = darks.iter().enumerate().find_map(|(idx, dark)| {
-            (!dark_used[idx] && normalized_theme_stem(dark.name, dark.id) == light_stem)
+            (!dark_used[idx] && normalized_theme_stem(&dark.name, &dark.id) == light_stem)
                 .then_some(idx)
         }) {
             dark_used[dark_idx] = true;
-            paired.push((Some(light), Some(darks[dark_idx])));
+            paired.push((Some(Arc::clone(light)), Some(Arc::clone(&darks[dark_idx]))));
         } else {
-            unmatched_lights.push(light);
+            unmatched_lights.push(Arc::clone(light));
         }
     }
 
-    let mut unmatched_darks: Vec<&'static GpuiThemeDefinition> = darks
+    let mut unmatched_darks: Vec<Arc<ThemeDefinition>> = darks
         .iter()
         .enumerate()
-        .filter_map(|(idx, &dark)| (!dark_used[idx]).then_some(dark))
+        .filter(|(idx, _)| !dark_used[*idx])
+        .map(|(_, dark)| Arc::clone(dark))
         .collect();
 
     // Pass 2 (within a single plugin): zip remaining Light + Dark palettes so a
@@ -1052,7 +1046,7 @@ fn pair_custom_theme_group(
         .into_iter()
         .enumerate()
         .map(|(idx, (light, dark))| {
-            let (id, name) = match (light, dark) {
+            let (id, name) = match (&light, &dark) {
                 (Some(l), Some(d)) => {
                     let card_id = if single_card_plugin && !plugin_slug.is_empty() {
                         format!("plugin-{plugin_slug}")
@@ -1062,8 +1056,8 @@ fn pair_custom_theme_group(
                         format!("custom-{}", l.id)
                     };
                     let card_name = paired_custom_family_name(
-                        l.name,
-                        d.name,
+                        &l.name,
+                        &d.name,
                         if single_card_plugin { plugin_slug } else { "" },
                     );
                     (card_id, card_name)
@@ -1164,7 +1158,7 @@ pub struct ThemePaletteLabels {
 #[allow(clippy::too_many_arguments)]
 fn palette_swatch_tile(
     id: SharedString,
-    definition: &'static GpuiThemeDefinition,
+    definition: &ThemeDefinition,
     mode: GpuiThemeMode,
     active: bool,
     tooltip_label: SharedString,
@@ -1350,12 +1344,14 @@ pub fn theme_palette_grid(
     is_dark: bool,
     available_width: f32,
     expanded: bool,
-    on_select_variant: impl Fn(GpuiThemeMode, &'static str, &mut Window, &mut App) + Clone + 'static,
-    on_select_pair: impl Fn(&'static str, &'static str, &mut Window, &mut App) + Clone + 'static,
+    on_select_variant: impl Fn(GpuiThemeMode, &str, &mut Window, &mut App) + Clone + 'static,
+    on_select_pair: impl Fn(&str, &str, &mut Window, &mut App) + Clone + 'static,
     on_toggle_expanded: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let active_light_id = selected_theme(selection, GpuiThemeMode::Light).id;
-    let active_dark_id = selected_theme(selection, GpuiThemeMode::Dark).id;
+    let active_light = selected_theme(selection, GpuiThemeMode::Light);
+    let active_dark = selected_theme(selection, GpuiThemeMode::Dark);
+    let active_light_id = active_light.id.as_ref();
+    let active_dark_id = active_dark.id.as_ref();
 
     let border = theme::semantic_color("border", is_dark);
     let primary = theme::semantic_color("primary", is_dark);
@@ -1375,8 +1371,14 @@ pub fn theme_palette_grid(
     for chunk in cards[..visible_count].chunks(columns) {
         let mut row = h_flex().w_full().items_stretch().gap(px(10.0));
         for card in chunk {
-            let light_active = card.light.is_some_and(|def| def.id == active_light_id);
-            let dark_active = card.dark.is_some_and(|def| def.id == active_dark_id);
+            let light_active = card
+                .light
+                .as_ref()
+                .is_some_and(|def| def.id.as_ref() == active_light_id);
+            let dark_active = card
+                .dark
+                .as_ref()
+                .is_some_and(|def| def.id.as_ref() == active_dark_id);
             let any_active = light_active || dark_active;
             let both_active =
                 card.light.is_some() && card.dark.is_some() && light_active && dark_active;
@@ -1385,9 +1387,9 @@ pub fn theme_palette_grid(
             let card_name = SharedString::from(card.name.clone());
 
             let mut swatches = h_flex().w_full().items_center().gap(px(8.0));
-            if let Some(light_def) = card.light {
+            if let Some(light_def) = card.light.as_ref() {
                 let on_variant = on_select_variant.clone();
-                let light_id = light_def.id;
+                let light_id = light_def.id.to_string();
                 swatches = swatches.child(palette_swatch_tile(
                     SharedString::from(format!("theme-swatch-light-{}", light_def.id)),
                     light_def,
@@ -1395,12 +1397,12 @@ pub fn theme_palette_grid(
                     light_active,
                     SharedString::from(format!("{}: {}", labels.light_theme, light_def.name)),
                     is_dark,
-                    move |_, window, cx| on_variant(GpuiThemeMode::Light, light_id, window, cx),
+                    move |_, window, cx| on_variant(GpuiThemeMode::Light, &light_id, window, cx),
                 ));
             }
-            if let Some(dark_def) = card.dark {
+            if let Some(dark_def) = card.dark.as_ref() {
                 let on_variant = on_select_variant.clone();
-                let dark_id = dark_def.id;
+                let dark_id = dark_def.id.to_string();
                 swatches = swatches.child(palette_swatch_tile(
                     SharedString::from(format!("theme-swatch-dark-{}", dark_def.id)),
                     dark_def,
@@ -1408,11 +1410,11 @@ pub fn theme_palette_grid(
                     dark_active,
                     SharedString::from(format!("{}: {}", labels.dark_theme, dark_def.name)),
                     is_dark,
-                    move |_, window, cx| on_variant(GpuiThemeMode::Dark, dark_id, window, cx),
+                    move |_, window, cx| on_variant(GpuiThemeMode::Dark, &dark_id, window, cx),
                 ));
             }
 
-            let mode_badge: Option<&'static str> = match (card.light, card.dark) {
+            let mode_badge: Option<&'static str> = match (&card.light, &card.dark) {
                 (Some(_), Some(_)) => None,
                 (Some(_), None) => Some(labels.light_short),
                 (None, Some(_)) => Some(labels.dark_short),
@@ -1421,8 +1423,8 @@ pub fn theme_palette_grid(
 
             let on_pair = on_select_pair.clone();
             let on_variant = on_select_variant.clone();
-            let card_light = card.light.map(|def| def.id);
-            let card_dark = card.dark.map(|def| def.id);
+            let card_light = card.light.as_ref().map(|def| def.id.to_string());
+            let card_dark = card.dark.as_ref().map(|def| def.id.to_string());
 
             row = row.child(
                 v_flex()
@@ -1457,7 +1459,7 @@ pub fn theme_palette_grid(
                     .aria_label(card_name.clone())
                     .aria_selected(any_active)
                     .focus_visible(move |style| style.border_color(ring))
-                    .on_click(move |_, window, cx| match (card_light, card_dark) {
+                    .on_click(move |_, window, cx| match (&card_light, &card_dark) {
                         (Some(light_id), Some(dark_id)) => on_pair(light_id, dark_id, window, cx),
                         (Some(light_id), None) => {
                             on_variant(GpuiThemeMode::Light, light_id, window, cx)
@@ -1688,7 +1690,10 @@ mod tests {
 
         let system = mode_palettes(&selection, ThemeMode::System);
         assert_eq!(system.primary.id, "gruvbox-light");
-        assert_eq!(system.secondary.map(|theme| theme.id), Some("nord"));
+        assert_eq!(
+            system.secondary.as_deref().map(|theme| theme.id.as_ref()),
+            Some("nord")
+        );
 
         for (mode, expected) in [
             (ThemeMode::Light, GpuiThemeMode::Light),
@@ -1743,20 +1748,20 @@ mod tests {
     #[test]
     fn palette_catalog_covers_every_builtin_theme_once() {
         let catalog = theme_palette_catalog();
-        let expected: HashSet<&'static str> = themes_for(GpuiThemeMode::Light)
+        let expected: HashSet<String> = themes_for(GpuiThemeMode::Light)
             .chain(themes_for(GpuiThemeMode::Dark))
-            .map(|def| def.id)
+            .map(|def| def.id.to_string())
             .collect();
 
         let mut seen = Vec::new();
         for card in &catalog {
-            if let Some(light) = card.light {
+            if let Some(light) = &card.light {
                 assert_eq!(light.mode, GpuiThemeMode::Light);
-                seen.push(light.id);
+                seen.push(light.id.to_string());
             }
-            if let Some(dark) = card.dark {
+            if let Some(dark) = &card.dark {
                 assert_eq!(dark.mode, GpuiThemeMode::Dark);
-                seen.push(dark.id);
+                seen.push(dark.id.to_string());
             }
             assert!(
                 card.light.is_some() || card.dark.is_some(),
@@ -1765,7 +1770,7 @@ mod tests {
             );
         }
 
-        let unique: HashSet<&'static str> = seen.iter().copied().collect();
+        let unique: HashSet<String> = seen.iter().cloned().collect();
         assert_eq!(
             seen.len(),
             unique.len(),
@@ -1782,8 +1787,14 @@ mod tests {
                 .iter()
                 .find(|card| card.id == slug)
                 .unwrap_or_else(|| panic!("missing paired family card {slug}"));
-            assert_eq!(card.light.map(|def| def.id), Some(light_id));
-            assert_eq!(card.dark.map(|def| def.id), Some(dark_id));
+            assert_eq!(
+                card.light.as_deref().map(|def| def.id.as_ref()),
+                Some(light_id)
+            );
+            assert_eq!(
+                card.dark.as_deref().map(|def| def.id.as_ref()),
+                Some(dark_id)
+            );
         }
     }
 
@@ -1807,6 +1818,8 @@ mod tests {
 
     #[test]
     fn installed_plugin_and_user_themes_pair_light_dark_and_lead_builtins() {
+        use std::borrow::Cow;
+
         let builtin_light = themes_for(GpuiThemeMode::Light)
             .find(|d| d.id == "vibex-light")
             .unwrap();
@@ -1814,40 +1827,40 @@ mod tests {
             .find(|d| d.id == "vibex-dark")
             .unwrap();
 
-        let xmas_light: &'static GpuiThemeDefinition = Box::leak(Box::new(GpuiThemeDefinition {
-            id: "christmas-theme--christmas-snow-light",
-            name: "Christmas Snow Light",
+        let xmas_light = Arc::new(ThemeDefinition {
+            id: Cow::Borrowed("christmas-theme--christmas-snow-light"),
+            name: Cow::Borrowed("Christmas Snow Light"),
             mode: GpuiThemeMode::Light,
-            tokens: builtin_light.tokens,
-            highlight_json: builtin_light.highlight_json,
-        }));
-        let xmas_dark: &'static GpuiThemeDefinition = Box::leak(Box::new(GpuiThemeDefinition {
-            id: "christmas-theme--christmas-hearth-dark",
-            name: "Christmas Hearth Dark",
+            tokens: Arc::clone(&builtin_light.tokens),
+            highlight_json: builtin_light.highlight_json.clone(),
+        });
+        let xmas_dark = Arc::new(ThemeDefinition {
+            id: Cow::Borrowed("christmas-theme--christmas-hearth-dark"),
+            name: Cow::Borrowed("Christmas Hearth Dark"),
             mode: GpuiThemeMode::Dark,
-            tokens: builtin_dark.tokens,
-            highlight_json: builtin_dark.highlight_json,
-        }));
-        let user_light: &'static GpuiThemeDefinition = Box::leak(Box::new(GpuiThemeDefinition {
-            id: "ocean-breeze-light",
-            name: "Ocean Breeze Light",
+            tokens: Arc::clone(&builtin_dark.tokens),
+            highlight_json: builtin_dark.highlight_json.clone(),
+        });
+        let user_light = Arc::new(ThemeDefinition {
+            id: Cow::Borrowed("ocean-breeze-light"),
+            name: Cow::Borrowed("Ocean Breeze Light"),
             mode: GpuiThemeMode::Light,
-            tokens: builtin_light.tokens,
-            highlight_json: builtin_light.highlight_json,
-        }));
-        let user_dark: &'static GpuiThemeDefinition = Box::leak(Box::new(GpuiThemeDefinition {
-            id: "ocean-breeze-dark",
-            name: "Ocean Breeze Dark",
+            tokens: Arc::clone(&builtin_light.tokens),
+            highlight_json: builtin_light.highlight_json.clone(),
+        });
+        let user_dark = Arc::new(ThemeDefinition {
+            id: Cow::Borrowed("ocean-breeze-dark"),
+            name: Cow::Borrowed("Ocean Breeze Dark"),
             mode: GpuiThemeMode::Dark,
-            tokens: builtin_dark.tokens,
-            highlight_json: builtin_dark.highlight_json,
-        }));
+            tokens: Arc::clone(&builtin_dark.tokens),
+            highlight_json: builtin_dark.highlight_json.clone(),
+        });
 
         let entries = vec![
-            (builtin_light, ThemeOrigin::BuiltIn),
-            (builtin_dark, ThemeOrigin::BuiltIn),
+            (Arc::clone(&builtin_light), ThemeOrigin::BuiltIn),
+            (Arc::clone(&builtin_dark), ThemeOrigin::BuiltIn),
             (
-                xmas_light,
+                Arc::clone(&xmas_light),
                 ThemeOrigin::Plugin {
                     plugin_id: "vibex-ai.christmas-theme".to_owned(),
                     plugin_slug: "christmas-theme".to_owned(),
@@ -1856,7 +1869,7 @@ mod tests {
                 },
             ),
             (
-                xmas_dark,
+                Arc::clone(&xmas_dark),
                 ThemeOrigin::Plugin {
                     plugin_id: "vibex-ai.christmas-theme".to_owned(),
                     plugin_slug: "christmas-theme".to_owned(),
@@ -1864,8 +1877,8 @@ mod tests {
                     theme_slug: "christmas-hearth-dark".to_owned(),
                 },
             ),
-            (user_light, ThemeOrigin::UserFile),
-            (user_dark, ThemeOrigin::UserFile),
+            (Arc::clone(&user_light), ThemeOrigin::UserFile),
+            (Arc::clone(&user_dark), ThemeOrigin::UserFile),
         ];
 
         let catalog = build_theme_palette_catalog(&entries);
@@ -1873,17 +1886,35 @@ mod tests {
 
         // Installed plugin theme comes first, paired into one dual-swatch card.
         assert_eq!(catalog[0].name, "Christmas Theme");
-        assert_eq!(catalog[0].light.map(|d| d.id), Some(xmas_light.id));
-        assert_eq!(catalog[0].dark.map(|d| d.id), Some(xmas_dark.id));
+        assert_eq!(
+            catalog[0].light.as_deref().map(|d| d.id.as_ref()),
+            Some(xmas_light.id.as_ref())
+        );
+        assert_eq!(
+            catalog[0].dark.as_deref().map(|d| d.id.as_ref()),
+            Some(xmas_dark.id.as_ref())
+        );
 
         // Paired user-file theme comes next, ahead of built-ins.
         assert_eq!(catalog[1].name, "Ocean Breeze");
-        assert_eq!(catalog[1].light.map(|d| d.id), Some(user_light.id));
-        assert_eq!(catalog[1].dark.map(|d| d.id), Some(user_dark.id));
+        assert_eq!(
+            catalog[1].light.as_deref().map(|d| d.id.as_ref()),
+            Some(user_light.id.as_ref())
+        );
+        assert_eq!(
+            catalog[1].dark.as_deref().map(|d| d.id.as_ref()),
+            Some(user_dark.id.as_ref())
+        );
 
         // Built-in families follow afterwards.
         assert_eq!(catalog[2].id, "vibex");
-        assert_eq!(catalog[2].light.map(|d| d.id), Some(builtin_light.id));
-        assert_eq!(catalog[2].dark.map(|d| d.id), Some(builtin_dark.id));
+        assert_eq!(
+            catalog[2].light.as_deref().map(|d| d.id.as_ref()),
+            Some(builtin_light.id.as_ref())
+        );
+        assert_eq!(
+            catalog[2].dark.as_deref().map(|d| d.id.as_ref()),
+            Some(builtin_dark.id.as_ref())
+        );
     }
 }

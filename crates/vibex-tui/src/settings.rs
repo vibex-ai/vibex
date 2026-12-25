@@ -590,12 +590,12 @@ impl App {
                 })
                 .collect(),
             SettingRow::Theme => {
-                let current = self.theme.id;
+                let current = self.theme.id.as_ref();
                 vibex_ui::theme_catalog::themes_for(self.settings.mode)
                     .map(|theme| SettingChoice {
                         value: theme.id.to_string(),
                         label: theme.name.to_string(),
-                        current: theme.id == current,
+                        current: theme.id.as_ref() == current,
                     })
                     .collect()
             }

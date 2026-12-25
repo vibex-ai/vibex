@@ -585,7 +585,7 @@ impl ManagementCenter {
         cx.emit(ManagementEvent::ThemeAppearanceChanged);
     }
 
-    fn refresh_plugins_installed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_plugins_installed(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
         };

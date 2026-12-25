@@ -1082,17 +1082,19 @@ fn render_settings_tab(
                             .tr("Not configured", "未配置密钥", "未設定金鑰")
                             .to_string()
                     });
-                let k_change = key.clone();
+                let scoped = scoped_setting_key(&pid, key);
+                let scoped_change = scoped.clone();
+                let scoped_save = scoped.clone();
                 let k_save = key.clone();
                 let pid_sec = pid.clone();
                 let b_sec = bridge.clone();
                 let draft_val = local
                     .secret_drafts
                     .get()
-                    .get(key)
+                    .get(&scoped)
                     .cloned()
                     .unwrap_or_default();
-                let reveal = signal(false);
+                let reveal = local.secret_reveal_signal(&scoped);
                 let control = view()
                     .flex_row()
                     .items_center()
@@ -1106,7 +1108,7 @@ fn render_settings_tab(
                         theme,
                         move |v| {
                             let mut map = local.secret_drafts.get_untracked();
-                            map.insert(k_change.clone(), v);
+                            map.insert(scoped_change.clone(), v);
                             local.secret_drafts.set(map);
                         },
                         None,
@@ -1119,12 +1121,10 @@ fn render_settings_tab(
                         28.0,
                         theme,
                         move || {
-                            let val = local
-                                .secret_drafts
-                                .get_untracked()
-                                .get(&k_save)
-                                .cloned()
-                                .filter(|s| !s.trim().is_empty());
+                            let mut map = local.secret_drafts.get_untracked();
+                            let val = map.remove(&scoped_save).filter(|s| !s.trim().is_empty());
+                            local.secret_drafts.set(map);
+                            reveal.set(false);
                             b_sec.send(ManagementCommand::SavePluginSecret {
                                 plugin_id: pid_sec.clone(),
                                 setting_key: k_save.clone(),
@@ -1176,33 +1176,88 @@ fn render_settings_tab(
                         })
                     })
                     .unwrap_or_default();
+
+                // Render compact selector pills when a string setting declares a
+                // short JSON Schema `enum` list.
+                let enum_choices: Option<Vec<String>> = (prop_type == "string")
+                    .then(|| prop.get("enum").and_then(Value::as_array))
+                    .flatten()
+                    .and_then(|arr| {
+                        if arr.is_empty() || arr.len() > 6 {
+                            return None;
+                        }
+                        arr.iter()
+                            .map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                    });
+
+                if let Some(choices) = enum_choices {
+                    let mut pills = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                    for choice in choices {
+                        let active = choice == saved_str;
+                        let k_e = key.clone();
+                        let pid_e = pid.clone();
+                        let b_e = bridge.clone();
+                        let val_e = choice.clone();
+                        pills = pills.child(if active {
+                            accent_cta_btn(choice, None, false, 26.0, theme, || {})
+                        } else {
+                            secondary_btn(choice, None, false, false, 26.0, theme, move || {
+                                let mut values = BTreeMap::new();
+                                values.insert(k_e.clone(), Value::String(val_e.clone()));
+                                b_e.send(ManagementCommand::SavePluginSettings {
+                                    plugin_id: pid_e.clone(),
+                                    values,
+                                });
+                            })
+                        });
+                    }
+                    form_rows.push(setting_row(
+                        title,
+                        desc,
+                        pills.into_element(),
+                        false,
+                        false,
+                        theme,
+                    ));
+                    continue;
+                }
+
+                let scoped = scoped_setting_key(&pid, key);
                 let current_str = local
                     .settings_drafts
                     .get()
-                    .get(key)
+                    .get(&scoped)
                     .cloned()
-                    .unwrap_or(saved_str);
-                let k_change = key.clone();
+                    .unwrap_or_else(|| saved_str.clone());
+                let field_error = local.settings_errors.get().get(&scoped).cloned();
+                let scoped_change = scoped.clone();
+                let scoped_save = scoped.clone();
                 let k_save = key.clone();
                 let pid_s = pid.clone();
-                let p_type = prop_type.to_owned();
+                let saved_fallback = saved_str;
+                let prop_schema = prop.clone();
                 let b_s = bridge.clone();
-                let control = view()
+                let row_controls = view()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
                     .child(text_field(
                         current_str,
                         key.clone(),
-                        p_type == "integer" || p_type == "number",
+                        prop_type == "integer" || prop_type == "number",
                         false,
                         false,
                         Some(210.0),
                         theme,
                         move |v| {
                             let mut map = local.settings_drafts.get_untracked();
-                            map.insert(k_change.clone(), v);
+                            map.insert(scoped_change.clone(), v);
                             local.settings_drafts.set(map);
+                            let mut errs = local.settings_errors.get_untracked();
+                            if errs.remove(&scoped_change).is_some() {
+                                local.settings_errors.set(errs);
+                            }
                         },
                     ))
                     .child(secondary_btn(
@@ -1216,34 +1271,47 @@ fn render_settings_tab(
                             let raw = local
                                 .settings_drafts
                                 .get_untracked()
-                                .get(&k_save)
+                                .get(&scoped_save)
                                 .cloned()
-                                .unwrap_or_default();
-                            let typed_val = match p_type.as_str() {
-                                "integer" => raw
-                                    .trim()
-                                    .parse::<i64>()
-                                    .map(Value::from)
-                                    .unwrap_or(Value::String(raw)),
-                                "number" => raw
-                                    .trim()
-                                    .parse::<f64>()
-                                    .ok()
-                                    .and_then(serde_json::Number::from_f64)
-                                    .map(Value::Number)
-                                    .unwrap_or(Value::String(raw)),
-                                _ => Value::String(raw),
-                            };
-                            let mut values = BTreeMap::new();
-                            values.insert(k_save.clone(), typed_val);
-                            b_s.send(ManagementCommand::SavePluginSettings {
-                                plugin_id: pid_s.clone(),
-                                values,
-                            });
+                                .unwrap_or_else(|| saved_fallback.clone());
+                            match parse_schema_setting_value(&prop_schema, &raw, locale) {
+                                Ok(typed_val) => {
+                                    let mut errs = local.settings_errors.get_untracked();
+                                    if errs.remove(&scoped_save).is_some() {
+                                        local.settings_errors.set(errs);
+                                    }
+                                    let mut values = BTreeMap::new();
+                                    values.insert(k_save.clone(), typed_val);
+                                    b_s.send(ManagementCommand::SavePluginSettings {
+                                        plugin_id: pid_s.clone(),
+                                        values,
+                                    });
+                                }
+                                Err(err_msg) => {
+                                    let mut errs = local.settings_errors.get_untracked();
+                                    errs.insert(scoped_save.clone(), err_msg);
+                                    local.settings_errors.set(errs);
+                                }
+                            }
                         },
-                    ))
-                    .into_element();
-                form_rows.push(setting_row(title, desc, control, false, false, theme));
+                    ));
+                let mut control_col = view()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(4.0))
+                    .child(row_controls);
+                if let Some(err_msg) = field_error {
+                    control_col = control_col
+                        .child(text(err_msg).text_size(px(11.0)).text_color(theme.danger));
+                }
+                form_rows.push(setting_row(
+                    title,
+                    desc,
+                    control_col.into_element(),
+                    false,
+                    false,
+                    theme,
+                ));
             }
         }
         col = col.child(section_card(
@@ -1789,4 +1857,143 @@ fn localized_schema_string(
     prop.get(base_key)
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
+}
+
+fn scoped_setting_key(plugin_id: &str, setting_key: &str) -> String {
+    format!("{plugin_id}\0{setting_key}")
+}
+
+fn format_schema_bound(bound: f64) -> String {
+    if bound.fract() == 0.0 {
+        format!("{bound:.0}")
+    } else {
+        bound.to_string()
+    }
+}
+
+fn parse_schema_setting_value(prop: &Value, raw: &str, locale: NshLocale) -> Result<Value, String> {
+    let prop_type = prop.get("type").and_then(Value::as_str).unwrap_or("string");
+    match prop_type {
+        "integer" => {
+            let trimmed = raw.trim();
+            let parsed = trimmed.parse::<i64>().map_err(|_| {
+                locale
+                    .tr("Enter a whole number", "请输入有效整数", "請輸入有效整數")
+                    .to_string()
+            })?;
+            if let Some(min) = prop.get("minimum").and_then(Value::as_f64)
+                && (parsed as f64) < min
+            {
+                return Err(locale.tr_fmt(
+                    "Must be at least {min}",
+                    "不能小于 {min}",
+                    "不能小於 {min}",
+                    &[("min", format_schema_bound(min))],
+                ));
+            }
+            if let Some(max) = prop.get("maximum").and_then(Value::as_f64)
+                && (parsed as f64) > max
+            {
+                return Err(locale.tr_fmt(
+                    "Must be at most {max}",
+                    "不能大于 {max}",
+                    "不能大於 {max}",
+                    &[("max", format_schema_bound(max))],
+                ));
+            }
+            Ok(Value::from(parsed))
+        }
+        "number" => {
+            let trimmed = raw.trim();
+            let parsed = trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    locale
+                        .tr("Enter a valid number", "请输入有效数字", "請輸入有效數字")
+                        .to_string()
+                })?;
+            if let Some(min) = prop.get("minimum").and_then(Value::as_f64)
+                && parsed < min
+            {
+                return Err(locale.tr_fmt(
+                    "Must be at least {min}",
+                    "不能小于 {min}",
+                    "不能小於 {min}",
+                    &[("min", format_schema_bound(min))],
+                ));
+            }
+            if let Some(max) = prop.get("maximum").and_then(Value::as_f64)
+                && parsed > max
+            {
+                return Err(locale.tr_fmt(
+                    "Must be at most {max}",
+                    "不能大于 {max}",
+                    "不能大於 {max}",
+                    &[("max", format_schema_bound(max))],
+                ));
+            }
+            let number = serde_json::Number::from_f64(parsed).ok_or_else(|| {
+                locale
+                    .tr("Enter a valid number", "请输入有效数字", "請輸入有效數字")
+                    .to_string()
+            })?;
+            Ok(Value::Number(number))
+        }
+        _ => {
+            if let Some(allowed) = prop.get("enum").and_then(Value::as_array) {
+                let choices: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+                if !choices.is_empty() && !choices.contains(&raw) {
+                    return Err(locale.tr_fmt(
+                        "Must be one of: {choices}",
+                        "必须是以下可选值之一：{choices}",
+                        "必須是以下可選值之一：{choices}",
+                        &[("choices", choices.join(", "))],
+                    ));
+                }
+            }
+            Ok(Value::String(raw.to_owned()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scoped_setting_keys_isolate_identical_field_names_across_plugins() {
+        let a = scoped_setting_key("acme.alpha", "apiKey");
+        let b = scoped_setting_key("acme.beta", "apiKey");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn parse_schema_setting_value_validates_integers_numbers_and_enums() {
+        let int_schema = json!({ "type": "integer", "minimum": 1, "maximum": 60 });
+        assert_eq!(
+            parse_schema_setting_value(&int_schema, " 15 ", NshLocale::En).unwrap(),
+            json!(15)
+        );
+        assert!(parse_schema_setting_value(&int_schema, "abc", NshLocale::En).is_err());
+        assert!(parse_schema_setting_value(&int_schema, "0", NshLocale::En).is_err());
+        assert!(parse_schema_setting_value(&int_schema, "61", NshLocale::En).is_err());
+
+        let num_schema = json!({ "type": "number", "minimum": 0.0, "maximum": 1.0 });
+        assert_eq!(
+            parse_schema_setting_value(&num_schema, "0.75", NshLocale::En).unwrap(),
+            json!(0.75)
+        );
+        assert!(parse_schema_setting_value(&num_schema, "NaN", NshLocale::En).is_err());
+        assert!(parse_schema_setting_value(&num_schema, "1.5", NshLocale::En).is_err());
+
+        let enum_schema = json!({ "type": "string", "enum": ["fast", "balanced", "accurate"] });
+        assert_eq!(
+            parse_schema_setting_value(&enum_schema, "balanced", NshLocale::En).unwrap(),
+            json!("balanced")
+        );
+        assert!(parse_schema_setting_value(&enum_schema, "bogus", NshLocale::En).is_err());
+    }
 }

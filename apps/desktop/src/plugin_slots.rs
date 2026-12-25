@@ -1112,6 +1112,28 @@ async fn fetch_bundle_bytes_async(
 /// dev-watcher reloads, and `@vibex/api` UI host actions stay cleanly isolated
 /// in this module instead of bloating `app.rs`.
 impl VibexWorkbench {
+    /// Records recent usage (`last_used_at_ms`) for an active plugin on a
+    /// background blocking task, throttled per plugin to at most one SQLite
+    /// write every 30 minutes so active panels and themes are never falsely
+    /// marked idle.
+    pub(crate) fn touch_plugin_last_used_async(&self, plugin_id: PluginId, cx: &App) {
+        let Some(runtime) = self.plugin_runtime() else {
+            return;
+        };
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = home_dir.join("vibex.db");
+        let service = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
+        if !service.is_last_used_touch_due(&plugin_id) {
+            return;
+        }
+        let Some(handle) = self.plugin_tokio_handle(cx) else {
+            return;
+        };
+        handle.spawn_blocking(move || {
+            let _ = service.touch_plugin_last_used_throttled(&plugin_id);
+        });
+    }
+
     /// Refreshes installed plugins + permission grants from the active backend
     /// into [`PluginSlotManager`].
     pub(crate) fn refresh_plugin_slots(&mut self, cx: &mut Context<Self>) {
@@ -1190,6 +1212,7 @@ impl VibexWorkbench {
             return;
         };
         let slot = view.slot;
+        self.touch_plugin_last_used_async(plugin_id.clone(), cx);
         let key = PluginSlotKey::new(plugin_id, view_id);
         let backend = self.plugin_backend();
         let tokio_handle = self.plugin_tokio_handle(cx);
@@ -1313,6 +1336,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.sync_plugin_shared_runtime_state(cx);
+        self.touch_plugin_last_used_async(key.plugin_id.clone(), cx);
         let backend = self.plugin_backend();
         let tokio_handle = self.plugin_tokio_handle(cx);
         let reduced_motion = self.plugin_reduced_motion();
@@ -1346,6 +1370,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.sync_plugin_shared_runtime_state(cx);
+        self.touch_plugin_last_used_async(plugin_id.clone(), cx);
         let key = PluginSlotKey::new(plugin_id, editor_id);
         let backend = self.plugin_backend();
         let tokio_handle = self.plugin_tokio_handle(cx);
@@ -1378,6 +1403,7 @@ impl VibexWorkbench {
         key: PluginSlotKey,
         cx: &mut Context<Self>,
     ) {
+        self.touch_plugin_last_used_async(key.plugin_id.clone(), cx);
         if let Some(prev) = &self.plugin_slots.active_workbench_tab
             && prev != &key
             && let Some(prev_mount) = self.plugin_slots.mounts.get(prev)

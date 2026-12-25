@@ -46,7 +46,7 @@ use vibex_desktop_model::{
     CloseBehavior, DEFAULT_NETWORK_PROXY_BYPASS, LocaleMode, NetworkProxyMode, NetworkProxyUiState,
     ONBOARDING_STEP_COUNT, ThemeMode as ModelThemeMode,
 };
-use vibex_ui::{GpuiThemeDefinition, GpuiThemeMode, resolve_selection, themes_for};
+use vibex_ui::{GpuiThemeMode, ThemeDefinition, resolve_selection, themes_for};
 
 use crate::app::{
     TITLE_BAR_HEIGHT, VibexWorkbench, WindowControlSide, render_onboarding_window_controls,
@@ -1312,13 +1312,13 @@ fn render_appearance_step(
                         )
                         .child(render_opposite_palette_dropdown(
                             opposite_mode,
-                            opposite_palette,
+                            &opposite_palette,
                             cx,
                         )),
                 )
                 .child(render_palette_grid(
                     active_mode,
-                    active_palette.id,
+                    &active_palette.id,
                     content_width,
                     workbench.onboarding.show_all_palettes,
                     cx,
@@ -1342,10 +1342,11 @@ fn render_appearance_step(
 
 fn render_opposite_palette_dropdown(
     mode: GpuiThemeMode,
-    selected: &'static GpuiThemeDefinition,
+    selected: &ThemeDefinition,
     cx: &mut Context<VibexWorkbench>,
 ) -> AnyElement {
     let entity = cx.weak_entity();
+    let selected_id = selected.id.to_string();
     let label_prefix = match mode {
         GpuiThemeMode::Light => locale::text("Light", "浅色", "淺色"),
         GpuiThemeMode::Dark => locale::text("Dark", "深色", "深色"),
@@ -1390,13 +1391,14 @@ fn render_opposite_palette_dropdown(
             menu = menu.min_w(px(180.0));
             for def in themes_for(mode) {
                 let entity = entity.clone();
-                let theme_id = def.id;
+                let theme_id = def.id.to_string();
+                let checked = def.id.as_ref() == selected_id.as_str();
                 menu = menu.item(
-                    PopupMenuItem::new(def.name)
-                        .checked(def.id == selected.id)
+                    PopupMenuItem::new(def.name.clone())
+                        .checked(checked)
                         .on_click(move |_, window, cx| {
                             let _ = entity.update(cx, |this, cx| {
-                                this.onboarding_set_theme_variant(mode, theme_id, window, cx);
+                                this.onboarding_set_theme_variant(mode, &theme_id, window, cx);
                             });
                         }),
                 );
@@ -1407,11 +1409,11 @@ fn render_opposite_palette_dropdown(
 }
 
 fn visible_onboarding_palettes(
-    all_themes: &[&'static GpuiThemeDefinition],
+    all_themes: &[std::sync::Arc<ThemeDefinition>],
     selected_id: &str,
     collapsed_limit: usize,
     expanded: bool,
-) -> Vec<&'static GpuiThemeDefinition> {
+) -> Vec<std::sync::Arc<ThemeDefinition>> {
     if expanded || all_themes.len() <= collapsed_limit {
         return all_themes.to_vec();
     }
@@ -1421,7 +1423,7 @@ fn visible_onboarding_palettes(
     match all_themes.iter().position(|def| def.id == selected_id) {
         Some(pos) if pos >= collapsed_limit => {
             let mut visible = all_themes[..collapsed_limit - 1].to_vec();
-            visible.push(all_themes[pos]);
+            visible.push(all_themes[pos].clone());
             visible
         }
         _ => all_themes[..collapsed_limit].to_vec(),
@@ -1430,7 +1432,7 @@ fn visible_onboarding_palettes(
 
 fn render_palette_grid(
     mode: GpuiThemeMode,
-    selected_id: &'static str,
+    selected_id: &str,
     content_width: f32,
     expanded: bool,
     cx: &mut Context<VibexWorkbench>,
@@ -1441,7 +1443,7 @@ fn render_palette_grid(
     let primary = cx.theme().primary;
     let ring = cx.theme().ring;
 
-    let all_themes: Vec<&'static GpuiThemeDefinition> = themes_for(mode).collect();
+    let all_themes: Vec<std::sync::Arc<ThemeDefinition>> = themes_for(mode).collect();
     let columns: usize = if content_width >= 390.0 { 3 } else { 2 };
     let collapsed_limit = columns * PALETTE_COLLAPSED_ROWS;
     let visible_themes =
@@ -1454,7 +1456,7 @@ fn render_palette_grid(
         let mut row = h_flex().w_full().items_stretch().gap(px(7.0));
         for def in chunk {
             let selected = def.id == selected_id;
-            let theme_id = def.id;
+            let theme_id = def.id.to_string();
             let bg = theme::semantic_color_for(def, "background");
             let card = theme::semantic_color_for(def, "card");
             let accent = theme::semantic_color_for(def, "sidebar-primary");
@@ -1491,11 +1493,11 @@ fn render_palette_grid(
                     .focusable()
                     .tab_stop(true)
                     .role(Role::RadioButton)
-                    .aria_label(def.name)
+                    .aria_label(def.name.clone())
                     .aria_selected(selected)
                     .focus_visible(move |style| style.border_color(ring))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.onboarding_set_theme_variant(mode, theme_id, window, cx);
+                        this.onboarding_set_theme_variant(mode, &theme_id, window, cx);
                     }))
                     .child(
                         div()
@@ -1525,7 +1527,7 @@ fn render_palette_grid(
                             .when(!selected, |this| {
                                 this.font_medium().text_color(cx.theme().muted_foreground)
                             })
-                            .child(def.name),
+                            .child(def.name.clone()),
                     )
                     .when(selected, |this| {
                         this.child(
@@ -2634,8 +2636,8 @@ fn render_compact_setup_summary(
         &workbench.ui_state().appearance.theme_selection,
         active_mode,
     );
-    let swatch_bg = theme::semantic_color_for(palette, "background");
-    let swatch_accent = theme::semantic_color_for(palette, "sidebar-primary");
+    let swatch_bg = theme::semantic_color_for(&palette, "background");
+    let swatch_accent = theme::semantic_color_for(&palette, "sidebar-primary");
     let agents = workbench.onboarding_agent_snapshots();
     let ready_count = count_ready_onboarding_agents(workbench, agents);
 
@@ -2676,7 +2678,7 @@ fn render_compact_setup_summary(
                         .text_size(px(11.5))
                         .font_medium()
                         .text_color(cx.theme().foreground)
-                        .child(palette.name),
+                        .child(palette.name.clone()),
                 ),
         )
         .child(
@@ -2785,7 +2787,7 @@ fn render_welcome_showcase(
         GpuiThemeMode::Light
     };
     let palette = theme::active_theme(active_mode);
-    let border = theme::semantic_color_for(palette, "border");
+    let border = theme::semantic_color_for(&palette, "border");
     let muted_fg = cx.theme().muted_foreground;
 
     let preview = match active_surface {
@@ -2964,11 +2966,11 @@ fn render_welcome_desktop_preview(cx: &App) -> AnyElement {
         GpuiThemeMode::Light
     };
     let palette = theme::active_theme(active_mode);
-    let bg = theme::semantic_color_for(palette, "background");
-    let sidebar = theme::semantic_color_for(palette, "sidebar");
-    let sidebar_accent = theme::semantic_color_for(palette, "sidebar-accent");
-    let card = theme::semantic_color_for(palette, "card");
-    let border = theme::semantic_color_for(palette, "border");
+    let bg = theme::semantic_color_for(&palette, "background");
+    let sidebar = theme::semantic_color_for(&palette, "sidebar");
+    let sidebar_accent = theme::semantic_color_for(&palette, "sidebar-accent");
+    let card = theme::semantic_color_for(&palette, "card");
+    let border = theme::semantic_color_for(&palette, "border");
     let primary = cx.theme().primary;
     let primary_fg = cx.theme().primary_foreground;
     let fg = cx.theme().foreground;
@@ -3760,11 +3762,11 @@ fn render_welcome_mobile_preview(cx: &App) -> AnyElement {
         GpuiThemeMode::Light
     };
     let palette = theme::active_theme(active_mode);
-    let bg = theme::semantic_color_for(palette, "background");
-    let sidebar_accent = theme::semantic_color_for(palette, "sidebar-accent");
-    let card = theme::semantic_color_for(palette, "card");
-    let muted = theme::semantic_color_for(palette, "muted");
-    let border = theme::semantic_color_for(palette, "border");
+    let bg = theme::semantic_color_for(&palette, "background");
+    let sidebar_accent = theme::semantic_color_for(&palette, "sidebar-accent");
+    let card = theme::semantic_color_for(&palette, "card");
+    let muted = theme::semantic_color_for(&palette, "muted");
+    let border = theme::semantic_color_for(&palette, "border");
     let primary = cx.theme().primary;
     let primary_fg = cx.theme().primary_foreground;
     let fg = cx.theme().foreground;
@@ -4216,10 +4218,10 @@ fn render_welcome_tui_preview(cx: &App) -> AnyElement {
         GpuiThemeMode::Light
     };
     let palette = theme::active_theme(active_mode);
-    let bg = theme::semantic_color_for(palette, "background");
-    let sidebar = theme::semantic_color_for(palette, "sidebar");
-    let card = theme::semantic_color_for(palette, "card");
-    let border = theme::semantic_color_for(palette, "border");
+    let bg = theme::semantic_color_for(&palette, "background");
+    let sidebar = theme::semantic_color_for(&palette, "sidebar");
+    let card = theme::semantic_color_for(&palette, "card");
+    let border = theme::semantic_color_for(&palette, "border");
     let primary = cx.theme().primary;
     let fg = cx.theme().foreground;
     let muted_fg = cx.theme().muted_foreground;
@@ -4775,7 +4777,7 @@ fn render_appearance_showcase(workbench: &VibexWorkbench, cx: &App) -> AnyElemen
         GpuiThemeMode::Light
     };
     let palette = resolve_selection(&appearance.theme_selection, active_mode);
-    let token = |name: &str| theme::semantic_color_for(palette, name);
+    let token = |name: &str| theme::semantic_color_for(&palette, name);
 
     let bg = token("background");
     let sidebar = token("sidebar");
@@ -4859,7 +4861,7 @@ fn render_appearance_showcase(workbench: &VibexWorkbench, cx: &App) -> AnyElemen
                         .text_size(px(9.5))
                         .font_medium()
                         .text_color(fg.opacity(0.85))
-                        .child(palette.name),
+                        .child(palette.name.clone()),
                 )
                 .child(div().w(px(24.0))),
         )
@@ -5028,7 +5030,7 @@ fn render_appearance_showcase(workbench: &VibexWorkbench, cx: &App) -> AnyElemen
                         .font_semibold()
                         .text_color(cx.theme().foreground)
                         .truncate()
-                        .child(palette.name),
+                        .child(palette.name.clone()),
                 )
                 .child(
                     h_flex()
@@ -5456,8 +5458,8 @@ fn render_workspace_showcase(
         &workbench.ui_state().appearance.theme_selection,
         active_mode,
     );
-    let swatch_bg = theme::semantic_color_for(palette, "background");
-    let swatch_accent = theme::semantic_color_for(palette, "sidebar-primary");
+    let swatch_bg = theme::semantic_color_for(&palette, "background");
+    let swatch_accent = theme::semantic_color_for(&palette, "sidebar-primary");
 
     let agents = workbench.onboarding_agent_snapshots();
     let ready_count = count_ready_onboarding_agents(workbench, agents);
@@ -5533,7 +5535,7 @@ fn render_workspace_showcase(
                     .font_semibold()
                     .text_color(cx.theme().foreground)
                     .truncate()
-                    .child(palette.name),
+                    .child(palette.name.clone()),
             ),
     );
 
@@ -6432,16 +6434,16 @@ mod tests {
 
     #[test]
     fn visible_onboarding_palettes_collapses_when_selected_palette_is_below_fold() {
-        let all_light: Vec<&'static GpuiThemeDefinition> =
+        let all_light: Vec<std::sync::Arc<ThemeDefinition>> =
             themes_for(GpuiThemeMode::Light).collect();
         let collapsed_limit = 3 * PALETTE_COLLAPSED_ROWS;
         assert!(all_light.len() > collapsed_limit);
 
-        let first_id = all_light[0].id;
-        let below_fold = all_light[all_light.len() - 2];
+        let first_id = all_light[0].id.as_ref();
+        let below_fold = &all_light[all_light.len() - 2];
 
         let expanded =
-            visible_onboarding_palettes(&all_light, below_fold.id, collapsed_limit, true);
+            visible_onboarding_palettes(&all_light, &below_fold.id, collapsed_limit, true);
         assert_eq!(expanded.len(), all_light.len());
 
         let collapsed_top =
@@ -6450,10 +6452,11 @@ mod tests {
         assert_eq!(collapsed_top[0].id, first_id);
 
         let collapsed_below =
-            visible_onboarding_palettes(&all_light, below_fold.id, collapsed_limit, false);
+            visible_onboarding_palettes(&all_light, &below_fold.id, collapsed_limit, false);
         assert_eq!(collapsed_below.len(), collapsed_limit);
         assert_eq!(collapsed_below.last().unwrap().id, below_fold.id);
-        let unique_ids: BTreeSet<&str> = collapsed_below.iter().map(|def| def.id).collect();
+        let unique_ids: BTreeSet<&str> =
+            collapsed_below.iter().map(|def| def.id.as_ref()).collect();
         assert_eq!(unique_ids.len(), collapsed_limit);
     }
 

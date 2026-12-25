@@ -16200,6 +16200,7 @@ pub struct VibexWorkbench {
     agent_update_snapshot: AgentUpdateSummarySnapshot,
     agent_update_status_task: Option<Task<()>>,
     agent_update_action_task: Option<Task<()>>,
+    plugin_advisory_task: Option<Task<()>>,
     agent_update_last_handled_notice_seq: u64,
     /// Timestamp when clicking outside the title-bar update panel just closed
     /// it, preventing a click directly on the trigger arrow from closing on
@@ -19190,6 +19191,7 @@ impl VibexWorkbench {
             agent_update_snapshot: AgentUpdateSummarySnapshot::default(),
             agent_update_status_task: None,
             agent_update_action_task: None,
+            plugin_advisory_task: None,
             agent_update_last_handled_notice_seq: 0,
             update_panel_dismissed_by_mouse_down_out_at: None,
             rc_import_task: None,
@@ -20000,7 +20002,7 @@ impl VibexWorkbench {
         };
         let active_theme = theme::active_theme(mode);
         let theme_snapshot = crate::plugin_host::PluginThemeSnapshot {
-            theme_id: active_theme.id.to_owned(),
+            theme_id: active_theme.id.to_string(),
             mode: if is_dark { "dark" } else { "light" }.to_owned(),
             is_dark,
             catalog_generation: vibex_ui::catalog_generation(),
@@ -20011,6 +20013,18 @@ impl VibexWorkbench {
         self.plugin_slots.set_active_session(active_session, cx);
         self.plugin_slots
             .set_current_theme(Some(theme_snapshot), cx);
+
+        // Keep actively selected Light/Dark theme plugins out of the 30-day
+        // idle cleanup bucket (throttled to at most one write per 30m).
+        for slot_mode in GpuiThemeMode::ALL {
+            let slot_theme = theme::active_theme(slot_mode);
+            if let Some(vibex_ui::ThemeOrigin::Plugin { plugin_id, .. }) =
+                vibex_ui::theme_origin(&slot_theme.id)
+                && let Ok(parsed_id) = vibex_core::PluginId::parse(&plugin_id)
+            {
+                self.touch_plugin_last_used_async(parsed_id, cx);
+            }
+        }
     }
 
     pub(crate) fn open_right_rail_for_plugin(&mut self, cx: &mut Context<Self>) {
@@ -26710,6 +26724,91 @@ impl VibexWorkbench {
                 let _ = agent_runner.await;
             },
         ));
+
+        let mut advisory_rx = runtime.subscribe_plugin_advisory_quarantines();
+        let advisory_home_dir = runtime.config().home_dir.clone();
+        let (advisory_signal_tx, mut advisory_signal_rx) = mpsc::channel(4);
+        let advisory_runner = gpui_tokio::Tokio::spawn(cx, async move {
+            loop {
+                match advisory_rx.recv().await {
+                    Ok(advisories) if !advisories.is_empty() => {
+                        if advisory_signal_tx.send(advisories).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        self.plugin_advisory_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                while let Some(advisories) = advisory_signal_rx.recv().await {
+                    let home_dir = advisory_home_dir.clone();
+                    if entity
+                        .update(cx, |this, cx| {
+                            this.handle_plugin_advisory_quarantines(advisories, home_dir, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                drop(advisory_signal_rx);
+                let _ = advisory_runner.await;
+            },
+        ));
+    }
+
+    fn handle_plugin_advisory_quarantines(
+        &mut self,
+        advisories: Vec<vibex_core::PluginAdvisory>,
+        home_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if advisories.is_empty() {
+            return;
+        }
+        for advisory in &advisories {
+            self.plugin_slots.dispose_plugin(&advisory.plugin_id, cx);
+        }
+        self.refresh_plugin_slots(cx);
+        theme::reapply_installed_themes(&home_dir, None, cx);
+        self.reload_settings_theme_palette_cards(cx);
+        self.sync_workbench_window_backdrop_from_handle(cx);
+        self.management_view.update(cx, |management, cx| {
+            management.refresh_plugins_installed(cx)
+        });
+
+        let summary_list = advisories
+            .iter()
+            .map(|adv| format!("{} ({})", adv.plugin_id.as_str(), adv.advisory_id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let title = locale::text(
+            "Plugin disabled by security advisory",
+            "安全通告已自动禁用插件",
+            "安全通告已自動停用外掛",
+        );
+        let body = format!("{summary_list} — {}", advisories[0].reason);
+        let message = format!("{title}: {body}");
+        if cx.active_window().is_some() {
+            let hint = hint_notification(NotificationType::Error, message.clone());
+            if self.push_hint_to_mounted_window(hint, false, cx) {
+                cx.notify();
+                return;
+            }
+        }
+        if self.ui_state.desktop_behavior.notifications_enabled {
+            cx.show_system_notification(SystemNotification {
+                tag: SharedString::from(format!("plugin-advisory:{}", advisories[0].advisory_id)),
+                title: SharedString::from(title),
+                body: SharedString::from(body),
+                actions: Vec::new(),
+            });
+        }
+        cx.notify();
     }
 
     fn apply_update_snapshot(&mut self, snapshot: UpdateSnapshot, cx: &mut Context<Self>) {
@@ -32545,6 +32644,7 @@ impl VibexWorkbench {
         self.update_status_task = None;
         self.agent_update_status_task = None;
         self.agent_update_action_task = None;
+        self.plugin_advisory_task = None;
         self.agent_update_snapshot = AgentUpdateSummarySnapshot::default();
         self.agent_update_last_handled_notice_seq = 0;
         self.sync_update_panel(cx);
@@ -139590,8 +139690,8 @@ impl FoundationSettings {
 
         let active_light_def = theme::active_theme(GpuiThemeMode::Light);
         let active_dark_def = theme::active_theme(GpuiThemeMode::Dark);
-        let active_light_swatch = swatch_for_definition(active_light_def);
-        let active_dark_swatch = swatch_for_definition(active_dark_def);
+        let active_light_swatch = swatch_for_definition(&active_light_def);
+        let active_dark_swatch = swatch_for_definition(&active_dark_def);
 
         let local_clients_busy = self.local_clients_task.is_some();
         let local_clients = match &self.local_clients_status {
@@ -174490,10 +174590,11 @@ mod tests {
     fn connections_page_only_reads_authored_semantic_roles() {
         let settings_host = include_str!("settings_nsh_host.rs");
         let nsh_host = include_str!("nsh_host.rs");
-        let authored: BTreeSet<&str> = vibex_ui::default_theme(GpuiThemeMode::Dark)
+        let default_dark = vibex_ui::default_theme(GpuiThemeMode::Dark);
+        let authored: BTreeSet<&str> = default_dark
             .tokens
             .iter()
-            .map(|token| token.name)
+            .map(|token| token.name.as_ref())
             .collect();
         let mut checked = 0;
         for (source_name, source) in [("settings_nsh_host", settings_host), ("nsh_host", nsh_host)]

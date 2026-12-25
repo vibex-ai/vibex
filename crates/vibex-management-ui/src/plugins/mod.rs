@@ -93,6 +93,7 @@ pub struct PluginsLocalState {
     pub installed_source_filter: Signal<InstalledSourceFilter>,
     pub turned_off_expanded: Signal<bool>,
     pub detail_tab: Signal<PluginDetailTab>,
+    pub last_detail_plugin_id: Signal<Option<String>>,
     pub import_path_nonce: Signal<u64>,
     pub import_path_input: Signal<String>,
     pub install_review_nonce: Signal<u64>,
@@ -103,7 +104,9 @@ pub struct PluginsLocalState {
     pub screenshot_lightbox: Signal<Option<ScreenshotLightboxState>>,
     pub uninstall_confirm: Signal<Option<(String, String)>>,
     pub secret_drafts: Signal<BTreeMap<String, String>>,
+    pub secret_reveals: Signal<BTreeMap<String, Signal<bool>>>,
     pub settings_drafts: Signal<BTreeMap<String, String>>,
+    pub settings_errors: Signal<BTreeMap<String, String>>,
     pub create_template: Signal<PluginCreateStarterTemplate>,
     pub create_slug: Signal<String>,
     pub create_name: Signal<String>,
@@ -124,6 +127,7 @@ impl PluginsLocalState {
             installed_source_filter: signal(InstalledSourceFilter::All),
             turned_off_expanded: signal(false),
             detail_tab: signal(PluginDetailTab::Overview),
+            last_detail_plugin_id: signal(None),
             import_path_nonce: signal(0),
             import_path_input: signal(String::new()),
             install_review_nonce: signal(0),
@@ -134,7 +138,9 @@ impl PluginsLocalState {
             screenshot_lightbox: signal(None),
             uninstall_confirm: signal(None),
             secret_drafts: signal(BTreeMap::new()),
+            secret_reveals: signal(BTreeMap::new()),
             settings_drafts: signal(BTreeMap::new()),
+            settings_errors: signal(BTreeMap::new()),
             create_template: signal(PluginCreateStarterTemplate::NativeUi),
             create_slug: signal(String::new()),
             create_name: signal(String::new()),
@@ -175,11 +181,33 @@ impl PluginsLocalState {
                 .set(pub_modal.release_notes.clone());
             self.publish_submit_pr.set(pub_modal.submit_registry_pr);
         }
+        if self.last_detail_plugin_id.get_untracked() != plugins.selected_detail_id {
+            self.last_detail_plugin_id
+                .set(plugins.selected_detail_id.clone());
+            self.secret_drafts.set(BTreeMap::new());
+            self.secret_reveals.set(BTreeMap::new());
+            self.settings_drafts.set(BTreeMap::new());
+            self.settings_errors.set(BTreeMap::new());
+        }
         if plugins.selected_detail_id.is_none()
             && self.detail_tab.get_untracked() != PluginDetailTab::Overview
         {
             self.detail_tab.set(PluginDetailTab::Overview);
         }
+    }
+
+    /// Returns a stable per-`(plugin_id, setting_key)` reveal signal without
+    /// subscribing the caller to `secret_reveals` mutations, preventing eye
+    /// toggle resets and signal leaks on every re-render.
+    pub fn secret_reveal_signal(&self, scoped_key: &str) -> Signal<bool> {
+        let mut map = self.secret_reveals.get_untracked();
+        if let Some(&sig) = map.get(scoped_key) {
+            return sig;
+        }
+        let sig = signal(false);
+        map.insert(scoped_key.to_owned(), sig);
+        self.secret_reveals.set(map);
+        sig
     }
 }
 

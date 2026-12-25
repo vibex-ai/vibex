@@ -188,7 +188,7 @@ pub fn collect_visuals_for_optional_source(
         .and_then(resolve_ambient_effect);
 
     for reg in compiled {
-        let theme_id = reg.definition.id;
+        let theme_id = reg.definition.id.as_ref();
         let mut icon_overrides = BTreeMap::new();
         for (slot, rel) in &contribution.icon_overrides {
             if !PLUGIN_THEME_ALLOWED_ICON_SLOTS.contains(&slot.as_str()) {
@@ -264,7 +264,7 @@ pub fn collect_visuals_for_optional_source(
         }
 
         batch.by_theme_id.insert(
-            theme_id.to_owned(),
+            theme_id.to_string(),
             ResolvedPluginThemeVisuals {
                 wallpaper: wallpaper.clone(),
                 icon_overrides,
@@ -292,22 +292,27 @@ pub fn load_dynamic_asset(path: &str) -> Option<Cow<'static, [u8]>> {
     guard.svg_assets.get(path).cloned().map(Cow::Owned)
 }
 
-fn current_theme_id(is_dark: bool) -> &'static str {
+fn current_theme_id(is_dark: bool) -> String {
     let mode = if is_dark {
         GpuiThemeMode::Dark
     } else {
         GpuiThemeMode::Light
     };
-    crate::theme::active_theme(mode).id
+    crate::theme::active_theme(mode).id.to_string()
 }
 
 fn with_active_visuals<R>(
     is_dark: bool,
     f: impl FnOnce(&ResolvedPluginThemeVisuals) -> R,
 ) -> Option<R> {
-    let theme_id = current_theme_id(is_dark);
+    let mode = if is_dark {
+        GpuiThemeMode::Dark
+    } else {
+        GpuiThemeMode::Light
+    };
+    let theme = crate::theme::active_theme(mode);
     let guard = registry().read().unwrap_or_else(|e| e.into_inner());
-    guard.by_theme_id.get(theme_id).map(f)
+    guard.by_theme_id.get(theme.id.as_ref()).map(f)
 }
 
 /// Returns the active plugin theme's wallpaper path and synthesized

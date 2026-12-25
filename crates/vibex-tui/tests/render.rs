@@ -3959,7 +3959,7 @@ fn resetting_a_setting_asks_first_and_then_restores_the_default() {
         .iter()
         .find(|theme| theme.id != "vibex-dark")
         .expect("more than one theme ships");
-    app.apply_setting_value(SettingRow::Theme, other.id);
+    app.apply_setting_value(SettingRow::Theme, &other.id);
     assert_eq!(app.theme.id, other.id);
 
     app.perform(vibex_tui::action::Intent::ResetSetting);

@@ -10,6 +10,7 @@
 //! from a removed palette, so an unknown id must degrade to the default for
 //! that appearance rather than fail the frame.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -20,6 +21,65 @@ use crate::{
     DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, GpuiColorToken, GpuiThemeDefinition,
     GpuiThemeMode, THEMES,
 };
+
+/// One semantic color token in a resolved theme (built-in borrowed or dynamic owned).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeColorToken {
+    pub name: Cow<'static, str>,
+    pub oklch: Cow<'static, str>,
+    pub hex: Cow<'static, str>,
+    pub rgb: u32,
+    pub alpha: f32,
+}
+
+impl From<&'static GpuiColorToken> for ThemeColorToken {
+    fn from(token: &'static GpuiColorToken) -> Self {
+        Self {
+            name: Cow::Borrowed(token.name),
+            oklch: Cow::Borrowed(token.oklch),
+            hex: Cow::Borrowed(token.hex),
+            rgb: token.rgb,
+            alpha: token.alpha,
+        }
+    }
+}
+
+/// One completely resolved theme variant held by [`ThemeCatalogSnapshot`].
+///
+/// Built-in themes borrow their string data directly from `generated_tokens.rs`
+/// (`Cow::Borrowed`), while dynamic user-file and plugin themes own their data
+/// (`Cow::Owned`) so hot-reloading drops replaced themes cleanly with zero
+/// `Box::leak` allocations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeDefinition {
+    pub id: Cow<'static, str>,
+    pub name: Cow<'static, str>,
+    pub mode: GpuiThemeMode,
+    pub tokens: Arc<[ThemeColorToken]>,
+    pub highlight_json: Cow<'static, str>,
+}
+
+impl From<&'static GpuiThemeDefinition> for ThemeDefinition {
+    fn from(def: &'static GpuiThemeDefinition) -> Self {
+        let tokens: Vec<ThemeColorToken> = def.tokens.iter().map(ThemeColorToken::from).collect();
+        Self {
+            id: Cow::Borrowed(def.id),
+            name: Cow::Borrowed(def.name),
+            mode: def.mode,
+            tokens: Arc::from(tokens),
+            highlight_json: Cow::Borrowed(def.highlight_json),
+        }
+    }
+}
+
+/// Built-in themes materialized once as shared `Arc<ThemeDefinition>` handles.
+static BUILTIN_THEMES: LazyLock<Arc<[Arc<ThemeDefinition>]>> = LazyLock::new(|| {
+    let items: Vec<Arc<ThemeDefinition>> = THEMES
+        .iter()
+        .map(|def| Arc::new(ThemeDefinition::from(def)))
+        .collect();
+    Arc::from(items)
+});
 
 /// Delimiter separating `<plugin-slug>` and `<theme-slug>` in plugin-contributed
 /// theme ids. Standalone user theme files forbid consecutive hyphens, so plugin
@@ -50,7 +110,7 @@ pub struct PluginThemeRegistration {
     pub plugin_slug: String,
     pub version: String,
     pub theme_slug: String,
-    pub definition: GpuiThemeDefinition,
+    pub definition: ThemeDefinition,
 }
 
 /// Outcome of an atomic [`reload_dynamic_themes`] / [`reload_plugin_themes`] swap.
@@ -67,13 +127,14 @@ pub struct ThemeCatalogReloadSummary {
 ///
 /// Built-in themes always occupy indices `0..THEMES.len()` in authoring order so
 /// renderers that cache built-in positions never shift when dynamic user or
-/// plugin themes reload.
+/// plugin themes reload. Replaced snapshots and their dynamic themes are freed
+/// automatically once all readers finish.
 #[derive(Debug)]
 pub struct ThemeCatalogSnapshot {
     generation: u64,
-    entries: &'static [GpuiThemeDefinition],
-    custom_entries: &'static [GpuiThemeDefinition],
-    user_files: Vec<GpuiThemeDefinition>,
+    entries: Arc<[Arc<ThemeDefinition>]>,
+    custom_entries: Arc<[Arc<ThemeDefinition>]>,
+    user_files: Vec<ThemeDefinition>,
     plugin_registrations: Vec<PluginThemeRegistration>,
     origins: Vec<ThemeOrigin>,
     origin_by_id: HashMap<String, ThemeOrigin>,
@@ -81,16 +142,17 @@ pub struct ThemeCatalogSnapshot {
 
 impl ThemeCatalogSnapshot {
     fn built_in_only() -> Self {
-        let mut origins = Vec::with_capacity(THEMES.len());
-        let mut origin_by_id = HashMap::with_capacity(THEMES.len());
-        for theme in THEMES {
+        let entries = Arc::clone(&BUILTIN_THEMES);
+        let mut origins = Vec::with_capacity(entries.len());
+        let mut origin_by_id = HashMap::with_capacity(entries.len());
+        for theme in entries.iter() {
             origins.push(ThemeOrigin::BuiltIn);
-            origin_by_id.insert(theme.id.to_owned(), ThemeOrigin::BuiltIn);
+            origin_by_id.insert(theme.id.as_ref().to_owned(), ThemeOrigin::BuiltIn);
         }
         Self {
             generation: 0,
-            entries: THEMES,
-            custom_entries: &[],
+            entries,
+            custom_entries: Arc::from([]),
             user_files: Vec::new(),
             plugin_registrations: Vec::new(),
             origins,
@@ -100,39 +162,43 @@ impl ThemeCatalogSnapshot {
 
     fn build(
         generation: u64,
-        user_files: Vec<GpuiThemeDefinition>,
+        user_files: Vec<ThemeDefinition>,
         plugin_themes: Vec<PluginThemeRegistration>,
     ) -> (Self, ThemeCatalogReloadSummary) {
-        let mut ordered = Vec::with_capacity(THEMES.len() + user_files.len() + plugin_themes.len());
+        let builtins = &*BUILTIN_THEMES;
+        let user_arcs: Vec<Arc<ThemeDefinition>> =
+            user_files.iter().cloned().map(Arc::new).collect();
+        let mut ordered =
+            Vec::with_capacity(builtins.len() + user_arcs.len() + plugin_themes.len());
         let mut origins = Vec::with_capacity(ordered.capacity());
         let mut origin_by_id = HashMap::with_capacity(ordered.capacity());
 
         // Built-ins stay at their fixed slots; standalone user files may shadow
         // a built-in id in place, whereas plugin themes use `--` ids and never
         // collide with built-in slots.
-        for builtin in THEMES {
-            if let Some(shadow) = user_files.iter().find(|theme| theme.id == builtin.id) {
-                ordered.push(*shadow);
+        for builtin in builtins.iter() {
+            if let Some(shadow) = user_arcs.iter().find(|theme| theme.id == builtin.id) {
+                ordered.push(Arc::clone(shadow));
                 origins.push(ThemeOrigin::UserFile);
-                origin_by_id.insert(shadow.id.to_owned(), ThemeOrigin::UserFile);
+                origin_by_id.insert(shadow.id.as_ref().to_owned(), ThemeOrigin::UserFile);
             } else {
-                ordered.push(*builtin);
+                ordered.push(Arc::clone(builtin));
                 origins.push(ThemeOrigin::BuiltIn);
-                origin_by_id.insert(builtin.id.to_owned(), ThemeOrigin::BuiltIn);
+                origin_by_id.insert(builtin.id.as_ref().to_owned(), ThemeOrigin::BuiltIn);
             }
         }
 
-        let mut custom_entries = Vec::with_capacity(user_files.len() + plugin_themes.len());
+        let mut custom_entries = Vec::with_capacity(user_arcs.len() + plugin_themes.len());
         let mut user_theme_count = 0usize;
-        for user_theme in &user_files {
-            custom_entries.push(*user_theme);
+        for user_theme in &user_arcs {
+            custom_entries.push(Arc::clone(user_theme));
             user_theme_count += 1;
-            if !THEMES.iter().any(|builtin| builtin.id == user_theme.id)
-                && !origin_by_id.contains_key(user_theme.id)
+            if !builtins.iter().any(|builtin| builtin.id == user_theme.id)
+                && !origin_by_id.contains_key(user_theme.id.as_ref())
             {
-                ordered.push(*user_theme);
+                ordered.push(Arc::clone(user_theme));
                 origins.push(ThemeOrigin::UserFile);
-                origin_by_id.insert(user_theme.id.to_owned(), ThemeOrigin::UserFile);
+                origin_by_id.insert(user_theme.id.as_ref().to_owned(), ThemeOrigin::UserFile);
             }
         }
 
@@ -140,8 +206,8 @@ impl ThemeCatalogSnapshot {
         let mut skipped_invalid_plugin_ids = 0usize;
         for reg in plugin_themes {
             let expected_id = plugin_theme_id(&reg.plugin_slug, &reg.theme_slug);
-            if expected_id.as_deref() != Some(reg.definition.id)
-                || origin_by_id.contains_key(reg.definition.id)
+            if expected_id.as_deref() != Some(reg.definition.id.as_ref())
+                || origin_by_id.contains_key(reg.definition.id.as_ref())
             {
                 skipped_invalid_plugin_ids += 1;
                 continue;
@@ -152,34 +218,32 @@ impl ThemeCatalogSnapshot {
                 version: reg.version.clone(),
                 theme_slug: reg.theme_slug.clone(),
             };
-            ordered.push(reg.definition);
-            custom_entries.push(reg.definition);
+            let def_arc = Arc::new(reg.definition.clone());
+            ordered.push(Arc::clone(&def_arc));
+            custom_entries.push(def_arc);
             origins.push(origin.clone());
-            origin_by_id.insert(reg.definition.id.to_owned(), origin);
+            origin_by_id.insert(reg.definition.id.as_ref().to_owned(), origin);
             kept_plugins.push(reg);
         }
 
         let plugin_theme_count = kept_plugins.len();
         let total_themes = ordered.len();
 
-        // When no dynamic themes exist, borrow the static built-in slice
-        // directly with zero allocation.
-        let (entries_slice, custom_slice): (
-            &'static [GpuiThemeDefinition],
-            &'static [GpuiThemeDefinition],
-        ) = if custom_entries.is_empty() {
-            (THEMES, &[])
-        } else {
+        // When no dynamic themes exist, reuse the static built-in Arc slice
+        // directly with zero heap allocation.
+        let (entries_arc, custom_arc) = if custom_entries.is_empty() {
             (
-                Box::leak(ordered.into_boxed_slice()),
-                Box::leak(custom_entries.into_boxed_slice()),
+                Arc::clone(&BUILTIN_THEMES),
+                Arc::<[Arc<ThemeDefinition>]>::from([]),
             )
+        } else {
+            (Arc::from(ordered), Arc::from(custom_entries))
         };
 
         let snapshot = Self {
             generation,
-            entries: entries_slice,
-            custom_entries: custom_slice,
+            entries: entries_arc,
+            custom_entries: custom_arc,
             user_files,
             plugin_registrations: kept_plugins,
             origins,
@@ -199,12 +263,12 @@ impl ThemeCatalogSnapshot {
         self.generation
     }
 
-    pub fn entries(&self) -> &'static [GpuiThemeDefinition] {
-        self.entries
+    pub fn entries(&self) -> &[Arc<ThemeDefinition>] {
+        &self.entries
     }
 
-    pub fn custom_entries(&self) -> &'static [GpuiThemeDefinition] {
-        self.custom_entries
+    pub fn custom_entries(&self) -> &[Arc<ThemeDefinition>] {
+        &self.custom_entries
     }
 
     pub fn origins(&self) -> &[ThemeOrigin] {
@@ -219,29 +283,55 @@ impl ThemeCatalogSnapshot {
         &self.plugin_registrations
     }
 
-    pub fn theme(&self, id: &str) -> Option<&'static GpuiThemeDefinition> {
-        self.entries.iter().find(|theme| theme.id == id)
+    pub fn theme(&self, id: &str) -> Option<Arc<ThemeDefinition>> {
+        self.entries
+            .iter()
+            .find(|theme| theme.id.as_ref() == id)
+            .cloned()
     }
 
-    pub fn theme_for(&self, id: &str, mode: GpuiThemeMode) -> Option<&'static GpuiThemeDefinition> {
+    pub fn theme_for(&self, id: &str, mode: GpuiThemeMode) -> Option<Arc<ThemeDefinition>> {
         self.theme(id).filter(|theme| theme.mode == mode)
     }
 
     pub fn themes_for(
         &self,
         mode: GpuiThemeMode,
-    ) -> impl Iterator<Item = &'static GpuiThemeDefinition> {
-        self.entries.iter().filter(move |theme| theme.mode == mode)
+    ) -> impl Iterator<Item = Arc<ThemeDefinition>> + '_ {
+        self.entries
+            .iter()
+            .filter(move |theme| theme.mode == mode)
+            .cloned()
     }
 
     pub fn theme_index(&self, id: &str, mode: GpuiThemeMode) -> Option<usize> {
         self.entries
             .iter()
-            .position(|theme| theme.id == id && theme.mode == mode)
+            .position(|theme| theme.id.as_ref() == id && theme.mode == mode)
     }
 
-    pub fn theme_at(&self, index: usize) -> Option<&'static GpuiThemeDefinition> {
-        self.entries.get(index)
+    pub fn theme_at(&self, index: usize) -> Option<Arc<ThemeDefinition>> {
+        self.entries.get(index).cloned()
+    }
+}
+
+struct SnapshotThemesIter {
+    snapshot: Arc<ThemeCatalogSnapshot>,
+    index: usize,
+    mode: GpuiThemeMode,
+}
+
+impl Iterator for SnapshotThemesIter {
+    type Item = Arc<ThemeDefinition>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(theme) = self.snapshot.entries.get(self.index) {
+            self.index += 1;
+            if theme.mode == self.mode {
+                return Some(Arc::clone(theme));
+            }
+        }
+        None
     }
 }
 
@@ -331,7 +421,7 @@ pub fn catalog_generation() -> u64 {
 /// Atomically replaces all dynamic user-file and plugin themes while keeping
 /// built-in theme indices (`0..THEMES.len()`) immutable.
 pub fn reload_dynamic_themes(
-    user_files: Vec<GpuiThemeDefinition>,
+    user_files: Vec<ThemeDefinition>,
     plugin_themes: Vec<PluginThemeRegistration>,
 ) -> ThemeCatalogReloadSummary {
     let mut guard = CATALOG
@@ -346,7 +436,7 @@ pub fn reload_dynamic_themes(
 
 /// Atomically replaces standalone user-file themes while keeping active plugin
 /// themes intact.
-pub fn reload_user_themes(user_files: Vec<GpuiThemeDefinition>) -> ThemeCatalogReloadSummary {
+pub fn reload_user_themes(user_files: Vec<ThemeDefinition>) -> ThemeCatalogReloadSummary {
     let mut guard = CATALOG
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -380,9 +470,7 @@ pub fn reload_plugin_themes(
 /// palette without renaming it. Calling this function a second time returns
 /// [`CustomThemeInstallError::AlreadyInstalled`]; runtime hot-reloads should
 /// use [`reload_dynamic_themes`] or [`reload_user_themes`].
-pub fn install_custom_themes(
-    themes: Vec<GpuiThemeDefinition>,
-) -> Result<(), CustomThemeInstallError> {
+pub fn install_custom_themes(themes: Vec<ThemeDefinition>) -> Result<(), CustomThemeInstallError> {
     if LEGACY_INSTALL_ONCE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -394,8 +482,8 @@ pub fn install_custom_themes(
 }
 
 /// All currently active dynamic (user-file and plugin) themes.
-pub fn custom_themes() -> &'static [GpuiThemeDefinition] {
-    theme_snapshot().custom_entries()
+pub fn custom_themes() -> Arc<[Arc<ThemeDefinition>]> {
+    Arc::clone(&theme_snapshot().custom_entries)
 }
 
 /// Provenance of `id` in the active theme catalog.
@@ -416,7 +504,7 @@ pub fn default_theme_id(mode: GpuiThemeMode) -> &'static str {
 }
 
 /// Look up a theme by its stable id, ignoring which appearance it is for.
-pub fn theme(id: &str) -> Option<&'static GpuiThemeDefinition> {
+pub fn theme(id: &str) -> Option<Arc<ThemeDefinition>> {
     theme_snapshot().theme(id)
 }
 
@@ -424,16 +512,17 @@ pub fn theme(id: &str) -> Option<&'static GpuiThemeDefinition> {
 ///
 /// A light palette is not a valid dark selection: its surfaces are built for
 /// the opposite appearance, so accepting it would paint unreadable text.
-pub fn theme_for(id: &str, mode: GpuiThemeMode) -> Option<&'static GpuiThemeDefinition> {
+pub fn theme_for(id: &str, mode: GpuiThemeMode) -> Option<Arc<ThemeDefinition>> {
     theme_snapshot().theme_for(id, mode)
 }
 
 /// Every theme authored for `mode`, in authoring order.
-pub fn themes_for(mode: GpuiThemeMode) -> impl Iterator<Item = &'static GpuiThemeDefinition> {
-    theme_snapshot()
-        .entries()
-        .iter()
-        .filter(move |theme| theme.mode == mode)
+pub fn themes_for(mode: GpuiThemeMode) -> impl Iterator<Item = Arc<ThemeDefinition>> {
+    SnapshotThemesIter {
+        snapshot: theme_snapshot(),
+        index: 0,
+        mode,
+    }
 }
 
 /// The catalog position of a theme, or `None` when it is absent or authored
@@ -446,7 +535,7 @@ pub fn theme_index(id: &str, mode: GpuiThemeMode) -> Option<usize> {
 }
 
 /// The theme at a catalog position.
-pub fn theme_at(index: usize) -> Option<&'static GpuiThemeDefinition> {
+pub fn theme_at(index: usize) -> Option<Arc<ThemeDefinition>> {
     theme_snapshot().theme_at(index)
 }
 
@@ -455,23 +544,20 @@ pub fn theme_at(index: usize) -> Option<&'static GpuiThemeDefinition> {
 /// Panics only if the generated catalog is internally inconsistent, which the
 /// token generator rejects before it can emit Rust and
 /// [`tests::defaults_resolve`] pins.
-pub fn default_theme(mode: GpuiThemeMode) -> &'static GpuiThemeDefinition {
+pub fn default_theme(mode: GpuiThemeMode) -> Arc<ThemeDefinition> {
     let id = default_theme_id(mode);
     theme_for(id, mode)
         .unwrap_or_else(|| panic!("generated theme catalog is missing its {mode:?} default {id:?}"))
 }
 
 /// Resolve an explicit selection, falling back to the default for `mode`.
-pub fn resolve_theme(id: Option<&str>, mode: GpuiThemeMode) -> &'static GpuiThemeDefinition {
+pub fn resolve_theme(id: Option<&str>, mode: GpuiThemeMode) -> Arc<ThemeDefinition> {
     id.and_then(|id| theme_for(id, mode))
         .unwrap_or_else(|| default_theme(mode))
 }
 
 /// Resolve the theme a persisted selection picks for `mode`.
-pub fn resolve_selection(
-    selection: &ThemeSelection,
-    mode: GpuiThemeMode,
-) -> &'static GpuiThemeDefinition {
+pub fn resolve_selection(selection: &ThemeSelection, mode: GpuiThemeMode) -> Arc<ThemeDefinition> {
     let requested = match mode {
         GpuiThemeMode::Light => selection.light(),
         GpuiThemeMode::Dark => selection.dark(),
@@ -483,12 +569,11 @@ pub fn resolve_selection(
 ///
 /// A missing token is a build-time contract between the token source and the
 /// call site, so it panics rather than silently painting a wrong color.
-pub fn semantic_token(theme: &GpuiThemeDefinition, name: &str) -> Option<GpuiColorToken> {
+pub fn semantic_token<'a>(theme: &'a ThemeDefinition, name: &str) -> Option<&'a ThemeColorToken> {
     theme
         .tokens
         .iter()
-        .copied()
-        .find(|token| token.name == name)
+        .find(|token| token.name.as_ref() == name)
 }
 
 #[cfg(test)]
@@ -523,10 +608,11 @@ mod tests {
 
     #[test]
     fn every_theme_carries_the_full_shared_token_contract() {
-        let reference: BTreeSet<&str> = default_theme(GpuiThemeMode::Dark)
+        let dark_default = default_theme(GpuiThemeMode::Dark);
+        let reference: BTreeSet<&str> = dark_default
             .tokens
             .iter()
-            .map(|token| token.name)
+            .map(|token| token.name.as_ref())
             .collect();
         assert!(reference.len() >= 40);
         for theme in THEMES {
@@ -589,7 +675,10 @@ mod tests {
     fn catalog_positions_round_trip_and_reject_the_other_appearance() {
         for (index, theme) in THEMES.iter().enumerate() {
             assert_eq!(theme_index(theme.id, theme.mode), Some(index));
-            assert_eq!(theme_at(index).map(|found| found.id), Some(theme.id));
+            assert_eq!(
+                theme_at(index).as_deref().map(|found| found.id.as_ref()),
+                Some(theme.id)
+            );
             let opposite = match theme.mode {
                 GpuiThemeMode::Light => GpuiThemeMode::Dark,
                 GpuiThemeMode::Dark => GpuiThemeMode::Light,
@@ -607,7 +696,7 @@ mod tests {
 
     #[test]
     fn every_theme_exposes_the_core_roles_with_valid_channels() {
-        for theme in THEMES {
+        for theme in theme_snapshot().entries() {
             for role in ["background", "foreground", "primary", "border"] {
                 let token = semantic_token(theme, role)
                     .unwrap_or_else(|| panic!("{} is missing {role}", theme.id));
@@ -628,7 +717,7 @@ mod tests {
 
     #[test]
     fn authored_foregrounds_stay_readable_on_their_background() {
-        fn luminance(token: GpuiColorToken) -> f32 {
+        fn luminance(token: &ThemeColorToken) -> f32 {
             let channel = |shift: u32| {
                 let value = ((token.rgb >> shift) & 0xff) as f32 / 255.0;
                 if value <= 0.04045 {
@@ -639,13 +728,13 @@ mod tests {
             };
             0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
         }
-        fn ratio(theme: &GpuiThemeDefinition, foreground: &str, background: &str) -> f32 {
+        fn ratio(theme: &ThemeDefinition, foreground: &str, background: &str) -> f32 {
             let foreground = luminance(semantic_token(theme, foreground).unwrap());
             let background = luminance(semantic_token(theme, background).unwrap());
             (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
         }
 
-        for theme in THEMES {
+        for theme in theme_snapshot().entries() {
             // Opaque pairs only: an alpha role composites against whatever it
             // is painted over, which this check cannot know.
             for (foreground, background, minimum) in [

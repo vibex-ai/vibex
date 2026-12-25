@@ -63,7 +63,7 @@ fn user_themes_join_the_catalog_and_can_shadow_a_built_in() {
         default_theme(GpuiThemeMode::Dark).tokens.len()
     );
     assert_eq!(
-        semantic_token(midnight, "background").unwrap().hex,
+        semantic_token(&midnight, "background").unwrap().hex,
         "#0b0d16"
     );
     assert!(
@@ -73,20 +73,20 @@ fn user_themes_join_the_catalog_and_can_shadow_a_built_in() {
 
     // The catalog grew by the genuinely new theme only: the shadowing light
     // entry replaces its built-in rather than appearing beside it.
-    let dark_ids: Vec<&str> = themes_for(GpuiThemeMode::Dark)
-        .map(|theme| theme.id)
+    let dark_ids: Vec<String> = themes_for(GpuiThemeMode::Dark)
+        .map(|theme| theme.id.as_ref().to_owned())
         .collect();
-    assert!(dark_ids.contains(&"test-midnight"));
+    assert!(dark_ids.iter().any(|id| id == "test-midnight"));
     assert_eq!(
-        dark_ids.iter().filter(|id| **id == "test-midnight").count(),
+        dark_ids.iter().filter(|id| *id == "test-midnight").count(),
         1
     );
 
-    let light_ids: Vec<&str> = themes_for(GpuiThemeMode::Light)
-        .map(|theme| theme.id)
+    let light_ids: Vec<String> = themes_for(GpuiThemeMode::Light)
+        .map(|theme| theme.id.as_ref().to_owned())
         .collect();
     assert_eq!(
-        light_ids.iter().filter(|id| **id == "vibex-light").count(),
+        light_ids.iter().filter(|id| *id == "vibex-light").count(),
         1,
         "a shadowed built-in must not also be listed"
     );
@@ -96,10 +96,10 @@ fn user_themes_join_the_catalog_and_can_shadow_a_built_in() {
     // lets the renderer cache one number per appearance slot.
     for theme in themes_for(GpuiThemeMode::Light) {
         let index =
-            theme_index(theme.id, GpuiThemeMode::Light).expect("a listed theme has a position");
+            theme_index(&theme.id, GpuiThemeMode::Light).expect("a listed theme has a position");
         assert_eq!(
-            theme_at(index).map(|found| found.id),
-            Some(theme.id),
+            theme_at(index).as_deref().map(|found| found.id.as_ref()),
+            Some(theme.id.as_ref()),
             "position {index} must round-trip"
         );
     }

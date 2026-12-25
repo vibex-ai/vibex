@@ -143,6 +143,20 @@ struct LoadedCatalog {
     stale: bool,
 }
 
+/// Outcome of a background security advisory poll and quarantine pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginAdvisoryPollResult {
+    /// `true` when at least one plugin is installed and remote/cached
+    /// advisories were evaluated; `false` when zero plugins are installed and
+    /// all network I/O was skipped.
+    pub checked_remote: bool,
+    /// All advisories currently matching installed plugins.
+    pub matched_advisories: Vec<PluginAdvisory>,
+    /// Advisories that newly transitioned an installed plugin into
+    /// [`PluginLifecycleState::DisabledByAdvisory`] during this pass.
+    pub newly_quarantined: Vec<PluginAdvisory>,
+}
+
 impl PluginConfigService {
     // -----------------------------------------------------------------------
     // Marketplace Search, Detail & Icon Proxy
@@ -1640,13 +1654,35 @@ impl PluginConfigService {
     }
 
     pub fn refresh_advisories_and_quarantine(&self) -> VibexResult<Vec<PluginAdvisory>> {
-        self.refresh_advisories_and_quarantine_cached(true)
+        self.refresh_advisories_and_quarantine_inner(true)
+            .map(|res| res.matched_advisories)
+    }
+
+    /// Runs one background security advisory check and quarantines any matching
+    /// installed plugins. Performs zero network I/O when no plugins are
+    /// installed.
+    pub fn poll_advisories_and_quarantine(&self) -> VibexResult<PluginAdvisoryPollResult> {
+        let conn = self.open_migrated_db()?;
+        let installed = PluginRepository::list_plugins(&conn)?;
+        if installed.is_empty() {
+            return Ok(PluginAdvisoryPollResult::default());
+        }
+        drop(conn);
+        self.refresh_advisories_and_quarantine_inner(true)
     }
 
     fn refresh_advisories_and_quarantine_cached(
         &self,
         force_refresh: bool,
     ) -> VibexResult<Vec<PluginAdvisory>> {
+        self.refresh_advisories_and_quarantine_inner(force_refresh)
+            .map(|res| res.matched_advisories)
+    }
+
+    fn refresh_advisories_and_quarantine_inner(
+        &self,
+        force_refresh: bool,
+    ) -> VibexResult<PluginAdvisoryPollResult> {
         let slot = market_cache_slot(&self.market_cache_key());
         let advisories = {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1694,6 +1730,7 @@ impl PluginConfigService {
         let conn = self.open_migrated_db()?;
         let installed = PluginRepository::list_plugins(&conn)?;
         let mut matched_advisories = Vec::new();
+        let mut newly_quarantined = Vec::new();
         let now_ms = unix_timestamp_ms();
         for plugin in installed {
             if let Some(hit) = advisories.iter().find(|adv| {
@@ -1713,10 +1750,15 @@ impl PluginConfigService {
                     let mut disabled = plugin.clone();
                     disabled.lifecycle_state = PluginLifecycleState::DisabledByAdvisory;
                     sync_plugin_layer1_resources(&conn, &disabled, None)?;
+                    newly_quarantined.push(hit.clone());
                 }
             }
         }
-        Ok(matched_advisories)
+        Ok(PluginAdvisoryPollResult {
+            checked_remote: true,
+            matched_advisories,
+            newly_quarantined,
+        })
     }
 
     fn fetch_signed_json<T: serde::de::DeserializeOwned>(
@@ -3511,6 +3553,117 @@ mod tests {
         // 7. Explicit `check_plugin_updates()` forces a fresh catalog & advisory check.
         let _ = svc.check_plugin_updates().unwrap();
         assert_eq!(catalog_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(advisory_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn poll_advisories_skips_network_when_empty_and_reports_newly_quarantined_once() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        let home = tempfile::tempdir().unwrap();
+        let signing = SigningKey::from_bytes(&[73u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing.verifying_key().to_bytes());
+        let now_ms = unix_timestamp_ms();
+
+        let dir_target = home.path().join("src-poll-target");
+        let target_manifest = write_sample_plugin_dir(&dir_target, "1.0.0", false);
+
+        let advisory_doc = SignedAdvisoriesDocument {
+            schema_version: PLUGIN_ADVISORIES_SCHEMA_VERSION.to_owned(),
+            generated_at_ms: now_ms,
+            advisories: vec![PluginAdvisory {
+                advisory_id: "ADV-2026-99".to_owned(),
+                plugin_id: target_manifest.id.clone(),
+                affected_version_range: "<= 1.0.0".to_owned(),
+                severity: PluginAdvisorySeverity::Critical,
+                reason: "critical supply-chain recall".to_owned(),
+                reference_url: None,
+                fetched_at_ms: now_ms,
+            }],
+        };
+        let adv_bytes = serde_json::to_vec(&advisory_doc).unwrap();
+        let adv_sig = BASE64_STANDARD
+            .encode(signing.sign(&adv_bytes).to_bytes())
+            .into_bytes();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let routes: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(BTreeMap::from([
+            ("/advisories.v1.json".to_owned(), adv_bytes),
+            ("/advisories.v1.json.sig".to_owned(), adv_sig),
+        ]));
+        let advisory_hits = Arc::new(AtomicUsize::new(0));
+        let routes_bg = routes.clone();
+        let advisory_hits_bg = advisory_hits.clone();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/advisories.v1.json" {
+                    advisory_hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(body) = routes_bg.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_url], pub_b64);
+
+        // With zero installed plugins, background polling must skip network I/O.
+        let empty_poll = svc.poll_advisories_and_quarantine().unwrap();
+        assert!(!empty_poll.checked_remote);
+        assert!(empty_poll.matched_advisories.is_empty());
+        assert!(empty_poll.newly_quarantined.is_empty());
+        assert_eq!(advisory_hits.load(Ordering::SeqCst), 0);
+
+        // Attach a matching local plugin, then run background poll.
+        svc.attach_local_plugin(PluginLocalAttachRequest {
+            directory: dir_target.to_string_lossy().into_owned(),
+            created_by_session_id: None,
+            approved_permissions: vec!["storage".to_owned()],
+        })
+        .unwrap();
+
+        let first_poll = svc.poll_advisories_and_quarantine().unwrap();
+        assert!(first_poll.checked_remote);
+        assert_eq!(first_poll.matched_advisories.len(), 1);
+        assert_eq!(first_poll.newly_quarantined.len(), 1);
+        assert_eq!(first_poll.newly_quarantined[0].advisory_id, "ADV-2026-99");
+        assert_eq!(advisory_hits.load(Ordering::SeqCst), 1);
+
+        let detail = svc.get_plugin_detail(&target_manifest.id).unwrap();
+        assert_eq!(
+            detail.plugin.lifecycle_state,
+            PluginLifecycleState::DisabledByAdvisory
+        );
+
+        // Subsequent poll still sees the matched advisory, but does NOT report
+        // it as newly quarantined a second time.
+        let second_poll = svc.poll_advisories_and_quarantine().unwrap();
+        assert!(second_poll.checked_remote);
+        assert_eq!(second_poll.matched_advisories.len(), 1);
+        assert!(second_poll.newly_quarantined.is_empty());
         assert_eq!(advisory_hits.load(Ordering::SeqCst), 2);
     }
 }

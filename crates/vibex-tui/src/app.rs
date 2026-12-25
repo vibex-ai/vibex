@@ -10672,11 +10672,11 @@ mod tests {
 
     /// A shipped theme for `mode` that is not its catalog default, so applying
     /// it is a visible change even from an empty slot.
-    fn non_default_theme(mode: vibex_ui::GpuiThemeMode) -> &'static str {
+    fn non_default_theme(mode: vibex_ui::GpuiThemeMode) -> String {
         let default = vibex_ui::theme_catalog::default_theme_id(mode);
         vibex_ui::theme_catalog::themes_for(mode)
-            .map(|theme| theme.id)
-            .find(|id| *id != default)
+            .map(|theme| theme.id.to_string())
+            .find(|id| id != default)
             .expect("more than one theme ships per appearance")
     }
 
@@ -10777,7 +10777,7 @@ mod tests {
 
         let mut app = settings_app(&path);
         assert!(app.apply_setting_value(SettingRow::Mode, "light"));
-        assert!(app.apply_setting_value(SettingRow::Theme, light));
+        assert!(app.apply_setting_value(SettingRow::Theme, &light));
         assert!(app.apply_setting_value(SettingRow::Icons, "ascii"));
         assert!(app.apply_setting_value(SettingRow::Mark, "glitch"));
         assert!(app.apply_setting_value(SettingRow::Motion, "off"));
@@ -10800,7 +10800,7 @@ mod tests {
         assert_eq!(remembered.locale(), Some(Locale::ZhTw));
         assert_eq!(
             theme_slot(&remembered.themes, vibex_ui::GpuiThemeMode::Light),
-            Some(light)
+            Some(light.as_str())
         );
         assert_eq!(
             theme_slot(&remembered.themes, vibex_ui::GpuiThemeMode::Dark),
@@ -10856,9 +10856,9 @@ mod tests {
         let dark = non_default_theme(vibex_ui::GpuiThemeMode::Dark);
         let light = non_default_theme(vibex_ui::GpuiThemeMode::Light);
 
-        assert!(app.apply_setting_value(SettingRow::Theme, dark));
+        assert!(app.apply_setting_value(SettingRow::Theme, &dark));
         assert!(app.apply_setting_value(SettingRow::Mode, "light"));
-        assert!(app.apply_setting_value(SettingRow::Theme, light));
+        assert!(app.apply_setting_value(SettingRow::Theme, &light));
         assert!(app.apply_setting_value(SettingRow::Mode, "dark"));
         assert_eq!(app.theme.id, dark, "the dark slot survived the light one");
         assert!(app.apply_setting_value(SettingRow::Mode, "light"));
@@ -10868,11 +10868,11 @@ mod tests {
         );
         assert_eq!(
             theme_slot(&app.settings.themes, vibex_ui::GpuiThemeMode::Dark),
-            Some(dark)
+            Some(dark.as_str())
         );
         assert_eq!(
             theme_slot(&app.settings.themes, vibex_ui::GpuiThemeMode::Light),
-            Some(light)
+            Some(light.as_str())
         );
     }
 

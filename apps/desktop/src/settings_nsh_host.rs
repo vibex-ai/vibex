@@ -34,7 +34,7 @@ use vibex_settings_ui::{
     SettingsUiAppearance, ThemePaletteCardSnapshot, ThemeRgba, ThemeSwatchColors,
     ThemeVariantSnapshot,
 };
-use vibex_ui::GpuiThemeDefinition;
+use vibex_ui::ThemeDefinition;
 
 use crate::appearance_theme;
 use crate::locale;
@@ -92,13 +92,13 @@ pub(crate) fn build_settings_theme_palette<T>(cx: &Context<T>) -> SettingsThemeP
     // wallpaper-faded theme colors so Settings stays crisp and solid even when
     // a personal or theme-pack wallpaper is active behind the workbench.
     let def = theme::active_theme(mode);
-    let background = theme::semantic_color_for(def, "background").alpha(1.0);
-    let sidebar = theme::semantic_color_for(def, "sidebar").alpha(1.0);
-    let card = theme::semantic_color_for(def, "card").alpha(1.0);
-    let muted = theme::semantic_color_for(def, "muted").alpha(1.0);
-    let popover = theme::semantic_color_for(def, "popover").alpha(1.0);
-    let foreground = theme::semantic_color_for(def, "foreground");
-    let composer_surface = theme::semantic_color_for(def, "composer-surface").alpha(1.0);
+    let background = theme::semantic_color_for(&def, "background").alpha(1.0);
+    let sidebar = theme::semantic_color_for(&def, "sidebar").alpha(1.0);
+    let card = theme::semantic_color_for(&def, "card").alpha(1.0);
+    let muted = theme::semantic_color_for(&def, "muted").alpha(1.0);
+    let popover = theme::semantic_color_for(&def, "popover").alpha(1.0);
+    let foreground = theme::semantic_color_for(&def, "foreground");
+    let composer_surface = theme::semantic_color_for(&def, "composer-surface").alpha(1.0);
     let module_surface = if is_dark {
         background.blend(card.opacity(0.35))
     } else {
@@ -147,13 +147,13 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
         vibex_ui::GpuiThemeMode::Light
     };
     let def = theme::active_theme(mode);
-    let background = theme::semantic_color_for(def, "background").alpha(1.0);
-    let card = theme::semantic_color_for(def, "card").alpha(1.0);
-    let muted = theme::semantic_color_for(def, "muted").alpha(1.0);
-    let secondary = theme::semantic_color_for(def, "secondary").alpha(1.0);
-    let popover = theme::semantic_color_for(def, "popover").alpha(1.0);
-    let sidebar = theme::semantic_color_for(def, "sidebar").alpha(1.0);
-    let composer_surface = theme::semantic_color_for(def, "composer-surface").alpha(1.0);
+    let background = theme::semantic_color_for(&def, "background").alpha(1.0);
+    let card = theme::semantic_color_for(&def, "card").alpha(1.0);
+    let muted = theme::semantic_color_for(&def, "muted").alpha(1.0);
+    let secondary = theme::semantic_color_for(&def, "secondary").alpha(1.0);
+    let popover = theme::semantic_color_for(&def, "popover").alpha(1.0);
+    let sidebar = theme::semantic_color_for(&def, "sidebar").alpha(1.0);
+    let composer_surface = theme::semantic_color_for(&def, "composer-surface").alpha(1.0);
     let module_surface = if is_dark {
         background.blend(card.opacity(0.35))
     } else {
@@ -269,7 +269,7 @@ pub(crate) fn build_settings_nsh_theme_overrides_json<T>(
     .to_string()
 }
 
-pub(crate) fn swatch_for_definition(def: &GpuiThemeDefinition) -> ThemeSwatchColors {
+pub(crate) fn swatch_for_definition(def: &ThemeDefinition) -> ThemeSwatchColors {
     let tok = |name: &str| hsla_to_theme_rgba(theme::semantic_color_for(def, name));
     ThemeSwatchColors {
         background: tok("background"),
@@ -289,12 +289,12 @@ pub(crate) fn build_theme_palette_cards() -> Arc<[ThemePaletteCardSnapshot]> {
             light: card.light.map(|def| ThemeVariantSnapshot {
                 id: def.id.to_string(),
                 name: def.name.to_string(),
-                colors: swatch_for_definition(def),
+                colors: swatch_for_definition(&def),
             }),
             dark: card.dark.map(|def| ThemeVariantSnapshot {
                 id: def.id.to_string(),
                 name: def.name.to_string(),
-                colors: swatch_for_definition(def),
+                colors: swatch_for_definition(&def),
             }),
         })
         .collect();

@@ -16,8 +16,10 @@
 
 use std::env;
 
+use std::borrow::Cow;
+
 use ratatui::style::{Color, Modifier, Style};
-use vibex_ui::{GpuiThemeDefinition, GpuiThemeMode, theme_catalog};
+use vibex_ui::{GpuiThemeMode, ThemeDefinition, theme_catalog};
 
 /// How many colours the terminal is willing to accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,8 +611,8 @@ const fn backdrop_weight(mode: GpuiThemeMode) -> f32 {
 /// A resolved theme plus the renderer conveniences built on top of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiTheme {
-    pub id: &'static str,
-    pub name: &'static str,
+    pub id: Cow<'static, str>,
+    pub name: Cow<'static, str>,
     pub mode: GpuiThemeMode,
     pub capability: ColorCapability,
     pub roles: ThemeRole,
@@ -625,18 +627,15 @@ impl TuiTheme {
     /// unknown ids exactly like the desktop catalogue does.
     pub fn resolve(id: Option<&str>, mode: GpuiThemeMode, capability: ColorCapability) -> Self {
         let definition = theme_catalog::resolve_theme(id, mode);
-        Self::from_definition(definition, capability)
+        Self::from_definition(&definition, capability)
     }
 
-    pub fn from_definition(
-        definition: &'static GpuiThemeDefinition,
-        capability: ColorCapability,
-    ) -> Self {
+    pub fn from_definition(definition: &ThemeDefinition, capability: ColorCapability) -> Self {
         let token = |name: &str, fallback: u32| -> u32 {
             definition
                 .tokens
                 .iter()
-                .find(|token| token.name == name)
+                .find(|token| token.name.as_ref() == name)
                 .map(|token| token.rgb)
                 .unwrap_or(fallback)
         };
@@ -746,7 +745,7 @@ impl TuiTheme {
         let syntax = if matches!(capability.mode, ColorMode::None) {
             SyntaxPalette::default()
         } else {
-            SyntaxPalette::from_json(definition.highlight_json, &color)
+            SyntaxPalette::from_json(&definition.highlight_json, &color)
         };
         // Body copy, so a markdown-only colour never has to reach for `roles`.
         let body_rgb = token("muted-foreground", foreground_rgb);
@@ -797,8 +796,8 @@ impl TuiTheme {
             table_border: color(mix_rgb(body_rgb, background_rgb, 0.2)),
         };
         Self {
-            id: definition.id,
-            name: definition.name,
+            id: definition.id.clone(),
+            name: definition.name.clone(),
             mode: definition.mode,
             capability,
             roles,
@@ -812,9 +811,9 @@ impl TuiTheme {
         if self.capability.mode == ColorMode::None {
             return None;
         }
-        let definition = theme_catalog::theme(self.id)?;
+        let definition = theme_catalog::theme(&self.id)?;
         self.capability
-            .color(theme_catalog::semantic_token(definition, name)?.rgb)
+            .color(theme_catalog::semantic_token(&definition, name)?.rgb)
     }
 
     pub fn base(&self) -> Style {
@@ -1113,7 +1112,7 @@ mod tests {
         };
         for mode in GpuiThemeMode::ALL {
             for definition in theme_catalog::themes_for(mode) {
-                let theme = TuiTheme::from_definition(definition, capability);
+                let theme = TuiTheme::from_definition(&definition, capability);
                 assert_eq!(
                     theme.roles.canvas,
                     Color::Reset,
@@ -1147,7 +1146,7 @@ mod tests {
             };
             for theme_mode in GpuiThemeMode::ALL {
                 for definition in theme_catalog::themes_for(theme_mode) {
-                    let theme = TuiTheme::from_definition(definition, capability);
+                    let theme = TuiTheme::from_definition(&definition, capability);
                     assert_eq!(
                         theme.roles.canvas, theme.roles.background,
                         "{} lost its canvas in {mode:?}",
@@ -1230,7 +1229,7 @@ mod tests {
         };
         for mode in GpuiThemeMode::ALL {
             for definition in theme_catalog::themes_for(mode) {
-                let theme = TuiTheme::from_definition(definition, capability);
+                let theme = TuiTheme::from_definition(&definition, capability);
                 // The pair every page cell is drawn in: prose over a panel.
                 let page = Style::default()
                     .fg(theme.roles.gray_bright)
@@ -1272,7 +1271,7 @@ mod tests {
         // How much of its ink a page gives up, as a fraction.
         let taken = |mode| {
             let definition = theme_catalog::themes_for(mode).next().expect("a theme");
-            let theme = TuiTheme::from_definition(definition, capability);
+            let theme = TuiTheme::from_definition(&definition, capability);
             let before = color_rgb(theme.roles.foreground).expect("a colour");
             let after = theme
                 .backdrop(Style::default().fg(theme.roles.foreground))
@@ -1343,7 +1342,7 @@ mod tests {
         };
         for mode in GpuiThemeMode::ALL {
             for definition in theme_catalog::themes_for(mode) {
-                let theme = TuiTheme::from_definition(definition, capability);
+                let theme = TuiTheme::from_definition(&definition, capability);
                 assert_ne!(
                     theme.roles.background, theme.roles.foreground,
                     "{} lost its text contrast",
@@ -1375,7 +1374,7 @@ mod tests {
             };
             for theme_mode in GpuiThemeMode::ALL {
                 for definition in theme_catalog::themes_for(theme_mode) {
-                    let theme = TuiTheme::from_definition(definition, capability);
+                    let theme = TuiTheme::from_definition(&definition, capability);
                     let steps = [
                         theme.roles.gray,
                         theme.roles.gray_quiet,
@@ -1412,7 +1411,7 @@ mod tests {
         };
         for mode in GpuiThemeMode::ALL {
             for definition in theme_catalog::themes_for(mode) {
-                let theme = TuiTheme::from_definition(definition, capability);
+                let theme = TuiTheme::from_definition(&definition, capability);
                 let markdown = theme.markdown;
                 let ladder = markdown.heading[..3]
                     .iter()
@@ -1459,7 +1458,7 @@ mod tests {
         let definition = theme_catalog::themes_for(GpuiThemeMode::Dark)
             .next()
             .expect("a shipped dark theme");
-        let theme = TuiTheme::from_definition(definition, capability);
+        let theme = TuiTheme::from_definition(&definition, capability);
         assert_eq!(theme.syntax, SyntaxPalette::default());
     }
 

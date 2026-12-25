@@ -102,6 +102,7 @@ pub use plugin_authoring::{
     PluginPublishDraftPreview, PluginScaffoldRequest, PluginScaffoldResult, PluginStarterTemplate,
     canonical_plugin_tool_name, validate_agent_tool_arguments,
 };
+pub use plugin_market::PluginAdvisoryPollResult;
 pub use plugin_publish::{
     DEFAULT_GITHUB_OAUTH_CLIENT_ID, DeterministicPluginArchive, PLUGIN_PUBLISHER_SECRET_KEY,
     build_deterministic_vbxpkg,

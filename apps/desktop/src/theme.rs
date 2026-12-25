@@ -9,8 +9,8 @@ use gpui_component::{
 };
 use vibex_desktop_model::{AppearanceUiState, ThemeMode, ThemeSelection};
 use vibex_ui::{
-    CODE_TYPOGRAPHY, GpuiColorToken, GpuiThemeDefinition, GpuiThemeMode, INTERFACE_TYPOGRAPHY,
-    RADII, SHADOWS_ENABLED, default_theme, semantic_token as catalog_token, theme_index,
+    CODE_TYPOGRAPHY, GpuiThemeMode, INTERFACE_TYPOGRAPHY, RADII, SHADOWS_ENABLED, ThemeColorToken,
+    ThemeDefinition, default_theme, semantic_token as catalog_token, theme_index,
 };
 
 use crate::motion::{mix, set_pause_inactive_animation, set_user_reduced_motion};
@@ -174,7 +174,7 @@ fn model_mode(dark: bool) -> GpuiThemeMode {
 }
 
 /// The theme variant the renderer is painting with for `mode`.
-pub fn active_theme(mode: GpuiThemeMode) -> &'static GpuiThemeDefinition {
+pub fn active_theme(mode: GpuiThemeMode) -> Arc<ThemeDefinition> {
     let index = mode_slot(mode).load(Ordering::Relaxed);
     if index == UNSET {
         return default_theme(mode);
@@ -440,7 +440,7 @@ pub fn preview_live_plugin_theme(
                 .iter()
                 .find(|r| r.definition.mode == GpuiThemeMode::Light)
         })
-        .map(|r| r.definition.id.to_owned())
+        .map(|r| r.definition.id.as_ref().to_owned())
         .unwrap_or_else(|| theme_id.to_owned());
     let dark_id = compiled
         .iter()
@@ -450,7 +450,7 @@ pub fn preview_live_plugin_theme(
                 .iter()
                 .find(|r| r.definition.mode == GpuiThemeMode::Dark)
         })
-        .map(|r| r.definition.id.to_owned())
+        .map(|r| r.definition.id.as_ref().to_owned())
         .unwrap_or_else(|| theme_id.to_owned());
 
     let (mut registrations, mut visuals_batch) = collect_enabled_plugin_themes_and_visuals(home);
@@ -492,10 +492,10 @@ pub fn resolved_plugin_theme_pair(plugin_slug: &str) -> (Option<String>, Option<
     let prefix = format!("{plugin_slug}--");
     let light_id = vibex_ui::themes_for(GpuiThemeMode::Light)
         .find(|def| def.id.starts_with(&prefix))
-        .map(|def| def.id.to_owned());
+        .map(|def| def.id.as_ref().to_owned());
     let dark_id = vibex_ui::themes_for(GpuiThemeMode::Dark)
         .find(|def| def.id.starts_with(&prefix))
-        .map(|def| def.id.to_owned());
+        .map(|def| def.id.as_ref().to_owned());
     (light_id, dark_id)
 }
 
@@ -631,13 +631,13 @@ fn shared_highlight_theme(mode: GpuiThemeMode) -> Arc<HighlightTheme> {
     // A user theme's highlight block is validated structurally when its file
     // loads, but only the highlighter can reject a style it cannot use. Fall
     // back to the appearance's built-in block rather than failing the frame.
-    let style = serde_json::from_str::<HighlightThemeStyle>(definition.highlight_json)
+    let style = serde_json::from_str::<HighlightThemeStyle>(&definition.highlight_json)
         .or_else(|error| {
             tracing::warn!(
-                theme = definition.id,
+                theme = %definition.id,
                 "syntax highlight block rejected, using the built-in one: {error}"
             );
-            serde_json::from_str::<HighlightThemeStyle>(default_theme(mode).highlight_json)
+            serde_json::from_str::<HighlightThemeStyle>(&default_theme(mode).highlight_json)
         })
         .expect("built-in syntax highlight tokens must be valid");
     // `HighlightTheme` is `#[non_exhaustive]`, so it is built from the kit's own
@@ -1070,7 +1070,7 @@ fn apply_appearance_inner(
         // chrome. Complete it from the same variant. `Theme::update` then publishes
         // the result to the base layer that owns scrollbars, resize handles, and
         // text view defaults, and refreshes every window.
-        vibex_ui::apply_component_palette(theme, active_theme(model_mode(is_dark)));
+        vibex_ui::apply_component_palette(theme, &active_theme(model_mode(is_dark)));
         // A wallpaper is painted behind the workbench, so the container roles
         // have to let it through — after the palette bridge, which derives its
         // own container roles from the ones mapped above. The roles the catalog
@@ -1162,7 +1162,7 @@ pub fn sidebar_frosted_track_surface(is_dark: bool) -> Hsla {
     if is_dark {
         gpui::black().opacity(0.24)
     } else {
-        semantic_color_for(active_theme(GpuiThemeMode::Light), "foreground").alpha(0.065)
+        semantic_color_for(&active_theme(GpuiThemeMode::Light), "foreground").alpha(0.065)
     }
 }
 
@@ -1170,7 +1170,7 @@ pub fn sidebar_frosted_track_surface(is_dark: bool) -> Hsla {
 /// and selected/pressed controls over the frosted sidebar.
 pub fn sidebar_frosted_control_surface(is_dark: bool) -> Hsla {
     if is_dark {
-        semantic_color_for(active_theme(GpuiThemeMode::Dark), "foreground").alpha(0.14)
+        semantic_color_for(&active_theme(GpuiThemeMode::Dark), "foreground").alpha(0.14)
     } else {
         page_plate(false).alpha(0.68)
     }
@@ -1179,7 +1179,7 @@ pub fn sidebar_frosted_control_surface(is_dark: bool) -> Hsla {
 /// Translucent hover wash for icon/toolbar buttons sitting on the frosted
 /// sidebar.
 pub fn sidebar_frosted_control_hover(is_dark: bool) -> Hsla {
-    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(if is_dark {
+    semantic_color_for(&active_theme(model_mode(is_dark)), "foreground").alpha(if is_dark {
         0.09
     } else {
         0.075
@@ -1189,7 +1189,7 @@ pub fn sidebar_frosted_control_hover(is_dark: bool) -> Hsla {
 /// Subtle specular hairline border for elevated glass pills and tracks on the
 /// frosted sidebar.
 pub fn sidebar_frosted_control_border(is_dark: bool) -> Hsla {
-    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(if is_dark {
+    semantic_color_for(&active_theme(model_mode(is_dark)), "foreground").alpha(if is_dark {
         0.13
     } else {
         0.10
@@ -1208,7 +1208,7 @@ pub fn sidebar_frosted_section_surface(is_dark: bool, is_focal: bool, hovered: b
     } else {
         0.035
     };
-    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(alpha)
+    semantic_color_for(&active_theme(model_mode(is_dark)), "foreground").alpha(alpha)
 }
 
 /// Translucent glass highlight for selected and move-selected session rows
@@ -1220,7 +1220,7 @@ pub fn sidebar_frosted_selection_surface(is_dark: bool, move_selected: bool) -> 
         (false, false) => 0.09,
         (false, true) => 0.14,
     };
-    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(alpha)
+    semantic_color_for(&active_theme(model_mode(is_dark)), "foreground").alpha(alpha)
 }
 
 /// Surface fill for the docked inline left sidebar.
@@ -1237,7 +1237,7 @@ pub fn inline_sidebar_surface(
     if !appearance.sidebar_frosted_glass {
         return semantic_color("sidebar", is_dark);
     }
-    let authored = semantic_color_for(active_theme(model_mode(is_dark)), "sidebar");
+    let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "sidebar");
     let alpha = if has_wallpaper {
         if appearance.high_contrast {
             if is_dark { 0.78 } else { 0.74 }
@@ -1272,7 +1272,7 @@ pub fn scaled_font_size(size: u16, window_scale_percent: u16) -> gpui::Pixels {
 /// role — ink, lines, status colors, selection plates — is exactly what the
 /// palette authored.
 pub(crate) fn semantic_color(name: &str, dark: bool) -> Hsla {
-    let color = semantic_color_for(active_theme(model_mode(dark)), name);
+    let color = semantic_color_for(&active_theme(model_mode(dark)), name);
     if wallpaper_backdrop() {
         return vibex_ui::wallpaper_surface(name, color, dark);
     }
@@ -1284,7 +1284,7 @@ pub(crate) fn semantic_color(name: &str, dark: bool) -> Hsla {
 /// Used by previews that must paint a palette other than the active one —
 /// theme pickers above all, which show every candidate at once — and by the
 /// paint-time path that applies the wallpaper policy itself.
-pub fn semantic_color_for(theme: &GpuiThemeDefinition, name: &str) -> Hsla {
+pub fn semantic_color_for(theme: &ThemeDefinition, name: &str) -> Hsla {
     let token = catalog_token(theme, name)
         .unwrap_or_else(|| panic!("missing generated GPUI semantic token: {name}"));
     Hsla {
@@ -1294,8 +1294,8 @@ pub fn semantic_color_for(theme: &GpuiThemeDefinition, name: &str) -> Hsla {
 }
 
 /// Read a semantic token from the palette currently active for `dark`.
-pub fn semantic_token(name: &str, dark: bool) -> Option<GpuiColorToken> {
-    catalog_token(active_theme(model_mode(dark)), name)
+pub fn semantic_token(name: &str, dark: bool) -> Option<ThemeColorToken> {
+    catalog_token(&active_theme(model_mode(dark)), name).cloned()
 }
 
 /// The authored page color at full opacity.
@@ -1307,7 +1307,7 @@ pub fn semantic_token(name: &str, dark: bool) -> Option<GpuiColorToken> {
 /// than on nothing, and the veil [`wallpaper_veil`] dims an image with is mixed
 /// from it.
 pub fn page_plate(is_dark: bool) -> Hsla {
-    semantic_color_for(active_theme(model_mode(is_dark)), "background").alpha(1.0)
+    semantic_color_for(&active_theme(model_mode(is_dark)), "background").alpha(1.0)
 }
 
 /// The veil painted over a wallpaper to keep the text above it legible.
@@ -1530,7 +1530,7 @@ mod tests {
                 ..Default::default()
             };
             let surfaces = vibex_ui::WallpaperSurfaces::for_appearance(dark);
-            let authored = semantic_color_for(active_theme(model_mode(dark)), "background");
+            let authored = semantic_color_for(&active_theme(model_mode(dark)), "background");
             let catalog = active_theme(model_mode(dark));
 
             cx.update(|cx| apply_appearance(&appearance, Backdrop::Theme, None, cx));
@@ -1542,7 +1542,7 @@ mod tests {
                 );
                 assert_eq!(
                     semantic_color("card", dark).a,
-                    semantic_color_for(catalog, "card").a,
+                    semantic_color_for(&catalog, "card").a,
                     "{mode:?}: without a wallpaper a card keeps the authored color"
                 );
             });
@@ -1562,19 +1562,19 @@ mod tests {
                 );
                 assert_eq!(
                     theme.foreground,
-                    semantic_color_for(catalog, "foreground"),
+                    semantic_color_for(&catalog, "foreground"),
                     "{mode:?}: text keeps the authored ink"
                 );
                 assert_eq!(
                     theme.border,
-                    semantic_color_for(catalog, "border"),
+                    semantic_color_for(&catalog, "border"),
                     "{mode:?}: borders keep the authored hairline"
                 );
 
                 // The catalog is the other paint path: a card, the composer,
                 // and the right rail are painted from it, so they fade by the
                 // same rule the framework roles do.
-                let authored_alpha = |role: &str| semantic_color_for(catalog, role).a;
+                let authored_alpha = |role: &str| semantic_color_for(&catalog, role).a;
                 assert_eq!(
                     semantic_color("right-rail-surface", dark).a,
                     surfaces.base,
@@ -1650,29 +1650,29 @@ mod tests {
                         // would vanish into it.
                         "switch",
                         vibex_ui::switch_track_off(
-                            semantic_color_for(definition, "muted"),
-                            semantic_color_for(definition, "muted-foreground"),
+                            semantic_color_for(&definition, "muted"),
+                            semantic_color_for(&definition, "muted-foreground"),
                         ),
                         theme.tokens.switch.color,
                     ),
                     (
                         "tab_bar_segmented",
-                        semantic_color_for(definition, "secondary"),
+                        semantic_color_for(&definition, "secondary"),
                         theme.tokens.tab_bar_segmented.color,
                     ),
                     (
                         "button",
-                        semantic_color_for(definition, "secondary"),
+                        semantic_color_for(&definition, "secondary"),
                         theme.tokens.button.color,
                     ),
                     (
                         "danger",
-                        semantic_color_for(definition, "destructive"),
+                        semantic_color_for(&definition, "destructive"),
                         theme.tokens.danger.color,
                     ),
                     (
                         "caret",
-                        semantic_color_for(definition, "primary"),
+                        semantic_color_for(&definition, "primary"),
                         theme.caret,
                     ),
                 ] {
@@ -1701,10 +1701,10 @@ mod tests {
         // ordering.
         let light = default_theme(GpuiThemeMode::Light);
         let dark = default_theme(GpuiThemeMode::Dark);
-        assert_eq!(catalog_token(light, "background").unwrap().hex, "#ffffff");
-        assert_eq!(catalog_token(dark, "foreground").unwrap().hex, "#e5e5e5");
-        assert_eq!(catalog_token(dark, "border").unwrap().alpha, 0.1);
-        for theme in [light, dark] {
+        assert_eq!(catalog_token(&light, "background").unwrap().hex, "#ffffff");
+        assert_eq!(catalog_token(&dark, "foreground").unwrap().hex, "#e5e5e5");
+        assert_eq!(catalog_token(&dark, "border").unwrap().alpha, 0.1);
+        for theme in [&light, &dark] {
             assert!(catalog_token(theme, "warning-foreground").is_some());
             assert!(theme.tokens.len() >= 40);
         }
@@ -1794,8 +1794,8 @@ mod tests {
         for theme in vibex_ui::themes_for(GpuiThemeMode::Light)
             .chain(vibex_ui::themes_for(GpuiThemeMode::Dark))
         {
-            let page = semantic_color_for(theme, "background");
-            let muted = semantic_color_for(theme, "muted");
+            let page = semantic_color_for(&theme, "background");
+            let muted = semantic_color_for(&theme, "muted");
             let plate = page.blend(muted.opacity(TAB_STRIP_PLATE_MIX));
             assert!(
                 plate.a >= 1.0 - 1e-6,

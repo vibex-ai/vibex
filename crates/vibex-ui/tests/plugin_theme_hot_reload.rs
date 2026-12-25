@@ -91,7 +91,10 @@ fn dynamic_themes_hot_reload_update_and_fallback_without_shifting_builtins() {
 
     for (idx, builtin) in THEMES.iter().enumerate() {
         assert_eq!(theme_index(builtin.id, builtin.mode), Some(idx));
-        assert_eq!(theme_at(idx).map(|t| t.id), Some(builtin.id));
+        assert_eq!(
+            theme_at(idx).as_deref().map(|t| t.id.as_ref()),
+            Some(builtin.id)
+        );
     }
 
     // 2. Hot-install v1 plugin themes; standalone user themes remain intact.
@@ -116,7 +119,7 @@ fn dynamic_themes_hot_reload_update_and_fallback_without_shifting_builtins() {
         .expect("namespaced dark plugin theme");
     assert_eq!(midnight.name, "Ink Mountain Dark");
     assert_eq!(
-        semantic_token(midnight, "background").unwrap().hex,
+        semantic_token(&midnight, "background").unwrap().hex,
         "#0b1018"
     );
     assert_eq!(
@@ -148,7 +151,7 @@ fn dynamic_themes_hot_reload_update_and_fallback_without_shifting_builtins() {
         .expect("upgraded dark plugin theme");
     assert_eq!(midnight_v2.name, "Ink Mountain Dark v2");
     assert_eq!(
-        semantic_token(midnight_v2, "background").unwrap().hex,
+        semantic_token(&midnight_v2, "background").unwrap().hex,
         "#091422"
     );
     assert!(theme_for("ink-mountain--mist", GpuiThemeMode::Light).is_none());
@@ -159,7 +162,7 @@ fn dynamic_themes_hot_reload_update_and_fallback_without_shifting_builtins() {
         plugin_slug: "shadow".to_owned(),
         version: "1.0.0".to_owned(),
         theme_slug: "vibex-dark".to_owned(),
-        definition: *midnight_v2,
+        definition: (*midnight_v2).clone(),
     };
     let summary_forged = reload_plugin_themes(vec![forged]);
     assert_eq!(summary_forged.plugin_theme_count, 0);
@@ -173,11 +176,23 @@ fn dynamic_themes_hot_reload_update_and_fallback_without_shifting_builtins() {
         "vibex-dark"
     );
 
-    // 6. Full reset back to built-in catalog leaves zero dynamic entries.
+    // 6. Full reset back to built-in catalog leaves zero dynamic entries, and
+    //    replaced snapshots / theme definitions drop cleanly without leaking.
+    let old_snapshot_weak = std::sync::Arc::downgrade(&theme_snapshot());
+    let old_theme_weak = std::sync::Arc::downgrade(&midnight_v2);
+    drop(midnight_v2);
     let reset = reload_dynamic_themes(Vec::new(), Vec::new());
     assert_eq!(reset.total_themes, builtin_count);
     assert_eq!(reset.user_theme_count, 0);
     assert_eq!(reset.plugin_theme_count, 0);
     assert_eq!(theme_snapshot().entries().len(), builtin_count);
-    assert!(themes_for(GpuiThemeMode::Dark).all(|theme| !is_valid_plugin_theme_id(theme.id)));
+    assert!(themes_for(GpuiThemeMode::Dark).all(|theme| !is_valid_plugin_theme_id(&theme.id)));
+    assert!(
+        old_snapshot_weak.upgrade().is_none(),
+        "replaced catalog snapshot must be freed once readers drop it"
+    );
+    assert!(
+        old_theme_weak.upgrade().is_none(),
+        "replaced dynamic theme definition must be freed with zero Box::leak retention"
+    );
 }

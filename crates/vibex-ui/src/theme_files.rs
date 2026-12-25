@@ -21,14 +21,16 @@
 //! as a [`ThemeFileError`] and skipped; the rest of the file's entries and
 //! every other file still load.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    GpuiColorToken, GpuiThemeDefinition, GpuiThemeMode, PluginThemeRegistration, default_theme,
+    GpuiThemeMode, PluginThemeRegistration, ThemeColorToken, ThemeDefinition, default_theme,
     plugin_theme_id,
 };
 
@@ -395,17 +397,18 @@ fn foreground_surface(role: &str) -> Option<&'static str> {
     })
 }
 
-fn to_token(name: &str, color: Rgba, authored: Option<&str>) -> GpuiColorToken {
+fn to_token(name: Cow<'static, str>, color: Rgba, authored: Option<&str>) -> ThemeColorToken {
     // The authored spelling is kept when it was OKLCH so a round-trip through
     // the picker shows what the file said; hex input is normalized.
+    let hex = color.to_hex();
     let oklch = authored
         .filter(|value| !value.trim().starts_with('#'))
         .map(str::to_owned)
-        .unwrap_or_else(|| color.to_hex());
-    GpuiColorToken {
-        name: Box::leak(name.to_owned().into_boxed_str()),
-        oklch: Box::leak(oklch.into_boxed_str()),
-        hex: Box::leak(color.to_hex().into_boxed_str()),
+        .unwrap_or_else(|| hex.clone());
+    ThemeColorToken {
+        name,
+        oklch: Cow::Owned(oklch),
+        hex: Cow::Owned(hex),
         rgb: color.packed(),
         alpha: color.alpha(),
     }
@@ -421,14 +424,11 @@ fn valid_id(id: &str) -> bool {
         })
 }
 
-/// Compile one authored entry into a complete theme.
+/// Compile one authored entry into a complete, owned [`ThemeDefinition`].
 ///
-/// The result borrows `'static` data because that is the shape the catalog
-/// hands to renderers. Compiled strings and token slices are therefore boxed
-/// and leaked: installation happens once, the values live for the rest of the
-/// process by design, and leaking is what makes that lifetime honest rather
-/// than asserted.
-pub fn compile_entry(entry: &ThemeFileEntry) -> Result<GpuiThemeDefinition, ThemeFileError> {
+/// Dynamic strings are owned (`Cow::Owned`) and built-in fallbacks borrow
+/// statically (`Cow::Borrowed`), so hot-reloading themes never leaks memory.
+pub fn compile_entry(entry: &ThemeFileEntry) -> Result<ThemeDefinition, ThemeFileError> {
     if !valid_id(&entry.id) {
         return Err(ThemeFileError::InvalidId(entry.id.clone()));
     }
@@ -443,8 +443,8 @@ pub fn compile_entry(entry: &ThemeFileEntry) -> Result<GpuiThemeDefinition, Them
 
     let base = default_theme(mode);
     let mut colors: BTreeMap<&str, Rgba> = BTreeMap::new();
-    for token in base.tokens {
-        colors.insert(token.name, token_from(token));
+    for token in base.tokens.iter() {
+        colors.insert(token.name.as_ref(), token_from(token));
     }
     let mut authored: BTreeMap<&str, &str> = BTreeMap::new();
 
@@ -463,7 +463,7 @@ pub fn compile_entry(entry: &ThemeFileEntry) -> Result<GpuiThemeDefinition, Them
     // Re-derive every foreground the author did not pin, against the surface it
     // is actually painted on. An authored palette therefore cannot ship
     // unreadable text just because it changed a surface.
-    for role in base.tokens.iter().map(|token| token.name) {
+    for role in base.tokens.iter().map(|token| token.name.as_ref()) {
         if authored.contains_key(role) {
             continue;
         }
@@ -479,36 +479,40 @@ pub fn compile_entry(entry: &ThemeFileEntry) -> Result<GpuiThemeDefinition, Them
         colors.insert(role, repaired);
     }
 
-    let tokens: Vec<GpuiColorToken> = base
+    let tokens: Vec<ThemeColorToken> = base
         .tokens
         .iter()
         .map(|token| {
             let color = colors
-                .get(token.name)
+                .get(token.name.as_ref())
                 .copied()
                 .unwrap_or_else(|| token_from(token));
-            to_token(token.name, color, authored.get(token.name).copied())
+            to_token(
+                token.name.clone(),
+                color,
+                authored.get(token.name.as_ref()).copied(),
+            )
         })
         .collect();
 
     let highlight_json = match &entry.syntax_highlight {
         Some(value) => {
             validate_highlight(value)?;
-            value.to_string()
+            Cow::Owned(value.to_string())
         }
-        None => base.highlight_json.to_owned(),
+        None => base.highlight_json.clone(),
     };
 
-    Ok(GpuiThemeDefinition {
-        id: Box::leak(entry.id.clone().into_boxed_str()),
-        name: Box::leak(entry.name.trim().to_owned().into_boxed_str()),
+    Ok(ThemeDefinition {
+        id: Cow::Owned(entry.id.clone()),
+        name: Cow::Owned(entry.name.trim().to_owned()),
         mode,
-        tokens: Box::leak(tokens.into_boxed_slice()),
-        highlight_json: Box::leak(highlight_json.into_boxed_str()),
+        tokens: Arc::from(tokens),
+        highlight_json,
     })
 }
 
-fn token_from(token: &GpuiColorToken) -> Rgba {
+fn token_from(token: &ThemeColorToken) -> Rgba {
     Rgba {
         r: ((token.rgb >> 16) & 0xff) as u8,
         g: ((token.rgb >> 8) & 0xff) as u8,
@@ -558,7 +562,7 @@ fn validate_highlight(value: &serde_json::Value) -> Result<(), ThemeFileError> {
 ///
 /// Entries compile independently: one broken entry is reported without hiding
 /// its valid siblings.
-pub fn compile_file(file: &ThemeFile) -> (Vec<GpuiThemeDefinition>, Vec<ThemeFileError>) {
+pub fn compile_file(file: &ThemeFile) -> (Vec<ThemeDefinition>, Vec<ThemeFileError>) {
     let mut compiled = Vec::new();
     let mut errors = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
@@ -579,7 +583,7 @@ pub fn compile_file(file: &ThemeFile) -> (Vec<GpuiThemeDefinition>, Vec<ThemeFil
 /// Parse and compile a theme file's contents.
 pub fn load_str(
     contents: &str,
-) -> Result<(Vec<GpuiThemeDefinition>, Vec<ThemeFileError>), ThemeFileError> {
+) -> Result<(Vec<ThemeDefinition>, Vec<ThemeFileError>), ThemeFileError> {
     let file: ThemeFile =
         serde_json::from_str(contents).map_err(|error| ThemeFileError::Json(error.to_string()))?;
     if file.schema_version != THEME_FILE_SCHEMA_VERSION {
@@ -604,7 +608,7 @@ pub fn compile_plugin_entry(
     let namespaced_id = plugin_theme_id(plugin_slug, &entry.id)
         .ok_or_else(|| ThemeFileError::InvalidId(entry.id.clone()))?;
     let mut compiled = compile_entry(entry)?;
-    compiled.id = Box::leak(namespaced_id.into_boxed_str());
+    compiled.id = Cow::Owned(namespaced_id);
     Ok(PluginThemeRegistration {
         plugin_id: plugin_id.to_owned(),
         plugin_slug: plugin_slug.to_owned(),
@@ -652,7 +656,7 @@ pub fn load_plugin_themes_str(
 /// Read and compile one theme file.
 pub fn load_path(
     path: &Path,
-) -> Result<(Vec<GpuiThemeDefinition>, Vec<ThemeFileError>), ThemeFileError> {
+) -> Result<(Vec<ThemeDefinition>, Vec<ThemeFileError>), ThemeFileError> {
     let contents =
         std::fs::read_to_string(path).map_err(|error| ThemeFileError::Io(error.to_string()))?;
     load_str(&contents)
@@ -681,9 +685,7 @@ pub fn discover(directory: &Path) -> Vec<PathBuf> {
 }
 
 /// Load every theme file in `directory`, collecting themes and per-file errors.
-pub fn load_directory(
-    directory: &Path,
-) -> (Vec<GpuiThemeDefinition>, Vec<(PathBuf, ThemeFileError)>) {
+pub fn load_directory(directory: &Path) -> (Vec<ThemeDefinition>, Vec<(PathBuf, ThemeFileError)>) {
     let mut themes = Vec::new();
     let mut errors = Vec::new();
     for path in discover(directory) {
@@ -739,7 +741,7 @@ mod tests {
         // still a complete palette.
         assert_eq!(
             semantic_token(&compiled, "warning").unwrap().hex,
-            semantic_token(base, "warning").unwrap().hex
+            semantic_token(&base, "warning").unwrap().hex
         );
         assert_eq!(compiled.highlight_json, base.highlight_json);
     }
@@ -783,12 +785,12 @@ mod tests {
 
         let background = semantic_token(&compiled, "background").unwrap();
         let foreground = semantic_token(&compiled, "foreground").unwrap();
-        let luminance = |token: &GpuiColorToken| {
+        let luminance = |token: &ThemeColorToken| {
             let color = token_from(token);
             color.luminance()
         };
         let ratio = {
-            let (a, b) = (luminance(&foreground), luminance(&background));
+            let (a, b) = (luminance(foreground), luminance(background));
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         };
         assert!(ratio >= 4.5, "repaired foreground is only {ratio:.2}:1");
@@ -872,7 +874,10 @@ mod tests {
         };
         let (compiled, errors) = compile_file(&file);
         assert_eq!(
-            compiled.iter().map(|theme| theme.id).collect::<Vec<_>>(),
+            compiled
+                .iter()
+                .map(|theme| theme.id.as_ref())
+                .collect::<Vec<_>>(),
             vec!["good-one", "good-two"]
         );
         assert_eq!(errors.len(), 1);
@@ -893,7 +898,10 @@ mod tests {
         }"##;
         let (compiled, errors) = load_str(contents).expect("the document itself must parse");
         assert_eq!(
-            compiled.iter().map(|theme| theme.id).collect::<Vec<_>>(),
+            compiled
+                .iter()
+                .map(|theme| theme.id.as_ref())
+                .collect::<Vec<_>>(),
             vec!["fine"]
         );
         assert_eq!(

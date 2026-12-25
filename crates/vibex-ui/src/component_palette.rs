@@ -25,7 +25,7 @@
 use gpui::{Hsla, Rgba, rgb};
 use gpui_component::Theme;
 
-use crate::{GpuiThemeDefinition, semantic_token};
+use crate::{ThemeDefinition, semantic_token};
 
 /// Color tokens the clients map themselves before calling
 /// [`apply_component_palette`].
@@ -232,7 +232,7 @@ pub fn switch_track_off(muted: Hsla, muted_foreground: Hsla) -> Hsla {
 /// Call this after the client has mapped its core roles (see [`CORE_TOKENS`]) —
 /// including the high-contrast overrides, so the derived colors follow them —
 /// and before publishing the theme to the framework's base layer.
-pub fn apply_component_palette(theme: &mut Theme, definition: &GpuiThemeDefinition) {
+pub fn apply_component_palette(theme: &mut Theme, definition: &ThemeDefinition) {
     let role = |name: &str| semantic_color(definition, name);
 
     // Read back what the client mapped: its washes and high-contrast overrides
@@ -460,7 +460,7 @@ pub fn apply_component_palette(theme: &mut Theme, definition: &GpuiThemeDefiniti
 ///
 /// A missing role is a build-time contract between the token source and this
 /// module, so it panics rather than painting a wrong color.
-fn semantic_color(definition: &GpuiThemeDefinition, name: &str) -> Hsla {
+fn semantic_color(definition: &ThemeDefinition, name: &str) -> Hsla {
     let token = semantic_token(definition, name)
         .unwrap_or_else(|| panic!("missing generated GPUI semantic token: {name}"));
     Hsla {
@@ -531,11 +531,11 @@ mod tests {
     use gpui_component::ThemeColor;
 
     use super::*;
-    use crate::{GpuiThemeMode, THEMES};
+    use crate::{GpuiThemeMode, theme_snapshot};
 
     /// Map the tokens a client owns, so the bridge is exercised on the same
     /// input it sees in the applications.
-    fn core_themed(definition: &GpuiThemeDefinition) -> Theme {
+    fn core_themed(definition: &ThemeDefinition) -> Theme {
         let dark = definition.mode == GpuiThemeMode::Dark;
         let stock = if dark {
             ThemeColor::dark()
@@ -626,7 +626,7 @@ mod tests {
 
     #[test]
     fn component_tokens_follow_the_active_theme() {
-        for definition in THEMES {
+        for definition in theme_snapshot().entries() {
             let mut theme = core_themed(definition);
             apply_component_palette(&mut theme, definition);
             let role = |name: &str| semantic_color(definition, name);
@@ -692,7 +692,7 @@ mod tests {
     /// painted its own veil behind the bar.
     #[test]
     fn the_scrollbar_track_paints_no_plate_of_its_own() {
-        for definition in THEMES {
+        for definition in theme_snapshot().entries() {
             let mut theme = core_themed(definition);
             apply_component_palette(&mut theme, definition);
             assert_eq!(
@@ -710,7 +710,7 @@ mod tests {
 
     #[test]
     fn semantic_ink_stays_readable_on_its_plate() {
-        for definition in THEMES {
+        for definition in theme_snapshot().entries() {
             let mut theme = core_themed(definition);
             apply_component_palette(&mut theme, definition);
             for (plate, ink, minimum) in [
@@ -738,7 +738,7 @@ mod tests {
     /// surface-colored thumb still reads against the track.
     #[test]
     fn the_unchecked_switch_track_clears_every_surface_it_sits_on() {
-        for definition in THEMES {
+        for definition in theme_snapshot().entries() {
             let mut theme = core_themed(definition);
             apply_component_palette(&mut theme, definition);
             for (name, surface) in [

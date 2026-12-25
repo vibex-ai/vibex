@@ -8191,9 +8191,9 @@ mod tests {
     #[test]
     fn dark_bot_bubble_bg_lifts_clearly_above_canvas_and_below_user_bubble() {
         let dark = vibex_ui::default_theme(vibex_ui::GpuiThemeMode::Dark);
-        let bg = crate::theme::semantic_color_for(dark, "background");
-        let card = crate::theme::semantic_color_for(dark, "card");
-        let muted = crate::theme::semantic_color_for(dark, "muted");
+        let bg = crate::theme::semantic_color_for(&dark, "background");
+        let card = crate::theme::semantic_color_for(&dark, "card");
+        let muted = crate::theme::semantic_color_for(&dark, "muted");
         let bubble = resolve_bot_bubble_bg(true, card, muted);
 
         assert!(
@@ -8223,11 +8223,11 @@ mod tests {
             let is_dark = mode.is_dark();
             let mut distinct_user_bgs = std::collections::HashSet::new();
             for def in vibex_ui::themes_for(mode) {
-                let bg = crate::theme::semantic_color_for(def, "background");
-                let card = crate::theme::semantic_color_for(def, "card");
-                let muted = crate::theme::semantic_color_for(def, "muted");
-                let fg = crate::theme::semantic_color_for(def, "foreground");
-                let accent = crate::theme::semantic_color_for(def, "sidebar-primary");
+                let bg = crate::theme::semantic_color_for(&def, "background");
+                let card = crate::theme::semantic_color_for(&def, "card");
+                let muted = crate::theme::semantic_color_for(&def, "muted");
+                let fg = crate::theme::semantic_color_for(&def, "foreground");
+                let accent = crate::theme::semantic_color_for(&def, "sidebar-primary");
 
                 let bot_bg = if is_dark {
                     resolve_bot_bubble_bg(true, card, muted)

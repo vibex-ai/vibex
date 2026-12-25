@@ -3,10 +3,12 @@
 //! OS keychain secret references, theme plugin collection, and zero-server
 //! signed marketplace catalog/advisory governance.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
 use semver::{Version, VersionReq};
@@ -58,6 +60,12 @@ pub const DEFAULT_PLUGIN_CATALOG_ENDPOINTS: &[&str] = &[
 
 const THEME_FILE_SCHEMA_VERSION: &str = "vibex-theme-file.v1";
 const MAX_README_BYTES: usize = 256 * 1024;
+const PLUGIN_LAST_USED_THROTTLE: Duration = Duration::from_secs(30 * 60);
+
+fn last_used_throttle_cache() -> &'static Mutex<HashMap<(PathBuf, String), Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// A compiled-ready theme file contributed by an enabled plugin, together with
 /// its Theme Pack v2 visual metadata (wallpaper, icon overrides, decorations,
@@ -611,14 +619,18 @@ impl PluginConfigService {
         } else {
             PluginLifecycleState::Disabled
         };
+        let now_ms = unix_timestamp_ms();
         PluginRepository::set_lifecycle_state(
             &conn,
             &req.plugin_id,
             next_state,
             None,
             None,
-            unix_timestamp_ms(),
+            now_ms,
         )?;
+        if req.enabled {
+            let _ = self.record_last_used_on_conn(&conn, &req.plugin_id, true);
+        }
         let updated = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
             VibexError::storage(
                 "plugin_reload_failed",
@@ -1013,6 +1025,63 @@ impl PluginConfigService {
     // Verified UI Bundle Hydration (Phase 2 `nsh(js)`)
     // -----------------------------------------------------------------------
 
+    /// Returns `true` when `plugin_id` has not had a `last_used_at_ms` update
+    /// recorded in this process within the last 30 minutes.
+    pub fn is_last_used_touch_due(&self, plugin_id: &PluginId) -> bool {
+        let key = (self.db_path.clone(), plugin_id.as_str().to_owned());
+        let guard = last_used_throttle_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&key)
+            .is_none_or(|at| at.elapsed() >= PLUGIN_LAST_USED_THROTTLE)
+    }
+
+    /// Unconditionally updates `last_used_at_ms` for an installed plugin.
+    pub fn touch_plugin_last_used(&self, plugin_id: &PluginId) -> VibexResult<bool> {
+        let conn = self.open_migrated_db()?;
+        self.record_last_used_on_conn(&conn, plugin_id, true)
+    }
+
+    /// Updates `last_used_at_ms` for an installed plugin at most once per
+    /// 30-minute window per database/plugin pair, avoiding SQLite write churn
+    /// on rapid tab switches or theme repaints.
+    pub fn touch_plugin_last_used_throttled(&self, plugin_id: &PluginId) -> VibexResult<bool> {
+        if !self.is_last_used_touch_due(plugin_id) {
+            return Ok(false);
+        }
+        let conn = self.open_migrated_db()?;
+        self.record_last_used_on_conn(&conn, plugin_id, false)
+    }
+
+    fn record_last_used_on_conn(
+        &self,
+        conn: &DbConnection,
+        plugin_id: &PluginId,
+        force: bool,
+    ) -> VibexResult<bool> {
+        let key = (self.db_path.clone(), plugin_id.as_str().to_owned());
+        if !force {
+            let guard = last_used_throttle_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < PLUGIN_LAST_USED_THROTTLE)
+            {
+                return Ok(false);
+            }
+        }
+        let updated = PluginRepository::touch_last_used(conn, plugin_id, unix_timestamp_ms())?;
+        if updated {
+            let mut guard = last_used_throttle_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(key, Instant::now());
+        }
+        Ok(updated)
+    }
+
     /// Resolves the active on-disk installation directory for a plugin (either
     /// its versioned store directory or its attached local dev folder).
     pub fn resolve_plugin_install_dir(&self, plugin_id: &PluginId) -> VibexResult<Option<PathBuf>> {
@@ -1183,6 +1252,7 @@ impl PluginConfigService {
             )
         })?;
         let sha256 = sha256_hex(&bytes);
+        let _ = self.record_last_used_on_conn(&conn, &req.plugin_id, false);
 
         Ok(PluginUiBundleBytes {
             plugin_id: req.plugin_id,
@@ -2705,5 +2775,80 @@ mod ui_bundle_tests {
             })
             .expect_err("undeclared entry must fail");
         assert_eq!(err.code, "plugin_capability_denied");
+    }
+
+    #[test]
+    fn touch_plugin_last_used_and_ui_bundle_clear_idle_flag() {
+        let (_dir, service, plugin_id, _plugin_dir) = make_service_and_plugin();
+
+        // Simulate a plugin installed 35 days ago with no recent usage.
+        let stale_ms = unix_timestamp_ms() - PLUGIN_IDLE_SUGGESTION_MS - 86_400_000;
+        {
+            let conn = service.open_migrated_db().expect("open db");
+            conn.execute(
+                "UPDATE plugins SET installed_at_ms = ?1, last_used_at_ms = NULL WHERE plugin_id = ?2",
+                rusqlite::params![stale_ms, plugin_id.as_str()],
+            )
+            .expect("backdate plugin");
+        }
+        let before = service.list_installed_plugins().expect("list before");
+        assert!(
+            before.idle_plugin_ids.contains(&plugin_id),
+            "backdated unused plugin should appear in idle_plugin_ids"
+        );
+
+        // Fetching a UI bundle automatically records usage and clears idle status.
+        let _ = service
+            .fetch_plugin_ui_bundle(PluginUiBundleRequest {
+                plugin_id: plugin_id.clone(),
+                version: "1.0.0".to_owned(),
+                entry: "ui/bundle.js".to_owned(),
+            })
+            .expect("fetch bundle");
+        let after_bundle = service.list_installed_plugins().expect("list after bundle");
+        assert!(
+            !after_bundle.idle_plugin_ids.contains(&plugin_id),
+            "plugin touched by fetch_plugin_ui_bundle must leave idle_plugin_ids"
+        );
+        assert!(
+            !service.is_last_used_touch_due(&plugin_id),
+            "subsequent throttled touch within 30m window should be skipped"
+        );
+        assert!(
+            !service
+                .touch_plugin_last_used_throttled(&plugin_id)
+                .expect("throttled touch"),
+            "throttled touch inside window should be a no-op"
+        );
+
+        // Re-enabling a stale disabled plugin also refreshes last_used_at_ms.
+        service
+            .set_plugin_enabled(PluginSetEnabledRequest {
+                plugin_id: plugin_id.clone(),
+                enabled: false,
+            })
+            .expect("disable");
+        {
+            let conn = service.open_migrated_db().expect("open db");
+            conn.execute(
+                "UPDATE plugins SET installed_at_ms = ?1, last_used_at_ms = ?1 WHERE plugin_id = ?2",
+                rusqlite::params![stale_ms, plugin_id.as_str()],
+            )
+            .expect("backdate disabled plugin");
+        }
+        let reenabled = service
+            .set_plugin_enabled(PluginSetEnabledRequest {
+                plugin_id: plugin_id.clone(),
+                enabled: true,
+            })
+            .expect("re-enable");
+        assert!(
+            reenabled.last_used_at_ms.unwrap_or(0) > stale_ms,
+            "re-enabling a plugin must refresh last_used_at_ms"
+        );
+        let after_reenable = service
+            .list_installed_plugins()
+            .expect("list after re-enable");
+        assert!(!after_reenable.idle_plugin_ids.contains(&plugin_id));
     }
 }
