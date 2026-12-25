@@ -753,15 +753,25 @@ function validatePackaging() {
     "macOS release packaging must sign the app bundle before the dmg is assembled"
   );
   assert(
+    desktopReleaseScript.includes("compressMacosDmg(dmg)"),
+    "macOS release packaging must repack the dmg with ULMO (LZMA) compression"
+  );
+  assert(
     desktopReleaseScript.includes("verifyMacosDmg(dmg,"),
     "macOS release packaging must verify the app signature inside the dmg"
+  );
+  assert(
+    desktopReleaseScript.indexOf("compressMacosDmg(dmg)") <
+      desktopReleaseScript.indexOf("verifyMacosDmg(dmg,"),
+    "macOS release packaging must verify the signature after ULMO dmg repacking"
   );
   const macosSigningScript = source("scripts/sign-macos-app.mjs");
   for (const required of [
     '"--sign", "-"',
     '"--strict"',
     "Info\\.plist entries=",
-    "Sealed Resources version="
+    "Sealed Resources version=",
+    '"-format", "ULMO"'
   ]) {
     assert(
       macosSigningScript.includes(required),

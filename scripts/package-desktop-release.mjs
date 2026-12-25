@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildRpmPackage } from "./build-rpm.mjs";
 import { compressDebPackage } from "./compress-deb.mjs";
-import { verifyMacosDmg } from "./sign-macos-app.mjs";
+import { compressMacosDmg, verifyMacosDmg } from "./sign-macos-app.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PLATFORMS = new Set(["linux", "macos", "windows"]);
@@ -420,12 +420,14 @@ function main() {
     if (generatedConfig) rmSync(generatedConfig, { force: true });
   }
 
-  // The signature is checked inside the dmg, where it is what users download.
+  // Repack cargo-packager's UDZO (zlib) dmg into ULMO (LZMA), then verify the
+  // signature inside the final dmg that users actually download.
   if (platform === "macos") {
     const dmg = exactlyOne(
       filesUnder(packageDirectory).filter((path) => path.toLowerCase().endsWith(".dmg")),
       "macOS dmg"
     );
+    compressMacosDmg(dmg);
     verifyMacosDmg(dmg, `${fieldValue(channelConfig, "productName")}.app`);
   }
 

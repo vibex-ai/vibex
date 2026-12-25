@@ -43037,42 +43037,6 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:zstd@0.13.3:c19b7c6f923b580a",
-      "name": "zstd",
-      "version": "0.13.3",
-      "licenses": [
-        {
-          "expression": "MIT"
-        }
-      ],
-      "purl": "pkg:cargo/zstd@0.13.3",
-      "properties": [
-        {
-          "name": "vibex:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        },
-        {
-          "name": "vibex:selected-license",
-          "value": "MIT"
-        },
-        {
-          "name": "vibex:license-policy-status",
-          "value": "approved"
-        },
-        {
-          "name": "vibex:license-evidence",
-          "value": "cargo-manifest"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/gyscos/zstd-rs"
-        }
-      ]
-    },
-    {
-      "type": "library",
       "bom-ref": "cargo:zstd@0.14.5:c19b7c6f923b580a",
       "name": "zstd",
       "version": "0.14.5",
@@ -43090,42 +43054,6 @@
         {
           "name": "vibex:selected-license",
           "value": "BSD-3-Clause"
-        },
-        {
-          "name": "vibex:license-policy-status",
-          "value": "approved"
-        },
-        {
-          "name": "vibex:license-evidence",
-          "value": "cargo-manifest"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/gyscos/zstd-rs"
-        }
-      ]
-    },
-    {
-      "type": "library",
-      "bom-ref": "cargo:zstd-safe@7.2.4:c19b7c6f923b580a",
-      "name": "zstd-safe",
-      "version": "7.2.4",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "purl": "pkg:cargo/zstd-safe@7.2.4",
-      "properties": [
-        {
-          "name": "vibex:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        },
-        {
-          "name": "vibex:selected-license",
-          "value": "MIT"
         },
         {
           "name": "vibex:license-policy-status",
@@ -51411,7 +51339,6 @@
       "dependsOn": [
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
-        "cargo:rustls-native-certs@0.8.4:c19b7c6f923b580a",
         "cargo:rustls-pki-types@1.14.1:c19b7c6f923b580a",
         "cargo:rustls@0.23.46:c19b7c6f923b580a",
         "cargo:tokio-rustls@0.26.4:c19b7c6f923b580a",
@@ -51425,6 +51352,10 @@
       "dependsOn": [
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
+        "cargo:rustls-native-certs@0.8.4:c19b7c6f923b580a",
+        "cargo:rustls-pki-types@1.14.1:c19b7c6f923b580a",
+        "cargo:rustls@0.23.46:c19b7c6f923b580a",
+        "cargo:tokio-rustls@0.26.4:c19b7c6f923b580a",
         "cargo:tokio@1.54.2:c19b7c6f923b580a",
         "cargo:tungstenite@0.29.0:c19b7c6f923b580a"
       ]
@@ -51910,6 +51841,8 @@
         "cargo:httparse@1.10.1:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
         "cargo:rand@0.9.4:c19b7c6f923b580a",
+        "cargo:rustls-pki-types@1.14.1:c19b7c6f923b580a",
+        "cargo:rustls@0.23.46:c19b7c6f923b580a",
         "cargo:sha1@0.10.6:c19b7c6f923b580a",
         "cargo:thiserror@2.0.18:c19b7c6f923b580a"
       ]
@@ -52201,7 +52134,7 @@
         "cargo:vibex-config-switch@0.2.0:15ba9694989d1411",
         "cargo:vibex-core@0.2.0:a1f32ad3e304847a",
         "cargo:vibex-db@0.2.0:b0d5d96e1f6cacc2",
-        "cargo:zstd@0.13.3:c19b7c6f923b580a"
+        "cargo:zstd@0.14.5:c19b7c6f923b580a"
       ]
     },
     {
@@ -52303,7 +52236,7 @@
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:sha2@0.10.9:c19b7c6f923b580a",
         "cargo:thiserror@2.0.18:c19b7c6f923b580a",
-        "cargo:tokio-tungstenite@0.28.0:c19b7c6f923b580a",
+        "cargo:tokio-tungstenite@0.29.0:c19b7c6f923b580a",
         "cargo:tokio@1.54.2:c19b7c6f923b580a",
         "cargo:tracing@0.1.44:c19b7c6f923b580a",
         "cargo:url@2.5.8:c19b7c6f923b580a",
@@ -52450,7 +52383,7 @@
         "cargo:sysinfo@0.37.2:c19b7c6f923b580a",
         "cargo:tar@0.4.46:c19b7c6f923b580a",
         "cargo:thiserror@2.0.18:c19b7c6f923b580a",
-        "cargo:tokio-tungstenite@0.28.0:c19b7c6f923b580a",
+        "cargo:tokio-tungstenite@0.29.0:c19b7c6f923b580a",
         "cargo:tokio@1.54.2:c19b7c6f923b580a",
         "cargo:tracing@0.1.44:c19b7c6f923b580a",
         "cargo:url@2.5.8:c19b7c6f923b580a",
@@ -52659,7 +52592,7 @@
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:sha2@0.10.9:c19b7c6f923b580a",
         "cargo:thiserror@2.0.18:c19b7c6f923b580a",
-        "cargo:tokio-tungstenite@0.28.0:c19b7c6f923b580a",
+        "cargo:tokio-tungstenite@0.29.0:c19b7c6f923b580a",
         "cargo:tokio@1.54.2:c19b7c6f923b580a",
         "cargo:tracing@0.1.44:c19b7c6f923b580a",
         "cargo:uuid@1.23.3:c19b7c6f923b580a",
@@ -52777,7 +52710,7 @@
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:thiserror@2.0.18:c19b7c6f923b580a",
-        "cargo:tokio-tungstenite@0.28.0:c19b7c6f923b580a",
+        "cargo:tokio-tungstenite@0.29.0:c19b7c6f923b580a",
         "cargo:tokio@1.54.2:c19b7c6f923b580a",
         "cargo:tracing@0.1.44:c19b7c6f923b580a",
         "cargo:url@2.5.8:c19b7c6f923b580a",
@@ -52819,7 +52752,7 @@
         "cargo:sha2@0.10.9:c19b7c6f923b580a",
         "cargo:socket2@0.6.7:c19b7c6f923b580a",
         "cargo:thiserror@2.0.18:c19b7c6f923b580a",
-        "cargo:tokio-tungstenite@0.28.0:c19b7c6f923b580a",
+        "cargo:tokio-tungstenite@0.29.0:c19b7c6f923b580a",
         "cargo:tokio@1.54.2:c19b7c6f923b580a",
         "cargo:url@2.5.8:c19b7c6f923b580a",
         "cargo:vibex-backend@0.2.0:14559522eff35735",
@@ -53013,7 +52946,7 @@
         "cargo:uuid@1.23.3:c19b7c6f923b580a",
         "cargo:vibex-bot@0.2.0:6cd939161a1bb9ec",
         "cargo:vibex-core@0.2.0:a1f32ad3e304847a",
-        "cargo:zstd@0.13.3:c19b7c6f923b580a"
+        "cargo:zstd@0.14.5:c19b7c6f923b580a"
       ]
     },
     {
@@ -54482,12 +54415,6 @@
       ]
     },
     {
-      "ref": "cargo:zstd-safe@7.2.4:c19b7c6f923b580a",
-      "dependsOn": [
-        "cargo:zstd-sys@2.2.0+zstd.1.6.0:c19b7c6f923b580a"
-      ]
-    },
-    {
       "ref": "cargo:zstd-safe@8.4.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:zstd-sys@2.2.0+zstd.1.6.0:c19b7c6f923b580a"
@@ -54498,12 +54425,6 @@
       "dependsOn": [
         "cargo:cc@1.11.2:c19b7c6f923b580a",
         "cargo:pkg-config@0.3.34:c19b7c6f923b580a"
-      ]
-    },
-    {
-      "ref": "cargo:zstd@0.13.3:c19b7c6f923b580a",
-      "dependsOn": [
-        "cargo:zstd-safe@7.2.4:c19b7c6f923b580a"
       ]
     },
     {

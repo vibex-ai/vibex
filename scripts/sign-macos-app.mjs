@@ -17,7 +17,18 @@
 // run, so it is signed ahead of the dmg format, which is assembled from it.
 
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readSync, rmdirSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readSync,
+  renameSync,
+  rmSync,
+  rmdirSync,
+  statSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -118,6 +129,32 @@ export function verifyMacosApp(appPath) {
     fail(`${app} signature does not seal its resources:\n${details.join("\n")}`);
   }
   console.log(`${app}: the signature seals the bundle as ${identifier}`);
+}
+
+export function compressMacosDmg(dmgPath) {
+  const source = resolve(dmgPath);
+  const before = statSync(source).size;
+  const converted = `${source}.${process.pid}.ulmo.dmg`;
+  rmSync(converted, { force: true });
+  try {
+    // cargo-packager emits UDZO (zlib) disk images; repacking the UDIF
+    // container to ULMO (LZMA, macOS 10.15+) shrinks the published dmg without
+    // modifying a byte inside the signed app bundle.
+    run("hdiutil", ["convert", source, "-format", "ULMO", "-ov", "-o", converted]);
+    if (!existsSync(converted)) {
+      fail(`hdiutil convert did not produce ${converted}`);
+    }
+    const after = statSync(converted).size;
+    if (after === 0) {
+      fail(`hdiutil convert produced an empty dmg at ${converted}`);
+    }
+    renameSync(converted, source);
+    console.log(`${basename(source)}: ${before} -> ${after} bytes (ULMO)`);
+    return { before, after };
+  } catch (error) {
+    rmSync(converted, { force: true });
+    throw error;
+  }
 }
 
 export function verifyMacosDmg(dmgPath, bundleName) {

@@ -196,9 +196,13 @@ embeds the other product's assets.
   `app,dmg`: in a dmg-only run the bundle is built after the dmg's hook, and
   ships unsigned.
 - Nested executables are signed first, under `<bundle identifier>.<file name>`,
-  then the bundle. The packager reads the signature back from the mounted dmg
-  and fails unless it verifies strictly, names the bundle identifier, binds the
-  Info.plist, and seals the resources.
+  then the bundle. After cargo-packager emits its default `UDZO` (zlib) dmg,
+  `scripts/sign-macos-app.mjs` repacks the UDIF container with `hdiutil convert
+  -format ULMO` (LZMA, macOS 10.15+) to mirror Linux xz and Windows NSIS lzma
+  compression without touching the signed bundle inside; the packager then
+  reads the signature back from the final mounted `ULMO` dmg and fails unless
+  it verifies strictly, names the bundle identifier, binds the Info.plist, and
+  seals the resources.
 - The ad-hoc signature carries no hardened runtime and no secure timestamp,
   because cargo-packager's own signing adds both and they have not run on a
   Mac. Developer ID signing and notarization stay deferred until those
