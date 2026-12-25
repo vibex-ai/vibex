@@ -10,7 +10,25 @@ set -eu
 
 ARTIFACT=${1:?usage: scripts/e2e-ssh-docker.sh <server-tarball>}
 ARTIFACT=$(cd "$(dirname "$ARTIFACT")" && pwd)/$(basename "$ARTIFACT")
-ROOT=$(mktemp -d "${TMPDIR:-/tmp}/vibex-ssh-e2e.XXXXXX")
+if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+  TMP_BASE=$TMPDIR
+elif [ -n "${HOME:-}" ]; then
+  if [ ! -d "$HOME/tmp" ]; then
+    if mkdir -p "$HOME/tmp" 2>/dev/null; then
+      chmod 700 "$HOME/tmp" 2>/dev/null || true
+    fi
+  fi
+  if [ -d "$HOME/tmp" ]; then
+    TMP_BASE="$HOME/tmp"
+  else
+    TMP_BASE=/tmp
+  fi
+else
+  TMP_BASE=/tmp
+fi
+TMP_BASE=${TMP_BASE%/}
+umask 077
+ROOT=$(mktemp -d "${TMP_BASE:-/}/vibex-ssh-e2e.XXXXXX")
 CONTAINER=vibex-ssh-e2e
 
 cleanup() {

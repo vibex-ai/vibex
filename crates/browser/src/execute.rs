@@ -6,7 +6,7 @@
 //! parsing anything from an agent's event stream.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -36,8 +36,112 @@ use crate::visual;
 const MAX_WAIT_MS: u64 = 60_000;
 /// Default wait.
 const DEFAULT_WAIT_MS: u64 = 10_000;
+/// Largest local preview document encoded into a CDP `data:` URL fallback.
+const MAX_PREVIEW_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
+/// Largest stored visual baseline PNG read for comparison.
+const MAX_VISUAL_BASELINE_BYTES: usize = 32 * 1024 * 1024;
 /// The selector the source probes mark their target with.
 const MARKER_SELECTOR: &str = "[data-vibex-source-target=\"1\"]";
+
+fn read_preview_data_url_bytes(path: &Path, max_bytes: usize) -> BrowserResult<Vec<u8>> {
+    let read_failed = |detail: String| {
+        BrowserError::validation(
+            "browser_preview_read_failed",
+            "the preview file could not be read",
+        )
+        .with_diagnostic("error", detail)
+    };
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| read_failed(error.to_string()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| read_failed(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(read_failed(
+            "preview path is not a regular file".to_string(),
+        ));
+    }
+    if metadata.len() > max_bytes as u64 {
+        return Err(BrowserError::validation(
+            "browser_preview_too_large",
+            format!("the preview file exceeds the {max_bytes} byte limit"),
+        ));
+    }
+    let capacity =
+        usize::try_from(metadata.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| read_failed(error.to_string()))?;
+    if bytes.len() > max_bytes {
+        return Err(BrowserError::validation(
+            "browser_preview_too_large",
+            format!("the preview file exceeds the {max_bytes} byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_visual_baseline_bytes(path: &Path, key: &str, max_bytes: usize) -> BrowserResult<Vec<u8>> {
+    let not_found = || {
+        BrowserError::validation(
+            "browser_baseline_not_found",
+            format!(
+                "no visual baseline named `{key}` has been stored. Call browser_snapshot_baseline \
+                 first."
+            ),
+        )
+    };
+    let lstat = fs::symlink_metadata(path).map_err(|_| not_found())?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(not_found());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| not_found())?;
+    let fstat = file.metadata().map_err(|_| not_found())?;
+    if !fstat.is_file() {
+        return Err(not_found());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(not_found());
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(BrowserError::validation(
+            "browser_baseline_too_large",
+            format!("the visual baseline `{key}` exceeds the {max_bytes} byte limit"),
+        ));
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| not_found())?;
+    if bytes.len() > max_bytes {
+        return Err(BrowserError::validation(
+            "browser_baseline_too_large",
+            format!("the visual baseline `{key}` exceeds the {max_bytes} byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
 
 /// The box `Overlay.highlightNode` draws for an element.
 ///
@@ -1856,13 +1960,18 @@ impl BrowserService {
                 &[resolved.to_string_lossy().to_string()],
             ));
         }
-        let bytes = std::fs::read(&resolved).map_err(|error| {
+        let resolved_for_read = resolved.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            read_preview_data_url_bytes(&resolved_for_read, MAX_PREVIEW_DATA_URL_BYTES)
+        })
+        .await
+        .map_err(|error| {
             BrowserError::validation(
                 "browser_preview_read_failed",
                 "the preview file could not be read",
             )
             .with_diagnostic("error", error.to_string())
-        })?;
+        })??;
         let mut encoded = String::from("data:text/html;charset=utf-8;base64,");
         {
             use base64::Engine as _;
@@ -2707,7 +2816,12 @@ impl BrowserService {
             .map(|value| value.min(255) as u8)
             .unwrap_or(visual::DEFAULT_CHANNEL_TOLERANCE);
         let path = self.baseline_path(key.trim())?;
-        let baseline_bytes = std::fs::read(&path).map_err(|_| {
+        let baseline_key = key.trim().to_string();
+        let baseline_bytes = tokio::task::spawn_blocking(move || {
+            read_visual_baseline_bytes(&path, &baseline_key, MAX_VISUAL_BASELINE_BYTES)
+        })
+        .await
+        .map_err(|_| {
             BrowserError::validation(
                 "browser_baseline_not_found",
                 format!(
@@ -2716,7 +2830,7 @@ impl BrowserService {
                     key.trim()
                 ),
             )
-        })?;
+        })??;
         self.hide_highlight(&tab_id).await;
         let bytes = self.capture_at_a_fixed_viewport(&tab_id, true).await?;
         let baseline = visual::decode_image(&baseline_bytes)?;
@@ -3485,5 +3599,95 @@ mod tests {
             baseline_tmp_entries(&baseline_dir).is_empty(),
             "failed rename must clean up sibling .tmp. files"
         );
+    }
+
+    #[test]
+    fn read_preview_data_url_bytes_enforces_limit_regular_file_and_nonblocking() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let ok_file = temp_dir.path().join("index.html");
+        fs::write(&ok_file, b"<h1>hi</h1>").expect("write html");
+        assert_eq!(
+            read_preview_data_url_bytes(&ok_file, 16).expect("read within limit"),
+            b"<h1>hi</h1>"
+        );
+
+        let too_large = temp_dir.path().join("huge.html");
+        fs::write(&too_large, vec![b'a'; 17]).expect("write oversized html");
+        let err = read_preview_data_url_bytes(&too_large, 16).unwrap_err();
+        assert_eq!(err.code, "browser_preview_too_large");
+
+        let dir_path = temp_dir.path().join("subdir");
+        fs::create_dir(&dir_path).expect("mkdir");
+        let err = read_preview_data_url_bytes(&dir_path, 16).unwrap_err();
+        assert_eq!(err.code, "browser_preview_read_failed");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            // Authorized symlink target is readable via preview reader.
+            let link = temp_dir.path().join("alias.html");
+            symlink(&ok_file, &link).expect("symlink");
+            assert_eq!(
+                read_preview_data_url_bytes(&link, 16).expect("read symlink"),
+                b"<h1>hi</h1>"
+            );
+
+            // FIFO must fail immediately without blocking thanks to O_NONBLOCK.
+            let fifo = temp_dir.path().join("pipe.html");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            let err = read_preview_data_url_bytes(&fifo, 16).unwrap_err();
+            assert_eq!(err.code, "browser_preview_read_failed");
+        }
+    }
+
+    #[test]
+    fn read_visual_baseline_bytes_rejects_symlinks_non_regular_and_oversized() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let png = temp_dir.path().join("home.png");
+        fs::write(&png, b"\x89PNG\r\n\x1a\nok").expect("write png");
+        assert_eq!(
+            read_visual_baseline_bytes(&png, "home", 32).expect("read valid baseline"),
+            b"\x89PNG\r\n\x1a\nok"
+        );
+
+        let too_large = temp_dir.path().join("huge.png");
+        File::create(&too_large)
+            .and_then(|file| file.set_len(65))
+            .expect("create sparse oversized png");
+        let err = read_visual_baseline_bytes(&too_large, "huge", 64).unwrap_err();
+        assert_eq!(err.code, "browser_baseline_too_large");
+
+        let dir_path = temp_dir.path().join("dir.png");
+        fs::create_dir(&dir_path).expect("mkdir");
+        let err = read_visual_baseline_bytes(&dir_path, "dir", 64).unwrap_err();
+        assert_eq!(err.code, "browser_baseline_not_found");
+
+        let missing = temp_dir.path().join("missing.png");
+        let err = read_visual_baseline_bytes(&missing, "missing", 64).unwrap_err();
+        assert_eq!(err.code, "browser_baseline_not_found");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let link = temp_dir.path().join("link.png");
+            symlink(&png, &link).expect("symlink");
+            let err = read_visual_baseline_bytes(&link, "link", 64).unwrap_err();
+            assert_eq!(err.code, "browser_baseline_not_found");
+
+            let fifo = temp_dir.path().join("fifo.png");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            let err = read_visual_baseline_bytes(&fifo, "fifo", 64).unwrap_err();
+            assert_eq!(err.code, "browser_baseline_not_found");
+        }
     }
 }

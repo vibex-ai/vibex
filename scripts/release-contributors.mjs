@@ -23,7 +23,8 @@
 // falls back to HEAD so a local draft can be composed before the tag is pushed.
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -176,11 +177,39 @@ function compose(options) {
   return rows.length > 0 ? `${rows.join("\n")}\n` : "";
 }
 
+let tempFileCounter = 0;
+
 export function writeOutputAtomically(outputPath, content) {
   mkdirSync(dirname(outputPath), { recursive: true });
-  const temporary = `${outputPath}.${process.pid}.tmp`;
   try {
-    writeFileSync(temporary, content);
+    if (lstatSync(outputPath).isDirectory()) {
+      fail(`cannot overwrite directory at ${outputPath}`);
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+
+  let temporary = "";
+  let created = false;
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    tempFileCounter += 1;
+    const nonce = randomBytes(6).toString("hex");
+    const candidate = `${outputPath}.${process.pid}.${tempFileCounter}.${nonce}.tmp`;
+    try {
+      writeFileSync(candidate, content, { encoding: "utf8", flag: "wx" });
+      temporary = candidate;
+      created = true;
+      break;
+    } catch (error) {
+      if (error?.code === "EEXIST") continue;
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!created) {
+    fail(`failed to allocate unique temporary file for ${outputPath}`);
+  }
+  try {
     renameSync(temporary, outputPath);
   } catch (error) {
     rmSync(temporary, { force: true });

@@ -22,7 +22,24 @@ case "$ARCH" in
   *) echo "build-server-macos: unsupported arch $ARCH" >&2; exit 1 ;;
 esac
 OUT=target/server-artifacts-macos
-STAGE=$(mktemp -d "${TMPDIR:-/tmp}/vibex-server-macos.XXXXXX")
+if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+  TMP_BASE=$TMPDIR
+elif [ -n "${HOME:-}" ]; then
+  if [ ! -d "$HOME/tmp" ]; then
+    if mkdir -p "$HOME/tmp" 2>/dev/null; then
+      chmod 700 "$HOME/tmp" 2>/dev/null || true
+    fi
+  fi
+  if [ -d "$HOME/tmp" ]; then
+    TMP_BASE="$HOME/tmp"
+  else
+    TMP_BASE=/tmp
+  fi
+else
+  TMP_BASE=/tmp
+fi
+TMP_BASE=${TMP_BASE%/}
+STAGE=$(mktemp -d "${TMP_BASE:-/}/vibex-server-macos.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT INT TERM
 
 PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
@@ -42,7 +59,13 @@ cp "$BINARY" "$STAGE/vibex-server"
 chmod 755 "$STAGE/vibex-server"
 mkdir -p "$OUT"
 ARTIFACT="$OUT/vibex-server-${VERSION}-macos-${ARCH}.tar.gz"
-tar -czf "$ARTIFACT" -C "$STAGE" vibex-server
-shasum -a 256 "$ARTIFACT" > "$ARTIFACT.sha256"
+ARTIFACT_NAME=$(basename "$ARTIFACT")
+STAGE_TAR="$STAGE/$ARTIFACT_NAME"
+STAGE_SHA="$STAGE/$ARTIFACT_NAME.sha256"
+tar -czf "$STAGE_TAR" -C "$STAGE" vibex-server
+DIGEST=$(shasum -a 256 "$STAGE_TAR" | awk '{print $1}')
+printf '%s  %s\n' "$DIGEST" "$ARTIFACT" > "$STAGE_SHA"
+mv -f "$STAGE_TAR" "$ARTIFACT"
+mv -f "$STAGE_SHA" "$ARTIFACT.sha256"
 echo "$ARTIFACT"
 cat "$ARTIFACT.sha256"

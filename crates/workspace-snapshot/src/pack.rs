@@ -20,7 +20,8 @@ use vibex_core::{PathStyle, VibexError, VibexResult, unix_timestamp_ms};
 
 use crate::blob_pack::{BlobPackWriter, chunk_count, discard_output, hash_file};
 use crate::fsutil::{
-    has_unsafe_ancestor, io_error, join_relative, native_path_string, same_path, sha256_hex,
+    BoundedReadError, has_unsafe_ancestor, io_error, join_relative, native_path_string,
+    read_regular_file_nofollow_bounded, same_path, sha256_hex,
 };
 use crate::git::{Git, ObjectFormat, split_z};
 use crate::paths::{is_git_path, nfc_normalize, validate_relative_path};
@@ -1024,8 +1025,19 @@ impl OverlayCollector<'_> {
                         self.exclude(&root_id, &rel_path, SnapshotExclusionReason::TooLarge);
                         continue;
                     }
-                    let bytes = fs::read(&disk_path)
-                        .map_err(|error| io_error("snapshot_read_failed", &disk_path, &error))?;
+                    let bytes = match read_regular_file_nofollow_bounded(
+                        &disk_path,
+                        self.limits.max_file_bytes,
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(BoundedReadError::TooLarge) => {
+                            self.exclude(&root_id, &rel_path, SnapshotExclusionReason::TooLarge);
+                            continue;
+                        }
+                        Err(BoundedReadError::Io(error)) => {
+                            return Err(io_error("snapshot_read_failed", &disk_path, &error));
+                        }
+                    };
                     if stored_as_link {
                         let target = String::from_utf8_lossy(&bytes).into_owned();
                         (kind, None, Some(target))

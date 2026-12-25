@@ -49,6 +49,12 @@ const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ADVISORIES_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 1024;
 const MAX_README_FETCH_BYTES: usize = 256 * 1024;
+const MAX_README_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_THEME_SWATCH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PREVIEW_MARKER_BYTES: usize = 64 * 1024;
+const MAX_PREVIEW_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_VERIFIED_CACHE_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VERIFIED_CACHE_SIG_BYTES: usize = 16 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -245,6 +251,243 @@ fn write_cache_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+#[derive(Debug)]
+enum BoundedFileReadError {
+    Io(std::io::Error),
+    TooLarge { max_bytes: usize },
+}
+
+impl std::fmt::Display for BoundedFileReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+            Self::TooLarge { max_bytes } => {
+                write!(f, "file exceeded {max_bytes}-byte safety ceiling")
+            }
+        }
+    }
+}
+
+fn read_opened_regular_file_bounded(
+    file: File,
+    fstat: &fs::Metadata,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedFileReadError> {
+    if fstat.len() > max_bytes as u64 {
+        return Err(BoundedFileReadError::TooLarge { max_bytes });
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedFileReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedFileReadError::TooLarge { max_bytes });
+    }
+    Ok(bytes)
+}
+
+/// Reads an internal cache or plugin file without following symlinks, verifying
+/// `O_NOFOLLOW` and Unix `(dev, ino)` identity against `symlink_metadata`.
+fn read_regular_file_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedFileReadError> {
+    let lstat = fs::symlink_metadata(path).map_err(BoundedFileReadError::Io)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(BoundedFileReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        )));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = options.open(path).map_err(BoundedFileReadError::Io)?;
+    let fstat = file.metadata().map_err(BoundedFileReadError::Io)?;
+    if !fstat.is_file() {
+        return Err(BoundedFileReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened handle is not a regular file",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(BoundedFileReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            )));
+        }
+    }
+    read_opened_regular_file_bounded(file, &fstat, max_bytes)
+}
+
+/// Reads a user-supplied regular file (allowing symlinks chosen by the user)
+/// while enforcing a strict byte ceiling and Unix `(dev, ino)` match.
+fn read_user_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedFileReadError> {
+    let meta = fs::metadata(path).map_err(BoundedFileReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedFileReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        )));
+    }
+    let file = File::open(path).map_err(BoundedFileReadError::Io)?;
+    let fstat = file.metadata().map_err(BoundedFileReadError::Io)?;
+    if !fstat.is_file() {
+        return Err(BoundedFileReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened handle is not a regular file",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(BoundedFileReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            )));
+        }
+    }
+    read_opened_regular_file_bounded(file, &fstat, max_bytes)
+}
+
+/// Reads an installed plugin resource confined inside `install_dir` without
+/// symlink traversal or `canonicalize` -> `open` TOCTOU.
+fn read_confined_installed_file_nofollow_bounded(
+    install_dir: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if !is_safe_plugin_relative_path(rel_path) {
+        return None;
+    }
+    let candidate = install_dir.join(rel_path);
+    let lstat = fs::symlink_metadata(&candidate).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(install_dir).ok()?;
+    let canonical_file = fs::canonicalize(&candidate).ok()?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return None;
+    }
+    let canonical_meta = fs::symlink_metadata(&canonical_file).ok()?;
+    if canonical_meta.file_type().is_symlink() || !canonical_meta.file_type().is_file() {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = options.open(&candidate).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let opened_id = (file_meta.dev(), file_meta.ino());
+        if opened_id != (lstat.dev(), lstat.ino())
+            || opened_id != (canonical_meta.dev(), canonical_meta.ino())
+        {
+            return None;
+        }
+    }
+    read_opened_regular_file_bounded(file, &file_meta, max_bytes).ok()
+}
+
+fn read_local_archive_bytes(local_path: &Path) -> VibexResult<Vec<u8>> {
+    read_user_regular_file_bounded(local_path, PLUGIN_MAX_THEME_ARCHIVE_BYTES as usize).map_err(
+        |err| match err {
+            BoundedFileReadError::TooLarge { max_bytes } => VibexError::validation(
+                "plugin_archive_unsafe",
+                format!(
+                    "local archive `{}` exceeded {max_bytes}-byte safety ceiling",
+                    local_path.display()
+                ),
+            ),
+            BoundedFileReadError::Io(err) => VibexError::validation(
+                "plugin_archive_unreadable",
+                format!("failed to read archive `{}`: {err}", local_path.display()),
+            ),
+        },
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -567,7 +810,9 @@ impl PluginConfigService {
         let fetch_markdown_with_mirrors = |url: &str| -> Option<String> {
             let url_digest = sha256_hex(url.as_bytes());
             let cache_file = readme_cache_dir.join(format!("{}.md", &url_digest[..16]));
-            if let Ok(cached_raw) = fs::read_to_string(&cache_file)
+            if let Ok(cached_bytes) =
+                read_regular_file_nofollow_bounded(&cache_file, MAX_README_CACHE_BYTES)
+                && let Ok(cached_raw) = String::from_utf8(cached_bytes)
                 && !cached_raw.trim().is_empty()
             {
                 return Some(cached_raw);
@@ -668,9 +913,12 @@ impl PluginConfigService {
             return None;
         }
         let install_dir = self.resolve_plugin_install_dir(plugin_id).ok()??;
-        let theme_path = install_dir.join(theme_rel);
-        let raw = fs::read_to_string(&theme_path).ok()?;
-        let doc: Value = serde_json::from_str(&raw).ok()?;
+        let bytes = read_confined_installed_file_nofollow_bounded(
+            &install_dir,
+            theme_rel,
+            MAX_THEME_SWATCH_BYTES,
+        )?;
+        let doc: Value = serde_json::from_slice(&bytes).ok()?;
         extract_plugin_theme_swatch(&doc)
     }
 
@@ -682,22 +930,12 @@ impl PluginConfigService {
             return None;
         }
         let install_dir = self.resolve_plugin_install_dir(plugin_id).ok()??;
-        let candidate = install_dir.join(icon_rel);
-        let meta = fs::symlink_metadata(&candidate).ok()?;
-        if meta.file_type().is_symlink()
-            || !meta.is_file()
-            || meta.len() == 0
-            || meta.len() > PLUGIN_MAX_ICON_BYTES
-        {
-            return None;
-        }
-        let canonical_root = fs::canonicalize(&install_dir).ok()?;
-        let canonical_file = fs::canonicalize(&candidate).ok()?;
-        if !canonical_file.starts_with(&canonical_root) {
-            return None;
-        }
-        let bytes = fs::read(&canonical_file).ok()?;
-        if bytes.is_empty() || (bytes.len() as u64) > PLUGIN_MAX_ICON_BYTES {
+        let bytes = read_confined_installed_file_nofollow_bounded(
+            &install_dir,
+            icon_rel,
+            PLUGIN_MAX_ICON_BYTES as usize,
+        )?;
+        if bytes.is_empty() {
             return None;
         }
         let mime = sniff_icon_mime(&bytes)?;
@@ -742,7 +980,8 @@ impl PluginConfigService {
         let icon_cache_dir = self.cache_root().join("icons");
         let cache_bin =
             icon_cache_dir.join(format!("{}-{}.bin", plugin_id.as_str(), &url_digest[..12]));
-        if let Ok(cached_bytes) = fs::read(&cache_bin)
+        if let Ok(cached_bytes) =
+            read_regular_file_nofollow_bounded(&cache_bin, PLUGIN_MAX_ICON_BYTES as usize)
             && let Some(mime) = sniff_icon_mime(&cached_bytes)
         {
             return Ok(MarketIcon {
@@ -795,8 +1034,7 @@ impl PluginConfigService {
         max_bytes: usize,
     ) -> VibexResult<Vec<u8>> {
         let archive_cache = self.cached_marketplace_archive_path(plugin_id, version);
-        if let Ok(cached) = fs::read(&archive_cache)
-            && cached.len() <= max_bytes
+        if let Ok(cached) = read_regular_file_nofollow_bounded(&archive_cache, max_bytes)
             && sha256_hex(&cached).eq_ignore_ascii_case(expected_sha256)
         {
             return Ok(cached);
@@ -829,10 +1067,13 @@ impl PluginConfigService {
             .join(&version_info.version);
         let marker_path = preview_dir.join(".vibex-preview-sha256");
         let manifest_path = preview_dir.join("vibex-plugin.json");
-        if let Ok(marker) = fs::read_to_string(&marker_path)
+        if let Ok(marker_bytes) =
+            read_regular_file_nofollow_bounded(&marker_path, MAX_PREVIEW_MARKER_BYTES)
+            && let Ok(marker) = std::str::from_utf8(&marker_bytes)
             && marker.trim().eq_ignore_ascii_case(&version_info.sha256)
-            && let Ok(raw_manifest) = fs::read_to_string(&manifest_path)
-            && let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw_manifest)
+            && let Ok(manifest_bytes) =
+                read_regular_file_nofollow_bounded(&manifest_path, MAX_PREVIEW_MANIFEST_BYTES)
+            && let Ok(manifest) = serde_json::from_slice::<PluginManifest>(&manifest_bytes)
         {
             return Ok((preview_dir, manifest));
         }
@@ -1187,12 +1428,7 @@ impl PluginConfigService {
                 PluginTrustTier::LocalDev,
             )
         } else if local_path.is_file() {
-            let bytes = fs::read(&local_path).map_err(|err| {
-                VibexError::validation(
-                    "plugin_archive_unreadable",
-                    format!("failed to read archive `{}`: {err}", local_path.display()),
-                )
-            })?;
+            let bytes = read_local_archive_bytes(&local_path)?;
             let staged = self.stage_archive_bytes(&bytes, None)?;
             (
                 staged.manifest.clone(),
@@ -1248,12 +1484,7 @@ impl PluginConfigService {
                 });
             }
             let (archive_bytes, source_kind, trust_tier) = if local_path.is_file() {
-                let bytes = fs::read(&local_path).map_err(|err| {
-                    VibexError::validation(
-                        "plugin_archive_unreadable",
-                        format!("failed to read `{}`: {err}", local_path.display()),
-                    )
-                })?;
+                let bytes = read_local_archive_bytes(&local_path)?;
                 (
                     bytes,
                     PluginSourceKind::LocalDirectory,
@@ -2267,7 +2498,11 @@ impl PluginConfigService {
         max_age: Duration,
     ) -> Option<T> {
         let path = self.cache_root().join(name);
-        let modified = fs::metadata(&path).ok()?.modified().ok()?;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let modified = meta.modified().ok()?;
         let elapsed = modified.elapsed().ok()?;
         if elapsed >= max_age {
             return None;
@@ -2279,20 +2514,26 @@ impl PluginConfigService {
         let dir = self.cache_root();
         fs::create_dir_all(&dir)
             .map_err(|err| VibexError::storage("plugin_cache_write_failed", err.to_string()))?;
-        fs::write(dir.join(name), json)
+        write_cache_file_atomic(&dir.join(name), json)
             .map_err(|err| VibexError::storage("plugin_cache_write_failed", err.to_string()))?;
-        fs::write(dir.join(format!("{name}.sig")), sig)
+        write_cache_file_atomic(&dir.join(format!("{name}.sig")), sig)
             .map_err(|err| VibexError::storage("plugin_cache_write_failed", err.to_string()))?;
         Ok(())
     }
 
     fn read_verified_cache<T: serde::de::DeserializeOwned>(&self, name: &str) -> VibexResult<T> {
         let dir = self.cache_root();
-        let json_bytes = fs::read(dir.join(name))
+        let json_bytes =
+            read_regular_file_nofollow_bounded(&dir.join(name), MAX_VERIFIED_CACHE_JSON_BYTES)
+                .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))?;
+        let sig_bytes = read_regular_file_nofollow_bounded(
+            &dir.join(format!("{name}.sig")),
+            MAX_VERIFIED_CACHE_SIG_BYTES,
+        )
+        .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))?;
+        let sig_text = std::str::from_utf8(&sig_bytes)
             .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))?;
-        let sig_text = fs::read_to_string(dir.join(format!("{name}.sig")))
-            .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))?;
-        verify_ed25519_signature(&json_bytes, &sig_text, &self.catalog_public_key_b64)?;
+        verify_ed25519_signature(&json_bytes, sig_text, &self.catalog_public_key_b64)?;
         serde_json::from_slice(&json_bytes)
             .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))
     }
@@ -4740,5 +4981,217 @@ mod tests {
             .filter(|name| name.contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn verified_cache_writes_atomically_and_reads_bounded_without_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let signing_key = SigningKey::from_bytes(&[41u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().as_bytes());
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"))
+            .with_test_catalog_endpoints(Vec::new(), pub_b64);
+
+        let payload = br#"{"schemaVersion":"1","entries":[]}"#;
+        let sig_b64 = BASE64_STANDARD.encode(signing_key.sign(payload).to_bytes());
+        svc.write_verified_cache("catalog.v1.json", payload, sig_b64.as_bytes())
+            .expect("atomic verified cache write");
+
+        let cache_dir = svc.cache_root();
+        let json_path = cache_dir.join("catalog.v1.json");
+        let sig_path = cache_dir.join("catalog.v1.json.sig");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&json_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&sig_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let loaded: Value = svc
+            .read_verified_cache("catalog.v1.json")
+            .expect("read verified cache");
+        assert_eq!(loaded["schemaVersion"], "1");
+
+        // Oversized cache JSON and signature files are rejected without slurping.
+        File::create(&json_path)
+            .and_then(|file| file.set_len(MAX_VERIFIED_CACHE_JSON_BYTES as u64 + 1))
+            .unwrap();
+        let err = svc
+            .read_verified_cache::<Value>("catalog.v1.json")
+            .unwrap_err();
+        assert_eq!(err.code, "plugin_cache_read_failed");
+
+        svc.write_verified_cache("catalog.v1.json", payload, sig_b64.as_bytes())
+            .unwrap();
+        File::create(&sig_path)
+            .and_then(|file| file.set_len(MAX_VERIFIED_CACHE_SIG_BYTES as u64 + 1))
+            .unwrap();
+        let err = svc
+            .read_verified_cache::<Value>("catalog.v1.json")
+            .unwrap_err();
+        assert_eq!(err.code, "plugin_cache_read_failed");
+
+        // Symlinked cache entries are rejected on read and replaced safely on write.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside_json = home.path().join("outside.json");
+            let outside_sig = home.path().join("outside.sig");
+            fs::write(&outside_json, payload).unwrap();
+            fs::write(&outside_sig, sig_b64.as_bytes()).unwrap();
+            fs::remove_file(&json_path).unwrap();
+            fs::remove_file(&sig_path).unwrap();
+            symlink(&outside_json, &json_path).unwrap();
+            symlink(&outside_sig, &sig_path).unwrap();
+
+            let err = svc
+                .read_verified_cache::<Value>("catalog.v1.json")
+                .unwrap_err();
+            assert_eq!(err.code, "plugin_cache_read_failed");
+            assert!(
+                svc.read_verified_cache_if_fresh::<Value>(
+                    "catalog.v1.json",
+                    Duration::from_secs(3600)
+                )
+                .is_none()
+            );
+
+            // Atomic write replaces the symlinks without modifying the outside targets.
+            let payload_v2 = br#"{"schemaVersion":"2","entries":[]}"#;
+            let sig_v2 = BASE64_STANDARD.encode(signing_key.sign(payload_v2).to_bytes());
+            svc.write_verified_cache("catalog.v1.json", payload_v2, sig_v2.as_bytes())
+                .expect("replace symlinked cache atomically");
+            assert_eq!(fs::read(&outside_json).unwrap(), payload);
+            assert_eq!(fs::read(&outside_sig).unwrap(), sig_b64.as_bytes());
+            let loaded_v2: Value = svc
+                .read_verified_cache("catalog.v1.json")
+                .expect("read replaced verified cache");
+            assert_eq!(loaded_v2["schemaVersion"], "2");
+        }
+    }
+
+    #[test]
+    fn bounded_plugin_readers_enforce_limits_confinement_and_symlink_policy() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Local archive reader enforces PLUGIN_MAX_THEME_ARCHIVE_BYTES without slurping,
+        // and allows user-supplied symlinks to regular files.
+        let valid_archive = dir.path().join("valid.vbxpkg");
+        fs::write(&valid_archive, b"PK\x03\x04demo").unwrap();
+        assert_eq!(
+            read_local_archive_bytes(&valid_archive).unwrap(),
+            b"PK\x03\x04demo"
+        );
+
+        let oversized_archive = dir.path().join("oversized.vbxpkg");
+        File::create(&oversized_archive)
+            .and_then(|file| file.set_len(PLUGIN_MAX_THEME_ARCHIVE_BYTES + 1))
+            .unwrap();
+        let err = read_local_archive_bytes(&oversized_archive).unwrap_err();
+        assert_eq!(err.code, "plugin_archive_unsafe");
+
+        let home = tempfile::tempdir().unwrap();
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"));
+        let inspect_err = svc
+            .inspect_plugin_install(PluginInstallInspectRequest {
+                plugin_id: None,
+                version: None,
+                source_uri: Some(oversized_archive.to_string_lossy().into_owned()),
+            })
+            .unwrap_err();
+        assert_eq!(inspect_err.code, "plugin_archive_unsafe");
+        let install_err = svc
+            .install_plugin(
+                PluginInstallRequest {
+                    plugin_id: None,
+                    version: None,
+                    source_uri: Some(oversized_archive.to_string_lossy().into_owned()),
+                    approved_permissions: Vec::new(),
+                },
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(install_err.code, "plugin_archive_unsafe");
+
+        // Confined installed resource reader enforces root confinement, size limits, and nofollow.
+        let install_dir = dir.path().join("installed-plugin");
+        fs::create_dir_all(install_dir.join("themes")).unwrap();
+        fs::create_dir_all(install_dir.join("assets")).unwrap();
+        let theme_file = install_dir.join("themes/ink.json");
+        fs::write(&theme_file, b"{}").unwrap();
+        assert_eq!(
+            read_confined_installed_file_nofollow_bounded(
+                &install_dir,
+                "themes/ink.json",
+                MAX_THEME_SWATCH_BYTES
+            )
+            .as_deref(),
+            Some(b"{}".as_slice())
+        );
+
+        let oversized_theme = install_dir.join("themes/huge.json");
+        File::create(&oversized_theme)
+            .and_then(|file| file.set_len(MAX_THEME_SWATCH_BYTES as u64 + 1))
+            .unwrap();
+        assert!(
+            read_confined_installed_file_nofollow_bounded(
+                &install_dir,
+                "themes/huge.json",
+                MAX_THEME_SWATCH_BYTES
+            )
+            .is_none()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // User-supplied symlink to a local archive is allowed.
+            let user_link = dir.path().join("alias.vbxpkg");
+            symlink(&valid_archive, &user_link).unwrap();
+            assert_eq!(
+                read_local_archive_bytes(&user_link).unwrap(),
+                b"PK\x03\x04demo"
+            );
+
+            // Internal cache nofollow reader rejects symlinks.
+            assert!(
+                read_regular_file_nofollow_bounded(&user_link, PLUGIN_MAX_ICON_BYTES as usize)
+                    .is_err()
+            );
+
+            // Symlinked icon/theme inside installed plugin dir is rejected.
+            let outside_secret = dir.path().join("outside-theme.json");
+            fs::write(&outside_secret, b"{\"secret\":true}").unwrap();
+            symlink(&outside_secret, install_dir.join("themes/escaped.json")).unwrap();
+            assert!(
+                read_confined_installed_file_nofollow_bounded(
+                    &install_dir,
+                    "themes/escaped.json",
+                    MAX_THEME_SWATCH_BYTES
+                )
+                .is_none()
+            );
+
+            // Symlinked parent directory inside installed plugin dir is also rejected.
+            let outside_dir = dir.path().join("outside-dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("icon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+            symlink(&outside_dir, install_dir.join("escaped-assets")).unwrap();
+            assert!(
+                read_confined_installed_file_nofollow_bounded(
+                    &install_dir,
+                    "escaped-assets/icon.png",
+                    PLUGIN_MAX_ICON_BYTES as usize
+                )
+                .is_none()
+            );
+        }
     }
 }

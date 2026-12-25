@@ -8,7 +8,16 @@
 // Usage: node scripts/release-contributors.test.mjs
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -115,6 +124,41 @@ try {
     !readdirSync(nestedDir).some((entry) => entry.endsWith(".tmp")),
     "writeOutputAtomically must remove its temporary file when rename fails"
   );
+
+  // Predictable PID-based symlink trap and symlinked target path must never clobber targets.
+  if (process.platform !== "win32") {
+    const sentinel = join(workDir, "sentinel.txt");
+    writeFileSync(sentinel, "untouched\n", "utf8");
+
+    const predictableTrap = `${outputPath}.${process.pid}.tmp`;
+    symlinkSync(sentinel, predictableTrap);
+    writeOutputAtomically(outputPath, "alice@example.com\talice\n");
+    assert.equal(
+      readFileSync(sentinel, "utf8"),
+      "untouched\n",
+      "nonce-unique wx temp files must never write through a predictable .pid.tmp symlink"
+    );
+    assert.equal(
+      readFileSync(outputPath, "utf8"),
+      "alice@example.com\talice\n",
+      "outputPath must contain the new content"
+    );
+    rmSync(predictableTrap, { force: true });
+
+    const symlinkTarget = join(nestedDir, "symlink-target.txt");
+    symlinkSync(sentinel, symlinkTarget);
+    writeOutputAtomically(symlinkTarget, "bob@example.com\tbob\n");
+    assert.equal(
+      readFileSync(sentinel, "utf8"),
+      "untouched\n",
+      "atomic rename must replace a symlink target without modifying its referent"
+    );
+    assert.ok(
+      lstatSync(symlinkTarget).isFile() && !lstatSync(symlinkTarget).isSymbolicLink(),
+      "replaced target must be a regular file"
+    );
+    assert.equal(readFileSync(symlinkTarget, "utf8"), "bob@example.com\tbob\n");
+  }
 } finally {
   rmSync(workDir, { recursive: true, force: true });
 }

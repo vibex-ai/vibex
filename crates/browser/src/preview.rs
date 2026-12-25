@@ -176,7 +176,11 @@ impl LocalPreviewServer {
     /// Must run inside a Tokio runtime; it converts the reserved socket and
     /// hands it to axum. The future never returns on its own.
     pub async fn serve(&self) -> BrowserResult<()> {
-        let listener = self.listener.lock().ok().and_then(|mut slot| slot.take());
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         let Some(listener) = listener else {
             return Err(BrowserError::process(
                 "browser_preview_already_serving",
@@ -761,5 +765,31 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[tokio::test]
+    async fn serve_recovers_from_poisoned_listener_mutex() {
+        let dir = temp_dir();
+        let html = "<!doctype html><p>recovered</p>";
+        std::fs::write(dir.path().join("index.html"), html).unwrap();
+        let server = Arc::new(LocalPreviewServer::bind(dir.path().to_path_buf()).unwrap());
+
+        let poison_target = Arc::clone(&server);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.listener.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(server.listener.is_poisoned());
+
+        let serving = Arc::clone(&server);
+        let task = tokio::spawn(async move {
+            let _ = serving.serve().await;
+        });
+
+        let (status, body) = body_of(&format!("{}/index.html", server.origin())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, html);
+        task.abort();
     }
 }

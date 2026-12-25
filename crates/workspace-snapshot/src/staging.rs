@@ -14,12 +14,13 @@ use std::time::{Duration, SystemTime};
 
 use vibex_core::VibexResult;
 
-use crate::fsutil::{io_error, remove_tree};
+use crate::fsutil::{io_error, read_regular_file_nofollow_bounded, remove_tree};
 use crate::git::{Git, ObjectFormat};
 
 pub const STAGING_REPO_PREFIX: &str = "vibex-snapshot-";
 pub const STAGING_REPO_SUFFIX: &str = ".git";
 const STAGING_OWNER_PID_FILE: &str = "vibex-owner.pid";
+const MAX_STAGING_OWNER_PID_BYTES: u64 = 4096;
 #[cfg(any(unix, windows))]
 const PID_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(any(unix, windows))]
@@ -169,7 +170,13 @@ pub fn sweep_stale_staging_repos(staging_root: &Path, min_age: Duration) -> usiz
 }
 
 fn staging_repo_has_live_owner(repo_path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(repo_path.join(STAGING_OWNER_PID_FILE)) else {
+    let Ok(bytes) = read_regular_file_nofollow_bounded(
+        &repo_path.join(STAGING_OWNER_PID_FILE),
+        MAX_STAGING_OWNER_PID_BYTES,
+    ) else {
+        return false;
+    };
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
         return false;
     };
     let Ok(pid) = raw.trim().parse::<u32>() else {
@@ -483,5 +490,38 @@ mod tests {
             body.contains("sanitize_inherited_appimage_environment(&mut cmd)"),
             "unix_kill_zero_is_alive must sanitize inherited AppImage env"
         );
+    }
+
+    #[test]
+    fn staging_owner_pid_reader_rejects_symlinks_and_oversized_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_str = format!("{}\n", std::process::id());
+
+        let valid_repo = temp.path().join("valid.git");
+        fs::create_dir(&valid_repo).unwrap();
+        fs::write(valid_repo.join(STAGING_OWNER_PID_FILE), &pid_str).unwrap();
+        assert!(staging_repo_has_live_owner(&valid_repo));
+
+        let oversize_repo = temp.path().join("oversize.git");
+        fs::create_dir(&oversize_repo).unwrap();
+        let mut oversized = pid_str.clone();
+        oversized.push_str(&" ".repeat(MAX_STAGING_OWNER_PID_BYTES as usize));
+        fs::write(oversize_repo.join(STAGING_OWNER_PID_FILE), oversized).unwrap();
+        assert!(!staging_repo_has_live_owner(&oversize_repo));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = temp.path().join("live-pid.txt");
+            fs::write(&outside, &pid_str).unwrap();
+            let symlink_repo = temp.path().join("symlink.git");
+            fs::create_dir(&symlink_repo).unwrap();
+            symlink(&outside, symlink_repo.join(STAGING_OWNER_PID_FILE)).unwrap();
+            assert!(
+                !staging_repo_has_live_owner(&symlink_repo),
+                "symlinked vibex-owner.pid must be rejected"
+            );
+        }
     }
 }

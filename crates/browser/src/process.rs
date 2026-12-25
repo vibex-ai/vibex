@@ -38,6 +38,8 @@ pub const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(20);
 pub const BROWSER_TERMINATE_GRACE: Duration = Duration::from_secs(3);
 /// Bounded wait when force-killing and reaping a failed browser startup child.
 const BROWSER_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on reading Chromium's `DevToolsActivePort` endpoint file.
+const MAX_DEVTOOLS_ACTIVE_PORT_BYTES: usize = 64 * 1024;
 /// Extra flags the runtime always passes.
 pub const BROWSER_BASE_FLAGS: &[&str] = &[
     "--no-first-run",
@@ -380,9 +382,11 @@ async fn launch_with_port_with_timeout(
                 "the browser did not publish its debugging endpoint in time",
             ));
         }
-        if let Ok(metadata) = tokio::fs::metadata(&active_port).await
-            && written_since(&metadata, launched_at)
-            && let Ok(contents) = tokio::fs::read_to_string(&active_port).await
+        let active_port_path = active_port.clone();
+        if let Ok(Some(contents)) = tokio::task::spawn_blocking(move || {
+            read_devtools_active_port_if_fresh(&active_port_path, launched_at)
+        })
+        .await
             && let Some((port, Some(path))) = crate::cdp::parse_devtools_active_port(&contents)
         {
             break (port, path);
@@ -422,6 +426,49 @@ fn written_since(metadata: &std::fs::Metadata, since: SystemTime) -> bool {
         .modified()
         .map(|modified| modified >= since)
         .unwrap_or(false)
+}
+
+fn read_devtools_active_port_if_fresh(path: &Path, launched_at: SystemTime) -> Option<String> {
+    use std::io::Read as _;
+
+    let lstat = std::fs::symlink_metadata(path).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return None;
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = options.open(path).ok()?;
+    let fstat = file.metadata().ok()?;
+    if !fstat.is_file() || !written_since(&fstat, launched_at) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return None;
+        }
+    }
+    if fstat.len() > MAX_DEVTOOLS_ACTIVE_PORT_BYTES as u64 {
+        return None;
+    }
+
+    let capacity = usize::try_from(fstat.len()).unwrap_or(0).min(4096);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((MAX_DEVTOOLS_ACTIVE_PORT_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_DEVTOOLS_ACTIVE_PORT_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 async fn spawn_grouped(mut command: Command, label: &str) -> BrowserResult<AsyncGroupChild> {
@@ -974,5 +1021,65 @@ mod tests {
             .parse()
             .expect("numeric pid");
         assert_pid_reaped_and_group_empty(pid).await;
+    }
+
+    #[test]
+    fn read_devtools_active_port_rejects_symlinks_non_regular_stale_and_oversized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let launched_at = SystemTime::now() - Duration::from_secs(5);
+        let port_file = dir.path().join("DevToolsActivePort");
+        std::fs::write(&port_file, "9222\n/devtools/browser/abc\n").expect("write active port");
+
+        assert_eq!(
+            read_devtools_active_port_if_fresh(&port_file, launched_at).as_deref(),
+            Some("9222\n/devtools/browser/abc\n")
+        );
+        assert!(
+            read_devtools_active_port_if_fresh(
+                &port_file,
+                SystemTime::now() + Duration::from_secs(60)
+            )
+            .is_none(),
+            "stale DevToolsActivePort must be ignored"
+        );
+
+        let oversized = dir.path().join("DevToolsActivePort.oversize");
+        std::fs::write(&oversized, vec![b'1'; MAX_DEVTOOLS_ACTIVE_PORT_BYTES + 1])
+            .expect("write oversize");
+        assert!(
+            read_devtools_active_port_if_fresh(&oversized, launched_at).is_none(),
+            "oversized DevToolsActivePort must be rejected"
+        );
+
+        let invalid_utf8 = dir.path().join("DevToolsActivePort.bin");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe, 0x00]).expect("write invalid utf8");
+        assert!(read_devtools_active_port_if_fresh(&invalid_utf8, launched_at).is_none());
+
+        let subdir = dir.path().join("DevToolsActivePort.dir");
+        std::fs::create_dir(&subdir).expect("mkdir");
+        assert!(read_devtools_active_port_if_fresh(&subdir, launched_at).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let link = dir.path().join("DevToolsActivePort.link");
+            symlink(&port_file, &link).expect("symlink");
+            assert!(
+                read_devtools_active_port_if_fresh(&link, launched_at).is_none(),
+                "symlinked DevToolsActivePort must be rejected"
+            );
+
+            let fifo = dir.path().join("DevToolsActivePort.fifo");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            assert!(
+                read_devtools_active_port_if_fresh(&fifo, launched_at).is_none(),
+                "FIFO DevToolsActivePort must be rejected without blocking"
+            );
+        }
     }
 }

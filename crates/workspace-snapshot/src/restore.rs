@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use vibex_core::workspace_snapshot::{
     SnapshotFileKind, SnapshotGitMode, SnapshotObjectFormat, SnapshotRoot, SnapshotRootFiles,
     SnapshotRootKind, SnapshotSymlinkPolicy, WORKSPACE_SNAPSHOT_MAX_MANIFEST_BYTES,
@@ -16,7 +17,8 @@ use vibex_core::{MAX_PATH_REWRITE_PAIRS, PathRewriteMap, PathStyle, VibexError, 
 
 use crate::blob_pack::PartStore;
 use crate::fsutil::{
-    absolute, io_error, is_missing_or_empty_dir, join_relative, remove_tree, sha256_hex,
+    BoundedReadError, absolute, hex, io_error, is_missing_or_empty_dir, join_relative,
+    open_regular_file_nofollow, read_regular_file_nofollow_bounded, remove_tree, sha256_hex,
 };
 use crate::git::{Git, RAW_ATTRIBUTES, is_oid, needs_fallback_identity};
 use crate::paths::{
@@ -107,17 +109,20 @@ impl RestoreReport {
 /// Reads and schema-checks `manifest.json` from a snapshot directory.
 pub fn read_manifest(snapshot_dir: &Path) -> VibexResult<WorkspaceSnapshotManifest> {
     let path = snapshot_dir.join(MANIFEST_FILE_NAME);
-    let metadata = fs::metadata(&path)
-        .map_err(|error| io_error("snapshot_manifest_missing", &path, &error))?;
-    if metadata.len() > WORKSPACE_SNAPSHOT_MAX_MANIFEST_BYTES {
-        return Err(VibexError::validation(
-            "snapshot_limit_exceeded",
-            "workspace snapshot manifest is too large",
-        )
-        .with_diagnostic("limit", "manifest_bytes"));
-    }
     let bytes =
-        fs::read(&path).map_err(|error| io_error("snapshot_manifest_missing", &path, &error))?;
+        match read_regular_file_nofollow_bounded(&path, WORKSPACE_SNAPSHOT_MAX_MANIFEST_BYTES) {
+            Ok(bytes) => bytes,
+            Err(BoundedReadError::TooLarge) => {
+                return Err(VibexError::validation(
+                    "snapshot_limit_exceeded",
+                    "workspace snapshot manifest is too large",
+                )
+                .with_diagnostic("limit", "manifest_bytes"));
+            }
+            Err(BoundedReadError::Io(error)) => {
+                return Err(io_error("snapshot_manifest_missing", &path, &error));
+            }
+        };
     let manifest: WorkspaceSnapshotManifest = serde_json::from_slice(&bytes).map_err(|error| {
         VibexError::validation(
             "snapshot_schema_unsupported",
@@ -875,11 +880,11 @@ fn verify_root(
                         sha256_hex(target.as_bytes()) == entry.sha256
                     })
             }
-            SnapshotFileKind::File | SnapshotFileKind::Exec => {
-                fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
-                    && fs::read(&path).is_ok_and(|bytes| sha256_hex(&bytes) == entry.sha256)
-                    && exec_matches(&path, entry.kind == SnapshotFileKind::Exec)
-            }
+            SnapshotFileKind::File | SnapshotFileKind::Exec => verify_restored_regular_file(
+                &path,
+                &entry.sha256,
+                entry.kind == SnapshotFileKind::Exec,
+            ),
         };
         if !ok {
             failures.push(label);
@@ -893,14 +898,34 @@ fn verify_root(
     }
 }
 
+fn verify_restored_regular_file(path: &Path, expected_sha256: &str, expect_exec: bool) -> bool {
+    let Ok((mut file, fstat)) = open_regular_file_nofollow(path) else {
+        return false;
+    };
+    if !exec_matches(&fstat, expect_exec) {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&chunk[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    hex(&hasher.finalize()) == expected_sha256
+}
+
 #[cfg(unix)]
-fn exec_matches(path: &Path, exec: bool) -> bool {
+fn exec_matches(metadata: &fs::Metadata, exec: bool) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
-    fs::metadata(path).is_ok_and(|metadata| (metadata.permissions().mode() & 0o111 != 0) == exec)
+    (metadata.permissions().mode() & 0o111 != 0) == exec
 }
 
 #[cfg(not(unix))]
-fn exec_matches(_path: &Path, _exec: bool) -> bool {
+fn exec_matches(_metadata: &fs::Metadata, _exec: bool) -> bool {
     true
 }
 
@@ -1016,5 +1041,87 @@ mod tests {
             target_key(Path::new("/restore/a")),
             target_key(Path::new("/restore/b"))
         );
+    }
+
+    #[test]
+    fn verify_restored_regular_file_streams_hash_and_rejects_symlinks_and_exec_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        // Multi-chunk payload (> 8192 bytes) exercises the streaming SHA-256 loop.
+        let payload = vec![b'z'; 32 * 1024 + 137];
+        let digest = sha256_hex(&payload);
+
+        let plain = temp.path().join("plain.bin");
+        fs::write(&plain, &payload).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(verify_restored_regular_file(&plain, &digest, false));
+        assert!(!verify_restored_regular_file(&plain, "0000", false));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            assert!(
+                !verify_restored_regular_file(&plain, &digest, true),
+                "non-executable file must fail expect_exec=true"
+            );
+
+            let exec_file = temp.path().join("run.sh");
+            fs::write(&exec_file, &payload).unwrap();
+            fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(verify_restored_regular_file(&exec_file, &digest, true));
+            assert!(
+                !verify_restored_regular_file(&exec_file, &digest, false),
+                "executable file must fail expect_exec=false"
+            );
+
+            let link = temp.path().join("link.bin");
+            symlink(&plain, &link).unwrap();
+            assert!(
+                !verify_restored_regular_file(&link, &digest, false),
+                "symlink must be rejected by verify_restored_regular_file"
+            );
+        }
+
+        let dir = temp.path().join("subdir");
+        fs::create_dir(&dir).unwrap();
+        assert!(!verify_restored_regular_file(&dir, &digest, false));
+    }
+
+    #[test]
+    fn read_manifest_rejects_symlinks_non_regular_and_oversized_files() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // Oversized manifest (sparse file avoids allocating real disk/RAM).
+        let oversize_dir = temp.path().join("oversize");
+        fs::create_dir(&oversize_dir).unwrap();
+        let oversize_manifest = oversize_dir.join(MANIFEST_FILE_NAME);
+        fs::File::create(&oversize_manifest)
+            .and_then(|file| file.set_len(WORKSPACE_SNAPSHOT_MAX_MANIFEST_BYTES + 1))
+            .unwrap();
+        let err = read_manifest(&oversize_dir).unwrap_err();
+        assert_eq!(err.code, "snapshot_limit_exceeded");
+
+        // Directory at manifest.json path is rejected as missing/non-regular.
+        let non_regular_dir = temp.path().join("non-regular");
+        fs::create_dir_all(non_regular_dir.join(MANIFEST_FILE_NAME)).unwrap();
+        let err = read_manifest(&non_regular_dir).unwrap_err();
+        assert_eq!(err.code, "snapshot_manifest_missing");
+
+        // Symlinked manifest.json is rejected without following the target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlink_dir = temp.path().join("symlinked");
+            fs::create_dir(&symlink_dir).unwrap();
+            let outside = temp.path().join("outside-manifest.json");
+            fs::write(&outside, b"{}").unwrap();
+            symlink(&outside, symlink_dir.join(MANIFEST_FILE_NAME)).unwrap();
+            let err = read_manifest(&symlink_dir).unwrap_err();
+            assert_eq!(err.code, "snapshot_manifest_missing");
+        }
     }
 }

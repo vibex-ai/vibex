@@ -143,3 +143,130 @@ pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
 pub(crate) fn absolute(path: &Path) -> VibexResult<PathBuf> {
     std::path::absolute(path).map_err(|error| io_error("snapshot_path_invalid", path, &error))
 }
+
+#[cfg(unix)]
+pub(crate) const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum BoundedReadError {
+    Io(io::Error),
+    TooLarge,
+}
+
+/// Opens a regular file once without following symlinks and verifies that the
+/// opened handle refers to the exact same regular file inspected by `lstat`.
+pub(crate) fn open_regular_file_nofollow(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened handle is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            ));
+        }
+    }
+    Ok((file, fstat))
+}
+
+/// Reads a regular non-symlink file capped at `max_bytes`.
+pub(crate) fn read_regular_file_nofollow_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read as _;
+
+    let (file, fstat) = open_regular_file_nofollow(path).map_err(BoundedReadError::Io)?;
+    if fstat.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(bytes)
+}

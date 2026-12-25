@@ -28,7 +28,7 @@ use vibex_core::workspace_snapshot::WORKSPACE_SNAPSHOT_CHUNK_BYTES;
 use vibex_core::{ErrorCategory, VibexError, VibexResult};
 
 use crate::blob_pack::{chunk_count, hash_file, validate_part_id};
-use crate::fsutil::{io_error, remove_tree, sha256_hex};
+use crate::fsutil::{io_error, read_regular_file_nofollow_bounded, remove_tree, sha256_hex};
 use crate::{
     MANIFEST_FILE_NAME, PARTS_DIR_NAME, PackOptions, pack_workspace_snapshot, read_manifest,
     sweep_stale_staging_repos,
@@ -41,6 +41,7 @@ pub const GIT_STAGING_DIR_NAME: &str = "git";
 /// Directory under the staging root where swept transfers are deleted from.
 const EXPORTS_TRASH_DIR_NAME: &str = "exports-trash";
 const TRANSFER_RECORD: &str = "transfer.json";
+const MAX_TRANSFER_RECORD_BYTES: u64 = 64 * 1024;
 const SNAPSHOT_DIR_NAME: &str = "snapshot";
 /// A ready transfer's lease is written to disk at most this often.
 const PERSIST_ACTIVITY_EVERY_MS: i64 = 30_000;
@@ -656,10 +657,9 @@ fn write_record(dir: &Path, record: &TransferRecord) -> VibexResult<()> {
 }
 
 fn read_record(dir: &Path) -> Option<TransferRecord> {
-    let bytes = fs::read(dir.join(TRANSFER_RECORD)).ok()?;
-    if bytes.len() > 64 * 1024 {
-        return None;
-    }
+    let bytes =
+        read_regular_file_nofollow_bounded(&dir.join(TRANSFER_RECORD), MAX_TRANSFER_RECORD_BYTES)
+            .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -1175,5 +1175,60 @@ mod tests {
             leftovers.is_empty(),
             "temp files must not remain on disk: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn read_record_rejects_symlinks_non_regular_and_oversized_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let record = TransferRecord {
+            transfer_id: "tx-1".to_string(),
+            owner: owner("device-a", 1),
+            snapshot_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            created_at_ms: 1_000,
+            last_activity_ms: 1_000,
+            manifest_part: ProjectPortPartInfo {
+                part_id: PROJECT_PORT_MANIFEST_PART_ID.to_string(),
+                size: 128,
+                chunk_bytes: WORKSPACE_SNAPSHOT_CHUNK_BYTES,
+                chunk_count: 1,
+                sha256: sha256_hex(b"{}"),
+            },
+        };
+
+        let valid_dir = temp.path().join("valid");
+        fs::create_dir(&valid_dir).unwrap();
+        write_record(&valid_dir, &record).unwrap();
+        assert_eq!(
+            read_record(&valid_dir).map(|loaded| loaded.transfer_id),
+            Some("tx-1".to_string())
+        );
+
+        let oversize_dir = temp.path().join("oversize");
+        fs::create_dir(&oversize_dir).unwrap();
+        let mut padded = serde_json::to_vec(&record).unwrap();
+        padded.resize(MAX_TRANSFER_RECORD_BYTES as usize + 1, b' ');
+        fs::write(oversize_dir.join(TRANSFER_RECORD), &padded).unwrap();
+        assert!(read_record(&oversize_dir).is_none());
+
+        let non_regular_dir = temp.path().join("non-regular");
+        fs::create_dir_all(non_regular_dir.join(TRANSFER_RECORD)).unwrap();
+        assert!(read_record(&non_regular_dir).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlink_dir = temp.path().join("symlinked");
+            fs::create_dir(&symlink_dir).unwrap();
+            symlink(
+                valid_dir.join(TRANSFER_RECORD),
+                symlink_dir.join(TRANSFER_RECORD),
+            )
+            .unwrap();
+            assert!(
+                read_record(&symlink_dir).is_none(),
+                "symlinked transfer.json must be rejected"
+            );
+        }
     }
 }

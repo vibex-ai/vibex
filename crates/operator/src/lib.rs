@@ -8,7 +8,7 @@ pub mod rate_limit;
 pub mod service;
 pub mod webhook;
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,7 +33,67 @@ pub use webhook::{
 };
 
 pub const OPERATOR_ENDPOINT_FILENAME: &str = "operator-endpoint.json";
+const MAX_OPERATOR_ENDPOINT_FILE_BYTES: u64 = 64 * 1024;
 static OPERATOR_ENDPOINT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -130,13 +190,53 @@ pub fn write_operator_endpoint_file(vibex_home: &Path, endpoint: &str) -> VibexR
 
 pub fn read_operator_endpoint_file(vibex_home: &Path) -> Option<OperatorEndpointRecord> {
     let path = operator_endpoint_file_path(vibex_home);
-    let bytes = std::fs::read(path).ok()?;
+    let lstat = std::fs::symlink_metadata(&path).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return None;
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+
+    let file = options.open(&path).ok()?;
+    let fstat = file.metadata().ok()?;
+    if !fstat.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return None;
+        }
+    }
+    if fstat.len() > MAX_OPERATOR_ENDPOINT_FILE_BYTES {
+        return None;
+    }
+
+    let capacity = usize::try_from(fstat.len()).unwrap_or(0).min(4096);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(MAX_OPERATOR_ENDPOINT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_OPERATOR_ENDPOINT_FILE_BYTES {
+        return None;
+    }
     serde_json::from_slice(&bytes).ok()
 }
 
 pub fn remove_operator_endpoint_file(vibex_home: &Path) {
     let path = operator_endpoint_file_path(vibex_home);
-    let _ = std::fs::remove_file(path);
+    if std::fs::symlink_metadata(&path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]
@@ -5789,6 +5889,73 @@ pub(crate) mod tests {
             .expect_err("rename over directory must fail");
         assert_eq!(err.code, "operator_endpoint_write_failed");
         assert_no_tmp(&fail_dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operator_endpoint_file_read_and_remove_reject_symlinks_dirs_and_oversized() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-operator-endpoint-hardening-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Normal regular file is read and removed cleanly.
+        let normal_home = dir.join("normal");
+        write_operator_endpoint_file(&normal_home, "http://127.0.0.1:44001").unwrap();
+        assert_eq!(
+            read_operator_endpoint_file(&normal_home).map(|rec| rec.endpoint),
+            Some("http://127.0.0.1:44001".to_string())
+        );
+        remove_operator_endpoint_file(&normal_home);
+        assert!(!operator_endpoint_file_path(&normal_home).exists());
+
+        // Oversized (> 64 KiB) endpoint JSON is rejected without slurping.
+        let oversize_home = dir.join("oversize");
+        std::fs::create_dir_all(&oversize_home).unwrap();
+        let mut padded = serde_json::to_vec(&OperatorEndpointRecord {
+            endpoint: "http://127.0.0.1:44002".to_string(),
+            pid: std::process::id(),
+            started_at_ms: unix_timestamp_ms(),
+        })
+        .unwrap();
+        padded.resize(MAX_OPERATOR_ENDPOINT_FILE_BYTES as usize + 1, b' ');
+        std::fs::write(operator_endpoint_file_path(&oversize_home), &padded).unwrap();
+        assert!(read_operator_endpoint_file(&oversize_home).is_none());
+
+        // Directory at endpoint file path is neither read nor removed.
+        let dir_home = dir.join("dir-target");
+        let dir_endpoint = operator_endpoint_file_path(&dir_home);
+        std::fs::create_dir_all(&dir_endpoint).unwrap();
+        assert!(read_operator_endpoint_file(&dir_home).is_none());
+        remove_operator_endpoint_file(&dir_home);
+        assert!(dir_endpoint.is_dir());
+
+        // Symlink at endpoint file path is neither followed nor unlinked.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_home = dir.join("real");
+            write_operator_endpoint_file(&real_home, "http://127.0.0.1:44003").unwrap();
+            let symlink_home = dir.join("symlink");
+            std::fs::create_dir_all(&symlink_home).unwrap();
+            let link_path = operator_endpoint_file_path(&symlink_home);
+            symlink(operator_endpoint_file_path(&real_home), &link_path).unwrap();
+
+            assert!(
+                read_operator_endpoint_file(&symlink_home).is_none(),
+                "symlinked operator-endpoint.json must be rejected"
+            );
+            remove_operator_endpoint_file(&symlink_home);
+            assert!(
+                std::fs::symlink_metadata(&link_path)
+                    .is_ok_and(|meta| meta.file_type().is_symlink()),
+                "remove_operator_endpoint_file must not unlink symlinks"
+            );
+            assert!(operator_endpoint_file_path(&real_home).exists());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -197,15 +197,19 @@ impl ProviderConfigService {
         agent_id: &AgentId,
         progress: AgentManagedInstallProgress,
     ) {
-        if let Ok(mut guard) = self.managed_install_progress.lock() {
-            guard.insert(agent_id.clone(), progress);
-        }
+        let mut guard = self
+            .managed_install_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(agent_id.clone(), progress);
     }
 
     pub fn clear_managed_install_progress(&self, agent_id: &AgentId) {
-        if let Ok(mut guard) = self.managed_install_progress.lock() {
-            guard.remove(agent_id);
-        }
+        let mut guard = self
+            .managed_install_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(agent_id);
     }
 
     pub fn managed_install_progress(
@@ -214,15 +218,16 @@ impl ProviderConfigService {
     ) -> Option<AgentManagedInstallProgress> {
         self.managed_install_progress
             .lock()
-            .ok()
-            .and_then(|guard| guard.get(agent_id).cloned())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(agent_id)
+            .cloned()
     }
 
     fn all_managed_install_progress(&self) -> BTreeMap<AgentId, AgentManagedInstallProgress> {
         self.managed_install_progress
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn with_profile_change_listener(
@@ -16695,6 +16700,44 @@ mod shared_provider_probe_tests {
             .find(|agent| agent.id == omp)
             .expect("omp should still appear after clearing progress");
         assert!(entry.managed_install.progress.is_none());
+    }
+
+    #[test]
+    fn managed_install_progress_recovers_from_poisoned_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = ProviderConfigService::new(dir.path().join("vibex.db"));
+        let omp = AgentId::parse("omp").unwrap();
+
+        let poison_target = Arc::clone(&service.managed_install_progress);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.lock().unwrap();
+            panic!("intentional managed_install_progress poison");
+        })
+        .join();
+        assert!(service.managed_install_progress.is_poisoned());
+
+        let started_at_ms = unix_timestamp_ms();
+        let progress = AgentManagedInstallProgress {
+            stage: vibex_core::AgentManagedInstallStage::DownloadingPackage,
+            activity: Some(vibex_core::AgentManagedInstallActivity::DownloadingPackage),
+            percent: Some(50),
+            downloaded_bytes: Some(10),
+            total_bytes: Some(20),
+            started_at_ms,
+            updated_at_ms: started_at_ms,
+        };
+        service.set_managed_install_progress(&omp, progress.clone());
+        assert_eq!(
+            service.managed_install_progress(&omp),
+            Some(progress.clone())
+        );
+        assert_eq!(
+            service.all_managed_install_progress().get(&omp),
+            Some(&progress)
+        );
+        service.clear_managed_install_progress(&omp);
+        assert!(service.managed_install_progress(&omp).is_none());
+        assert!(service.all_managed_install_progress().is_empty());
     }
 
     #[cfg(unix)]
