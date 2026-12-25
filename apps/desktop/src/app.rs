@@ -77298,7 +77298,7 @@ impl VibexWorkbench {
         self.right_rail_overlay_open = false;
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
-        self.plugin_slots.deactivate_right_rail(cx);
+        self.plugin_slots.begin_right_rail_close(false);
         self.drop_embedded_phone_panel(true);
         if visibility_changed {
             self.queue_ui_state();
@@ -124064,6 +124064,9 @@ impl VibexWorkbench {
             window,
             cx,
         );
+        if !right_rail_animation.render_child && !floating_right_rail_open {
+            self.plugin_slots.finish_right_rail_close(cx);
+        }
         let right_rail_panel = (right_rail_animation.render_child && !floating_right_rail_open)
             .then(|| {
                 let resize_handle = self.render_right_panel_resize_handle(

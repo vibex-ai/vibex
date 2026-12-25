@@ -166,6 +166,8 @@ pub struct PluginSlotManager {
     pub mounts: HashMap<PluginSlotKey, Entity<PluginViewMount>>,
     pub mount_subs: HashMap<PluginSlotKey, Subscription>,
     pub active_right_rail: Option<PluginSlotKey>,
+    pub closing_right_rail: Option<PluginSlotKey>,
+    pub closing_dispose_right_rail: bool,
     pub open_workbench_tabs: Vec<PluginSlotKey>,
     pub active_workbench_tab: Option<PluginSlotKey>,
     pub active_bot_stage: Option<PluginSlotKey>,
@@ -196,6 +198,8 @@ impl PluginSlotManager {
             mounts: HashMap::new(),
             mount_subs: HashMap::new(),
             active_right_rail: None,
+            closing_right_rail: None,
+            closing_dispose_right_rail: false,
             open_workbench_tabs: Vec::new(),
             active_workbench_tab: None,
             active_bot_stage: None,
@@ -707,9 +711,36 @@ impl PluginSlotManager {
         )
     }
 
+    /// Moves the active right-rail plugin into a transient closing state so the
+    /// docked slide-out collapse animation keeps painting the plugin's own
+    /// surface instead of flashing native Files/Git panels while closing.
+    pub fn begin_right_rail_close(&mut self, dispose_on_finish: bool) {
+        if let Some(key) = self.active_right_rail.take() {
+            self.closing_right_rail = Some(key);
+            self.closing_dispose_right_rail = dispose_on_finish;
+        }
+    }
+
+    /// Finalizes a pending right-rail plugin collapse once the docked slide-out
+    /// animation completes (either pausing visibility or disposing the mount).
+    pub fn finish_right_rail_close(&mut self, cx: &mut App) {
+        let dispose = self.closing_dispose_right_rail;
+        self.closing_dispose_right_rail = false;
+        if let Some(key) = self.closing_right_rail.take() {
+            if dispose {
+                self.dispose_slot_mount(&key, cx);
+            } else if let Some(mount) = self.mounts.get(&key) {
+                mount.update(cx, |m, cx| m.set_visible(false, cx));
+            }
+        }
+    }
+
     /// Pauses visibility (`visibility: "hidden"`) on the currently active
-    /// right-rail plugin mount without destroying its state.
+    /// right-rail plugin mount without destroying its state, and clears any
+    /// closing transition immediately (used when switching directly to another
+    /// native right-rail panel).
     pub fn deactivate_right_rail(&mut self, cx: &mut App) {
+        self.finish_right_rail_close(cx);
         if let Some(key) = self.active_right_rail.take()
             && let Some(mount) = self.mounts.get(&key)
         {
@@ -722,6 +753,10 @@ impl PluginSlotManager {
     pub fn dispose_slot_mount(&mut self, key: &PluginSlotKey, cx: &mut App) {
         if self.active_right_rail.as_ref() == Some(key) {
             self.active_right_rail = None;
+        }
+        if self.closing_right_rail.as_ref() == Some(key) {
+            self.closing_right_rail = None;
+            self.closing_dispose_right_rail = false;
         }
         if self.active_workbench_tab.as_ref() == Some(key) {
             self.active_workbench_tab = None;
@@ -799,6 +834,8 @@ impl PluginSlotManager {
             });
         }
         self.active_right_rail = None;
+        self.closing_right_rail = None;
+        self.closing_dispose_right_rail = false;
         self.open_workbench_tabs.clear();
         self.active_workbench_tab = None;
         self.active_bot_stage = None;
@@ -1073,9 +1110,13 @@ impl PluginSlotManager {
     }
 
     /// Renders the active `RightRail` plugin view panel (painting
-    /// `right-rail-surface`) with a compact header bar.
+    /// `right-rail-surface`) with a compact header bar, keeping a closing
+    /// plugin surface painted throughout the right rail's slide-out animation.
     pub fn render_right_rail_panel(&self, cx: &mut Context<VibexWorkbench>) -> Option<AnyElement> {
-        let key = self.active_right_rail.as_ref()?;
+        let key = self
+            .active_right_rail
+            .as_ref()
+            .or(self.closing_right_rail.as_ref())?;
         let mount = self.mounts.get(key)?.clone();
         let title = mount.read(cx).view_title.clone();
         let plugin_name = mount.read(cx).plugin_name.clone();
@@ -1940,7 +1981,7 @@ impl VibexWorkbench {
         let already_active = self.plugin_slots.active_right_rail.as_ref() == Some(&key)
             && self.plugin_right_rail_open();
         if already_active {
-            self.plugin_slots.deactivate_right_rail(cx);
+            self.plugin_slots.begin_right_rail_close(false);
             self.set_right_rail_panel_visible(false, cx);
         } else {
             self.activate_right_rail_plugin(key, window, cx);
@@ -1953,6 +1994,12 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.plugin_slots.closing_right_rail.as_ref() == Some(&key) {
+            self.plugin_slots.closing_right_rail = None;
+            self.plugin_slots.closing_dispose_right_rail = false;
+        } else {
+            self.plugin_slots.finish_right_rail_close(cx);
+        }
         self.sync_plugin_shared_runtime_state(cx);
         self.touch_plugin_last_used_async(key.plugin_id.clone(), cx);
         let backend = self.plugin_backend();
@@ -2044,6 +2091,14 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn close_plugin_slot(&mut self, key: &PluginSlotKey, cx: &mut Context<Self>) {
+        if self.plugin_slots.active_right_rail.as_ref() == Some(key)
+            && self.plugin_right_rail_open()
+        {
+            self.plugin_slots.begin_right_rail_close(true);
+            self.set_right_rail_panel_visible(false, cx);
+            cx.notify();
+            return;
+        }
         let was_active_right_rail = self.plugin_slots.active_right_rail.as_ref() == Some(key);
         self.plugin_slots.dispose_slot_mount(key, cx);
         if was_active_right_rail {
