@@ -21,12 +21,19 @@ import { execFileSync } from "node:child_process";
 const ARCHITECTURES = ["amd64", "arm64"];
 const SERVICES = ["server", "relay"];
 
+const INSPECT_TIMEOUT_MS = 60_000;
+const CREATE_TIMEOUT_MS = 300_000;
+
 function fail(message) {
   throw new Error(message);
 }
 
-function run(command, args) {
-  return execFileSync(command, args, { encoding: "utf8", stdio: "pipe" }).trim();
+function run(command, args, timeoutMs = INSPECT_TIMEOUT_MS) {
+  return execFileSync(command, args, {
+    encoding: "utf8",
+    stdio: "pipe",
+    timeout: timeoutMs
+  }).trim();
 }
 
 function parseArguments(argv) {
@@ -67,7 +74,11 @@ function sourceImage(registry, repository, service) {
 }
 
 function architectureSet(reference) {
-  const raw = run("docker", ["buildx", "imagetools", "inspect", "--raw", reference]);
+  const raw = run(
+    "docker",
+    ["buildx", "imagetools", "inspect", "--raw", reference],
+    INSPECT_TIMEOUT_MS
+  );
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -131,7 +142,11 @@ function main() {
     }
 
     const tagArgs = tags.map((tag) => ["-t", `${entry.target}:${tag}`]).flat();
-    run("docker", ["buildx", "imagetools", "create", ...tagArgs, entry.sourceReference]);
+    run(
+      "docker",
+      ["buildx", "imagetools", "create", ...tagArgs, entry.sourceReference],
+      CREATE_TIMEOUT_MS
+    );
 
     for (const tag of tags) {
       const mirrored = architectureSet(`${entry.target}:${tag}`);

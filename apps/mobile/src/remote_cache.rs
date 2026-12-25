@@ -165,6 +165,7 @@ impl RemoteCache {
     }
 
     pub(crate) fn save_catalog(&self, catalog: &PersistedCatalog) -> io::Result<()> {
+        ensure_private_dir(&self.root)?;
         write_json(&self.root.join(CATALOG_FILE), catalog)
     }
 
@@ -174,6 +175,7 @@ impl RemoteCache {
     }
 
     pub(crate) fn save_bot_overview(&self, overview: &PersistedBotOverview) -> io::Result<()> {
+        ensure_private_dir(&self.root)?;
         write_json(&self.root.join(BOT_OVERVIEW_FILE), overview)
     }
 
@@ -203,6 +205,8 @@ impl RemoteCache {
             .lock()
             .map_err(|_| io::Error::other("cache index lock poisoned"))?;
         let mut index = self.read_index();
+        ensure_private_dir(&self.root)?;
+        ensure_private_dir(&self.root.join(TIMELINE_DIR))?;
         write_atomic(&self.timeline_path(session_id), &text)?;
         let used = next_use(&index);
         index.insert(
@@ -311,6 +315,7 @@ impl RemoteCache {
     }
 
     fn write_index(&self, index: &BTreeMap<String, TimelineIndexEntry>) -> io::Result<()> {
+        ensure_private_dir(&self.root)?;
         write_json(&self.root.join(TIMELINE_INDEX_FILE), index)
     }
 }
@@ -352,34 +357,137 @@ fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
 }
 
 static NEXT_ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_ATOMIC_WRITE_ATTEMPTS: usize = 64;
 
-/// Writes beside the target into a unique temporary file and renames over it,
-/// so concurrent writers never collide on `.partial` and a failure leaves no
-/// torn target or leftover temporary file.
+/// Creates `dir` (and any missing ancestors) with `0700` permissions on Unix.
+///
+/// Leaves pre-existing ancestor directories and `"."` untouched so callers
+/// never tighten unrelated directories outside the cache.
+fn create_dir_all_private(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Ensures cache directory `dir` exists and is restricted to `0700` on Unix.
+///
+/// Skips `"."` and avoids following symlinks when tightening permissions.
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    create_dir_all_private(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && meta.file_type().is_dir()
+        {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes beside the target into a unique temporary file (`create_new`, `0600`
+/// on Unix), flushes it with `sync_all`, and renames it over `path`, so
+/// concurrent writers never collide on `.partial`, planted symlinks are never
+/// followed, and failures leave no torn target or leftover temporary file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_with_seq(path, bytes, &NEXT_ATOMIC_WRITE_SEQ)
+}
+
+fn write_atomic_with_seq(path: &Path, bytes: &[u8], seq_counter: &AtomicU64) -> io::Result<()> {
+    use std::io::Write as _;
+
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    if parent != Path::new(".") {
+        create_dir_all_private(parent)?;
+    }
 
     let base_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .unwrap_or("cache");
-    let seq = NEXT_ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let partial = parent.join(format!(".{base_name}.partial.{}.{seq}", std::process::id()));
+    let pid = std::process::id();
 
-    if let Err(err) = std::fs::write(&partial, bytes) {
+    let mut opened = None;
+    for _ in 0..MAX_ATOMIC_WRITE_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let partial = parent.join(format!(".{base_name}.partial.{pid}.{seq}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&partial) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&partial);
+                        return Err(err);
+                    }
+                }
+                opened = Some((partial, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let Some((partial, mut file)) = opened else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary file for atomic cache write",
+        ));
+    };
+
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
         let _ = std::fs::remove_file(&partial);
         return Err(err);
     }
-    if let Err(err) = std::fs::rename(&partial, path) {
+    if let Err(err) = rename_replacing(&partial, path) {
         let _ = std::fs::remove_file(&partial);
         return Err(err);
     }
     Ok(())
+}
+
+fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -617,6 +725,165 @@ mod tests {
         assert!(
             leftover_after_err.is_empty(),
             "failed write_atomic must clean up its temp file: {leftover_after_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_cache_directories_are_0700_and_cached_files_are_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let base_root = directory.path().join("remote-cache");
+        let host_root = base_root.join("host-private");
+        let cache = RemoteCache::at(host_root.clone());
+
+        let catalog = PersistedCatalog::new(
+            SessionCatalogSnapshot {
+                catalog_epoch: 1,
+                revision: 2,
+                sessions: Vec::new(),
+            },
+            Vec::new(),
+            RemoteSidebarOrganizationSnapshot::default(),
+        );
+        let overview = PersistedBotOverview::new(
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            false,
+            BTreeMap::new(),
+        );
+        cache.save_catalog(&catalog).unwrap();
+        cache.save_bot_overview(&overview).unwrap();
+        cache.save_timeline("session_a", &window(32)).unwrap();
+
+        let timeline_dir = host_root.join(TIMELINE_DIR);
+        for dir in [&base_root, &host_root, &timeline_dir] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "directory {dir:?} must have mode 0700");
+        }
+        for file in [
+            host_root.join(CATALOG_FILE),
+            host_root.join(BOT_OVERVIEW_FILE),
+            host_root.join(TIMELINE_INDEX_FILE),
+            timeline_dir.join("session_a.json"),
+        ] {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "cached file {file:?} must have mode 0600");
+        }
+
+        // Pre-existing world-readable directories/files are tightened on write.
+        let legacy_root = directory.path().join("legacy-host");
+        let legacy_timeline_dir = legacy_root.join(TIMELINE_DIR);
+        std::fs::create_dir_all(&legacy_timeline_dir).unwrap();
+        std::fs::set_permissions(&legacy_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&legacy_timeline_dir, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let legacy_file = legacy_timeline_dir.join("session_legacy.json");
+        std::fs::write(&legacy_file, b"\"old\"").unwrap();
+        std::fs::set_permissions(&legacy_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let legacy_cache = RemoteCache::at(legacy_root.clone());
+        legacy_cache
+            .save_timeline("session_legacy", &window(16))
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&legacy_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&legacy_timeline_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&legacy_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(legacy_root.join(TIMELINE_INDEX_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_skips_colliding_partial_symlinks_and_cleans_up_on_rename_error() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let host_root = directory.path().join("symlink-guard");
+        std::fs::create_dir_all(&host_root).unwrap();
+
+        let victim = directory.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let dangling_victim = directory.path().join("dangling-victim.txt");
+
+        let pid = std::process::id();
+        let target = host_root.join("target.json");
+        let live_symlink = host_root.join(format!(".target.json.partial.{pid}.100"));
+        let dangling_symlink = host_root.join(format!(".target.json.partial.{pid}.101"));
+        symlink(&victim, &live_symlink).unwrap();
+        symlink(&dangling_victim, &dangling_symlink).unwrap();
+
+        let seq = AtomicU64::new(100);
+        write_atomic_with_seq(&target, b"{\"ok\":true}", &seq).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"ok\":true}");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"untouched",
+            "write_atomic must never traverse a planted .partial symlink"
+        );
+        assert!(
+            !dangling_victim.exists(),
+            "write_atomic must never create a dangling .partial symlink target"
+        );
+        assert_eq!(seq.load(Ordering::Relaxed), 103);
+
+        // Exhausting all 64 unique temp candidates fails cleanly with AlreadyExists.
+        let exhausted_target = host_root.join("exhausted.json");
+        for offset in 0..MAX_ATOMIC_WRITE_ATTEMPTS as u64 {
+            let blocker = host_root.join(format!(".exhausted.json.partial.{pid}.{offset}"));
+            symlink(&victim, &blocker).unwrap();
+        }
+        let exhausted_seq = AtomicU64::new(0);
+        let err = write_atomic_with_seq(&exhausted_target, b"{}", &exhausted_seq)
+            .expect_err("exhausted candidates must return error");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!exhausted_target.exists());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+
+        // Rename failure (target is a directory) removes the newly allocated temp file.
+        let dir_target = host_root.join("rename-fail-dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        let fail_seq = AtomicU64::new(500);
+        assert!(write_atomic_with_seq(&dir_target, b"{\"fail\":true}", &fail_seq).is_err());
+        assert!(
+            !host_root
+                .join(format!(".rename-fail-dir.partial.{pid}.500"))
+                .exists(),
+            "failed rename must remove its allocated .partial temp file"
         );
     }
 }

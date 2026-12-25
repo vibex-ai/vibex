@@ -27,6 +27,7 @@ import {
   copyFileSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync
 } from "node:fs";
@@ -77,7 +78,8 @@ function workspaceVersion() {
   const metadata = JSON.parse(
     execFileSync("cargo", ["metadata", "--locked", "--no-deps", "--format-version", "1"], {
       cwd: ROOT,
-      encoding: "utf8"
+      encoding: "utf8",
+      timeout: 30_000
     })
   );
   const desktop = metadata.packages.find((pkg) => pkg.name === "vibex-desktop");
@@ -132,7 +134,9 @@ mkdirSync(OUTPUT, { recursive: true });
 const name = `vibex-server-${version}-${system}-${arch}.tar.gz`;
 const tarball = join(OUTPUT, name);
 const stage = join(OUTPUT, `.stage-${process.pid}`);
+const tempTarball = join(OUTPUT, `.tmp-${process.pid}-${Date.now()}-${name}`);
 rmSync(stage, { recursive: true, force: true });
+rmSync(tempTarball, { force: true });
 mkdirSync(stage, { recursive: true });
 try {
   const staged = join(stage, "vibex-server");
@@ -142,10 +146,15 @@ try {
   // compares `tar -tzf` against exactly `vibex-server`.
   execFileSync(
     "tar",
-    ["--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner", "-czf", tarball, "-C", stage, "vibex-server"],
-    { stdio: ["ignore", "ignore", "pipe"] }
+    ["--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner", "-czf", tempTarball, "-C", stage, "vibex-server"],
+    { stdio: ["ignore", "ignore", "pipe"], timeout: 120_000 }
   );
+  if (statSync(tempTarball).size <= 0) {
+    fail(`tar produced an empty archive at ${tempTarball}`);
+  }
+  renameSync(tempTarball, tarball);
 } finally {
+  rmSync(tempTarball, { force: true });
   rmSync(stage, { recursive: true, force: true });
 }
 

@@ -361,11 +361,120 @@ pub type GatewayEventSink = Arc<dyn Fn(vibex_core::GatewayEvent) + Send + Sync>;
 /// The listener's own state, readable by the Config Center.
 pub type GatewayRuntime = Arc<RwLock<ModelGatewayRuntimeState>>;
 
+/// Maximum number of distinct custom-configured `reqwest::Client` instances
+/// kept in memory for per-Key proxy and per-Provider TLS/timeout overrides.
+const MAX_CUSTOM_HTTP_CLIENTS: usize = 32;
+
+/// Cache key for custom `reqwest::Client` instances built by
+/// [`ModelGatewayService::client_for_key`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CustomClientKey {
+    proxy: Option<String>,
+    tls_accept_invalid: bool,
+    connect_timeout_ms: Option<u64>,
+    request_timeout_ms: Option<u64>,
+}
+
+/// Bounded LRU cache of custom `reqwest::Client` instances.
+///
+/// Entries sit least-recently-used at the front and most-recently-used at the
+/// back so cache hits promote their entry and misses beyond capacity evict the
+/// oldest unused client.
+#[derive(Debug)]
+struct BoundedCustomClientCache {
+    capacity: usize,
+    entries: VecDeque<(CustomClientKey, reqwest::Client)>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl BoundedCustomClientCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: VecDeque::with_capacity(capacity),
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: &CustomClientKey) -> Option<reqwest::Client> {
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(existing, _)| existing == key)
+        else {
+            #[cfg(test)]
+            {
+                self.misses += 1;
+            }
+            return None;
+        };
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        if pos + 1 < self.entries.len()
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
+        }
+        self.entries.back().map(|(_, client)| client.clone())
+    }
+
+    fn insert_or_get(&mut self, key: CustomClientKey, client: reqwest::Client) -> reqwest::Client {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(existing, _)| existing == &key)
+        {
+            if pos + 1 < self.entries.len()
+                && let Some(entry) = self.entries.remove(pos)
+            {
+                self.entries.push_back(entry);
+            }
+            if let Some((_, existing_client)) = self.entries.back() {
+                return existing_client.clone();
+            }
+        }
+        if self.capacity == 0 {
+            return client;
+        }
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, client.clone()));
+        client
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &CustomClientKey) -> bool {
+        self.entries.iter().any(|(existing, _)| existing == key)
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+}
+
 /// The gateway service.
 pub struct ModelGatewayService {
     db_path: std::path::PathBuf,
     config: ProviderConfigService,
     client: reqwest::Client,
+    /// Bounded LRU cache of custom per-Key/per-Provider HTTP clients so
+    /// per-Key proxies and TLS/timeout overrides still pool connections.
+    custom_clients: Mutex<BoundedCustomClientCache>,
     limits: GatewayLimits,
     runtime: GatewayRuntime,
     rotation: AtomicU64,
@@ -508,6 +617,7 @@ impl ModelGatewayService {
             db_path: db_path.into(),
             config,
             client,
+            custom_clients: Mutex::new(BoundedCustomClientCache::new(MAX_CUSTOM_HTTP_CLIENTS)),
             limits,
             runtime: Arc::new(RwLock::new(ModelGatewayRuntimeState::default())),
             rotation: AtomicU64::new(0),
@@ -2462,23 +2572,48 @@ impl ModelGatewayService {
         }
     }
 
-    /// Tries every Key of one member until one answers.
-    ///
-    /// Returns the response and the credential that produced it. The caller
-    /// owns the decision to move to another member, so this function never
-    /// retries across members itself.
+    /// Returns a pooled HTTP client matching the optional per-Key proxy and
+    /// per-Provider TLS/timeout overrides.
     fn client_for_key(
         &self,
         proxy: Option<&str>,
         metadata: &vibex_core::ModelProviderMetadata,
     ) -> reqwest::Client {
-        let proxy = proxy.map(str::trim).filter(|value| !value.is_empty());
-        if proxy.is_none()
+        let raw_proxy = proxy.map(str::trim).filter(|value| !value.is_empty());
+        let (effective_proxy, parsed_proxy) = match raw_proxy {
+            Some(url) => match reqwest::Proxy::all(url) {
+                Ok(parsed) => (Some(url.to_string()), Some(parsed)),
+                Err(_) => {
+                    tracing::warn!(
+                        target: "vibex.model_gateway",
+                        "ignoring an unusable per-Key proxy url"
+                    );
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
+        if effective_proxy.is_none()
             && !metadata.tls_accept_invalid
             && metadata.connect_timeout_ms.is_none()
             && metadata.request_timeout_ms.is_none()
         {
             return self.client.clone();
+        }
+        let key = CustomClientKey {
+            proxy: effective_proxy,
+            tls_accept_invalid: metadata.tls_accept_invalid,
+            connect_timeout_ms: metadata.connect_timeout_ms,
+            request_timeout_ms: metadata.request_timeout_ms,
+        };
+        {
+            let mut cache = self
+                .custom_clients
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(client) = cache.get(&key) {
+                return client;
+            }
         }
         let mut builder = reqwest::Client::builder()
             .connect_timeout(
@@ -2495,20 +2630,24 @@ impl ModelGatewayService {
             )
             .danger_accept_invalid_certs(metadata.tls_accept_invalid)
             .user_agent("vibex-model-gateway/1");
-        if let Some(proxy) = proxy {
-            match reqwest::Proxy::all(proxy) {
-                Ok(proxy) => builder = builder.proxy(proxy),
-                Err(_) => {
-                    tracing::warn!(
-                        target: "vibex.model_gateway",
-                        "ignoring an unusable per-Key proxy url"
-                    );
-                }
-            }
+        if let Some(proxy) = parsed_proxy {
+            builder = builder.proxy(proxy);
         }
-        builder.build().unwrap_or_else(|_| self.client.clone())
+        let Ok(client) = builder.build() else {
+            return self.client.clone();
+        };
+        let mut cache = self
+            .custom_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert_or_get(key, client)
     }
 
+    /// Tries every Key of one member until one answers.
+    ///
+    /// Returns the response and the credential that produced it. The caller
+    /// owns the decision to move to another member, so this function never
+    /// retries across members itself.
     async fn open_member_attempt(
         &self,
         prepared: &PreparedCall,
@@ -5787,5 +5926,215 @@ mod inflight_tests {
             !text.contains('\u{FFFD}'),
             "truncation must align on UTF-8 char boundary without replacement chars"
         );
+    }
+
+    #[tokio::test]
+    async fn client_for_key_caches_custom_clients_and_reuses_loopback_pool() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let service = service();
+        let default_meta = vibex_core::ModelProviderMetadata::default();
+
+        // Default metadata with empty/whitespace proxy uses self.client directly.
+        let _ = service.client_for_key(None, &default_meta);
+        let _ = service.client_for_key(Some("   "), &default_meta);
+        {
+            let cache = service.custom_clients.lock().unwrap();
+            assert_eq!(cache.len(), 0);
+            assert_eq!(cache.stats(), (0, 0));
+        }
+
+        // Trimmed identical custom proxy + timeouts reuse the same cached client.
+        let proxy_meta = vibex_core::ModelProviderMetadata {
+            connect_timeout_ms: Some(2_500),
+            request_timeout_ms: Some(15_000),
+            tls_accept_invalid: true,
+            ..Default::default()
+        };
+        let _ = service.client_for_key(Some("  http://127.0.0.1:18080  "), &proxy_meta);
+        let _ = service.client_for_key(Some("http://127.0.0.1:18080"), &proxy_meta);
+        {
+            let cache = service.custom_clients.lock().unwrap();
+            assert_eq!(cache.len(), 1);
+            assert_eq!(cache.stats(), (1, 1));
+        }
+
+        // Loopback keep-alive server verifying pooled TCP connection reuse across
+        // two separate client_for_key calls with the same custom overrides.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                for _ in 0..2 {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let reply =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                    if socket.write_all(reply).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let loopback_meta = vibex_core::ModelProviderMetadata {
+            connect_timeout_ms: Some(3_000),
+            request_timeout_ms: Some(5_000),
+            ..Default::default()
+        };
+        let url = format!("http://{addr}/ping");
+        let first_client = service.client_for_key(None, &loopback_meta);
+        let first_body = first_client
+            .get(&url)
+            .send()
+            .await
+            .expect("first loopback request")
+            .text()
+            .await
+            .expect("first loopback body");
+        assert_eq!(first_body, "ok");
+
+        let second_client = service.client_for_key(None, &loopback_meta);
+        let second_body = second_client
+            .get(&url)
+            .send()
+            .await
+            .expect("second loopback request")
+            .text()
+            .await
+            .expect("second loopback body");
+        assert_eq!(second_body, "ok");
+
+        server.await.expect("server task");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "cached custom client must reuse the pooled keep-alive connection"
+        );
+        let cache = service.custom_clients.lock().unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.stats(), (2, 2));
+    }
+
+    #[test]
+    fn client_for_key_unusable_proxy_falls_back_and_lru_evicts_oldest_unused() {
+        let gateway = service();
+        let default_meta = vibex_core::ModelProviderMetadata::default();
+        let bad_proxy = "://not-a-valid-proxy";
+        assert!(
+            reqwest::Proxy::all(bad_proxy).is_err(),
+            "test precondition: proxy URL must be rejected by reqwest"
+        );
+
+        // An unusable proxy without other overrides falls back to self.client
+        // without populating or churning the custom cache.
+        let _ = gateway.client_for_key(Some(bad_proxy), &default_meta);
+        let _ = gateway.client_for_key(Some(bad_proxy), &default_meta);
+        {
+            let cache = gateway.custom_clients.lock().unwrap();
+            assert_eq!(cache.len(), 0);
+            assert_eq!(cache.stats(), (0, 0));
+        }
+
+        // An unusable proxy alongside custom timeouts falls back to proxy=None
+        // and shares the cached client for (proxy=None, same timeout).
+        let timeout_meta = vibex_core::ModelProviderMetadata {
+            connect_timeout_ms: Some(1_500),
+            ..Default::default()
+        };
+        let _ = gateway.client_for_key(Some(bad_proxy), &timeout_meta);
+        let _ = gateway.client_for_key(None, &timeout_meta);
+        {
+            let cache = gateway.custom_clients.lock().unwrap();
+            assert_eq!(cache.len(), 1);
+            assert_eq!(cache.stats(), (1, 1));
+            assert!(cache.contains(&CustomClientKey {
+                proxy: None,
+                tls_accept_invalid: false,
+                connect_timeout_ms: Some(1_500),
+                request_timeout_ms: None,
+            }));
+        }
+
+        // Fill a fresh service cache to MAX_CUSTOM_HTTP_CLIENTS (32), touch the
+        // oldest entry (0), then insert entry 32 and verify entry 1 is evicted
+        // while recently accessed entry 0 and new entry 32 remain cached.
+        let lru_service = service();
+        let meta_for = |idx: u64| vibex_core::ModelProviderMetadata {
+            request_timeout_ms: Some(1_000 + idx),
+            ..Default::default()
+        };
+        let key_for = |idx: u64| CustomClientKey {
+            proxy: None,
+            tls_accept_invalid: false,
+            connect_timeout_ms: None,
+            request_timeout_ms: Some(1_000 + idx),
+        };
+
+        for idx in 0..MAX_CUSTOM_HTTP_CLIENTS as u64 {
+            let _ = lru_service.client_for_key(None, &meta_for(idx));
+        }
+        {
+            let cache = lru_service.custom_clients.lock().unwrap();
+            assert_eq!(cache.len(), MAX_CUSTOM_HTTP_CLIENTS);
+            assert_eq!(cache.stats(), (0, MAX_CUSTOM_HTTP_CLIENTS as u64));
+        }
+
+        // Access entry 0 so it becomes most-recently-used; entry 1 is now LRU.
+        let _ = lru_service.client_for_key(None, &meta_for(0));
+        // Insert a 33rd distinct entry to force eviction.
+        let extra = MAX_CUSTOM_HTTP_CLIENTS as u64;
+        let _ = lru_service.client_for_key(None, &meta_for(extra));
+
+        let cache = lru_service.custom_clients.lock().unwrap();
+        assert_eq!(cache.len(), MAX_CUSTOM_HTTP_CLIENTS);
+        assert_eq!(cache.stats(), (1, MAX_CUSTOM_HTTP_CLIENTS as u64 + 1));
+        assert!(
+            cache.contains(&key_for(0)),
+            "recently accessed entry 0 must stay cached"
+        );
+        assert!(
+            !cache.contains(&key_for(1)),
+            "oldest unused entry 1 must be evicted"
+        );
+        assert!(
+            cache.contains(&key_for(extra)),
+            "newly inserted entry must be cached"
+        );
+    }
+
+    #[test]
+    fn client_for_key_recovers_from_poisoned_cache_mutex() {
+        let service = service();
+        let poisoned_service = Arc::clone(&service);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_service.custom_clients.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(service.custom_clients.is_poisoned());
+
+        let meta = vibex_core::ModelProviderMetadata {
+            connect_timeout_ms: Some(4_000),
+            ..Default::default()
+        };
+        let _ = service.client_for_key(None, &meta);
+        let _ = service.client_for_key(None, &meta);
+
+        let cache = service
+            .custom_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.stats(), (1, 1));
     }
 }
