@@ -16659,6 +16659,7 @@ pub struct VibexWorkbench {
     code_preview_visible: bool,
     code_files_surface_visible: bool,
     code_git_surface_visible: bool,
+    code_side_chat_supported: bool,
     right_rail_mode: RightRailMode,
     /// Scope whose right-hand column is on screen, keyed the same way as
     /// `ui_state.workspace_layouts`.
@@ -19574,6 +19575,7 @@ impl VibexWorkbench {
             code_preview_visible: false,
             code_files_surface_visible: false,
             code_git_surface_visible: false,
+            code_side_chat_supported: true,
             right_rail_mode: restored_right_rail_mode,
             workspace_layout_owner: None,
             git_pending_commit_count: 0,
@@ -41611,6 +41613,11 @@ impl VibexWorkbench {
                                     this.runtime_selection = None;
                                     this.token_usage = None;
                                 }
+                                if this.pending_new_session_workspace_setup.is_none()
+                                    && !this.initial_new_session_setup_pending
+                                {
+                                    this.sync_code_workbench_for_new_session(cx);
+                                }
                                 this.agent_loading = false;
                                 this.finish_startup_loading(cx);
                             } else if this.ui_state.bot_sidebar.enabled && this.bot_shell.bot_mode {
@@ -53321,6 +53328,7 @@ impl VibexWorkbench {
         self.new_session_right_rail_open = false;
         self.new_session_preview_open = false;
         self.new_session_error = None;
+        self.set_code_side_chat_supported(true, cx);
         if was_new_session_open {
             if self.preview_fullscreen_active {
                 self.code_workbench
@@ -64700,9 +64708,13 @@ impl VibexWorkbench {
         if self.ui_state.terminal.tab_order != previous_order {
             self.queue_ui_state();
         }
-        let workbench_changed = self.code_workbench.update(cx, |workbench, cx| {
-            workbench.sync_terminals(workbench_terminals, cx)
-        });
+        let workbench_changed = if self.new_session_open {
+            false
+        } else {
+            self.code_workbench.update(cx, |workbench, cx| {
+                workbench.sync_terminals(workbench_terminals, cx)
+            })
+        };
         composer_changed
             || self.selected_composer_terminal_id != previous_selection
             || self.ui_state.terminal.tab_order != previous_order
@@ -65061,6 +65073,16 @@ impl VibexWorkbench {
         self.code_git_surface_visible = git_visible;
         self.code_workbench.update(cx, |workbench, cx| {
             workbench.set_workspace_surface_visibility(files_visible, git_visible, cx)
+        });
+    }
+
+    fn set_code_side_chat_supported(&mut self, supported: bool, cx: &mut Context<Self>) {
+        if self.code_side_chat_supported == supported {
+            return;
+        }
+        self.code_side_chat_supported = supported;
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.set_side_chat_supported(supported, cx)
         });
     }
 
@@ -65808,6 +65830,34 @@ impl VibexWorkbench {
         }));
     }
 
+    fn preview_terminal_target(
+        &self,
+    ) -> Option<(
+        vibex_core::WorkspaceId,
+        String,
+        WorkspaceMode,
+        ProjectId,
+    )> {
+        if self.new_session_open {
+            return self.new_session_target_workspace().map(|workspace| {
+                (
+                    workspace.id,
+                    workspace.root_path,
+                    workspace.mode,
+                    workspace.project_id,
+                )
+            });
+        }
+        self.selected_session().map(|session| {
+            (
+                session.workspace_id.clone(),
+                session.workspace_root.clone(),
+                session.workspace_mode,
+                session.project_id.clone(),
+            )
+        })
+    }
+
     pub(crate) fn create_preview_terminal(
         &mut self,
         window_handle: AnyWindowHandle,
@@ -65818,38 +65868,60 @@ impl VibexWorkbench {
         if self.agent_action_pending {
             return;
         }
-        let (Some(transport), Some(session)) = (
-            self.terminal_transport(cx),
-            self.selected_session().cloned(),
-        ) else {
-            self.agent_error = Some("Select a session before creating a terminal".into());
+        let target = self.preview_terminal_target();
+        let (Some(transport), Some((workspace_id, workspace_root, workspace_mode, project_id))) =
+            (self.terminal_transport(cx), target)
+        else {
+            if self.new_session_open {
+                self.new_session_error =
+                    Some("Select a workspace before creating a terminal".into());
+            } else {
+                self.agent_error = Some("Select a session before creating a terminal".into());
+            }
             cx.notify();
             return;
         };
+        if self.new_session_open {
+            self.sync_code_workbench_for_new_session(cx);
+        }
         self.agent_action_pending = true;
-        self.agent_error = None;
+        if self.new_session_open {
+            self.new_session_error = None;
+        } else {
+            self.agent_error = None;
+        }
         let generation = self.session_generation;
-        let project_root = (session.workspace_mode == WorkspaceMode::CurrentCheckout)
+        let target_workspace_id = workspace_id.clone();
+        let project_root = (workspace_mode == WorkspaceMode::CurrentCheckout)
             .then(|| {
                 self.workspaces
                     .iter()
-                    .find(|(project, _)| project.id == session.project_id)
+                    .find(|(project, _)| project.id == project_id)
                     .map(|(project, _)| project.root_path.as_str())
             })
             .flatten();
-        let selected_file_path = self.ui_state.workbench.selected_file_path.clone();
+        let selected_file_path = self
+            .code_workbench
+            .read(cx)
+            .selected_file_path()
+            .map(str::to_owned)
+            .or_else(|| {
+                (!self.new_session_open)
+                    .then(|| self.ui_state.workbench.selected_file_path.clone())
+                    .flatten()
+            });
         let explicit_cwd = cwd_source
             .as_ref()
             .and_then(|(path, kind)| terminal_cwd_for_workspace_target(path, *kind));
         let (terminal_root, preferred_cwd) = terminal_preference_target(
-            &session.workspace_root,
+            &workspace_root,
             project_root,
             selected_file_path.as_deref(),
             &self.ui_state.terminal_preferences.working_directory,
         );
         let cwd = explicit_cwd.or(preferred_cwd);
         let request = TerminalCreateRequest {
-            workspace_id: session.workspace_id,
+            workspace_id,
             title: Some(PREVIEW_TERMINAL_TITLE.into()),
             shell: this_terminal_shell(&self.ui_state.terminal_preferences.shell),
             cwd,
@@ -65881,7 +65953,10 @@ impl VibexWorkbench {
                     match outcome {
                         Ok(Ok(terminal)) => {
                             let terminal_id = terminal.id.clone();
-                            this.code_workbench.update(cx, |workbench, cx| {
+                            let opened = this.code_workbench.update(cx, |workbench, cx| {
+                                if !workbench.workspace_is_active(&target_workspace_id) {
+                                    return false;
+                                }
                                 workbench.register_terminal(terminal, cx);
                                 workbench.open_terminal_in_pane(
                                     terminal_id,
@@ -65889,18 +65964,30 @@ impl VibexWorkbench {
                                     window,
                                     cx,
                                 );
+                                true
                             });
-                            this.reveal_code_preview(cx);
+                            if opened {
+                                this.reveal_code_preview(cx);
+                            }
                         }
                         Ok(Err(error)) => {
-                            this.agent_error = Some(format!(
+                            let message = format!(
                                 "terminal create failed: {}: {}",
                                 error.code, error.message
-                            ));
+                            );
+                            if this.new_session_open {
+                                this.new_session_error = Some(message);
+                            } else {
+                                this.agent_error = Some(message);
+                            }
                         }
                         Err(error) => {
-                            this.agent_error =
-                                Some(format!("terminal create task failed: {error}"));
+                            let message = format!("terminal create task failed: {error}");
+                            if this.new_session_open {
+                                this.new_session_error = Some(message);
+                            } else {
+                                this.agent_error = Some(message);
+                            }
                         }
                     }
                     cx.notify();
@@ -77579,6 +77666,7 @@ impl VibexWorkbench {
         self.computer_panel_active = false;
         self.drop_embedded_phone_panel(true);
         self.plugin_slots.deactivate_right_rail(cx);
+        self.set_code_side_chat_supported(false, cx);
         if self.preview_fullscreen_active {
             self.code_workbench
                 .update(cx, |workbench, cx| workbench.exit_fullscreen(cx));
@@ -143361,6 +143449,10 @@ impl Render for VibexWorkbench {
             right_rail_visible && self.right_rail_mode == RightRailMode::Git,
             cx,
         );
+        self.set_code_side_chat_supported(
+            !self.new_session_open && self.selected_session_id.is_some(),
+            cx,
+        );
         self.sync_composer_terminal_surface_activity(cx);
         let strings = self.strings();
         let startup_loading = self
@@ -158400,9 +158492,22 @@ mod tests {
                 assert!(this.new_session_open);
                 assert!(!this.right_rail_panel_open());
                 assert!(!this.preview_panel_open());
+                assert!(!this.code_side_chat_supported);
                 assert!(this.ui_state.workbench.right_rail_visible);
                 assert!(this.ui_state.workbench.preview_visible);
                 assert!(this.selected_session_supports_git());
+                // Even with no selected session yet, creating a preview
+                // terminal resolves the New Session home's selected workspace.
+                assert!(this.selected_session_id.is_none());
+                assert_eq!(
+                    this.preview_terminal_target(),
+                    Some((
+                        git_workspace_id.clone(),
+                        "/workspace/git-repo".to_string(),
+                        WorkspaceMode::CurrentCheckout,
+                        git_project_id.clone(),
+                    ))
+                );
 
                 // Pressing ToggleRightRail expands and collapses the rail on
                 // New Session home without clobbering persisted layout flags.
@@ -158426,6 +158531,15 @@ mod tests {
                 assert!(!this.selected_session_supports_git());
                 assert_eq!(this.right_rail_mode, RightRailMode::Files);
                 assert!(this.right_rail_panel_open());
+                assert_eq!(
+                    this.preview_terminal_target(),
+                    Some((
+                        plain_workspace_id.clone(),
+                        "/workspace/plain-dir".to_string(),
+                        WorkspaceMode::CurrentCheckout,
+                        plain_project_id.clone(),
+                    ))
+                );
 
                 // Opening and closing preview on New Session home stays
                 // ephemeral and does not mutate persisted `preview_visible`.
@@ -158438,6 +158552,7 @@ mod tests {
 
                 this.choose_temporary_new_session(window, cx);
                 assert!(this.new_session_target_workspace().is_none());
+                assert!(this.preview_terminal_target().is_none());
                 assert!(!this.selected_session_supports_git());
             });
         });

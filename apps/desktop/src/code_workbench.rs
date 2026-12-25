@@ -2537,6 +2537,11 @@ pub struct CodeWorkbench {
     /// active Side Chat button without calling `code_workbench.read(cx)`
     /// (which would pull `CodeWorkbench` into `VibexWorkbench::own_dependencies`).
     active_side_chat_session_ids: SharedActiveSideChatSessionIds,
+    /// Whether the active view supports Side Chat (false on the New Session
+    /// home or whenever no main session is selected). When false, every Side
+    /// Chat entry point in the editor header, "+" menu, and empty state is
+    /// hidden rather than rendered disabled.
+    side_chat_supported: bool,
     active_browser_surface_ids: BTreeSet<String>,
     selected_file_path: Option<String>,
     selected_git_path: Option<String>,
@@ -2864,6 +2869,7 @@ impl CodeWorkbench {
             browser_texture_orphans: OrphanTextures::default(),
             git_status_snapshot: SharedGitStatusSnapshot::default(),
             active_side_chat_session_ids: SharedActiveSideChatSessionIds::default(),
+            side_chat_supported: true,
             active_browser_surface_ids: BTreeSet::new(),
             selected_file_path,
             selected_git_path,
@@ -10430,7 +10436,25 @@ impl CodeWorkbench {
             .collect()
     }
 
+    pub(crate) fn set_side_chat_supported(&mut self, supported: bool, cx: &mut Context<Self>) {
+        if self.side_chat_supported == supported {
+            return;
+        }
+        self.side_chat_supported = supported;
+        if !supported {
+            self.close_other_side_chat_tabs(None, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn selected_file_path(&self) -> Option<&str> {
+        self.selected_file_path.as_deref()
+    }
+
     fn request_open_side_chat(&mut self, pane_id: Option<String>, cx: &mut Context<Self>) {
+        if !self.side_chat_supported {
+            return;
+        }
         cx.emit(CodeWorkbenchEvent::OpenSideChatRequested { pane_id });
     }
 
@@ -17705,7 +17729,9 @@ impl CodeWorkbench {
         let tabs_menu_pane_id = pane_id.clone();
         let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
         let browser_available = self.workspace.is_some() && self.browser_transport.is_some();
-        let side_chat_available = self.parent.is_some() && self.workspace.is_some();
+        let show_side_chat = self.side_chat_supported;
+        let side_chat_available =
+            show_side_chat && self.parent.is_some() && self.workspace.is_some();
         let is_detached = self.preview_detached;
         let is_fullscreen = self.preview_panel_fullscreen;
         let new_browser_label = locale::text("New browser", "新建浏览器", "新增瀏覽器");
@@ -17898,9 +17924,9 @@ impl CodeWorkbench {
                                 let file_pane_id = open_file_pane_id.clone();
                                 let sc_entity = side_chat_entity.clone();
                                 let sc_pane_id = side_chat_pane_id.clone();
-                                menu.min_w(px(176.0))
-                                    .max_w(px(176.0))
-                                    .item(
+                                let mut menu = menu.min_w(px(176.0)).max_w(px(176.0));
+                                if show_side_chat {
+                                    menu = menu.item(
                                         PopupMenuItem::new(locale::text(
                                             "Side Chat",
                                             "侧聊",
@@ -17920,8 +17946,9 @@ impl CodeWorkbench {
                                                 });
                                             },
                                         ),
-                                    )
-                                    .item(
+                                    );
+                                }
+                                menu.item(
                                         PopupMenuItem::new(locale::text(
                                             "New terminal",
                                             "新建终端",
@@ -18124,26 +18151,29 @@ impl CodeWorkbench {
                                 .gap_1()
                                 .pr_1p5()
                                 .child(div().mx_0p5().h(px(16.0)).w(px(1.0)).bg(cx.theme().border))
-                                .child(
-                                    Button::new("preview-open-side-chat")
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .size(px(26.0))
-                                        .icon(
-                                            Icon::default().path("icons/vibex/message-square.svg"),
-                                        )
-                                        .tooltip(locale::text("Side Chat", "侧聊", "側聊"))
-                                        .accessibility_label(locale::text(
-                                            "Side Chat",
-                                            "侧聊",
-                                            "側聊",
-                                        ))
-                                        .disabled(!side_chat_available)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.request_open_side_chat(None, cx)
-                                        })),
-                                )
+                                .when(show_side_chat, |this| {
+                                    this.child(
+                                        Button::new("preview-open-side-chat")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .size(px(26.0))
+                                            .icon(
+                                                Icon::default()
+                                                    .path("icons/vibex/message-square.svg"),
+                                            )
+                                            .tooltip(locale::text("Side Chat", "侧聊", "側聊"))
+                                            .accessibility_label(locale::text(
+                                                "Side Chat",
+                                                "侧聊",
+                                                "側聊",
+                                            ))
+                                            .disabled(!side_chat_available)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.request_open_side_chat(None, cx)
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("preview-new-terminal")
                                         .xsmall()
@@ -18347,7 +18377,8 @@ impl CodeWorkbench {
         let workspace_available = self.workspace.is_some();
         let terminal_available = workspace_available && self.terminal_transport.is_some();
         let browser_available = workspace_available && self.browser_transport.is_some();
-        let side_chat_available = workspace_available && self.parent.is_some();
+        let show_side_chat = self.side_chat_supported;
+        let side_chat_available = show_side_chat && workspace_available && self.parent.is_some();
         let file_browser_available = self.local_workspace_root.is_some();
         let git_available = workspace_available && self.git_repository_available;
         let is_detached = self.preview_detached;
@@ -18380,23 +18411,25 @@ impl CodeWorkbench {
         let mut actions = v_flex()
             .w_full()
             .gap_2()
-            .child(Self::render_preview_empty_action_row(
-                format!("preview-empty-side-chat:{pane_id}"),
-                Icon::default().path("icons/vibex/message-square.svg"),
-                locale::text("Side Chat", "侧聊", "側聊"),
-                if side_chat_available {
-                    PreviewEmptyTrailing::None
-                } else {
-                    PreviewEmptyTrailing::Hint(no_workspace_hint)
-                },
-                side_chat_available,
-                Rc::new(move |_, cx| {
-                    let _ = side_chat_entity.update(cx, |this, cx| {
-                        this.request_open_side_chat(Some(side_chat_pane_id.clone()), cx);
-                    });
-                }),
-                cx,
-            ))
+            .when(show_side_chat, |this| {
+                this.child(Self::render_preview_empty_action_row(
+                    format!("preview-empty-side-chat:{pane_id}"),
+                    Icon::default().path("icons/vibex/message-square.svg"),
+                    locale::text("Side Chat", "侧聊", "側聊"),
+                    if side_chat_available {
+                        PreviewEmptyTrailing::None
+                    } else {
+                        PreviewEmptyTrailing::Hint(no_workspace_hint)
+                    },
+                    side_chat_available,
+                    Rc::new(move |_, cx| {
+                        let _ = side_chat_entity.update(cx, |this, cx| {
+                            this.request_open_side_chat(Some(side_chat_pane_id.clone()), cx);
+                        });
+                    }),
+                    cx,
+                ))
+            })
             .child(Self::render_preview_empty_action_row(
                 format!("preview-empty-new-terminal:{pane_id}"),
                 Icon::new(IconName::SquareTerminal),
@@ -45770,6 +45803,41 @@ mod tests {
                 .expect("outgoing scope layout should be parked rather than discarded");
             assert!(parked.preview.tabs.contains_key("file:src/lib.rs"));
         });
+    }
+
+    #[gpui::test]
+    fn side_chat_entries_are_hidden_and_tabs_closed_when_unsupported(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+
+        workbench.update(cx, |this, cx| {
+            assert!(this.side_chat_supported);
+            this.open_side_chat_tab("side-chat-1".to_string(), None, cx);
+            assert!(this.is_side_chat_tab_active("side-chat-1"));
+            this.set_side_chat_supported(false, cx);
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert!(!this.side_chat_supported);
+            assert!(this.open_side_chat_session_ids().is_empty());
+        });
+
+        let source = include_str!("code_workbench.rs");
+        let pane_header = source
+            .split_once("    fn render_preview_pane(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_preview_empty_state("))
+            .map(|(body, _)| body)
+            .expect("preview pane should remain inspectable");
+        assert!(pane_header.contains("if show_side_chat {"));
+        assert!(pane_header.contains(".when(show_side_chat, |this| {"));
+
+        let empty_state = source
+            .split_once("    fn render_preview_empty_state(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_preview_empty_action_row("))
+            .map(|(body, _)| body)
+            .expect("preview empty state should remain inspectable");
+        assert!(empty_state.contains(".when(show_side_chat, |this| {"));
     }
 
     #[gpui::test]
