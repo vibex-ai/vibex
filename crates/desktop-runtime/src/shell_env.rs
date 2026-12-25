@@ -138,23 +138,36 @@ fn snapshot_watch() -> &'static watch::Sender<Option<HostShellEnvSnapshot>> {
     })
 }
 
+fn read_cached_snapshot(
+    lock: &RwLock<Option<HostShellEnvSnapshot>>,
+) -> Option<HostShellEnvSnapshot> {
+    lock.read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn write_cached_snapshot(
+    lock: &RwLock<Option<HostShellEnvSnapshot>>,
+    snapshot: HostShellEnvSnapshot,
+) {
+    *lock
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
+}
+
 fn store_host_shell_env_snapshot(snapshot: HostShellEnvSnapshot) {
     vibex_config_switch::set_host_shell_search_paths(snapshot.search_paths.clone());
     vibex_config_switch::set_host_shell_env_vars(snapshot.vars.clone());
     vibex_git::set_host_shell_env(snapshot.search_paths.clone(), snapshot.vars.clone());
-    if let Ok(mut guard) = snapshot_lock().write() {
-        *guard = Some(snapshot.clone());
-    }
+    write_cached_snapshot(snapshot_lock(), snapshot.clone());
     let _ = snapshot_watch().send(Some(snapshot));
 }
 
 /// Returns the cached host shell environment snapshot if capture has completed,
 /// or a fallback snapshot constructed from the current process environment.
 pub fn host_shell_env_snapshot() -> HostShellEnvSnapshot {
-    if let Ok(guard) = snapshot_lock().read()
-        && let Some(snapshot) = guard.as_ref()
-    {
-        return snapshot.clone();
+    if let Some(snapshot) = read_cached_snapshot(snapshot_lock()) {
+        return snapshot;
     }
     HostShellEnvSnapshot::from_process_env()
 }
@@ -163,10 +176,8 @@ pub fn host_shell_env_snapshot() -> HostShellEnvSnapshot {
 /// finish, returning the captured snapshot (or the current process fallback on
 /// timeout or in unit tests).
 pub async fn wait_for_host_shell_env_snapshot(timeout: Duration) -> HostShellEnvSnapshot {
-    if let Ok(guard) = snapshot_lock().read()
-        && let Some(snapshot) = guard.as_ref()
-    {
-        return snapshot.clone();
+    if let Some(snapshot) = read_cached_snapshot(snapshot_lock()) {
+        return snapshot;
     }
     if cfg!(test) {
         return HostShellEnvSnapshot::from_process_env();
@@ -781,6 +792,22 @@ mod tests {
     fn fallback_snapshot_tags_fallback_source() {
         let snapshot = HostShellEnvSnapshot::from_process_env();
         assert_eq!(snapshot.source, ShellEnvSource::FallbackProcessEnv);
+    }
+
+    #[test]
+    fn snapshot_lock_helpers_recover_from_poison() {
+        let lock = std::sync::Arc::new(RwLock::new(None));
+        let poison = std::sync::Arc::clone(&lock);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.write().unwrap();
+            panic!("poison shell env snapshot lock");
+        })
+        .join();
+        assert!(lock.is_poisoned());
+
+        let snapshot = HostShellEnvSnapshot::from_process_env();
+        write_cached_snapshot(&lock, snapshot.clone());
+        assert_eq!(read_cached_snapshot(&lock), Some(snapshot));
     }
 
     #[cfg(unix)]

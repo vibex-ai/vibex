@@ -54,6 +54,10 @@ pub const MAX_DIRECT_CANDIDATES: usize = 8;
 pub const TAILSCALE_DEFAULT_PORT: u16 = 443;
 pub const TAILSCALE_FALLBACK_PORTS: RangeInclusive<u16> = 8443..=8450;
 const STORE_TEMP_PREFIX: &str = ".remote-access-";
+const MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES: usize = 1024 * 1024;
+const MAX_QUARANTINED_INVALID_BACKUPS: usize = 5;
+const INVALID_BACKUP_PREFIX: &str = "remote-access.invalid-";
+const INVALID_BACKUP_SUFFIX: &str = ".json";
 const MAX_PROCESS_OUTPUT_BYTES: usize = 256 * 1024;
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -414,27 +418,103 @@ impl RemoteConnectivityStore {
     }
 
     pub fn load(&self) -> VibexResult<Option<RemoteConnectivitySettingsV1>> {
-        let metadata = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => metadata,
+        #[cfg(not(unix))]
+        {
+            let metadata = match fs::symlink_metadata(&self.path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(store_io_error(
+                        "remote_connectivity_settings_stat_failed",
+                        error,
+                    ));
+                }
+            };
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(VibexError::storage(
+                    "remote_connectivity_settings_invalid",
+                    "remote connectivity settings must be a regular file",
+                ));
+            }
+        }
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = match options.open(&self.path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            #[cfg(unix)]
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP | libc::EISDIR | libc::ENXIO)
+                ) =>
+            {
+                return Err(VibexError::storage(
+                    "remote_connectivity_settings_invalid",
+                    "remote connectivity settings must be a regular file",
+                ));
+            }
+            #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+            Err(error) if error.raw_os_error() == Some(libc::EMLINK) => {
+                return Err(VibexError::storage(
+                    "remote_connectivity_settings_invalid",
+                    "remote connectivity settings must be a regular file",
+                ));
+            }
             Err(error) => {
                 return Err(store_io_error(
-                    "remote_connectivity_settings_stat_failed",
+                    "remote_connectivity_settings_read_failed",
                     error,
                 ));
             }
         };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+
+        let metadata = file
+            .metadata()
+            .map_err(|error| store_io_error("remote_connectivity_settings_stat_failed", error))?;
+        if !metadata.file_type().is_file() {
             return Err(VibexError::storage(
                 "remote_connectivity_settings_invalid",
                 "remote connectivity settings must be a regular file",
             ));
         }
-        enforce_private_permissions(&self.path)?;
-        let mut encoded = String::new();
-        File::open(&self.path)
-            .and_then(|mut file| file.read_to_string(&mut encoded))
+        if metadata.len() > MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES as u64 {
+            return Err(VibexError::storage(
+                "remote_connectivity_settings_invalid",
+                "remote connectivity settings file exceeds the maximum allowed size",
+            ));
+        }
+        enforce_private_file_handle_permissions(&file, &metadata)?;
+
+        let initial_cap = usize::try_from(
+            metadata
+                .len()
+                .min(MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES as u64)
+                .min(64 * 1024),
+        )
+        .unwrap_or(0);
+        let mut raw = Vec::with_capacity(initial_cap);
+        file.take(MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
             .map_err(|error| store_io_error("remote_connectivity_settings_read_failed", error))?;
+        if raw.len() > MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES {
+            return Err(VibexError::storage(
+                "remote_connectivity_settings_invalid",
+                "remote connectivity settings file exceeds the maximum allowed size",
+            ));
+        }
+        let encoded = String::from_utf8(raw).map_err(|_| {
+            VibexError::storage(
+                "remote_connectivity_settings_invalid",
+                "remote connectivity settings file is invalid",
+            )
+        })?;
         let mut settings: RemoteConnectivitySettingsV1 =
             serde_json::from_str(&encoded).map_err(|_| {
                 VibexError::storage(
@@ -563,21 +643,73 @@ impl RemoteConnectivityStore {
                 ));
             }
         }
-        let backup = self
-            .path
-            .with_file_name(format!("remote-access.invalid-{now_ms}.json"));
+        let backup = self.next_quarantine_backup_path(now_ms)?;
         fs::rename(&self.path, &backup).map_err(|error| {
             store_io_error("remote_connectivity_settings_quarantine_failed", error)
         })?;
         let metadata = fs::symlink_metadata(&backup).map_err(|error| {
             store_io_error("remote_connectivity_settings_quarantine_stat_failed", error)
         })?;
-        if metadata.is_file() {
+        if metadata.file_type().is_file() {
             enforce_private_permissions(&backup)?;
-        } else if metadata.is_dir() {
+        } else if metadata.file_type().is_dir() {
             enforce_private_directory_permissions(&backup)?;
         }
+        if let Some(parent) = backup.parent() {
+            prune_old_invalid_backups(parent, &backup);
+        }
         Ok(Some(backup))
+    }
+
+    fn next_quarantine_backup_path(&self, now_ms: i64) -> VibexResult<PathBuf> {
+        let first = self.path.with_file_name(format!(
+            "{INVALID_BACKUP_PREFIX}{now_ms}{INVALID_BACKUP_SUFFIX}"
+        ));
+        match fs::symlink_metadata(&first) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(first),
+            Ok(_) => {}
+            Err(error) => {
+                return Err(store_io_error(
+                    "remote_connectivity_settings_quarantine_stat_failed",
+                    error,
+                ));
+            }
+        }
+        for suffix in 1..=1_000_u32 {
+            let candidate = self.path.with_file_name(format!(
+                "{INVALID_BACKUP_PREFIX}{now_ms}-{suffix}{INVALID_BACKUP_SUFFIX}"
+            ));
+            match fs::symlink_metadata(&candidate) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+                Ok(_) => continue,
+                Err(error) => {
+                    return Err(store_io_error(
+                        "remote_connectivity_settings_quarantine_stat_failed",
+                        error,
+                    ));
+                }
+            }
+        }
+        for _ in 0..16 {
+            let candidate = self.path.with_file_name(format!(
+                "{INVALID_BACKUP_PREFIX}{now_ms}-{}{INVALID_BACKUP_SUFFIX}",
+                RequestId::new().into_string()
+            ));
+            match fs::symlink_metadata(&candidate) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+                Ok(_) => continue,
+                Err(error) => {
+                    return Err(store_io_error(
+                        "remote_connectivity_settings_quarantine_stat_failed",
+                        error,
+                    ));
+                }
+            }
+        }
+        Err(VibexError::storage(
+            "remote_connectivity_settings_quarantine_failed",
+            "remote connectivity settings quarantine backup name collided",
+        ))
     }
 }
 
@@ -4092,21 +4224,145 @@ fn store_io_error(code: &'static str, error: std::io::Error) -> VibexError {
 }
 
 #[cfg(unix)]
-fn enforce_private_permissions(path: &Path) -> VibexResult<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let metadata = fs::metadata(path)
-        .map_err(|error| store_io_error("remote_connectivity_settings_stat_failed", error))?;
+fn enforce_private_file_handle_permissions(
+    file: &File,
+    metadata: &fs::Metadata,
+) -> VibexResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
     if metadata.mode() & 0o077 != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
-            store_io_error("remote_connectivity_settings_permissions_failed", error)
-        })?;
+        loop {
+            // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `file`.
+            let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o600 as libc::mode_t) };
+            if rc == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(store_io_error(
+                "remote_connectivity_settings_permissions_failed",
+                error,
+            ));
+        }
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
+fn enforce_private_file_handle_permissions(
+    _file: &File,
+    _metadata: &fs::Metadata,
+) -> VibexResult<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn enforce_private_permissions(path: &Path) -> VibexResult<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .map_err(|error| store_io_error("remote_connectivity_settings_stat_failed", error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| store_io_error("remote_connectivity_settings_stat_failed", error))?;
+    if !metadata.file_type().is_file() {
+        return Err(VibexError::storage(
+            "remote_connectivity_settings_invalid",
+            "remote connectivity settings must be a regular file",
+        ));
+    }
+    enforce_private_file_handle_permissions(&file, &metadata)
+}
+
+#[cfg(not(unix))]
 fn enforce_private_permissions(_path: &Path) -> VibexResult<()> {
     Ok(())
+}
+
+fn parse_invalid_backup_order(file_name: &str) -> Option<(Option<i64>, u64)> {
+    let stem = file_name
+        .strip_prefix(INVALID_BACKUP_PREFIX)?
+        .strip_suffix(INVALID_BACKUP_SUFFIX)?;
+    if stem.is_empty() {
+        return None;
+    }
+    if let Ok(ts) = stem.parse::<i64>() {
+        return Some((Some(ts), 0));
+    }
+    let split_pos = if let Some(rest) = stem.strip_prefix('-') {
+        rest.find('-').map(|pos| pos + 1)
+    } else {
+        stem.find('-')
+    };
+    if let Some(pos) = split_pos
+        && let Ok(ts) = stem[..pos].parse::<i64>()
+    {
+        let seq = stem[pos + 1..].parse::<u64>().unwrap_or(u64::MAX);
+        return Some((Some(ts), seq));
+    }
+    Some((None, 0))
+}
+
+fn prune_old_invalid_backups(parent: &Path, newest_backup: &Path) {
+    struct InvalidBackupEntry {
+        path: PathBuf,
+        is_newest: bool,
+        parsed_ts: Option<i64>,
+        parsed_seq: u64,
+        modified: Option<std::time::SystemTime>,
+        file_name: String,
+    }
+
+    let Ok(read_dir) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut backups = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Some(file_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some((parsed_ts, parsed_seq)) = parse_invalid_backup_order(&file_name) else {
+            continue;
+        };
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        backups.push(InvalidBackupEntry {
+            is_newest: path == newest_backup,
+            path,
+            parsed_ts,
+            parsed_seq,
+            modified: metadata.modified().ok(),
+            file_name,
+        });
+    }
+    if backups.len() <= MAX_QUARANTINED_INVALID_BACKUPS {
+        return;
+    }
+    backups.sort_by(|left, right| {
+        right
+            .is_newest
+            .cmp(&left.is_newest)
+            .then_with(|| right.parsed_ts.cmp(&left.parsed_ts))
+            .then_with(|| right.parsed_seq.cmp(&left.parsed_seq))
+            .then_with(|| right.modified.cmp(&left.modified))
+            .then_with(|| right.file_name.cmp(&left.file_name))
+    });
+    for stale in backups.into_iter().skip(MAX_QUARANTINED_INVALID_BACKUPS) {
+        let _ = fs::remove_file(stale.path);
+    }
 }
 
 #[cfg(unix)]
@@ -4774,6 +5030,162 @@ mod tests {
         assert!(loaded.recovered_corrupt_state);
         assert!(!loaded.settings.desired_enabled);
         assert!(loaded.corrupt_backup_path.unwrap().exists());
+    }
+
+    #[test]
+    fn settings_load_rejects_symlinks_directories_fifos_and_oversized_files_and_tightens_mode() {
+        let directory = tempdir().unwrap();
+        let store = RemoteConnectivityStore::for_home(directory.path());
+
+        // Oversized (> 1 MiB) regular file is rejected as invalid and quarantined.
+        let oversized = File::create(store.path()).unwrap();
+        oversized
+            .set_len((MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES as u64) + 1)
+            .unwrap();
+        drop(oversized);
+        assert_eq!(
+            store.load().unwrap_err().code,
+            "remote_connectivity_settings_invalid"
+        );
+        let recovered = store.load_or_default(100).unwrap();
+        assert!(recovered.recovered_corrupt_state);
+        assert!(recovered.corrupt_backup_path.unwrap().exists());
+
+        // Directory at settings path is rejected as invalid.
+        fs::create_dir(store.path()).unwrap();
+        assert_eq!(
+            store.load().unwrap_err().code,
+            "remote_connectivity_settings_invalid"
+        );
+        fs::remove_dir(store.path()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+            // Symlink at settings path is rejected via O_NOFOLLOW without tightening target.
+            let target = directory.path().join("external-settings.json");
+            let valid = RemoteConnectivitySettingsV1::default();
+            fs::write(&target, serde_json::to_vec(&valid).unwrap()).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&target, store.path()).unwrap();
+            assert_eq!(
+                store.load().unwrap_err().code,
+                "remote_connectivity_settings_invalid"
+            );
+            assert_eq!(
+                fs::metadata(&target).unwrap().mode() & 0o777,
+                0o644,
+                "rejected symlink must not chmod its target"
+            );
+            fs::remove_file(store.path()).unwrap();
+
+            // FIFO at settings path fails immediately via O_NONBLOCK without hanging.
+            let c_path = CString::new(store.path().as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            assert_eq!(
+                store.load().unwrap_err().code,
+                "remote_connectivity_settings_invalid"
+            );
+            fs::remove_file(store.path()).unwrap();
+
+            // Valid regular file with loose 0o644 permissions is loaded and tightened to 0o600 via fchmod.
+            fs::write(store.path(), serde_json::to_vec(&valid).unwrap()).unwrap();
+            fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+            let loaded = store.load().unwrap().expect("regular settings should load");
+            assert_eq!(loaded, valid);
+            assert_eq!(fs::metadata(store.path()).unwrap().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn quarantine_invalid_avoids_collisions_and_prunes_to_latest_five_backups() {
+        let directory = tempdir().unwrap();
+        let store = RemoteConnectivityStore::for_home(directory.path());
+
+        // First quarantine at timestamp 500 uses the primary filename.
+        fs::write(store.path(), b"corrupt-a").unwrap();
+        let first = store
+            .load_or_default(500)
+            .unwrap()
+            .corrupt_backup_path
+            .unwrap();
+        assert_eq!(
+            first.file_name().and_then(|name| name.to_str()),
+            Some("remote-access.invalid-500.json")
+        );
+
+        // Second quarantine at the SAME timestamp 500 disambiguates instead of overwriting.
+        fs::write(store.path(), b"corrupt-b").unwrap();
+        let second = store
+            .load_or_default(500)
+            .unwrap()
+            .corrupt_backup_path
+            .unwrap();
+        assert_eq!(
+            second.file_name().and_then(|name| name.to_str()),
+            Some("remote-access.invalid-500-1.json")
+        );
+        assert_eq!(fs::read(&first).unwrap(), b"corrupt-a");
+        assert_eq!(fs::read(&second).unwrap(), b"corrupt-b");
+
+        // Pre-existing directory at remote-access.invalid-600.json does not collide or get deleted.
+        let blocking_dir = directory.path().join("remote-access.invalid-600.json");
+        fs::create_dir(&blocking_dir).unwrap();
+        fs::write(store.path(), b"corrupt-c").unwrap();
+        let third = store
+            .load_or_default(600)
+            .unwrap()
+            .corrupt_backup_path
+            .unwrap();
+        assert_eq!(
+            third.file_name().and_then(|name| name.to_str()),
+            Some("remote-access.invalid-600-1.json")
+        );
+        assert!(blocking_dir.is_dir());
+
+        // Additional quarantines prune older regular-file invalid backups to at most 5 retained.
+        for ts in [700_i64, 800, 900, 1000, 1100] {
+            fs::write(store.path(), format!("corrupt-{ts}")).unwrap();
+            let backup = store
+                .load_or_default(ts)
+                .unwrap()
+                .corrupt_backup_path
+                .unwrap();
+            assert!(backup.is_file());
+        }
+
+        let mut remaining_files: Vec<String> = fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                fs::symlink_metadata(entry.path())
+                    .map(|meta| meta.file_type().is_file())
+                    .unwrap_or(false)
+            })
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter(|name| {
+                name.starts_with(INVALID_BACKUP_PREFIX) && name.ends_with(INVALID_BACKUP_SUFFIX)
+            })
+            .collect();
+        remaining_files.sort();
+        assert_eq!(
+            remaining_files,
+            vec![
+                "remote-access.invalid-1000.json",
+                "remote-access.invalid-1100.json",
+                "remote-access.invalid-700.json",
+                "remote-access.invalid-800.json",
+                "remote-access.invalid-900.json",
+            ]
+        );
+        assert!(
+            blocking_dir.is_dir(),
+            "pruning must only delete regular files, never directories"
+        );
     }
 
     #[test]

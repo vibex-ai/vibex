@@ -63,9 +63,10 @@ impl AgentLimitNoticeTracker {
         if quota.status != AgentQuotaStatus::Available {
             return Vec::new();
         }
-        let Ok(mut state_map) = self.windows.lock() else {
-            return Vec::new();
-        };
+        let mut state_map = self
+            .windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let account_key = quota
             .account_label
@@ -264,5 +265,24 @@ mod tests {
         );
         assert_eq!(other_account.len(), 1);
         assert_eq!(other_account[0].kind, AgentQuotaLimitNoticeKind::Warning90);
+    }
+
+    #[test]
+    fn tracker_recovers_poisoned_windows_mutex() {
+        let tracker = std::sync::Arc::new(AgentLimitNoticeTracker::new());
+        let poison = std::sync::Arc::clone(&tracker);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.windows.lock().unwrap();
+            panic!("poison agent limit notices mutex");
+        })
+        .join();
+        assert!(tracker.windows.is_poisoned());
+
+        let notices = tracker.observe_at(
+            &quota_with_usage("claude", Some("c@example.com"), 93.0, Some(10_000)),
+            8_000,
+        );
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, AgentQuotaLimitNoticeKind::Warning90);
     }
 }

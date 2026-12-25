@@ -1695,6 +1695,10 @@ struct SkillBundle {
 /// counted in one summary line, so the reader still learns that something was
 /// left out.
 const MAX_SKILL_MARKET_SKIPPED_REPORTS: usize = 64;
+/// Maximum decompressed tar stream size read when scanning a Skill repository archive.
+const MAX_SKILL_MARKET_DECOMPRESSED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of tar entries scanned in a Skill repository archive.
+const MAX_SKILL_MARKET_ARCHIVE_SCAN_ENTRIES: usize = 65_536;
 
 /// Record one file that will not be written, up to the report ceiling.
 ///
@@ -1719,6 +1723,20 @@ fn skill_folder_from_archive(
     archive: &[u8],
     slug: &str,
 ) -> VibexResult<(Option<String>, Vec<SkillBundleFile>, Vec<String>)> {
+    skill_folder_from_archive_with_limits(
+        archive,
+        slug,
+        MAX_SKILL_MARKET_DECOMPRESSED_ARCHIVE_BYTES,
+        MAX_SKILL_MARKET_ARCHIVE_SCAN_ENTRIES,
+    )
+}
+
+fn skill_folder_from_archive_with_limits(
+    archive: &[u8],
+    slug: &str,
+    max_decompressed_bytes: u64,
+    max_scan_entries: usize,
+) -> VibexResult<(Option<String>, Vec<SkillBundleFile>, Vec<String>)> {
     if !archive.starts_with(&[0x1f, 0x8b]) {
         return Err(VibexError::provider(
             "market_skill_bundle_invalid",
@@ -1726,7 +1744,8 @@ fn skill_folder_from_archive(
         ));
     }
     let reader = std::io::Cursor::new(archive);
-    let decoder = flate2::read::GzDecoder::new(reader);
+    let decoder =
+        flate2::read::GzDecoder::new(reader).take(max_decompressed_bytes.saturating_add(1));
     let mut tar = tar::Archive::new(decoder);
     let wanted = slug.trim().trim_matches('/');
 
@@ -1736,129 +1755,153 @@ fn skill_folder_from_archive(
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
     let mut folder: Option<String> = None;
+    let mut scanned_entries = 0usize;
 
-    let entries = tar
-        .entries()
-        .map_err(|error| VibexError::provider("market_skill_bundle_invalid", error.to_string()))?;
-    for entry in entries {
-        let mut entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
+    {
+        let entries = tar.entries().map_err(|error| {
+            VibexError::provider("market_skill_bundle_invalid", error.to_string())
+        })?;
+        for entry in entries {
+            scanned_entries = scanned_entries.saturating_add(1);
+            if scanned_entries > max_scan_entries {
+                return Err(VibexError::provider(
+                    "market_skill_bundle_invalid",
+                    format!(
+                        "the repository archive exceeded the {max_scan_entries} entry scan limit"
+                    ),
+                ));
+            }
+            let mut entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    record_skipped(
+                        &mut skipped,
+                        &mut omitted,
+                        format!("an entry could not be read: {error}"),
+                    );
+                    break;
+                }
+            };
+            if !entry.header().entry_type().is_file() {
+                // Links and directories are not part of a Skill folder the way a
+                // published one is written: a link would point outside it.
+                continue;
+            }
+            let raw = match entry.path() {
+                Ok(path) => path.to_string_lossy().replace('\\', "/"),
+                Err(error) => {
+                    record_skipped(
+                        &mut skipped,
+                        &mut omitted,
+                        format!("an entry has no usable name: {error}"),
+                    );
+                    continue;
+                }
+            };
+            // The archive wraps everything in one top folder named after the ref,
+            // which is not part of the folder the Skill will be written as.
+            let Some((_, rest)) = raw.split_once('/') else {
+                continue;
+            };
+            if !is_inside_skill(rest, wanted, &mut folder) {
+                continue;
+            }
+            let Some(path) = bundle_entry_path(rest) else {
                 record_skipped(
                     &mut skipped,
                     &mut omitted,
-                    format!("an entry could not be read: {error}"),
+                    format!("{rest}: the entry is not a file inside the Skill folder"),
                 );
                 continue;
+            };
+            let path = path
+                .strip_prefix(folder.as_deref().unwrap_or_default())
+                .map(|rest| rest.trim_start_matches('/'))
+                .unwrap_or(path.as_str())
+                .to_string();
+            if path.is_empty() {
+                continue;
             }
-        };
-        if !entry.header().entry_type().is_file() {
-            // Links and directories are not part of a Skill folder the way a
-            // published one is written: a link would point outside it.
-            continue;
-        }
-        let raw = match entry.path() {
-            Ok(path) => path.to_string_lossy().replace('\\', "/"),
-            Err(error) => {
+            if entry.size() > MAX_SKILL_MARKET_BUNDLE_FILE_BYTES {
                 record_skipped(
                     &mut skipped,
                     &mut omitted,
-                    format!("an entry has no usable name: {error}"),
+                    format!(
+                        "{path}: larger than the {MAX_SKILL_MARKET_BUNDLE_FILE_BYTES} byte file limit"
+                    ),
                 );
                 continue;
             }
-        };
-        // The archive wraps everything in one top folder named after the ref,
-        // which is not part of the folder the Skill will be written as.
-        let Some((_, rest)) = raw.split_once('/') else {
-            continue;
-        };
-        if !is_inside_skill(rest, wanted, &mut folder) {
-            continue;
+            if files.len() >= MAX_SKILL_MARKET_BUNDLE_FILES {
+                record_skipped(
+                    &mut skipped,
+                    &mut omitted,
+                    format!(
+                        "{path}: the bundle already carries {MAX_SKILL_MARKET_BUNDLE_FILES} files"
+                    ),
+                );
+                continue;
+            }
+            if total_bytes >= MAX_SKILL_MARKET_BUNDLE_BYTES {
+                record_skipped(
+                    &mut skipped,
+                    &mut omitted,
+                    format!(
+                        "{path}: the bundle already carries {MAX_SKILL_MARKET_BUNDLE_BYTES} bytes"
+                    ),
+                );
+                continue;
+            }
+            let limit =
+                MAX_SKILL_MARKET_BUNDLE_FILE_BYTES.min(MAX_SKILL_MARKET_BUNDLE_BYTES - total_bytes);
+            let mut body = Vec::new();
+            if std::io::Read::take(&mut entry, limit + 1)
+                .read_to_end(&mut body)
+                .is_err()
+            {
+                record_skipped(
+                    &mut skipped,
+                    &mut omitted,
+                    format!("{path}: the entry could not be decompressed"),
+                );
+                continue;
+            }
+            if body.len() as u64 > limit {
+                record_skipped(
+                    &mut skipped,
+                    &mut omitted,
+                    format!("{path}: larger than the size a Skill may carry"),
+                );
+                continue;
+            }
+            let Ok(content) = String::from_utf8(body) else {
+                record_skipped(
+                    &mut skipped,
+                    &mut omitted,
+                    format!("{path}: not UTF-8 text and was not installed"),
+                );
+                continue;
+            };
+            let bytes = content.len() as u64;
+            total_bytes += bytes;
+            if SKILL_BUNDLE_MANIFEST_NAMES.contains(&path.as_str()) {
+                manifest = Some(content);
+            } else {
+                files.push(SkillBundleFile {
+                    path,
+                    content,
+                    bytes,
+                });
+            }
         }
-        let Some(path) = bundle_entry_path(rest) else {
-            record_skipped(
-                &mut skipped,
-                &mut omitted,
-                format!("{rest}: the entry is not a file inside the Skill folder"),
-            );
-            continue;
-        };
-        let path = path
-            .strip_prefix(folder.as_deref().unwrap_or_default())
-            .map(|rest| rest.trim_start_matches('/'))
-            .unwrap_or(path.as_str())
-            .to_string();
-        if path.is_empty() {
-            continue;
-        }
-        if entry.size() > MAX_SKILL_MARKET_BUNDLE_FILE_BYTES {
-            record_skipped(
-                &mut skipped,
-                &mut omitted,
-                format!(
-                    "{path}: larger than the {MAX_SKILL_MARKET_BUNDLE_FILE_BYTES} byte file limit"
-                ),
-            );
-            continue;
-        }
-        if files.len() >= MAX_SKILL_MARKET_BUNDLE_FILES {
-            record_skipped(
-                &mut skipped,
-                &mut omitted,
-                format!("{path}: the bundle already carries {MAX_SKILL_MARKET_BUNDLE_FILES} files"),
-            );
-            continue;
-        }
-        if total_bytes >= MAX_SKILL_MARKET_BUNDLE_BYTES {
-            record_skipped(
-                &mut skipped,
-                &mut omitted,
-                format!("{path}: the bundle already carries {MAX_SKILL_MARKET_BUNDLE_BYTES} bytes"),
-            );
-            continue;
-        }
-        let limit =
-            MAX_SKILL_MARKET_BUNDLE_FILE_BYTES.min(MAX_SKILL_MARKET_BUNDLE_BYTES - total_bytes);
-        let mut body = Vec::new();
-        if std::io::Read::take(&mut entry, limit + 1)
-            .read_to_end(&mut body)
-            .is_err()
-        {
-            record_skipped(
-                &mut skipped,
-                &mut omitted,
-                format!("{path}: the entry could not be decompressed"),
-            );
-            continue;
-        }
-        if body.len() as u64 > limit {
-            record_skipped(
-                &mut skipped,
-                &mut omitted,
-                format!("{path}: larger than the size a Skill may carry"),
-            );
-            continue;
-        }
-        let Ok(content) = String::from_utf8(body) else {
-            record_skipped(
-                &mut skipped,
-                &mut omitted,
-                format!("{path}: not UTF-8 text and was not installed"),
-            );
-            continue;
-        };
-        let bytes = content.len() as u64;
-        total_bytes += bytes;
-        if SKILL_BUNDLE_MANIFEST_NAMES.contains(&path.as_str()) {
-            manifest = Some(content);
-        } else {
-            files.push(SkillBundleFile {
-                path,
-                content,
-                bytes,
-            });
-        }
+    }
+    if tar.into_inner().limit() == 0 {
+        return Err(VibexError::provider(
+            "market_skill_bundle_invalid",
+            format!(
+                "the repository archive exceeded the {max_decompressed_bytes} byte decompressed size limit"
+            ),
+        ));
     }
     if omitted > 0 {
         skipped.push(format!("{omitted} more files were not installed"));
@@ -4074,6 +4117,90 @@ mod tests {
         let error =
             skill_folder_from_archive(b"{\"sourceRef\":\"public-github\"}", "demo").unwrap_err();
         assert!(error.code.starts_with("market_skill"));
+    }
+
+    #[test]
+    fn skill_folder_from_archive_rejects_decompressed_bomb_and_excessive_entries() {
+        use flate2::write::GzEncoder;
+
+        assert_eq!(
+            MAX_SKILL_MARKET_DECOMPRESSED_ARCHIVE_BYTES,
+            256 * 1024 * 1024
+        );
+        assert_eq!(MAX_SKILL_MARKET_ARCHIVE_SCAN_ENTRIES, 65_536);
+
+        // 1. A skipped sibling file that expands past the decompressed stream ceiling is rejected.
+        let mut bomb_bytes = Vec::new();
+        {
+            let encoder = GzEncoder::new(&mut bomb_bytes, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            for (path, content) in [
+                ("repo-HEAD/skills/demo/SKILL.md", b"manifest".to_vec()),
+                ("repo-HEAD/unrelated/zeros.bin", vec![0u8; 256 * 1024]),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, content.as_slice())
+                    .unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let bomb_err = skill_folder_from_archive_with_limits(&bomb_bytes, "demo", 64 * 1024, 1_024)
+            .unwrap_err();
+        assert_eq!(bomb_err.code, "market_skill_bundle_invalid");
+
+        // The same archive succeeds when within the decompressed stream budget.
+        let (manifest, _, _) =
+            skill_folder_from_archive_with_limits(&bomb_bytes, "demo", 512 * 1024, 1_024).unwrap();
+        assert_eq!(manifest.as_deref(), Some("manifest"));
+
+        // 2. Archives exceeding the scanned entry cap are rejected before stalling.
+        let mut many_entries_bytes = Vec::new();
+        {
+            let encoder = GzEncoder::new(&mut many_entries_bytes, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            for idx in 0..16 {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(1);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("repo-HEAD/other/{idx}.txt"), &b"a"[..])
+                    .unwrap();
+            }
+            let mut skill_header = tar::Header::new_gnu();
+            skill_header.set_size(8);
+            skill_header.set_mode(0o644);
+            skill_header.set_cksum();
+            builder
+                .append_data(
+                    &mut skill_header,
+                    "repo-HEAD/skills/demo/SKILL.md",
+                    &b"manifest"[..],
+                )
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let entries_err = skill_folder_from_archive_with_limits(
+            &many_entries_bytes,
+            "demo",
+            MAX_SKILL_MARKET_DECOMPRESSED_ARCHIVE_BYTES,
+            10,
+        )
+        .unwrap_err();
+        assert_eq!(entries_err.code, "market_skill_bundle_invalid");
+
+        let (manifest, _, _) = skill_folder_from_archive_with_limits(
+            &many_entries_bytes,
+            "demo",
+            MAX_SKILL_MARKET_DECOMPRESSED_ARCHIVE_BYTES,
+            17,
+        )
+        .unwrap();
+        assert_eq!(manifest.as_deref(), Some("manifest"));
     }
 
     /// A document as it would arrive back on an install request.

@@ -3622,6 +3622,13 @@ fn parse_verify_result(reply: &Value) -> EngineVerifyResult {
     }
 }
 
+/// Maximum stdout bytes captured from a single short-lived driver invocation.
+/// Large enough for high-DPI PNG screenshots while preventing unbounded OOM.
+const MAX_DRIVER_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum stderr bytes retained from a single short-lived driver invocation;
+/// excess bytes are drained to EOF so the child never deadlocks on the pipe.
+const MAX_DRIVER_STDERR_BYTES: usize = 1024 * 1024;
+
 /// Runs one short-lived driver invocation to completion or its deadline.
 ///
 /// The driver's front binary starts the pinned release as a child of its own
@@ -3631,13 +3638,75 @@ fn parse_verify_result(reply: &Value) -> EngineVerifyResult {
 /// process left the release binary orphaned, still waiting on the daemon, for
 /// minutes after every timeout.
 ///
-/// Both streams are captured, as `Command::output` does.
+/// Both streams are captured under explicit memory bounds so a runaway driver
+/// cannot exhaust RAM or deadlock on stderr, and timed-out / aborted leaders
+/// are always killed and reaped so no zombie is leaked.
 async fn output_within(
-    mut command: Command,
+    command: Command,
     deadline: Duration,
 ) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    output_within_limits(
+        command,
+        deadline,
+        MAX_DRIVER_STDOUT_BYTES,
+        MAX_DRIVER_STDERR_BYTES,
+    )
+    .await
+}
+
+async fn read_stdout_bounded<R>(mut stream: R, max_bytes: usize) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     use tokio::io::AsyncReadExt;
 
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        let read = match stream.read(&mut chunk).await {
+            Ok(0) => return Ok(bytes),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if bytes.len().saturating_add(read) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("desktop driver stdout exceeded {max_bytes} byte limit"),
+            ));
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+}
+
+async fn read_stderr_capped<R>(mut stream: R, max_bytes: usize) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        let read = match stream.read(&mut chunk).await {
+            Ok(0) => return Ok(bytes),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        if remaining > 0 {
+            bytes.extend_from_slice(&chunk[..read.min(remaining)]);
+        }
+    }
+}
+
+async fn output_within_limits(
+    mut command: Command,
+    deadline: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
@@ -3649,18 +3718,16 @@ async fn output_within(
     let stderr = child.stderr.take();
     let collected = tokio::time::timeout(deadline, async {
         let read_stdout = async {
-            let mut bytes = Vec::new();
-            if let Some(mut stream) = stdout {
-                stream.read_to_end(&mut bytes).await?;
+            match stdout {
+                Some(stream) => read_stdout_bounded(stream, max_stdout_bytes).await,
+                None => Ok(Vec::new()),
             }
-            Ok::<_, std::io::Error>(bytes)
         };
         let read_stderr = async {
-            let mut bytes = Vec::new();
-            if let Some(mut stream) = stderr {
-                stream.read_to_end(&mut bytes).await?;
+            match stderr {
+                Some(stream) => read_stderr_capped(stream, max_stderr_bytes).await,
+                None => Ok(Vec::new()),
             }
-            Ok::<_, std::io::Error>(bytes)
         };
         let (status, stdout, stderr) = tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
         Ok(std::process::Output {
@@ -3670,13 +3737,17 @@ async fn output_within(
         })
     })
     .await;
-    // The leader has not been reaped when the deadline passes — nothing waited
-    // it to completion — so the group id it lends still names this group.
-    #[cfg(unix)]
-    if collected.is_err()
-        && let Some(leader) = child.id()
-    {
-        kill_process_group(leader);
+    // Whenever timeout elapsed or `try_join!` aborted before `child.wait()`
+    // finished (for example when stdout exceeded its cap), kill the entire
+    // process group plus the leader and always await `child.wait()` so no
+    // child or zombie is leaked.
+    if matches!(collected, Err(_) | Ok(Err(_))) {
+        #[cfg(unix)]
+        if let Some(leader) = child.id() {
+            kill_process_group(leader);
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
     }
     collected
 }
@@ -6148,5 +6219,112 @@ exit 1
             "socket path must remain under 100 bytes: {}",
             socket.display()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_within_reaps_timed_out_leader_without_zombie_and_kills_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader_pid_file = dir.path().join("leader.pid");
+        let child_pid_file = dir.path().join("child.pid");
+        let leader_path = leader_pid_file.to_string_lossy().replace('\'', "'\\''");
+        let child_path = child_pid_file.to_string_lossy().replace('\'', "'\\''");
+
+        let script =
+            format!("echo $$ > '{leader_path}'; sleep 30 <&- & echo $! > '{child_path}'; wait");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &script]).stdin(Stdio::null());
+
+        let result = output_within(command, Duration::from_millis(250)).await;
+        assert!(result.is_err(), "sleeping command must time out");
+
+        let leader_pid: libc::pid_t = std::fs::read_to_string(&leader_pid_file)
+            .expect("leader pid recorded")
+            .trim()
+            .parse()
+            .expect("valid leader pid");
+        let grandchild_pid: libc::pid_t = std::fs::read_to_string(&child_pid_file)
+            .expect("grandchild pid recorded")
+            .trim()
+            .parse()
+            .expect("valid grandchild pid");
+
+        // Leader was awaited via `child.wait().await`, so it must be completely reaped
+        // (neither alive nor lingering as a zombie).
+        // SAFETY: signal 0 only checks process existence; pid was our own child.
+        let leader_rc = unsafe { libc::kill(leader_pid, 0) };
+        assert!(
+            leader_rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+            "timed-out leader {leader_pid} must be reaped with no zombie left behind"
+        );
+
+        // Grandchild in the process group must also terminate promptly.
+        let mut grandchild_gone = false;
+        for _ in 0..50 {
+            // SAFETY: signal 0 only checks whether grandchild pid still exists.
+            let rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                grandchild_gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !grandchild_gone {
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            grandchild_gone,
+            "grandchild {grandchild_pid} should have been killed with the process group"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_within_caps_stderr_without_deadlock_and_rejects_oversized_stdout() {
+        assert_eq!(MAX_DRIVER_STDOUT_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_DRIVER_STDERR_BYTES, 1024 * 1024);
+
+        // 1. Excess stderr (192 KiB > 32 KiB cap) is drained to EOF without deadlock.
+        let chunk_1k = "E".repeat(1024);
+        let stderr_script = format!(
+            "i=0; while [ $i -lt 192 ]; do printf '%s' '{chunk_1k}' >&2; i=$((i+1)); done; printf 'ok'"
+        );
+        let mut stderr_cmd = Command::new("/bin/sh");
+        stderr_cmd.args(["-c", &stderr_script]).stdin(Stdio::null());
+        let output = output_within_limits(stderr_cmd, Duration::from_secs(5), 64 * 1024, 32 * 1024)
+            .await
+            .expect("stderr drain should finish before deadline")
+            .expect("stderr drain should succeed");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok");
+        assert_eq!(output.stderr.len(), 32 * 1024);
+        assert!(output.stderr.iter().all(|&byte| byte == b'E'));
+
+        // 2. Oversized stdout fails immediately with InvalidData and reaps the child.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("stdout-overflow.pid");
+        let pid_path = pid_file.to_string_lossy().replace('\'', "'\\''");
+        let stdout_script =
+            format!("echo $$ > '{pid_path}'; while :; do printf '%s' '{chunk_1k}'; done");
+        let mut stdout_cmd = Command::new("/bin/sh");
+        stdout_cmd.args(["-c", &stdout_script]).stdin(Stdio::null());
+        let err = output_within_limits(stdout_cmd, Duration::from_secs(5), 16 * 1024, 32 * 1024)
+            .await
+            .expect("stdout overflow must fail before timeout")
+            .expect_err("oversized stdout must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>()
+        {
+            // SAFETY: signal 0 checks that the aborted child was killed and reaped.
+            let rc = unsafe { libc::kill(pid, 0) };
+            assert!(
+                rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+                "aborted stdout-overflow child {pid} must be killed and reaped"
+            );
+        }
     }
 }

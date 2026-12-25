@@ -302,6 +302,13 @@ impl ComputerRuntime {
         self.unavailable.lock().await.clone()
     }
 
+    fn saved_launch_inputs(&self) -> Option<ComputerLaunchInputs> {
+        self.launch
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Starts the engine helper and the loopback MCP endpoint.
     ///
     /// Called once, after the runtime's own services are up. Every failure here
@@ -311,12 +318,13 @@ impl ComputerRuntime {
         sidecar_command: Option<PathBuf>,
         headless: bool,
     ) -> VibexResult<()> {
-        if let Ok(mut slot) = self.launch.write() {
-            *slot = Some(ComputerLaunchInputs {
-                sidecar_command: sidecar_command.clone(),
-                headless,
-            });
-        }
+        *self
+            .launch
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ComputerLaunchInputs {
+            sidecar_command: sidecar_command.clone(),
+            headless,
+        });
         if !self.service.runtime_settings().enabled {
             self.mark_unavailable(
                 ComputerUnavailableReason::FeatureDisabled,
@@ -875,7 +883,7 @@ impl ComputerRuntime {
             return Ok(());
         }
         *self.unavailable.lock().await = None;
-        let inputs = self.launch.read().ok().and_then(|slot| slot.clone());
+        let inputs = self.saved_launch_inputs();
         let Some(inputs) = inputs else {
             return Ok(());
         };
@@ -1154,9 +1162,7 @@ impl ComputerRuntime {
         let command = match driver_install_pinned_command(platform, version) {
             Some(command) => command,
             None => {
-                if endpoint_was_running
-                    && let Some(inputs) = self.launch.read().ok().and_then(|slot| slot.clone())
-                {
+                if endpoint_was_running && let Some(inputs) = self.saved_launch_inputs() {
                     self.start_engine(inputs.sidecar_command).await;
                 }
                 let state = DriverState::InstallFailed {
@@ -1180,9 +1186,7 @@ impl ComputerRuntime {
                 self.finalize_driver_after_install().await
             }
             Err(detail) => {
-                if endpoint_was_running
-                    && let Some(inputs) = self.launch.read().ok().and_then(|slot| slot.clone())
-                {
+                if endpoint_was_running && let Some(inputs) = self.saved_launch_inputs() {
                     self.start_engine(inputs.sidecar_command).await;
                 }
                 DriverState::InstallFailed { detail }
@@ -1276,9 +1280,7 @@ impl ComputerRuntime {
                 detected
             }
             Err(detail) => {
-                if endpoint_was_running
-                    && let Some(inputs) = self.launch.read().ok().and_then(|slot| slot.clone())
-                {
+                if endpoint_was_running && let Some(inputs) = self.saved_launch_inputs() {
                     self.start_engine(inputs.sidecar_command).await;
                 }
                 DriverState::InstallFailed { detail }
@@ -1295,7 +1297,7 @@ impl ComputerRuntime {
                 responsive: true, ..
             } => {
                 if self.endpoint_url.lock().await.is_some()
-                    && let Some(inputs) = self.launch.read().ok().and_then(|slot| slot.clone())
+                    && let Some(inputs) = self.saved_launch_inputs()
                 {
                     self.service.shutdown_engine().await;
                     *self.helper.lock().await = None;
@@ -1457,10 +1459,12 @@ impl StreamDrainHandle {
             task.abort();
             let _ = task.await;
         }
-        self.captured
-            .lock()
-            .map(|mut buf| std::mem::take(&mut *buf))
-            .unwrap_or_default()
+        std::mem::take(
+            &mut *self
+                .captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     async fn abort_and_wait(&mut self) {
@@ -1491,11 +1495,12 @@ async fn drain_stream_bounded<R>(
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => return,
             Ok(read) => {
-                if let Ok(mut output) = captured.lock() {
-                    let remaining = max_bytes.saturating_sub(output.len());
-                    if remaining > 0 {
-                        output.extend_from_slice(&chunk[..read.min(remaining)]);
-                    }
+                let mut output = captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let remaining = max_bytes.saturating_sub(output.len());
+                if remaining > 0 {
+                    output.extend_from_slice(&chunk[..read.min(remaining)]);
                 }
             }
         }
@@ -2569,6 +2574,26 @@ mod tests {
         let stored = captured.lock().unwrap();
         assert_eq!(stored.len(), DRIVER_INSTALL_MAX_OUTPUT_BYTES);
         assert!(stored.iter().all(|&byte| byte == b'z'));
+    }
+
+    #[tokio::test]
+    async fn stream_drain_handle_recovers_poisoned_capture_mutex() {
+        let captured = Arc::new(std::sync::Mutex::new(b"seed:".to_vec()));
+        let poison = Arc::clone(&captured);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison captured buffer");
+        })
+        .join();
+        assert!(captured.is_poisoned());
+
+        drain_stream_bounded(std::io::Cursor::new(b"ok"), Arc::clone(&captured), 64).await;
+        let mut handle = StreamDrainHandle {
+            task: None,
+            captured,
+        };
+        let drained = handle.finish_with_grace(Duration::from_millis(50)).await;
+        assert_eq!(drained, b"seed:ok");
     }
 
     #[test]

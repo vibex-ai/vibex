@@ -43,12 +43,10 @@ impl DesktopRuntimeFacade for FixtureDesktopRuntime {
     }
 
     async fn list_sessions(&self, include_archived: bool) -> Result<Vec<AgentSession>, VibexError> {
-        let sessions = self.sessions.read().map_err(|_| {
-            VibexError::process(
-                "fixture_runtime_poisoned",
-                "fixture session state is unavailable",
-            )
-        })?;
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(sessions
             .iter()
             .filter(|session| include_archived || session.archived_at_ms.is_none())
@@ -62,12 +60,7 @@ impl DesktopRuntimeFacade for FixtureDesktopRuntime {
     ) -> Result<TimelinePage, VibexError> {
         self.timelines
             .read()
-            .map_err(|_| {
-                VibexError::process(
-                    "fixture_runtime_poisoned",
-                    "fixture timeline state is unavailable",
-                )
-            })?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&request.session_id)
             .cloned()
             .ok_or_else(|| {
@@ -95,5 +88,38 @@ mod tests {
         assert!(runtime.list_sessions(false).await.unwrap().is_empty());
         runtime.shutdown().await.unwrap();
         assert_eq!(events.recv().await.unwrap(), DesktopEvent::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn fixture_recovers_poisoned_session_and_timeline_locks() {
+        let runtime = FixtureDesktopRuntime::new(Vec::new(), Vec::new());
+        let poison_sessions = Arc::clone(&runtime);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_sessions.sessions.write().unwrap();
+            panic!("poison fixture sessions lock");
+        })
+        .join();
+        let poison_timelines = Arc::clone(&runtime);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_timelines.timelines.write().unwrap();
+            panic!("poison fixture timelines lock");
+        })
+        .join();
+        assert!(runtime.sessions.is_poisoned());
+        assert!(runtime.timelines.is_poisoned());
+
+        assert!(runtime.list_sessions(false).await.unwrap().is_empty());
+        let missing = runtime
+            .fetch_timeline(FetchTimelineRequest {
+                session_id: VibexSessionId::new(),
+                after_sequence: None,
+                before_sequence: None,
+                limit: 20,
+                max_turns: None,
+                max_bytes: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "fixture_timeline_missing");
     }
 }

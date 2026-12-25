@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::File,
+    fs::OpenOptions,
     io::Read,
     path::{Path, PathBuf},
     sync::{
@@ -23,36 +23,147 @@ pub const PDFIUM_RENDER_VERSION: &str = "0.9.3";
 pub const DEFAULT_PDF_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_PDF_CACHE_PAGE_LIMIT: usize = 12;
 pub const MAX_PDF_SOURCE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PDF_INITIAL_CAPACITY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PDF_PAGES: usize = 10_000;
 pub const PDF_PAGE_OVERSCAN: usize = 1;
 
+#[cfg(unix)]
+const fn unix_o_nonblock_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0x0800
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )
+    )))]
+    {
+        0
+    }
+}
+
 pub fn read_pdf_source(path: impl AsRef<Path>) -> VibexResult<Vec<u8>> {
     let path = path.as_ref();
-    let metadata = std::fs::metadata(path).map_err(|_| {
+    let pre_meta = std::fs::metadata(path).map_err(|_| {
         VibexError::storage(
             "pdf_source_metadata_failed",
             "PDF document metadata could not be read",
         )
         .with_recovery_hint("Choose the document again or use the system-open action")
     })?;
-    if metadata.len() == 0 || metadata.len() > MAX_PDF_SOURCE_BYTES as u64 {
+    if !pre_meta.is_file() {
+        return Err(VibexError::validation(
+            "pdf_source_not_regular_file",
+            "PDF document must be a regular file",
+        )
+        .with_recovery_hint("Choose a regular PDF file or use the system-open action"));
+    }
+    if !(1..=MAX_PDF_SOURCE_BYTES as u64).contains(&pre_meta.len()) {
         return Err(VibexError::validation(
             "pdf_source_size_invalid",
             "PDF document is empty or exceeds the source size limit",
         ));
     }
-    let file = File::open(path).map_err(|_| {
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let nonblock = unix_o_nonblock_flag();
+        if nonblock != 0 {
+            options.custom_flags(nonblock);
+        }
+    }
+    let file = options.open(path).map_err(|_| {
         VibexError::storage("pdf_source_read_failed", "PDF document could not be read")
             .with_recovery_hint("Choose the document again or use the system-open action")
     })?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let opened_meta = file.metadata().map_err(|_| {
+        VibexError::storage(
+            "pdf_source_metadata_failed",
+            "PDF document metadata could not be read",
+        )
+        .with_recovery_hint("Choose the document again or use the system-open action")
+    })?;
+    if !opened_meta.is_file() {
+        return Err(VibexError::validation(
+            "pdf_source_not_regular_file",
+            "PDF document must be a regular file",
+        )
+        .with_recovery_hint("Choose a regular PDF file or use the system-open action"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_meta.dev(), pre_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(VibexError::storage(
+                "pdf_source_read_failed",
+                "PDF document changed while opening",
+            )
+            .with_recovery_hint("Choose the document again or use the system-open action"));
+        }
+    }
+    if !(1..=MAX_PDF_SOURCE_BYTES as u64).contains(&opened_meta.len()) {
+        return Err(VibexError::validation(
+            "pdf_source_size_invalid",
+            "PDF document is empty or exceeds the source size limit",
+        ));
+    }
+
+    let initial_capacity = usize::try_from(opened_meta.len())
+        .unwrap_or(MAX_PDF_INITIAL_CAPACITY_BYTES)
+        .min(MAX_PDF_INITIAL_CAPACITY_BYTES);
+    let mut bytes = Vec::with_capacity(initial_capacity);
     file.take(MAX_PDF_SOURCE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| {
             VibexError::storage("pdf_source_read_failed", "PDF document could not be read")
                 .with_recovery_hint("Choose the document again or use the system-open action")
         })?;
-    if bytes.is_empty() || bytes.len() > MAX_PDF_SOURCE_BYTES {
+    if !(1..=MAX_PDF_SOURCE_BYTES).contains(&bytes.len()) {
         return Err(VibexError::validation(
             "pdf_source_size_invalid",
             "PDF document is empty or exceeds the source size limit",
@@ -817,7 +928,7 @@ mod tests {
             "vibex-pdf-source-limit-{}-{nonce}.pdf",
             std::process::id()
         ));
-        let file = File::create(&path).unwrap();
+        let file = std::fs::File::create(&path).unwrap();
         file.set_len(MAX_PDF_SOURCE_BYTES as u64 + 1).unwrap();
         drop(file);
 
@@ -825,5 +936,59 @@ mod tests {
         std::fs::remove_file(path).unwrap();
 
         assert_eq!(error.code, "pdf_source_size_invalid");
+    }
+
+    #[test]
+    fn source_reader_rejects_directories_and_empty_files_and_reads_valid_regular_files() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "vibex-pdf-source-tests-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Directory is rejected as non-regular file.
+        let dir_err = read_pdf_source(&root).unwrap_err();
+        assert_eq!(dir_err.code, "pdf_source_not_regular_file");
+
+        // Empty regular file is rejected.
+        let empty = root.join("empty.pdf");
+        std::fs::write(&empty, b"").unwrap();
+        let empty_err = read_pdf_source(&empty).unwrap_err();
+        assert_eq!(empty_err.code, "pdf_source_size_invalid");
+
+        // Regular PDF file reads exact bytes.
+        let valid = root.join("sample.pdf");
+        let payload = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        std::fs::write(&valid, payload).unwrap();
+        assert_eq!(read_pdf_source(&valid).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            // Non-blocking flag is populated on supported Unix platforms.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            assert_ne!(unix_o_nonblock_flag(), 0);
+
+            // Symlink to a valid regular PDF succeeds cleanly.
+            let linked = root.join("linked.pdf");
+            std::os::unix::fs::symlink(&valid, &linked).unwrap();
+            assert_eq!(read_pdf_source(&linked).unwrap(), payload);
+
+            // FIFO is rejected without blocking when mkfifo is available.
+            let fifo = root.join("pipe.pdf");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                let fifo_err = read_pdf_source(&fifo).unwrap_err();
+                assert_eq!(fifo_err.code, "pdf_source_not_regular_file");
+            }
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

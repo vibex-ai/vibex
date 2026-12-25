@@ -37,6 +37,13 @@ const DELIVERY_CACHE_CAPACITY: usize = 4096;
 static RECENT_DELIVERIES: LazyLock<Mutex<DeliveryIdCache>> =
     LazyLock::new(|| Mutex::new(DeliveryIdCache::new(DELIVERY_CACHE_CAPACITY)));
 
+fn record_delivery_if_new(cache: &Mutex<DeliveryIdCache>, cache_key: String) -> bool {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .record_if_new(cache_key)
+}
+
 struct DeliveryIdCache {
     capacity: usize,
     set: HashSet<String>,
@@ -526,12 +533,9 @@ fn prepare_verified_webhook(
     })?;
 
     // 4. Delivery-ID deduplication (fast path for immediate platform redeliveries).
-    if use_delivery_cache
-        && let Some(ref did) = delivery_id
-        && let Ok(mut cache) = RECENT_DELIVERIES.lock()
-    {
+    if use_delivery_cache && let Some(ref did) = delivery_id {
         let cache_key = format!("{}:{did}", req.provider.as_str());
-        if !cache.record_if_new(cache_key) {
+        if !record_delivery_if_new(&RECENT_DELIVERIES, cache_key) {
             return Ok(PreparedWebhook::ShortCircuit(ForgeWebhookOutcome {
                 provider: req.provider,
                 status: ForgeWebhookStatus::DuplicateDelivery,
@@ -2042,5 +2046,23 @@ mod tests {
         // Missing login fails closed even on own issue.
         binding.account_login = None;
         assert!(translate_github_webhook(&binding, "issue_comment", &own_issue_comment).is_empty());
+    }
+
+    #[test]
+    fn delivery_cache_recovers_poisoned_mutex() {
+        let cache = Arc::new(Mutex::new(DeliveryIdCache::new(8)));
+        let poison = Arc::clone(&cache);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison delivery cache mutex");
+        })
+        .join();
+        assert!(cache.is_poisoned());
+
+        assert!(record_delivery_if_new(&cache, "github:deliv-1".to_string()));
+        assert!(!record_delivery_if_new(
+            &cache,
+            "github:deliv-1".to_string()
+        ));
     }
 }

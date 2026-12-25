@@ -47,6 +47,8 @@ const DEFAULT_RUNTIME_PACKAGE: &str = "@openma/deepseek-harness-acp-runtime";
 const RUNTIME_MARKER: &str = ".dsh-acp-runtime";
 const EXTERNAL_PACKAGE_STRIP_COMPONENTS: usize = 1;
 const MAX_DEEPSEEK_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DEEPSEEK_PACK_DECOMPRESSED_BYTES: u64 = DOWNLOAD_MAX_BYTES * 2 + 16 * 1024 * 1024;
+const MAX_DEEPSEEK_PACK_ARCHIVE_ENTRIES: usize = 4_096;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -715,74 +717,208 @@ fn extract_runtime_archive_from_pack(
     expected_sha256: &str,
     staging: &Path,
 ) -> VibexResult<PathBuf> {
+    extract_runtime_archive_from_pack_with_limits(
+        pack_archive,
+        archive_rel,
+        expected_dsh,
+        expected_sha256,
+        staging,
+        DOWNLOAD_MAX_BYTES,
+        MAX_DEEPSEEK_PACK_DECOMPRESSED_BYTES,
+        MAX_DEEPSEEK_PACK_ARCHIVE_ENTRIES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_runtime_archive_from_pack_with_limits(
+    pack_archive: &Path,
+    archive_rel: &Path,
+    expected_dsh: &str,
+    expected_sha256: &str,
+    staging: &Path,
+    max_entry_bytes: u64,
+    max_decompressed_bytes: u64,
+    max_entries: usize,
+) -> VibexResult<PathBuf> {
     let target_archive_entry = Path::new("package").join(archive_rel);
     let target_manifest_entry = Path::new("package").join("runtime.json");
 
     let file = open_archive(pack_archive)?;
-    let mut archive = tar::Archive::new(GzDecoder::new(file));
-    let entries = archive.entries().map_err(|error| {
-        storage_error(
-            "agent_archive_read_failed",
-            "DeepSeek Harness runtime package archive could not be read",
-            error,
-        )
-    })?;
+    let decoder = GzDecoder::new(file).take(max_decompressed_bytes.saturating_add(1));
+    let mut archive = tar::Archive::new(decoder);
 
     let mut extracted_archive: Option<PathBuf> = None;
     let mut extracted_manifest: Option<PathBuf> = None;
-    for entry in entries {
-        let mut entry = entry.map_err(|error| {
+    let mut scanned_entries = 0_usize;
+    let mut entry_loop_error: Option<VibexError> = None;
+    {
+        let entries = archive.entries().map_err(|error| {
             storage_error(
-                "agent_archive_entry_invalid",
-                "DeepSeek Harness runtime package entry was invalid",
+                "agent_archive_read_failed",
+                "DeepSeek Harness runtime package archive could not be read",
                 error,
             )
         })?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let raw_path = entry.path().map_err(|error| {
-            storage_error(
-                "agent_archive_path_invalid",
-                "DeepSeek Harness runtime package entry path was invalid",
-                error,
-            )
-        })?;
-        let Ok(clean) = safe_relative_path(&raw_path.to_string_lossy(), "runtime package entry")
-        else {
-            continue;
-        };
-        if clean != target_archive_entry && clean != target_manifest_entry {
-            continue;
-        }
-        if entry.size() > DOWNLOAD_MAX_BYTES {
-            return Err(VibexError::validation(
-                "agent_archive_unpacked_too_large",
-                "DeepSeek Harness runtime package entry exceeded the allowed size",
-            ));
-        }
-        let output = staging.join(&clean);
-        if let Some(parent) = output.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                storage_error(
+        for entry in entries {
+            scanned_entries = scanned_entries.saturating_add(1);
+            if scanned_entries > max_entries {
+                if let Some(path) = extracted_archive.as_deref() {
+                    let _ = fs::remove_file(path);
+                }
+                if let Some(path) = extracted_manifest.as_deref() {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(VibexError::validation(
+                    "agent_archive_too_many_entries",
+                    "DeepSeek Harness runtime package archive exceeded the allowed entry count",
+                ));
+            }
+            let mut entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    entry_loop_error = Some(storage_error(
+                        "agent_archive_entry_invalid",
+                        "DeepSeek Harness runtime package entry was invalid",
+                        error,
+                    ));
+                    break;
+                }
+            };
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let raw_path = match entry.path() {
+                Ok(path) => path,
+                Err(error) => {
+                    entry_loop_error = Some(storage_error(
+                        "agent_archive_path_invalid",
+                        "DeepSeek Harness runtime package entry path was invalid",
+                        error,
+                    ));
+                    break;
+                }
+            };
+            let Ok(clean) =
+                safe_relative_path(&raw_path.to_string_lossy(), "runtime package entry")
+            else {
+                continue;
+            };
+            if clean != target_archive_entry && clean != target_manifest_entry {
+                continue;
+            }
+            let declared_size = entry.size();
+            if declared_size > max_entry_bytes {
+                if let Some(path) = extracted_archive.as_deref() {
+                    let _ = fs::remove_file(path);
+                }
+                if let Some(path) = extracted_manifest.as_deref() {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(VibexError::validation(
+                    "agent_archive_unpacked_too_large",
+                    "DeepSeek Harness runtime package entry exceeded the allowed size",
+                ));
+            }
+            let output = staging.join(&clean);
+            if let Some(parent) = output.parent()
+                && let Err(error) = fs::create_dir_all(parent)
+            {
+                entry_loop_error = Some(storage_error(
                     "agent_archive_directory_failed",
                     "DeepSeek Harness runtime staging directory could not be created",
                     error,
+                ));
+                break;
+            }
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut out_file = match options.open(&output) {
+                Ok(out_file) => out_file,
+                Err(error) => {
+                    entry_loop_error = Some(storage_error(
+                        "agent_archive_extract_failed",
+                        "DeepSeek Harness runtime package entry could not be extracted",
+                        error,
+                    ));
+                    break;
+                }
+            };
+            let copy_outcome = (|| -> VibexResult<u64> {
+                let copied = std::io::copy(
+                    &mut (&mut entry).take(max_entry_bytes.saturating_add(1)),
+                    &mut out_file,
                 )
-            })?;
+                .map_err(|error| {
+                    storage_error(
+                        "agent_archive_extract_failed",
+                        "DeepSeek Harness runtime package entry could not be extracted",
+                        error,
+                    )
+                })?;
+                if copied > max_entry_bytes {
+                    return Err(VibexError::validation(
+                        "agent_archive_unpacked_too_large",
+                        "DeepSeek Harness runtime package entry exceeded the allowed size",
+                    ));
+                }
+                if copied != declared_size {
+                    return Err(storage_error(
+                        "agent_archive_extract_failed",
+                        "DeepSeek Harness runtime package entry was truncated",
+                        std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "tar entry truncated before declared size",
+                        ),
+                    ));
+                }
+                out_file.sync_all().map_err(|error| {
+                    storage_error(
+                        "agent_archive_extract_failed",
+                        "DeepSeek Harness runtime package entry could not be synced",
+                        error,
+                    )
+                })?;
+                Ok(copied)
+            })();
+            drop(out_file);
+            if let Err(error) = copy_outcome {
+                let _ = fs::remove_file(&output);
+                entry_loop_error = Some(error);
+                break;
+            }
+            if clean == target_archive_entry {
+                extracted_archive = Some(output);
+            } else {
+                extracted_manifest = Some(output);
+            }
         }
-        entry.unpack(&output).map_err(|error| {
-            storage_error(
-                "agent_archive_extract_failed",
-                "DeepSeek Harness runtime package entry could not be extracted",
-                error,
-            )
-        })?;
-        if clean == target_archive_entry {
-            extracted_archive = Some(output);
-        } else {
-            extracted_manifest = Some(output);
+    }
+
+    if archive.into_inner().limit() == 0 {
+        if let Some(path) = extracted_archive.as_deref() {
+            let _ = fs::remove_file(path);
         }
+        if let Some(path) = extracted_manifest.as_deref() {
+            let _ = fs::remove_file(path);
+        }
+        return Err(VibexError::validation(
+            "agent_archive_unpacked_too_large",
+            "DeepSeek Harness runtime package archive exceeded the allowed decompressed size",
+        ));
+    }
+    if let Some(error) = entry_loop_error {
+        if let Some(path) = extracted_archive.as_deref() {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(path) = extracted_manifest.as_deref() {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
     }
 
     let archive_path = extracted_archive.ok_or_else(|| {
@@ -1179,6 +1315,150 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(mismatch.code, "agent_deepseek_runtime_manifest_mismatch");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&extracted).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn extract_runtime_from_pack_rejects_duplicates_symlinks_oversize_bombs_and_entry_floods() {
+        assert_eq!(MAX_DEEPSEEK_PACK_ARCHIVE_ENTRIES, 4_096);
+        assert_eq!(
+            MAX_DEEPSEEK_PACK_DECOMPRESSED_BYTES,
+            DOWNLOAD_MAX_BYTES * 2 + 16 * 1024 * 1024
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let payload = b"runtime-archive-bytes";
+        let payload_sha = format!("{:x}", Sha256::digest(payload));
+
+        // 1. Duplicate target entry fails via create_new(true) and cleans up cleanly.
+        let dup_pack = temp.path().join("dup.tgz");
+        write_test_tgz(
+            &dup_pack,
+            &[
+                ("package/dsh-runtime.tgz", payload),
+                ("package/dsh-runtime.tgz", b"second-copy"),
+            ],
+            &[],
+        );
+        let staging_dup = temp.path().join("staging-dup");
+        fs::create_dir_all(&staging_dup).unwrap();
+        let dup_err = extract_runtime_archive_from_pack(
+            &dup_pack,
+            Path::new("dsh-runtime.tgz"),
+            "0.2.2-rc.5",
+            &payload_sha,
+            &staging_dup,
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.code, "agent_archive_extract_failed");
+        assert!(!staging_dup.join("package/dsh-runtime.tgz").exists());
+
+        // 2. Oversized target entry fails with agent_archive_unpacked_too_large and leaves no file.
+        let oversize_pack = temp.path().join("oversize.tgz");
+        write_test_tgz(
+            &oversize_pack,
+            &[("package/dsh-runtime.tgz", &[b'x'; 256])],
+            &[],
+        );
+        let staging_over = temp.path().join("staging-over");
+        fs::create_dir_all(&staging_over).unwrap();
+        let over_err = extract_runtime_archive_from_pack_with_limits(
+            &oversize_pack,
+            Path::new("dsh-runtime.tgz"),
+            "0.2.2-rc.5",
+            &payload_sha,
+            &staging_over,
+            128,
+            64 * 1024,
+            64,
+        )
+        .unwrap_err();
+        assert_eq!(over_err.code, "agent_archive_unpacked_too_large");
+        assert!(!staging_over.join("package/dsh-runtime.tgz").exists());
+
+        // 3. Decompressed bomb in skipped sibling entry is rejected and cleans up extracted output.
+        let bomb_pack = temp.path().join("bomb.tgz");
+        let bomb_zeros = vec![0u8; 256 * 1024];
+        write_test_tgz(
+            &bomb_pack,
+            &[
+                ("package/dsh-runtime.tgz", payload),
+                ("package/unrelated-bomb.bin", &bomb_zeros),
+            ],
+            &[],
+        );
+        let staging_bomb = temp.path().join("staging-bomb");
+        fs::create_dir_all(&staging_bomb).unwrap();
+        let bomb_err = extract_runtime_archive_from_pack_with_limits(
+            &bomb_pack,
+            Path::new("dsh-runtime.tgz"),
+            "0.2.2-rc.5",
+            &payload_sha,
+            &staging_bomb,
+            DOWNLOAD_MAX_BYTES,
+            64 * 1024,
+            64,
+        )
+        .unwrap_err();
+        assert_eq!(bomb_err.code, "agent_archive_unpacked_too_large");
+        assert!(!staging_bomb.join("package/dsh-runtime.tgz").exists());
+
+        // 4. Excessive entry count fails with agent_archive_too_many_entries.
+        let many_pack = temp.path().join("many.tgz");
+        let owned_names: Vec<String> = (0..12)
+            .map(|idx| format!("package/dummy/{idx}.txt"))
+            .collect();
+        let mut entries: Vec<(&str, &[u8])> = owned_names
+            .iter()
+            .map(|name| (name.as_str(), &b"a"[..]))
+            .collect();
+        entries.push(("package/dsh-runtime.tgz", payload));
+        write_test_tgz(&many_pack, &entries, &[]);
+        let staging_many = temp.path().join("staging-many");
+        fs::create_dir_all(&staging_many).unwrap();
+        let many_err = extract_runtime_archive_from_pack_with_limits(
+            &many_pack,
+            Path::new("dsh-runtime.tgz"),
+            "0.2.2-rc.5",
+            &payload_sha,
+            &staging_many,
+            DOWNLOAD_MAX_BYTES,
+            MAX_DEEPSEEK_PACK_DECOMPRESSED_BYTES,
+            8,
+        )
+        .unwrap_err();
+        assert_eq!(many_err.code, "agent_archive_too_many_entries");
+
+        // 5. Pre-existing symlink at target path fails without writing through the symlink.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let valid_pack = temp.path().join("valid-single.tgz");
+            write_test_tgz(&valid_pack, &[("package/dsh-runtime.tgz", payload)], &[]);
+            let victim = temp.path().join("victim.bin");
+            fs::write(&victim, b"untouched").unwrap();
+            let staging_sym = temp.path().join("staging-sym");
+            fs::create_dir_all(staging_sym.join("package")).unwrap();
+            symlink(&victim, staging_sym.join("package/dsh-runtime.tgz")).unwrap();
+
+            let sym_err = extract_runtime_archive_from_pack(
+                &valid_pack,
+                Path::new("dsh-runtime.tgz"),
+                "0.2.2-rc.5",
+                &payload_sha,
+                &staging_sym,
+            )
+            .unwrap_err();
+            assert_eq!(sym_err.code, "agent_archive_extract_failed");
+            assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        }
     }
 
     #[test]

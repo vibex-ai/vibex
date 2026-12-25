@@ -480,6 +480,22 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn event_matches_shared_targets(event: &Event, targets: &RwLock<Vec<WatchTargetDir>>) -> bool {
+    let targets = targets
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    is_relevant_native_config_event(event, &targets)
+}
+
+fn replace_shared_targets(
+    shared_targets: &RwLock<Vec<WatchTargetDir>>,
+    updated_targets: Vec<WatchTargetDir>,
+) {
+    *shared_targets
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated_targets;
+}
+
 pub(crate) fn spawn_native_config_watcher(
     weak_runtime: Weak<DesktopRuntime>,
 ) -> tokio::task::JoinHandle<()> {
@@ -502,10 +518,7 @@ pub(crate) fn spawn_native_config_watcher(
                 let Ok(event) = event_res else {
                     return;
                 };
-                let Ok(targets) = targets_for_cb.read() else {
-                    return;
-                };
-                if is_relevant_native_config_event(&event, &targets) {
+                if event_matches_shared_targets(&event, &targets_for_cb) {
                     let _ = tx.try_send(());
                 }
             },
@@ -568,9 +581,7 @@ pub(crate) fn spawn_native_config_watcher(
                     watched_dirs.insert(target.dir.clone());
                 }
             }
-            if let Ok(mut guard) = shared_targets.write() {
-                *guard = updated_targets;
-            }
+            replace_shared_targets(&shared_targets, updated_targets);
 
             if let Err(error) = runtime.reconcile_agent_readiness().await {
                 tracing::debug!(
@@ -918,5 +929,28 @@ mod tests {
             assert_eq!(rc, 0, "mkfifo should succeed");
             assert!(resolve_codex_model_catalog_path(&fifo_codex, home).is_none());
         }
+    }
+
+    #[test]
+    fn shared_watch_targets_recover_from_poisoned_rwlock() {
+        use notify::event::{DataChange, ModifyKind};
+
+        let home = Path::new("/home/alice");
+        let initial = native_config_watch_targets(home, None);
+        let shared = Arc::new(RwLock::new(initial));
+        let poison = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.write().unwrap();
+            panic!("poison native config watch targets");
+        })
+        .join();
+        assert!(shared.is_poisoned());
+
+        let updated = native_config_watch_targets(home, Some(Path::new("/opt/codex-custom")));
+        replace_shared_targets(&shared, updated);
+
+        let event = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(PathBuf::from("/opt/codex-custom/auth.json"));
+        assert!(event_matches_shared_targets(&event, &shared));
     }
 }
