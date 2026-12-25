@@ -17278,6 +17278,25 @@ mod tests {
         })
         .unwrap();
         wait_for_session_state(&manager, &session.id, AgentSessionState::Idle).await;
+        // `SessionEventPump::end_turn` transitions the database state to `Idle`
+        // before publishing the settled session snapshot, compacting streamed
+        // segments, and emitting the completion notification. Wait for the
+        // notification first so all three post-transition side effects have
+        // completed before asserting on the broadcast channels and timeline.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match notifications.recv().await {
+                    Ok(notification) if notification.session_id == session.id => break,
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("notification channel closed before the settled turn notified");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the settled turn notifies like a prompt turn");
 
         let published = std::iter::from_fn(|| session_updates.try_recv().ok())
             .filter(|update| update.id == session.id)
@@ -17293,11 +17312,6 @@ mod tests {
             live_kinds.contains(&vibex_core::TimelineItemKind::AgentMessageDelta)
                 && live_kinds.contains(&vibex_core::TimelineItemKind::ToolCall),
             "clients see the turn stream live: {live_kinds:?}"
-        );
-        assert!(
-            std::iter::from_fn(|| notifications.try_recv().ok())
-                .any(|notification| notification.session_id == session.id),
-            "the settled turn notifies like a prompt turn"
         );
 
         let conn = manager.open_migrated().unwrap();

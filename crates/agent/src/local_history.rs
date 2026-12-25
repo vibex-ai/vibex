@@ -6658,8 +6658,10 @@ fn parse_goose_sqlite_timeline(
     for row in rows.flatten() {
         let (role, raw_content, raw_ts) = row;
         let timestamp = sqlite_timestamp_value(raw_ts);
-        let value = serde_json::from_str::<Value>(&raw_content)
-            .unwrap_or_else(|_| Value::String(raw_content));
+        let value = match serde_json::from_str::<Value>(&raw_content) {
+            Ok(value) => value,
+            Err(_) => Value::String(raw_content),
+        };
         append_goose_content_entries(&role, &value, timestamp, &mut timeline);
     }
     require_timeline(timeline)
