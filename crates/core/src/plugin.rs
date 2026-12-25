@@ -620,6 +620,7 @@ pub struct PluginMenuContribution {
 #[serde(rename_all = "camelCase")]
 pub struct PluginMcpServerContribution {
     pub id: String,
+    #[serde(default)]
     pub display_name: String,
     pub transport: String,
     #[serde(default)]

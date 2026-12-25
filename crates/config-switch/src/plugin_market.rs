@@ -122,8 +122,37 @@ struct SignedCatalogDocument {
     generated_at: Option<String>,
     #[serde(default)]
     generated_at_ms: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_catalog_entries")]
     entries: Vec<SignedCatalogItem>,
+}
+
+/// Deserializes catalog plugin entries one by one so a single malformed or
+/// future-schema community plugin in `catalog.v1.json` can never invalidate
+/// the entire signed marketplace catalog.
+fn deserialize_lenient_catalog_entries<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SignedCatalogItem>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_items = Vec::<Value>::deserialize(deserializer)?;
+    let mut parsed = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        match serde_json::from_value::<SignedCatalogItem>(raw.clone()) {
+            Ok(item) => parsed.push(item),
+            Err(err) => {
+                let id_hint = raw
+                    .get("entry")
+                    .and_then(|e| e.get("pluginId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("<unknown>");
+                eprintln!(
+                    "[vibex-plugin-market] skipping incompatible catalog entry `{id_hint}`: {err}"
+                );
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1813,15 +1842,14 @@ impl PluginConfigService {
         // blocking the first marketplace open on a network round-trip.
         if !force_refresh
             && guard.is_none()
-            && let Some(doc) = self
-                .read_verified_cache_if_fresh::<SignedCatalogDocument>(
-                    "catalog.v1.json",
-                    CATALOG_MEMORY_CACHE_TTL,
-                )
+            && let Some(doc) = self.read_verified_cache_if_fresh::<SignedCatalogDocument>(
+                "catalog.v1.json",
+                CATALOG_MEMORY_CACHE_TTL,
+            )
             && doc.schema_version == PLUGIN_CATALOG_SCHEMA_VERSION
         {
-            let stale = unix_timestamp_ms().saturating_sub(doc.generated_at_ms)
-                > PLUGIN_CATALOG_MAX_AGE_MS;
+            let stale =
+                unix_timestamp_ms().saturating_sub(doc.generated_at_ms) > PLUGIN_CATALOG_MAX_AGE_MS;
             if !stale {
                 *guard = Some(CachedCatalogEntry {
                     doc: doc.clone(),
@@ -1861,6 +1889,10 @@ impl PluginConfigService {
                     return Ok(LoadedCatalog { doc, stale });
                 }
                 Err(err) => {
+                    eprintln!(
+                        "[vibex-plugin-market] catalog endpoint `{json_url}` failed ({}): {}",
+                        err.code, err.message
+                    );
                     last_error = Some(err);
                 }
             }
@@ -4238,5 +4270,107 @@ mod tests {
                 .installed_version,
             "1.0.0"
         );
+    }
+
+    #[test]
+    fn lenient_catalog_deserialization_skips_malformed_entries_without_failing_catalog() {
+        let raw = serde_json::json!({
+            "schemaVersion": PLUGIN_CATALOG_SCHEMA_VERSION,
+            "generatedAt": "2026-12-25T10:00:00Z",
+            "generatedAtMs": 1_798_192_800_000_i64,
+            "entries": [
+                {
+                    "entry": {
+                        "pluginId": "vibex-ai.broken-entry",
+                        "slug": "broken-entry",
+                        "name": "Broken Entry",
+                        "publisher": "vibex-ai",
+                        "trustTier": "official",
+                        "category": "mcp_bundle",
+                        "description": "Malformed capabilities object",
+                        "latestVersion": "0.1.0",
+                        "compatibleVersion": "0.1.0",
+                        "minVibexVersion": "0.2.0",
+                        "stars": 0,
+                        "downloads": 0,
+                        "hasNativeUi": false,
+                        "hasThemes": false,
+                        "hasMcpServers": false,
+                        "updatedAtMs": 1_798_192_800_000_i64
+                    },
+                    "manifest": {
+                        "schemaVersion": "vibex-plugin.v1",
+                        "id": "vibex-ai.broken-entry",
+                        "slug": "broken-entry",
+                        "name": "Broken Entry",
+                        "version": "0.1.0",
+                        "minVibexVersion": "0.2.0",
+                        "publisher": "vibex-ai",
+                        "license": "MIT",
+                        "description": "Malformed capabilities object",
+                        "capabilities": {
+                            "workspace": { "read": true }
+                        }
+                    }
+                },
+                {
+                    "entry": {
+                        "pluginId": "vibex-ai.valid-entry",
+                        "slug": "valid-entry",
+                        "name": "Valid Entry",
+                        "publisher": "vibex-ai",
+                        "trustTier": "official",
+                        "category": "mcp_bundle",
+                        "description": "Valid manifest with omitted mcpServers displayName",
+                        "latestVersion": "0.1.1",
+                        "compatibleVersion": "0.1.1",
+                        "minVibexVersion": "0.2.0",
+                        "stars": 0,
+                        "downloads": 0,
+                        "hasNativeUi": false,
+                        "hasThemes": false,
+                        "hasMcpServers": true,
+                        "updatedAtMs": 1_798_192_800_000_i64
+                    },
+                    "manifest": {
+                        "schemaVersion": "vibex-plugin.v1",
+                        "id": "vibex-ai.valid-entry",
+                        "slug": "valid-entry",
+                        "name": "Valid Entry",
+                        "version": "0.1.1",
+                        "minVibexVersion": "0.2.0",
+                        "publisher": "vibex-ai",
+                        "license": "MIT",
+                        "description": "Valid manifest with omitted mcpServers displayName",
+                        "contributes": {
+                            "mcpServers": [
+                                {
+                                    "id": "demo-mcp",
+                                    "transport": "http",
+                                    "url": "https://example.com/mcp"
+                                }
+                            ]
+                        },
+                        "capabilities": {
+                            "workspace": ["read"],
+                            "agent": ["read", "send"]
+                        }
+                    }
+                }
+            ]
+        });
+
+        let doc: SignedCatalogDocument =
+            serde_json::from_value(raw).expect("catalog should tolerate malformed item");
+        assert_eq!(doc.entries.len(), 1);
+        assert_eq!(
+            doc.entries[0].entry.plugin_id.as_str(),
+            "vibex-ai.valid-entry"
+        );
+        assert_eq!(
+            doc.entries[0].manifest.contributes.mcp_servers[0].display_name,
+            ""
+        );
+        assert!(doc.entries[0].manifest.validate_strict().is_ok());
     }
 }
