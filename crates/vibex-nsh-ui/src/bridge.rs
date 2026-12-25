@@ -48,12 +48,15 @@ where
 
     /// Unconditionally replace the latest snapshot and notify all live subscribers.
     pub fn push_snapshot(&self, snapshot: S) {
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = snapshot.clone();
-        }
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
-        }
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.clone();
+        let mut subs = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
     }
 
     /// Push `snapshot` only when it differs from the currently stored latest
@@ -62,18 +65,23 @@ where
     where
         S: PartialEq,
     {
-        let changed = match self.latest.lock() {
-            Ok(mut guard) => {
-                if *guard == snapshot {
-                    false
-                } else {
-                    *guard = snapshot.clone();
-                    true
-                }
+        let changed = {
+            let mut guard = self
+                .latest
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *guard == snapshot {
+                false
+            } else {
+                *guard = snapshot.clone();
+                true
             }
-            Err(_) => false,
         };
-        if changed && let Ok(mut subs) = self.subscribers.lock() {
+        if changed {
+            let mut subs = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
         }
         changed
@@ -83,18 +91,27 @@ where
     where
         S: Default,
     {
-        self.latest.lock().map(|g| g.clone()).unwrap_or_default()
+        self.latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn latest_snapshot_cloned(&self) -> Option<S> {
-        self.latest.lock().ok().map(|g| g.clone())
+        Some(
+            self.latest
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        )
     }
 
     pub fn subscribe_snapshots(&self) -> UnboundedReceiver<S> {
         let (tx, rx) = unbounded();
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.push(tx);
-        }
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(tx);
         rx
     }
 
@@ -103,10 +120,11 @@ where
     }
 
     pub fn has_subscribers(&self) -> bool {
-        self.subscribers
+        !self
+            .subscribers
             .lock()
-            .map(|subs| !subs.is_empty())
-            .unwrap_or(false)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
     }
 }
 
@@ -135,4 +153,50 @@ where
     });
 
     (bridge, snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_recovers_from_poisoned_latest_and_subscribers_mutexes() {
+        let (bridge, _cmd_rx) = NshBridge::<String, ()>::new("initial".to_string());
+
+        let _ = std::thread::spawn({
+            let bridge = Arc::clone(&bridge);
+            move || {
+                let _guard = bridge.latest.lock().unwrap();
+                panic!("intentional latest poison");
+            }
+        })
+        .join();
+        let _ = std::thread::spawn({
+            let bridge = Arc::clone(&bridge);
+            move || {
+                let _guard = bridge.subscribers.lock().unwrap();
+                panic!("intentional subscribers poison");
+            }
+        })
+        .join();
+
+        assert!(bridge.latest.is_poisoned());
+        assert!(bridge.subscribers.is_poisoned());
+
+        assert_eq!(bridge.latest_snapshot(), "initial");
+        assert_eq!(bridge.latest_snapshot_cloned().as_deref(), Some("initial"));
+        assert!(!bridge.has_subscribers());
+
+        let mut rx = bridge.subscribe_snapshots();
+        assert!(bridge.has_subscribers());
+
+        bridge.push_snapshot("v2".to_string());
+        assert_eq!(bridge.latest_snapshot(), "v2");
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("v2"));
+
+        assert!(!bridge.push_snapshot_if_changed("v2".to_string()));
+        assert!(bridge.push_snapshot_if_changed("v3".to_string()));
+        assert_eq!(bridge.latest_snapshot_cloned().as_deref(), Some("v3"));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("v3"));
+    }
 }

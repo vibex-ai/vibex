@@ -43,16 +43,40 @@ pub(crate) fn read_regular_file_nofollow_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BoundedReadError> {
+    read_regular_file_bounded_impl(path, max_bytes, false)
+}
+
+/// Opens `path` once without blocking on FIFOs/devices (following symlinks so
+/// user dotfile / NixOS / home-manager symlinks to regular config files keep
+/// working), verifies the opened handle refers to a regular file, and reads at
+/// most `max_bytes` bytes (using `take(max_bytes + 1)`).
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    read_regular_file_bounded_impl(path, max_bytes, true)
+}
+
+fn read_regular_file_bounded_impl(
+    path: &Path,
+    max_bytes: usize,
+    follow_symlinks: bool,
+) -> Result<Vec<u8>, BoundedReadError> {
     #[cfg(not(unix))]
     {
-        let lstat = match std::fs::symlink_metadata(path) {
+        let meta = if follow_symlinks {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+        let meta = match meta {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(BoundedReadError::NotFound(error));
             }
             Err(error) => return Err(BoundedReadError::Io(error)),
         };
-        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        if (!follow_symlinks && meta.file_type().is_symlink()) || !meta.file_type().is_file() {
             return Err(BoundedReadError::NotRegularOrSymlink);
         }
     }
@@ -62,7 +86,12 @@ pub(crate) fn read_regular_file_nofollow_bounded(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let flags = if follow_symlinks {
+            libc::O_NONBLOCK
+        } else {
+            libc::O_NOFOLLOW | libc::O_NONBLOCK
+        };
+        options.custom_flags(flags);
     }
 
     let file = match options.open(path) {
@@ -112,6 +141,16 @@ pub(crate) fn read_regular_file_to_string_nofollow_bounded(
     max_bytes: usize,
 ) -> Result<String, BoundedReadError> {
     let bytes = read_regular_file_nofollow_bounded(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|error| BoundedReadError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
+}
+
+/// UTF-8 variant of [`read_regular_file_bounded`].
+pub(crate) fn read_regular_file_to_string_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, BoundedReadError> {
+    let bytes = read_regular_file_bounded(path, max_bytes)?;
     String::from_utf8(bytes)
         .map_err(|error| BoundedReadError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
 }
@@ -177,6 +216,96 @@ mod tests {
             assert_eq!(rc, 0, "mkfifo should succeed");
             assert!(matches!(
                 read_regular_file_nofollow_bounded(&fifo, 64),
+                Err(BoundedReadError::NotRegularOrSymlink)
+            ));
+        }
+    }
+
+    #[test]
+    fn read_regular_file_bounded_allows_regular_symlinks_and_rejects_non_regular_or_oversize() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("missing.toml");
+        assert!(matches!(
+            read_regular_file_to_string_bounded(&missing, 64),
+            Err(BoundedReadError::NotFound(_))
+        ));
+
+        let exact = dir.path().join("exact.toml");
+        std::fs::write(&exact, "model = \"gpt-5\"\n").unwrap();
+        assert_eq!(
+            read_regular_file_to_string_bounded(&exact, 64).unwrap(),
+            "model = \"gpt-5\"\n"
+        );
+
+        let oversize = dir.path().join("oversize.toml");
+        std::fs::write(&oversize, vec![b'x'; 65]).unwrap();
+        assert!(matches!(
+            read_regular_file_bounded(&oversize, 64),
+            Err(BoundedReadError::TooLarge { max_bytes: 64 })
+        ));
+
+        let invalid_utf8 = dir.path().join("invalid.bin");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe]).unwrap();
+        assert!(matches!(
+            read_regular_file_to_string_bounded(&invalid_utf8, 64),
+            Err(BoundedReadError::Io(ref err)) if err.kind() == io::ErrorKind::InvalidData
+        ));
+
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert!(matches!(
+            read_regular_file_bounded(&subdir, 64),
+            Err(BoundedReadError::NotRegularOrSymlink)
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let link = dir.path().join("link.toml");
+            symlink(&exact, &link).unwrap();
+            assert_eq!(
+                read_regular_file_to_string_bounded(&link, 64).unwrap(),
+                "model = \"gpt-5\"\n"
+            );
+
+            let oversize_link = dir.path().join("oversize-link.toml");
+            symlink(&oversize, &oversize_link).unwrap();
+            assert!(matches!(
+                read_regular_file_bounded(&oversize_link, 64),
+                Err(BoundedReadError::TooLarge { max_bytes: 64 })
+            ));
+
+            let dir_link = dir.path().join("dir-link");
+            symlink(&subdir, &dir_link).unwrap();
+            assert!(matches!(
+                read_regular_file_bounded(&dir_link, 64),
+                Err(BoundedReadError::NotRegularOrSymlink)
+            ));
+
+            let dangling = dir.path().join("dangling.toml");
+            symlink(&missing, &dangling).unwrap();
+            assert!(matches!(
+                read_regular_file_bounded(&dangling, 64),
+                Err(BoundedReadError::NotFound(_))
+            ));
+
+            let fifo = dir.path().join("pipe.fifo");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            assert!(matches!(
+                read_regular_file_bounded(&fifo, 64),
+                Err(BoundedReadError::NotRegularOrSymlink)
+            ));
+
+            let fifo_link = dir.path().join("fifo-link");
+            symlink(&fifo, &fifo_link).unwrap();
+            assert!(matches!(
+                read_regular_file_bounded(&fifo_link, 64),
                 Err(BoundedReadError::NotRegularOrSymlink)
             ));
         }

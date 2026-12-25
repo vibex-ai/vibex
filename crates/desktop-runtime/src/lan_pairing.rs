@@ -146,7 +146,8 @@ impl std::fmt::Debug for MdnsZeroConfigLanPairingAdvertiser {
                 &self
                     .registered
                     .lock()
-                    .is_ok_and(|registered| registered.is_some()),
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some(),
             )
             .finish()
     }
@@ -161,7 +162,8 @@ impl std::fmt::Debug for MdnsLanPairingAdvertiser {
                 &self
                     .registered
                     .lock()
-                    .is_ok_and(|registered| registered.is_some()),
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some(),
             )
             .finish()
     }
@@ -215,18 +217,16 @@ impl LanPairingAdvertiser for MdnsLanPairingAdvertiser {
                 "the LAN pairing service could not be advertised",
             ));
         }
-        let mut registered = self.registered.lock().map_err(|_| state_error())?;
+        let mut registered = self
+            .registered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *registered = Some(RegisteredService { daemon, fullname });
         Ok(())
     }
 
     fn stop(&self) -> VibexResult<()> {
-        let registered = self.registered.lock().map_err(|_| state_error())?.take();
-        if let Some(registered) = registered {
-            let _ = registered.daemon.unregister(&registered.fullname);
-            let _ = registered.daemon.shutdown();
-        }
-        Ok(())
+        stop_registered(&self.registered)
     }
 }
 
@@ -284,7 +284,10 @@ impl ZeroConfigLanPairingAdvertiser for MdnsZeroConfigLanPairingAdvertiser {
                 "zero-config LAN pairing service could not be advertised",
             ));
         }
-        let mut registered = self.registered.lock().map_err(|_| state_error())?;
+        let mut registered = self
+            .registered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *registered = Some(RegisteredService { daemon, fullname });
         Ok(())
     }
@@ -358,7 +361,10 @@ fn validate_zero_config_advertisement(
 }
 
 fn stop_registered(registered: &Mutex<Option<RegisteredService>>) -> VibexResult<()> {
-    let registered = registered.lock().map_err(|_| state_error())?.take();
+    let registered = registered
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
     if let Some(registered) = registered {
         let _ = registered.daemon.unregister(&registered.fullname);
         let _ = registered.daemon.shutdown();
@@ -373,17 +379,13 @@ fn invalid_advertisement() -> VibexError {
     )
 }
 
-fn state_error() -> VibexError {
-    VibexError::process(
-        "remote_lan_advertiser_state_unavailable",
-        "LAN pairing advertiser state is unavailable",
-    )
-}
-
 impl Drop for MdnsLanPairingAdvertiser {
     fn drop(&mut self) {
-        if let Ok(registered) = self.registered.get_mut()
-            && let Some(registered) = registered.take()
+        if let Some(registered) = self
+            .registered
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
         {
             let _ = registered.daemon.unregister(&registered.fullname);
             let _ = registered.daemon.shutdown();
@@ -393,8 +395,11 @@ impl Drop for MdnsLanPairingAdvertiser {
 
 impl Drop for MdnsZeroConfigLanPairingAdvertiser {
     fn drop(&mut self) {
-        if let Ok(registered) = self.registered.get_mut()
-            && let Some(registered) = registered.take()
+        if let Some(registered) = self
+            .registered
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
         {
             let _ = registered.daemon.unregister(&registered.fullname);
             let _ = registered.daemon.shutdown();
@@ -443,5 +448,40 @@ mod tests {
                 .code,
             "remote_lan_advertisement_invalid"
         );
+    }
+
+    #[test]
+    fn mdns_advertisers_recover_from_poisoned_registered_mutex() {
+        use std::sync::Arc;
+
+        let advertiser = Arc::new(MdnsLanPairingAdvertiser::default());
+        let _ = std::thread::spawn({
+            let advertiser = Arc::clone(&advertiser);
+            move || {
+                let _guard = advertiser.registered.lock().unwrap();
+                panic!("intentional lan advertiser poison");
+            }
+        })
+        .join();
+        assert!(advertiser.registered.is_poisoned());
+        advertiser
+            .stop()
+            .expect("MdnsLanPairingAdvertiser::stop must recover from poisoned mutex");
+        assert!(format!("{advertiser:?}").contains("advertising: false"));
+
+        let zero_config = Arc::new(MdnsZeroConfigLanPairingAdvertiser::default());
+        let _ = std::thread::spawn({
+            let zero_config = Arc::clone(&zero_config);
+            move || {
+                let _guard = zero_config.registered.lock().unwrap();
+                panic!("intentional zero-config advertiser poison");
+            }
+        })
+        .join();
+        assert!(zero_config.registered.is_poisoned());
+        zero_config
+            .stop()
+            .expect("MdnsZeroConfigLanPairingAdvertiser::stop must recover from poisoned mutex");
+        assert!(format!("{zero_config:?}").contains("advertising: false"));
     }
 }

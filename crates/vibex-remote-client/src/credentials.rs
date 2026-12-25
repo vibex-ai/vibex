@@ -108,27 +108,19 @@ impl CredentialStore for MemoryCredentialStore {
     fn load(&self) -> BackendFuture<'_, Option<RemoteCredentialRecord>> {
         let record = self.record.clone();
         Box::pin(async move {
-            record
+            Ok(record
                 .lock()
-                .map_err(|_| {
-                    BackendError::failed(
-                        "credential_store_poisoned",
-                        "credential storage is unavailable",
-                    )
-                })
-                .map(|record| record.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone())
         })
     }
 
     fn save(&self, value: RemoteCredentialRecord) -> BackendFuture<'_, ()> {
         let record = self.record.clone();
         Box::pin(async move {
-            *record.lock().map_err(|_| {
-                BackendError::failed(
-                    "credential_store_poisoned",
-                    "credential storage is unavailable",
-                )
-            })? = Some(value);
+            *record
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value);
             Ok(())
         })
     }
@@ -136,12 +128,9 @@ impl CredentialStore for MemoryCredentialStore {
     fn clear(&self) -> BackendFuture<'_, ()> {
         let record = self.record.clone();
         Box::pin(async move {
-            *record.lock().map_err(|_| {
-                BackendError::failed(
-                    "credential_store_poisoned",
-                    "credential storage is unavailable",
-                )
-            })? = None;
+            *record
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             Ok(())
         })
     }
@@ -162,27 +151,19 @@ impl ClientIdentityStore for MemoryClientIdentityStore {
     fn load(&self) -> BackendFuture<'_, Option<ClientDeviceIdentity>> {
         let identity = self.identity.clone();
         Box::pin(async move {
-            identity
+            Ok(identity
                 .lock()
-                .map_err(|_| {
-                    BackendError::failed(
-                        "client_identity_store_poisoned",
-                        "client identity storage is unavailable",
-                    )
-                })
-                .map(|identity| identity.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone())
         })
     }
 
     fn save(&self, value: ClientDeviceIdentity) -> BackendFuture<'_, ()> {
         let identity = self.identity.clone();
         Box::pin(async move {
-            *identity.lock().map_err(|_| {
-                BackendError::failed(
-                    "client_identity_store_poisoned",
-                    "client identity storage is unavailable",
-                )
-            })? = Some(value);
+            *identity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value);
             Ok(())
         })
     }
@@ -190,12 +171,9 @@ impl ClientIdentityStore for MemoryClientIdentityStore {
     fn clear(&self) -> BackendFuture<'_, ()> {
         let identity = self.identity.clone();
         Box::pin(async move {
-            *identity.lock().map_err(|_| {
-                BackendError::failed(
-                    "client_identity_store_poisoned",
-                    "client identity storage is unavailable",
-                )
-            })? = None;
+            *identity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             Ok(())
         })
     }
@@ -569,5 +547,55 @@ mod tests {
         assert_eq!(restored, identity);
         runtime.block_on(store.clear()).unwrap();
         assert!(runtime.block_on(store.load()).unwrap().is_none());
+    }
+
+    #[test]
+    fn memory_credential_and_identity_stores_recover_from_poisoned_mutexes() {
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+
+        let cred_store = MemoryCredentialStore::new();
+        let record = RemoteCredentialRecord {
+            server_url: "https://desktop.example".to_string(),
+            auth: RemoteAuthProof {
+                device_id: DeviceId::new(),
+                auth_token: "grant".to_string(),
+            },
+            device_identity_public_key: "public".to_string(),
+            server_identity_public_key: Some("server".to_string()),
+        };
+        let _ = std::thread::spawn({
+            let lock = Arc::clone(&cred_store.record);
+            move || {
+                let _guard = lock.lock().unwrap();
+                panic!("intentional credential store poison");
+            }
+        })
+        .join();
+        assert!(cred_store.record.is_poisoned());
+        runtime.block_on(cred_store.save(record.clone())).unwrap();
+        assert_eq!(runtime.block_on(cred_store.load()).unwrap(), Some(record));
+        runtime.block_on(cred_store.clear()).unwrap();
+        assert!(runtime.block_on(cred_store.load()).unwrap().is_none());
+
+        let identity_store = MemoryClientIdentityStore::new();
+        let identity = ClientDeviceIdentity::generate(DeviceId::new()).unwrap();
+        let _ = std::thread::spawn({
+            let lock = Arc::clone(&identity_store.identity);
+            move || {
+                let _guard = lock.lock().unwrap();
+                panic!("intentional identity store poison");
+            }
+        })
+        .join();
+        assert!(identity_store.identity.is_poisoned());
+        runtime
+            .block_on(identity_store.save(identity.clone()))
+            .unwrap();
+        assert_eq!(
+            runtime.block_on(identity_store.load()).unwrap(),
+            Some(identity)
+        );
+        runtime.block_on(identity_store.clear()).unwrap();
+        assert!(runtime.block_on(identity_store.load()).unwrap().is_none());
     }
 }

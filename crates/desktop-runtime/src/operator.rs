@@ -4532,16 +4532,22 @@ impl RuntimeOperatorPort {
     }
 }
 
+const MAX_OPERATOR_STORE_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SSH_CONFIG_BYTES: usize = 1024 * 1024;
+
 fn load_remote_runtimes_json(home_dir: &Path) -> VibexResult<serde_json::Value> {
     let path = home_dir.join("remote-runtimes.json");
-    match std::fs::read(&path) {
+    match crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &path,
+        MAX_OPERATOR_STORE_FILE_BYTES,
+    ) {
         Ok(raw) => serde_json::from_slice(&raw).map_err(|error| {
             VibexError::storage(
                 "remote_runtimes_invalid",
                 format!("failed to parse remote-runtimes.json: {error}"),
             )
         }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({
+        Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => Ok(serde_json::json!({
             "schemaVersion": "vibex-native-desktop-runtimes.v2",
             "activeRuntimeId": "local",
             "runtimes": [],
@@ -4570,7 +4576,8 @@ fn redact_remote_runtime_entry(entry: &serde_json::Value) -> serde_json::Value {
 }
 
 fn load_json_profile_list(path: &Path) -> VibexResult<Vec<serde_json::Value>> {
-    match std::fs::read(path) {
+    match crate::bounded_fs::read_regular_file_nofollow_bounded(path, MAX_OPERATOR_STORE_FILE_BYTES)
+    {
         Ok(raw) => {
             let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|error| {
                 VibexError::storage(
@@ -4584,7 +4591,7 @@ fn load_json_profile_list(path: &Path) -> VibexResult<Vec<serde_json::Value>> {
                 .cloned()
                 .unwrap_or_default())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => Ok(Vec::new()),
         Err(error) => Err(VibexError::storage(
             "profile_store_read_failed",
             format!("failed to read {}: {error}", path.display()),
@@ -4731,16 +4738,17 @@ fn default_ssh_config_path() -> VibexResult<PathBuf> {
 }
 
 fn parse_ssh_config_hosts(path: &Path) -> VibexResult<Vec<serde_json::Value>> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(VibexError::storage(
-                "ssh_config_read_failed",
-                format!("failed to read SSH config {}: {error}", path.display()),
-            ));
-        }
-    };
+    let content =
+        match crate::bounded_fs::read_regular_file_to_string_bounded(path, MAX_SSH_CONFIG_BYTES) {
+            Ok(content) => content,
+            Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(VibexError::storage(
+                    "ssh_config_read_failed",
+                    format!("failed to read SSH config {}: {error}", path.display()),
+                ));
+            }
+        };
 
     struct HostBuilder {
         alias: String,
@@ -6511,5 +6519,128 @@ wait"#,
         assert_eq!(output.stderr.len(), WSL_DISCOVER_PROBE_MAX_BYTES);
         assert!(output.stdout.iter().all(|&b| b == b'a'));
         assert!(output.stderr.iter().all(|&b| b == b'b'));
+    }
+
+    #[test]
+    fn operator_store_and_ssh_config_readers_enforce_bounds_and_file_types() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Missing files return clean defaults.
+        let default_runtimes = load_remote_runtimes_json(dir.path()).unwrap();
+        assert_eq!(default_runtimes["activeRuntimeId"], "local");
+        assert!(
+            load_json_profile_list(&dir.path().join("missing-profiles.json"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_ssh_config_hosts(&dir.path().join("missing-ssh-config"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Directories in place of store / SSH config files fail with expected error codes.
+        let dir_home = dir.path().join("dir-home");
+        fs::create_dir_all(dir_home.join("remote-runtimes.json")).unwrap();
+        assert_eq!(
+            load_remote_runtimes_json(&dir_home).unwrap_err().code,
+            "remote_runtimes_read_failed"
+        );
+        let dir_profiles = dir.path().join("profiles-dir.json");
+        fs::create_dir_all(&dir_profiles).unwrap();
+        assert_eq!(
+            load_json_profile_list(&dir_profiles).unwrap_err().code,
+            "profile_store_read_failed"
+        );
+        let dir_ssh = dir.path().join("ssh-config-dir");
+        fs::create_dir_all(&dir_ssh).unwrap();
+        assert_eq!(
+            parse_ssh_config_hosts(&dir_ssh).unwrap_err().code,
+            "ssh_config_read_failed"
+        );
+
+        // Oversized store (> 4 MiB) and SSH config (> 1 MiB) files are rejected.
+        let big_home = dir.path().join("big-home");
+        fs::create_dir_all(&big_home).unwrap();
+        let big_runtimes = File::create(big_home.join("remote-runtimes.json")).unwrap();
+        big_runtimes
+            .set_len((MAX_OPERATOR_STORE_FILE_BYTES as u64) + 1)
+            .unwrap();
+        assert_eq!(
+            load_remote_runtimes_json(&big_home).unwrap_err().code,
+            "remote_runtimes_read_failed"
+        );
+
+        let big_profiles = dir.path().join("big-profiles.json");
+        let big_profiles_file = File::create(&big_profiles).unwrap();
+        big_profiles_file
+            .set_len((MAX_OPERATOR_STORE_FILE_BYTES as u64) + 1)
+            .unwrap();
+        assert_eq!(
+            load_json_profile_list(&big_profiles).unwrap_err().code,
+            "profile_store_read_failed"
+        );
+
+        let big_ssh = dir.path().join("big-ssh-config");
+        let big_ssh_file = File::create(&big_ssh).unwrap();
+        big_ssh_file
+            .set_len((MAX_SSH_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+        assert_eq!(
+            parse_ssh_config_hosts(&big_ssh).unwrap_err().code,
+            "ssh_config_read_failed"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            // Symlinked store files are rejected via O_NOFOLLOW.
+            let real_runtimes = dir.path().join("real-runtimes.json");
+            fs::write(&real_runtimes, r#"{"runtimes":[]}"#).unwrap();
+            let link_home = dir.path().join("link-home");
+            fs::create_dir_all(&link_home).unwrap();
+            symlink(&real_runtimes, link_home.join("remote-runtimes.json")).unwrap();
+            assert_eq!(
+                load_remote_runtimes_json(&link_home).unwrap_err().code,
+                "remote_runtimes_read_failed"
+            );
+
+            let real_profiles = dir.path().join("real-profiles.json");
+            fs::write(&real_profiles, r#"{"profiles":[{"id":"p1"}]}"#).unwrap();
+            let link_profiles = dir.path().join("link-profiles.json");
+            symlink(&real_profiles, &link_profiles).unwrap();
+            assert_eq!(
+                load_json_profile_list(&link_profiles).unwrap_err().code,
+                "profile_store_read_failed"
+            );
+
+            // Symlinked SSH config to a regular file is allowed (dotfile managers).
+            let real_ssh = dir.path().join("real-ssh-config");
+            fs::write(
+                &real_ssh,
+                "Host buildbox\n  HostName 10.0.0.5\n  User builder\n  Port 2222\n",
+            )
+            .unwrap();
+            let link_ssh = dir.path().join("link-ssh-config");
+            symlink(&real_ssh, &link_ssh).unwrap();
+            let hosts = parse_ssh_config_hosts(&link_ssh).unwrap();
+            assert_eq!(hosts.len(), 1);
+            assert_eq!(hosts[0]["alias"], "buildbox");
+            assert_eq!(hosts[0]["host"], "10.0.0.5");
+            assert_eq!(hosts[0]["port"], 2222);
+
+            // FIFO at SSH config path is rejected without blocking via O_NONBLOCK.
+            let fifo_ssh = dir.path().join("fifo-ssh-config");
+            let c_fifo = CString::new(fifo_ssh.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            assert_eq!(
+                parse_ssh_config_hosts(&fifo_ssh).unwrap_err().code,
+                "ssh_config_read_failed"
+            );
+        }
     }
 }

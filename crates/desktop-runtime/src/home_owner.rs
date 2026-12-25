@@ -840,21 +840,94 @@ fn legacy_server_process_matches(pid: u32) -> bool {
     matches_cmdline_vibex_server(&arguments)
 }
 
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+const LEGACY_PS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+const LEGACY_PS_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+const LEGACY_PS_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn run_bounded_ps_probe_command(
+    mut command: std::process::Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Option<String> {
+    use std::process::Stdio;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let Ok(reader) = std::thread::Builder::new()
+        .name("vibex-home-ps-probe".to_string())
+        .spawn(move || {
+            let mut captured = Vec::new();
+            let mut limited = stdout.take(max_stdout_bytes as u64);
+            let _ = limited.read_to_end(&mut captured);
+            let mut remaining = limited.into_inner();
+            let _ = io::copy(&mut remaining, &mut io::sink());
+            captured
+        })
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(LEGACY_PS_PROBE_POLL_INTERVAL);
+                std::thread::sleep(sleep_for);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let status = status?;
+    if !status.success() {
+        let _ = reader.join();
+        return None;
+    }
+    let captured = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&captured).into_owned())
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
 fn legacy_server_process_matches(pid: u32) -> bool {
     if !process_is_alive(pid) {
         return false;
     }
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-    else {
+    let mut command = std::process::Command::new("ps");
+    command.args(["-p", &pid.to_string(), "-o", "command="]);
+    let Some(command) = run_bounded_ps_probe_command(
+        command,
+        LEGACY_PS_PROBE_TIMEOUT,
+        LEGACY_PS_PROBE_MAX_STDOUT_BYTES,
+    ) else {
         return false;
     };
-    if !output.status.success() {
-        return false;
-    }
-    let command = String::from_utf8_lossy(&output.stdout);
     matches_ps_vibex_server_command(&command)
 }
 
@@ -1829,5 +1902,60 @@ mod tests {
             Some(updated_gw)
         );
         drop(handle);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_ps_probe_command_caps_stdout_and_kills_hung_child() {
+        let mut ok_cmd = std::process::Command::new("/bin/sh");
+        ok_cmd.args(["-c", "printf '/usr/local/bin/vibex-server serve\\n'"]);
+        let out = run_bounded_ps_probe_command(
+            ok_cmd,
+            LEGACY_PS_PROBE_TIMEOUT,
+            LEGACY_PS_PROBE_MAX_STDOUT_BYTES,
+        )
+        .expect("bounded probe should capture normal output");
+        assert!(matches_ps_vibex_server_command(&out));
+
+        let mut fail_cmd = std::process::Command::new("/bin/sh");
+        fail_cmd.args(["-c", "exit 1"]);
+        assert!(
+            run_bounded_ps_probe_command(
+                fail_cmd,
+                LEGACY_PS_PROBE_TIMEOUT,
+                LEGACY_PS_PROBE_MAX_STDOUT_BYTES,
+            )
+            .is_none()
+        );
+
+        let mut noisy_cmd = std::process::Command::new("/bin/sh");
+        noisy_cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'x'",
+        ]);
+        let capped = run_bounded_ps_probe_command(
+            noisy_cmd,
+            LEGACY_PS_PROBE_TIMEOUT,
+            LEGACY_PS_PROBE_MAX_STDOUT_BYTES,
+        )
+        .expect("noisy output must drain without hanging");
+        assert_eq!(capped.len(), LEGACY_PS_PROBE_MAX_STDOUT_BYTES);
+
+        let mut hung_cmd = std::process::Command::new("/bin/sh");
+        hung_cmd.args(["-c", "sleep 30"]);
+        let started = Instant::now();
+        assert!(
+            run_bounded_ps_probe_command(
+                hung_cmd,
+                Duration::from_millis(150),
+                LEGACY_PS_PROBE_MAX_STDOUT_BYTES,
+            )
+            .is_none()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung probe must be killed and reaped promptly: {:?}",
+            started.elapsed()
+        );
     }
 }

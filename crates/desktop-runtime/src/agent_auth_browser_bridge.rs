@@ -847,6 +847,45 @@ fn install_macos_sandbox_profiles(temp_dir: &Path) -> VibexResult<(PathBuf, Path
     Ok((primary, fallback))
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_SANDBOX_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(target_os = "macos", test))]
+const MACOS_SANDBOX_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(any(target_os = "macos", test))]
+fn run_bounded_status_probe(mut command: std::process::Command, timeout: Duration) -> bool {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(MACOS_SANDBOX_PROBE_POLL_INTERVAL);
+                std::thread::sleep(sleep_for);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn select_working_macos_sandbox_profile(temp_dir: &Path) -> Option<PathBuf> {
     if std::env::var(VIBEX_AUTH_DISABLE_MACOS_SANDBOX_ENV)
@@ -860,16 +899,9 @@ fn select_working_macos_sandbox_profile(temp_dir: &Path) -> Option<PathBuf> {
     }
     let (primary, fallback) = install_macos_sandbox_profiles(temp_dir).ok()?;
     for candidate in [primary, fallback] {
-        let ok = std::process::Command::new("/usr/bin/sandbox-exec")
-            .arg("-f")
-            .arg(&candidate)
-            .arg("/usr/bin/true")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if ok {
+        let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
+        command.arg("-f").arg(&candidate).arg("/usr/bin/true");
+        if run_bounded_status_probe(command, MACOS_SANDBOX_PROBE_TIMEOUT) {
             return Some(candidate);
         }
     }
@@ -2119,5 +2151,36 @@ mod tests {
             .expect("valid regular capture file should be ingested");
         assert_eq!(latest.url, "https://auth.example.com/ok");
         assert_eq!(latest.sequence, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_status_probe_succeeds_rejects_nonzero_and_kills_hung_child() {
+        let mut ok_cmd = std::process::Command::new("/bin/sh");
+        ok_cmd.args(["-c", "exit 0"]);
+        assert!(run_bounded_status_probe(
+            ok_cmd,
+            MACOS_SANDBOX_PROBE_TIMEOUT
+        ));
+
+        let mut fail_cmd = std::process::Command::new("/bin/sh");
+        fail_cmd.args(["-c", "exit 1"]);
+        assert!(!run_bounded_status_probe(
+            fail_cmd,
+            MACOS_SANDBOX_PROBE_TIMEOUT
+        ));
+
+        let mut hung_cmd = std::process::Command::new("/bin/sh");
+        hung_cmd.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        assert!(!run_bounded_status_probe(
+            hung_cmd,
+            Duration::from_millis(150)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung status probe must be killed and reaped promptly: {:?}",
+            started.elapsed()
+        );
     }
 }

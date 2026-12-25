@@ -124,12 +124,10 @@ impl VibexUseService {
         };
         let key = format!("{}\u{1f}{}\u{1f}{}", actor.key(), tool.name(), key);
         let gate = {
-            let mut gates = self.operation_gates.lock().map_err(|_| {
-                VibexError::process(
-                    "vibex_use_operation_lock_failed",
-                    "operation registry is unavailable",
-                )
-            })?;
+            let mut gates = self
+                .operation_gates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             gates.retain(|_, gate| gate.strong_count() > 0);
             if let Some(gate) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
                 gate
@@ -237,5 +235,50 @@ impl VibexUseService {
             }
         }
         Ok(resumed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sidebar_organization::SidebarOrganizationBridge;
+    use vibex_config_switch::ProviderConfigService;
+
+    #[tokio::test]
+    async fn lock_operation_recovers_from_poisoned_operation_gates_mutex() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("runtime.db");
+        let manager = Arc::new(AgentManager::new(&db_path).expect("manager"));
+        let catalog = Arc::new(RuntimeOptionCatalogService::new(
+            manager.clone(),
+            ProviderConfigService::new(&db_path),
+        ));
+        let service = VibexUseService::new(
+            &db_path,
+            "operations-test",
+            manager,
+            catalog,
+            SessionGroupPresentationBridge::new(),
+            SidebarOrganizationBridge::new(),
+            1,
+        );
+
+        let _ = std::thread::spawn({
+            let service = Arc::clone(&service);
+            move || {
+                let _guard = service.operation_gates.lock().unwrap();
+                panic!("intentional operation_gates poison");
+            }
+        })
+        .join();
+        assert!(service.operation_gates.is_poisoned());
+
+        let actor = VibexUseActor::new("operations-test", VibexSessionId::new(), 1);
+        let args = serde_json::json!({ "idempotencyKey": "idem-1" });
+        let guard = service
+            .lock_operation(&actor, VibexUseTool::CancelTask, &args)
+            .await
+            .expect("lock_operation must recover from poisoned operation_gates mutex");
+        assert!(guard.is_some());
     }
 }

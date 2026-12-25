@@ -11,7 +11,7 @@
 use std::{
     borrow::Cow,
     fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -22,6 +22,130 @@ use vibex_backend::{BackendError, BackendResult};
 use crate::pairing::MobileCredentialBundle;
 
 static NEXT_TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const MAX_PAIRING_STORE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn read_pairing_store_bytes(path: &Path, max_bytes: u64) -> BackendResult<Option<Vec<u8>>> {
+    let lstat = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(read_error(&error)),
+    };
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(read_error(&std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pairing store path is a symlink or not a regular file",
+        )));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(read_error(&error)),
+    };
+    let fstat = file.metadata().map_err(|error| read_error(&error))?;
+    if !fstat.is_file() {
+        return Err(read_error(&std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pairing store path is not a regular file",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(read_error(&std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pairing store path changed while opening",
+            )));
+        }
+    }
+    if fstat.len() > max_bytes {
+        return Err(BackendError::failed(
+            "mobile_pairing_store_invalid",
+            format!("the pairing store exceeds the maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+
+    let initial_cap = usize::try_from(fstat.len().min(max_bytes).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| read_error(&error))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(BackendError::failed(
+            "mobile_pairing_store_invalid",
+            format!("the pairing store exceeds the maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(Some(bytes))
+}
 
 /// The version of the store file this build writes and reads.
 pub const PAIRING_STORE_SCHEMA_VERSION: &str = "vibex-mobile-pairing-store.v1";
@@ -58,10 +182,8 @@ impl PairingStore {
     ///
     /// A missing file is an empty store: a fresh install is not an error.
     pub fn load(&self) -> BackendResult<Vec<MobileCredentialBundle>> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(read_error(&error)),
+        let Some(bytes) = read_pairing_store_bytes(&self.path, MAX_PAIRING_STORE_BYTES)? else {
+            return Ok(Vec::new());
         };
         let file: PairingStoreFile = serde_json::from_slice(&bytes).map_err(|error| {
             BackendError::failed(
@@ -557,5 +679,45 @@ mod tests {
         let mode = fs::metadata(store.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn load_rejects_symlinks_directories_and_oversized_files() {
+        // Directory in place of pairing store is rejected.
+        let (dir_store, dir_root) = store();
+        fs::create_dir_all(dir_store.path()).unwrap();
+        assert_eq!(
+            dir_store.load().unwrap_err().code,
+            "mobile_pairing_store_unreadable"
+        );
+        let _ = fs::remove_dir_all(dir_root);
+
+        // Oversized (> 4 MiB) regular file is rejected.
+        let (big_store, big_root) = store();
+        fs::create_dir_all(&big_root).unwrap();
+        let big_file = fs::File::create(big_store.path()).unwrap();
+        big_file.set_len(MAX_PAIRING_STORE_BYTES + 1).unwrap();
+        drop(big_file);
+        assert_eq!(
+            big_store.load().unwrap_err().code,
+            "mobile_pairing_store_invalid"
+        );
+        let _ = fs::remove_dir_all(big_root);
+
+        #[cfg(unix)]
+        {
+            let (link_store, link_root) = store();
+            fs::create_dir_all(&link_root).unwrap();
+            let real_path = link_root.join("real-pairing.json");
+            PairingStore::new(&real_path)
+                .save(&[bundle("desktop")])
+                .unwrap();
+            std::os::unix::fs::symlink(&real_path, link_store.path()).unwrap();
+            assert_eq!(
+                link_store.load().unwrap_err().code,
+                "mobile_pairing_store_unreadable"
+            );
+            let _ = fs::remove_dir_all(link_root);
+        }
     }
 }

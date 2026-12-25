@@ -238,9 +238,10 @@ pub struct RemoteDisconnectGuard {
 impl Drop for RemoteDisconnectGuard {
     fn drop(&mut self) {
         let waiters = {
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.active = state.active.saturating_sub(1);
             if state.active == 0 {
                 std::mem::take(&mut state.waiters)
@@ -309,6 +310,37 @@ fn remote_inline_image_path_and_mime(
     Some((path, mime))
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn read_local_inline_image_bytes(path: &std::path::Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let pre_meta = std::fs::metadata(path).ok()?;
+    if !pre_meta.is_file() || pre_meta.len() == 0 || pre_meta.len() > max_bytes {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.is_file() || opened_meta.len() == 0 || opened_meta.len() > max_bytes {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_meta.dev(), pre_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return None;
+        }
+    }
+    let initial_cap = usize::try_from(opened_meta.len().min(max_bytes).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Encodes client-local image `file://` attachments into `data:image/...;base64,...`
 /// URIs before they cross the Remote v2 wire.
 ///
@@ -322,21 +354,13 @@ async fn inline_local_image_attachments(attachments: &mut [vibex_core::MessageAt
         let Some((path, mime)) = remote_inline_image_path_and_mime(attachment) else {
             continue;
         };
-        let Ok(metadata) = tokio::fs::metadata(&path).await else {
+        let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || {
+            read_local_inline_image_bytes(&path, MAX_REMOTE_INLINE_IMAGE_BYTES)
+        })
+        .await
+        else {
             continue;
         };
-        if !metadata.is_file()
-            || metadata.len() == 0
-            || metadata.len() > MAX_REMOTE_INLINE_IMAGE_BYTES
-        {
-            continue;
-        }
-        let Ok(bytes) = tokio::fs::read(&path).await else {
-            continue;
-        };
-        if bytes.is_empty() || (bytes.len() as u64) > MAX_REMOTE_INLINE_IMAGE_BYTES {
-            continue;
-        }
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
         attachment.uri = Some(format!("data:{mime};base64,{encoded}"));
         if attachment
@@ -726,8 +750,8 @@ impl WebRemoteBackend {
         let snapshot = self
             .capabilities
             .lock()
-            .map(|snapshot| snapshot.clone())
-            .unwrap_or_else(|_| remote_capabilities(None));
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         if self.transport.state().state == RemoteConnectionState::Online {
             snapshot
         } else {
@@ -756,9 +780,11 @@ impl WebRemoteBackend {
     }
 
     pub fn update_capabilities_from_server(&self, info: &vibex_core::RemoteServerInfoV2) {
-        if let Ok(mut capabilities) = self.capabilities.lock() {
-            *capabilities = remote_capabilities(Some(info));
-        }
+        let mut capabilities = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *capabilities = remote_capabilities(Some(info));
     }
 
     pub async fn connect(&self) -> BackendResult<vibex_core::RemoteServerInfoV2> {
@@ -772,16 +798,23 @@ impl WebRemoteBackend {
     /// the UI switches runtimes and triggers [`Self::disconnect`] before the
     /// multi-step RPC sequence completes.
     pub fn acquire_disconnect_guard(&self) -> RemoteDisconnectGuard {
-        if let Ok(mut state) = self.disconnect_drain.lock() {
-            state.active = state.active.saturating_add(1);
-        }
+        let mut state = self
+            .disconnect_drain
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active = state.active.saturating_add(1);
+        drop(state);
         RemoteDisconnectGuard {
             state: Arc::clone(&self.disconnect_drain),
         }
     }
 
     pub async fn disconnect(&self) -> BackendResult<()> {
-        let waiter = self.disconnect_drain.lock().ok().and_then(|mut state| {
+        let waiter = {
+            let mut state = self
+                .disconnect_drain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.active == 0 {
                 None
             } else {
@@ -789,7 +822,7 @@ impl WebRemoteBackend {
                 state.waiters.push(tx);
                 Some(rx)
             }
-        });
+        };
         if let Some(waiter) = waiter {
             #[cfg(not(target_family = "wasm"))]
             {
@@ -14503,6 +14536,176 @@ mod tests {
             vibex_core::RemoteBotAction::GetBot {
                 bot_id: bot_id.clone(),
             }
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn inline_local_image_attachments_skips_dir_empty_oversize_and_inlines_regular_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-remote-inline-img-{}-{}",
+            std::process::id(),
+            vibex_core::RequestId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nvalid-image";
+        let valid_path = dir.join("valid.png");
+        std::fs::write(&valid_path, png_bytes).unwrap();
+
+        let dir_path = dir.join("folder.png");
+        std::fs::create_dir_all(&dir_path).unwrap();
+
+        let empty_path = dir.join("empty.png");
+        std::fs::write(&empty_path, b"").unwrap();
+
+        let oversize_path = dir.join("oversize.png");
+        let oversize_file = std::fs::File::create(&oversize_path).unwrap();
+        oversize_file
+            .set_len(MAX_REMOTE_INLINE_IMAGE_BYTES + 1)
+            .unwrap();
+        drop(oversize_file);
+
+        let dir_uri = format!("file://{}", dir_path.display());
+        let empty_uri = format!("file://{}", empty_path.display());
+        let oversize_uri = format!("file://{}", oversize_path.display());
+
+        let mut attachments = vec![
+            vibex_core::MessageAttachment {
+                label: "valid.png".to_string(),
+                mime_type: None,
+                uri: Some(format!("file://{}", valid_path.display())),
+                inline_text_offset: None,
+            },
+            vibex_core::MessageAttachment {
+                label: "folder.png".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: Some(dir_uri.clone()),
+                inline_text_offset: None,
+            },
+            vibex_core::MessageAttachment {
+                label: "empty.png".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: Some(empty_uri.clone()),
+                inline_text_offset: None,
+            },
+            vibex_core::MessageAttachment {
+                label: "oversize.png".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: Some(oversize_uri.clone()),
+                inline_text_offset: None,
+            },
+        ];
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("link.png");
+            std::os::unix::fs::symlink(&valid_path, &link_path).unwrap();
+            attachments.push(vibex_core::MessageAttachment {
+                label: "link.png".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: Some(format!("file://{}", link_path.display())),
+                inline_text_offset: None,
+            });
+        }
+
+        inline_local_image_attachments(&mut attachments).await;
+
+        let expected_data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png_bytes)
+        );
+        assert_eq!(
+            attachments[0].uri.as_deref(),
+            Some(expected_data_uri.as_str())
+        );
+        assert_eq!(attachments[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(attachments[1].uri.as_deref(), Some(dir_uri.as_str()));
+        assert_eq!(attachments[2].uri.as_deref(), Some(empty_uri.as_str()));
+        assert_eq!(attachments[3].uri.as_deref(), Some(oversize_uri.as_str()));
+        #[cfg(unix)]
+        assert_eq!(
+            attachments[4].uri.as_deref(),
+            Some(expected_data_uri.as_str()),
+            "symlink to regular image file should be inlined"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn remote_backend_recovers_poisoned_capabilities_and_disconnect_drain_mutexes() {
+        let transport = Arc::new(MockTransport::new([]));
+        transport.set_server_info(full_control_server_info(&["agent", "workspace"]));
+        let backend = WebRemoteBackend::new(
+            transport,
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test".into(),
+            },
+        );
+
+        // Poison capabilities mutex and verify update/read recover cleanly.
+        let _ = std::thread::spawn({
+            let capabilities = Arc::clone(&backend.capabilities);
+            move || {
+                let _guard = capabilities.lock().unwrap();
+                panic!("intentional capabilities poison");
+            }
+        })
+        .join();
+        assert!(backend.capabilities.is_poisoned());
+        let snapshot = backend.capability_snapshot();
+        assert_eq!(
+            snapshot.agent.availability,
+            vibex_backend::CapabilityAvailability::Available
+        );
+
+        // Hold a disconnect guard, poison disconnect_drain, acquire a second guard,
+        // start disconnect, verify it waits while guards are active, and verify dropping
+        // both guards wakes disconnect promptly instead of stalling for 90s.
+        let guard = backend.acquire_disconnect_guard();
+        let _ = std::thread::spawn({
+            let drain = Arc::clone(&backend.disconnect_drain);
+            move || {
+                let _lock = drain.lock().unwrap();
+                panic!("intentional disconnect_drain poison");
+            }
+        })
+        .join();
+        assert!(backend.disconnect_drain.is_poisoned());
+        let guard_after_poison = backend.acquire_disconnect_guard();
+
+        let backend_for_disconnect = backend.clone();
+        let mut disconnect_task =
+            tokio::spawn(async move { backend_for_disconnect.disconnect().await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut disconnect_task)
+                .await
+                .is_err(),
+            "disconnect must wait while guards remain active even after mutex poison"
+        );
+        drop(guard);
+        drop(guard_after_poison);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), disconnect_task)
+            .await
+            .expect("disconnect must wake promptly after guard drop despite poisoned mutex")
+            .expect("disconnect task should not panic");
+        assert_eq!(
+            result
+                .expect_err("mock transport disconnect returns mock_unavailable")
+                .code,
+            "mock_unavailable"
+        );
+        assert_eq!(
+            backend
+                .disconnect_drain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .active,
+            0
         );
     }
 }

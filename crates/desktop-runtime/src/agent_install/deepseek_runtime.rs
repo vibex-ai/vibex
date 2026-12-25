@@ -46,6 +46,7 @@ use super::{
 const DEFAULT_RUNTIME_PACKAGE: &str = "@openma/deepseek-harness-acp-runtime";
 const RUNTIME_MARKER: &str = ".dsh-acp-runtime";
 const EXTERNAL_PACKAGE_STRIP_COMPONENTS: usize = 1;
+const MAX_DEEPSEEK_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,15 +293,19 @@ impl AgentInstallService {
                 ));
             }
             let manifest = pack.join("runtime.json");
-            if manifest.is_file() {
-                let raw = fs::read_to_string(&manifest).map_err(|error| {
-                    storage_error(
+            match crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+                &manifest,
+                MAX_DEEPSEEK_MANIFEST_BYTES,
+            ) {
+                Ok(raw) => verify_embedded_manifest(&raw, expected_dsh, expected_sha256)?,
+                Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => {}
+                Err(error) => {
+                    return Err(storage_error(
                         "agent_deepseek_runtime_manifest_read_failed",
                         "DeepSeek Harness runtime manifest could not be read",
                         error,
-                    )
-                })?;
-                verify_embedded_manifest(&raw, expected_dsh, expected_sha256)?;
+                    ));
+                }
             }
             return Ok((direct, None));
         }
@@ -439,13 +444,15 @@ impl AgentInstallService {
 }
 
 fn read_runtime_metadata(path: &Path) -> VibexResult<DeepSeekHarnessRuntimeMetadata> {
-    let raw = fs::read(path).map_err(|error| {
-        storage_error(
-            "agent_deepseek_runtime_metadata_read_failed",
-            "DeepSeek Harness runtime metadata could not be read",
-            error,
-        )
-    })?;
+    let raw =
+        crate::bounded_fs::read_regular_file_nofollow_bounded(path, MAX_DEEPSEEK_MANIFEST_BYTES)
+            .map_err(|error| {
+                storage_error(
+                    "agent_deepseek_runtime_metadata_read_failed",
+                    "DeepSeek Harness runtime metadata could not be read",
+                    error,
+                )
+            })?;
     serde_json::from_slice(&raw).map_err(|error| {
         VibexError::validation(
             "agent_deepseek_runtime_metadata_invalid",
@@ -466,7 +473,11 @@ fn resolve_runtime_package_identity(
         )
     } else {
         let manifest_path = package_root.join("package.json");
-        let manifest: MinimalPackageManifest = fs::read(&manifest_path)
+        let manifest: MinimalPackageManifest =
+            crate::bounded_fs::read_regular_file_nofollow_bounded(
+                &manifest_path,
+                MAX_DEEPSEEK_MANIFEST_BYTES,
+            )
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .ok_or_else(|| {
@@ -781,7 +792,11 @@ fn extract_runtime_archive_from_pack(
         )
     })?;
     if let Some(manifest_path) = extracted_manifest {
-        let raw = fs::read_to_string(&manifest_path).map_err(|error| {
+        let raw = crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+            &manifest_path,
+            MAX_DEEPSEEK_MANIFEST_BYTES,
+        )
+        .map_err(|error| {
             storage_error(
                 "agent_deepseek_runtime_manifest_read_failed",
                 "DeepSeek Harness runtime manifest could not be read",
@@ -844,15 +859,18 @@ fn install_external_package_from_tarball(
     extract_tar_gz_strip(tarball_path, destination, EXTERNAL_PACKAGE_STRIP_COMPONENTS)?;
 
     let manifest_path = destination.join("package.json");
-    let manifest: MinimalPackageManifest = fs::read(&manifest_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or_else(|| {
-            VibexError::validation(
-                "agent_deepseek_external_package_manifest_invalid",
-                "DeepSeek Harness external package manifest could not be read",
-            )
-        })?;
+    let manifest: MinimalPackageManifest = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &manifest_path,
+        MAX_DEEPSEEK_MANIFEST_BYTES,
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    .ok_or_else(|| {
+        VibexError::validation(
+            "agent_deepseek_external_package_manifest_invalid",
+            "DeepSeek Harness external package manifest could not be read",
+        )
+    })?;
     if manifest.version.as_deref() != Some(expected_version) {
         return Err(VibexError::validation(
             "agent_deepseek_external_package_version_mismatch",
@@ -1194,5 +1212,81 @@ mod tests {
             b"binary-fixture"
         );
         assert!(fs::symlink_metadata(destination.join("bin/link")).is_err());
+    }
+
+    #[test]
+    fn manifest_and_package_readers_reject_symlinks_directories_and_oversize_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let valid_meta_json = serde_json::json!({
+            "archive": "dsh-runtime.tgz",
+            "dsh": "0.2.2-rc.5",
+            "sha256": "a".repeat(64),
+        })
+        .to_string();
+
+        // Directory at metadata path is rejected.
+        let dir_meta = temp.path().join("dir-runtime.json");
+        fs::create_dir_all(&dir_meta).unwrap();
+        assert_eq!(
+            read_runtime_metadata(&dir_meta).unwrap_err().code,
+            "agent_deepseek_runtime_metadata_read_failed"
+        );
+
+        // Oversized (> 4 MiB) metadata file is rejected.
+        let huge_meta = temp.path().join("huge-runtime.json");
+        let huge_file = File::create(&huge_meta).unwrap();
+        huge_file
+            .set_len((MAX_DEEPSEEK_MANIFEST_BYTES as u64) + 1)
+            .unwrap();
+        assert_eq!(
+            read_runtime_metadata(&huge_meta).unwrap_err().code,
+            "agent_deepseek_runtime_metadata_read_failed"
+        );
+
+        // Valid regular metadata succeeds.
+        let real_meta = temp.path().join("real-runtime.json");
+        fs::write(&real_meta, &valid_meta_json).unwrap();
+        let parsed = read_runtime_metadata(&real_meta).unwrap();
+        assert_eq!(parsed.dsh, "0.2.2-rc.5");
+
+        // Oversized package.json in resolve_runtime_package_identity is rejected.
+        let huge_pkg_root = temp.path().join("huge-pkg");
+        fs::create_dir_all(&huge_pkg_root).unwrap();
+        let huge_pkg = File::create(huge_pkg_root.join("package.json")).unwrap();
+        huge_pkg
+            .set_len((MAX_DEEPSEEK_MANIFEST_BYTES as u64) + 1)
+            .unwrap();
+        assert_eq!(
+            resolve_runtime_package_identity(&huge_pkg_root, &parsed)
+                .unwrap_err()
+                .code,
+            "agent_deepseek_runtime_package_version_missing"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinked runtime.json is rejected via O_NOFOLLOW.
+            let link_meta = temp.path().join("link-runtime.json");
+            symlink(&real_meta, &link_meta).unwrap();
+            assert_eq!(
+                read_runtime_metadata(&link_meta).unwrap_err().code,
+                "agent_deepseek_runtime_metadata_read_failed"
+            );
+
+            // Symlinked package.json is rejected via O_NOFOLLOW.
+            let real_pkg = temp.path().join("real-package.json");
+            fs::write(&real_pkg, r#"{"version":"0.4.43"}"#).unwrap();
+            let link_pkg_root = temp.path().join("link-pkg");
+            fs::create_dir_all(&link_pkg_root).unwrap();
+            symlink(&real_pkg, link_pkg_root.join("package.json")).unwrap();
+            assert_eq!(
+                resolve_runtime_package_identity(&link_pkg_root, &parsed)
+                    .unwrap_err()
+                    .code,
+                "agent_deepseek_runtime_package_version_missing"
+            );
+        }
     }
 }

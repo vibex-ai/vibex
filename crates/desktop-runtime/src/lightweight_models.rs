@@ -13,13 +13,15 @@
 //! - Gemini CLI: `~/.gemini/settings.json` (`model.name` or `model`)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use vibex_core::{AgentAuthModelDescriptor, AgentId, ShellEnvSource};
 
+use crate::bounded_fs;
 use crate::shell_env::HostShellEnvSnapshot;
+
+const MAX_EXTERNAL_CLI_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn empty_host_env() -> HostShellEnvSnapshot {
@@ -68,8 +70,10 @@ pub fn discover_lightweight_models_with_env(
                 home_dir.join(".opencode").join("opencode.json"),
             ];
             for path in paths {
-                if let Ok(raw) = fs::read_to_string(&path)
-                    && let Ok(value) = serde_json::from_str::<Value>(&raw)
+                if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                    &path,
+                    MAX_EXTERNAL_CLI_CONFIG_BYTES,
+                ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
                 {
                     extract_opencode_models(&value, &mut ids);
                 }
@@ -78,13 +82,18 @@ pub fn discover_lightweight_models_with_env(
         "hermes" => {
             let hermes_dir = env_dir("HERMES_HOME").unwrap_or_else(|| home_dir.join(".hermes"));
             let json_path = hermes_dir.join("settings.json");
-            if let Ok(raw) = fs::read_to_string(&json_path)
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &json_path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 extract_generic_json_models(&value, &mut ids);
             }
             let yaml_path = hermes_dir.join("config.yaml");
-            if let Ok(raw) = fs::read_to_string(&yaml_path) {
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &yaml_path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) {
                 extract_simple_yaml_models(&raw, &mut ids);
             }
         }
@@ -92,16 +101,20 @@ pub fn discover_lightweight_models_with_env(
             let pi_dir = env_dir("PI_CODING_AGENT_DIR")
                 .unwrap_or_else(|| home_dir.join(".pi").join("agent"));
             let path = pi_dir.join("settings.json");
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 extract_generic_json_models(&value, &mut ids);
             }
         }
         "cursor" => {
             let path = home_dir.join(".cursor").join("cli-config.json");
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 extract_generic_json_models(&value, &mut ids);
             }
@@ -109,8 +122,10 @@ pub fn discover_lightweight_models_with_env(
         "deepseek-harness" => {
             let dsh_dir = env_dir("DSH_HOME").unwrap_or_else(|| home_dir.join(".dsh"));
             let standalone = dsh_dir.join("acp-standalone-model.json");
-            if let Ok(raw) = fs::read_to_string(&standalone)
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &standalone,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 for key in ["model", "model_id", "modelId"] {
                     if let Some(model) = value.get(key).and_then(Value::as_str) {
@@ -119,7 +134,10 @@ pub fn discover_lightweight_models_with_env(
                 }
             }
             let yaml_path = dsh_dir.join("settings.yaml");
-            if let Ok(raw) = fs::read_to_string(&yaml_path) {
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &yaml_path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) {
                 extract_simple_yaml_models(&raw, &mut ids);
             }
         }
@@ -128,8 +146,10 @@ pub fn discover_lightweight_models_with_env(
                 .join(".cline")
                 .join("data")
                 .join("globalState.json");
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 for key in ["actModeApiModelId", "planModeApiModelId"] {
                     if let Some(model) = value.get(key).and_then(Value::as_str) {
@@ -140,16 +160,20 @@ pub fn discover_lightweight_models_with_env(
         }
         "codebuddy-code" => {
             let path = home_dir.join(".codebuddy").join("settings.json");
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 extract_generic_json_models(&value, &mut ids);
             }
         }
         "gemini" => {
             let path = home_dir.join(".gemini").join("settings.json");
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
                 && let Some(model) = value
                     .get("model")
                     .and_then(|m| m.get("name").or(Some(m)))
@@ -162,8 +186,11 @@ pub fn discover_lightweight_models_with_env(
             let dir = env_dir("QWEN_CODE_HOME")
                 .or_else(|| env_dir("QWEN_HOME"))
                 .unwrap_or_else(|| home_dir.join(".qwen"));
-            if let Ok(raw) = fs::read_to_string(dir.join("settings.json"))
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            let path = dir.join("settings.json");
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 extract_generic_json_models(&value, &mut ids);
             }
@@ -173,7 +200,10 @@ pub fn discover_lightweight_models_with_env(
             let path = env_dir("GOOSE_HOME")
                 .unwrap_or_else(|| xdg_config.join("goose"))
                 .join("config.yaml");
-            if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) {
                 extract_simple_yaml_models(&raw, &mut ids);
             }
         }
@@ -183,8 +213,11 @@ pub fn discover_lightweight_models_with_env(
             } else {
                 env_dir("QODER_CONFIG_DIR").unwrap_or_else(|| home_dir.join(".qoder"))
             };
-            if let Ok(raw) = fs::read_to_string(dir.join("settings.json"))
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            let path = dir.join("settings.json");
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 extract_generic_json_models(&value, &mut ids);
             }
@@ -193,8 +226,11 @@ pub fn discover_lightweight_models_with_env(
             let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir.join(".config"));
             let dir = env_dir("OMP_CONFIG_DIR").unwrap_or_else(|| xdg_config.join("omp"));
             for name in ["settings.json", "models.json"] {
-                if let Ok(raw) = fs::read_to_string(dir.join(name))
-                    && let Ok(value) = serde_json::from_str::<Value>(&raw)
+                let path = dir.join(name);
+                if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                    &path,
+                    MAX_EXTERNAL_CLI_CONFIG_BYTES,
+                ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
                 {
                     extract_generic_json_models(&value, &mut ids);
                 }
@@ -205,8 +241,11 @@ pub fn discover_lightweight_models_with_env(
             let dir = env_dir("KIMCHI_CODING_AGENT_DIR")
                 .unwrap_or_else(|| xdg_config.join("kimchi").join("harness"));
             for name in ["settings.json", "models.json"] {
-                if let Ok(raw) = fs::read_to_string(dir.join(name))
-                    && let Ok(value) = serde_json::from_str::<Value>(&raw)
+                let path = dir.join(name);
+                if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                    &path,
+                    MAX_EXTERNAL_CLI_CONFIG_BYTES,
+                ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
                 {
                     extract_generic_json_models(&value, &mut ids);
                 }
@@ -215,28 +254,42 @@ pub fn discover_lightweight_models_with_env(
         "openclaw" => {
             let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir.join(".config"));
             let dir = env_dir("OPENCLAW_HOME").unwrap_or_else(|| xdg_config.join("openclaw"));
-            if let Ok(raw) = fs::read_to_string(dir.join("openclaw.json"))
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            let path = dir.join("openclaw.json");
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 extract_generic_json_models(&value, &mut ids);
             }
         }
         "crush" => {
             let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir.join(".config"));
-            if let Ok(raw) = fs::read_to_string(xdg_config.join("crush").join("crush.json"))
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            let path = xdg_config.join("crush").join("crush.json");
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
                 extract_generic_json_models(&value, &mut ids);
             }
         }
         "aider" => {
-            if let Ok(raw) = fs::read_to_string(home_dir.join(".aider.conf.yml")) {
+            let path = home_dir.join(".aider.conf.yml");
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) {
                 extract_simple_yaml_models(&raw, &mut ids);
             }
         }
         "jcode" => {
             let dir = env_dir("JCODE_HOME").unwrap_or_else(|| home_dir.join(".jcode"));
-            if let Ok(raw) = fs::read_to_string(dir.join("config.toml")) {
+            let path = dir.join("config.toml");
+            if let Ok(raw) = bounded_fs::read_regular_file_to_string_bounded(
+                &path,
+                MAX_EXTERNAL_CLI_CONFIG_BYTES,
+            ) {
                 extract_jcode_toml_models(&raw, &mut ids);
             }
         }
@@ -378,6 +431,7 @@ fn extract_simple_yaml_models(raw: &str, ids: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn reads_opencode_models_without_subprocess() {
@@ -545,5 +599,60 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["gemini-2.5-pro"]
         );
+    }
+
+    #[test]
+    fn bounded_cli_config_discovery_follows_regular_symlinks_and_skips_oversize_dir_and_fifo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Directory in place of config file is ignored cleanly.
+        let cursor_dir_as_file = dir.path().join(".cursor").join("cli-config.json");
+        fs::create_dir_all(&cursor_dir_as_file).expect("mkdir cursor");
+        assert!(
+            discover_lightweight_models(&AgentId::parse("cursor").unwrap(), dir.path()).is_empty()
+        );
+
+        // Oversized (> 4 MiB) config file is rejected without loading models.
+        let crush_path = dir.path().join(".config").join("crush").join("crush.json");
+        fs::create_dir_all(crush_path.parent().expect("parent")).expect("mkdir crush");
+        let oversize_file = fs::File::create(&crush_path).expect("create crush.json");
+        oversize_file
+            .set_len((MAX_EXTERNAL_CLI_CONFIG_BYTES as u64) + 1)
+            .expect("set_len");
+        assert!(
+            discover_lightweight_models(&AgentId::parse("crush").unwrap(), dir.path()).is_empty()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            // Dotfile symlink to regular file continues to work.
+            let target = dir.path().join("dotfiles-aider.yml");
+            fs::write(&target, "model: deepseek-chat\n").expect("write target");
+            symlink(&target, dir.path().join(".aider.conf.yml")).expect("symlink aider");
+            let aider = discover_lightweight_models(&AgentId::parse("aider").unwrap(), dir.path());
+            assert_eq!(
+                aider
+                    .iter()
+                    .map(|m| m.model_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["deepseek-chat"]
+            );
+
+            // FIFO at config path is rejected without blocking via O_NONBLOCK.
+            let gemini_dir = dir.path().join(".gemini");
+            fs::create_dir_all(&gemini_dir).expect("mkdir gemini");
+            let fifo = gemini_dir.join("settings.json");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            assert!(
+                discover_lightweight_models(&AgentId::parse("gemini").unwrap(), dir.path())
+                    .is_empty()
+            );
+        }
     }
 }

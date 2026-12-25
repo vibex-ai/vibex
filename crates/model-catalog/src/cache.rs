@@ -6,7 +6,7 @@
 //! work exactly as well without it.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -17,8 +17,113 @@ use crate::{CATALOG_SCHEMA_VERSION, CATALOG_TTL_MS};
 
 /// Maximum response payload accepted when fetching the upstream model catalog.
 pub const MAX_CATALOG_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CATALOG_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn open_regular_cache_file_nofollow(path: &Path, max_bytes: u64) -> Option<(File, u64)> {
+    let lstat = std::fs::symlink_metadata(path).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return None;
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+
+    let file = options.open(path).ok()?;
+    let fstat = file.metadata().ok()?;
+    if !fstat.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return None;
+        }
+    }
+    if fstat.len() > max_bytes {
+        return None;
+    }
+    Some((file, fstat.len()))
+}
+
+fn read_regular_cache_bytes_nofollow(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let (file, len) = open_regular_cache_file_nofollow(path, max_bytes)?;
+    let initial_cap = usize::try_from(len.min(max_bytes).min(1024 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if (bytes.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
 
 /// What a cache read produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,10 +208,11 @@ impl CatalogCache {
 
     /// Reads the cache. Every failure reads as `Missing`.
     pub fn load(&self, now_ms: i64) -> CatalogState {
-        let Ok(encoded) = std::fs::read_to_string(&self.path) else {
+        let Some(encoded) = read_regular_cache_bytes_nofollow(&self.path, MAX_CATALOG_CACHE_BYTES)
+        else {
             return bundled_state();
         };
-        let Ok(envelope) = serde_json::from_str::<Envelope>(&encoded) else {
+        let Ok(envelope) = serde_json::from_slice::<Envelope>(&encoded) else {
             return bundled_state();
         };
         if envelope.schema_version != CATALOG_SCHEMA_VERSION {
@@ -128,13 +234,18 @@ impl CatalogCache {
             availability: vibex_core::ModelCatalogAvailability::Bundled,
             fetched_at_ms: None,
         };
-        let Ok(file) = File::open(&self.path) else {
+        let Some((file, _)) = open_regular_cache_file_nofollow(&self.path, MAX_CATALOG_CACHE_BYTES)
+        else {
             return bundled();
         };
-        let reader = BufReader::new(file);
+        let mut limited = file.take(MAX_CATALOG_CACHE_BYTES.saturating_add(1));
+        let reader = BufReader::new(&mut limited);
         let Ok(header) = serde_json::from_reader::<_, EnvelopeHeader>(reader) else {
             return bundled();
         };
+        if limited.limit() == 0 {
+            return bundled();
+        }
         if header.schema_version != CATALOG_SCHEMA_VERSION {
             return bundled();
         }
@@ -616,5 +727,55 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn load_and_status_fall_back_to_bundled_for_symlinks_directories_and_oversized_files() {
+        // Directory in place of cache file falls back to bundled.
+        let (dir_root, dir_cache) = cache();
+        std::fs::create_dir_all(dir_cache.path()).unwrap();
+        assert!(matches!(dir_cache.load(1_000), CatalogState::Bundled(_)));
+        let dir_status = dir_cache.status(1_000);
+        assert_eq!(
+            dir_status.availability,
+            vibex_core::ModelCatalogAvailability::Bundled
+        );
+        assert_eq!(dir_status.fetched_at_ms, None);
+        let _ = std::fs::remove_dir_all(dir_root);
+
+        // Oversized (> 16 MiB) regular file falls back to bundled even with valid JSON prefix.
+        let (big_root, big_cache) = cache();
+        std::fs::create_dir_all(&big_root).unwrap();
+        let big_file = File::create(big_cache.path()).unwrap();
+        big_file.set_len(MAX_CATALOG_CACHE_BYTES + 1).unwrap();
+        drop(big_file);
+        assert!(matches!(big_cache.load(1_000), CatalogState::Bundled(_)));
+        let big_status = big_cache.status(1_000);
+        assert_eq!(
+            big_status.availability,
+            vibex_core::ModelCatalogAvailability::Bundled
+        );
+        assert_eq!(big_status.fetched_at_ms, None);
+        let _ = std::fs::remove_dir_all(big_root);
+
+        #[cfg(unix)]
+        {
+            let (link_root, link_cache) = cache();
+            std::fs::create_dir_all(&link_root).unwrap();
+            let real_path = link_root.join("real-catalog.json");
+            let real_cache = CatalogCache::new(&real_path);
+            real_cache
+                .store(&parse_catalog(document()).unwrap(), 5_000)
+                .unwrap();
+            std::os::unix::fs::symlink(&real_path, link_cache.path()).unwrap();
+            assert!(matches!(link_cache.load(5_000), CatalogState::Bundled(_)));
+            let link_status = link_cache.status(5_000);
+            assert_eq!(
+                link_status.availability,
+                vibex_core::ModelCatalogAvailability::Bundled
+            );
+            assert_eq!(link_status.fetched_at_ms, None);
+            let _ = std::fs::remove_dir_all(link_root);
+        }
     }
 }
