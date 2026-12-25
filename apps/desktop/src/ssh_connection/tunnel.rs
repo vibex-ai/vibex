@@ -136,6 +136,18 @@ pub struct TunnelProcess {
     stderr_tail: Arc<Mutex<Vec<u8>>>,
 }
 
+fn append_stderr_tail(tail: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
+    tail.extend_from_slice(chunk);
+    if tail.len() > max_bytes {
+        let mut drain_end = tail.len() - max_bytes;
+        let max_skip = (drain_end + 3).min(tail.len());
+        while drain_end < max_skip && (tail[drain_end] & 0b1100_0000) == 0b1000_0000 {
+            drain_end += 1;
+        }
+        tail.drain(..drain_end);
+    }
+}
+
 fn spawn_tunnel_command(
     mut command: std::process::Command,
 ) -> std::io::Result<command_group::GroupChild> {
@@ -191,11 +203,7 @@ impl TunnelProcess {
                         break;
                     }
                     if let Ok(mut tail) = buffer.lock() {
-                        tail.extend_from_slice(&chunk[..read]);
-                        if tail.len() > MAX_STDERR_TAIL_BYTES {
-                            let excess = tail.len() - MAX_STDERR_TAIL_BYTES;
-                            tail.drain(..excess);
-                        }
+                        append_stderr_tail(&mut tail, &chunk[..read], MAX_STDERR_TAIL_BYTES);
                     }
                 }
             });
@@ -575,6 +583,77 @@ mod tests {
         assert!(
             !tunnel_impl.contains(".spawn()"),
             "TunnelProcess must not bypass spawn_tunnel_command with raw .spawn()"
+        );
+    }
+
+    #[test]
+    fn stderr_tail_drain_aligns_multibyte_utf8_boundaries() {
+        for glyph in ["é", "中", "🚀"] {
+            for prefix_len in 0..4usize {
+                let mut stream = "x".repeat(prefix_len);
+                while stream.len() <= MAX_STDERR_TAIL_BYTES + 1024 {
+                    stream.push_str(glyph);
+                }
+                let mut tail = Vec::new();
+                for chunk in stream.as_bytes().chunks(512) {
+                    append_stderr_tail(&mut tail, chunk, MAX_STDERR_TAIL_BYTES);
+                }
+                assert!(tail.len() <= MAX_STDERR_TAIL_BYTES);
+                let text = std::str::from_utf8(&tail).expect(
+                    "drained stderr_tail must start on a valid UTF-8 boundary without orphan continuation bytes",
+                );
+                assert!(
+                    !text.contains('\u{FFFD}'),
+                    "unexpected replacement char in stderr_tail for {glyph:?} prefix={prefix_len}"
+                );
+                assert!(
+                    text.starts_with(glyph) && text.ends_with(glyph),
+                    "expected clean repeated glyph tail for {glyph:?} prefix={prefix_len}"
+                );
+            }
+        }
+
+        // Non-UTF-8 continuation flood must only skip at most 3 bytes rather than
+        // draining the entire buffer.
+        let mut raw_tail = Vec::new();
+        append_stderr_tail(&mut raw_tail, &vec![0x80u8; 100], 32);
+        assert_eq!(raw_tail.len(), 29);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_stderr_tail_handles_multibyte_utf8_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = crate::ssh_connection::test_support::unique_path(dir.path(), "utf8-stderr-ssh");
+        crate::ssh_connection::test_support::write_executable(
+            &ssh,
+            "#!/bin/sh\nline=\"中🚀中🚀中🚀中🚀中🚀中🚀中🚀中🚀\"\ni=0\nwhile [ \"$i\" -lt 120 ]; do printf '%s' \"$line\" >&2; i=$((i + 1)); done\nexit 1\n",
+        );
+        let mut proc = TunnelProcess::spawn(&spec(ssh)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        let tail = loop {
+            let current = proc.stderr_tail();
+            if current.len() >= 3500 || Instant::now() >= settle_deadline {
+                break current;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            tail.len() <= MAX_STDERR_TAIL_BYTES,
+            "stderr_tail exceeded bound: {} bytes",
+            tail.len()
+        );
+        assert!(
+            !tail.contains('\u{FFFD}'),
+            "stderr_tail contained UTF-8 replacement character: {tail:?}"
+        );
+        assert!(
+            tail.contains("中🚀"),
+            "stderr_tail should preserve trailing UTF-8 output"
         );
     }
 }

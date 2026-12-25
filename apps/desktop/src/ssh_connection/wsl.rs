@@ -28,6 +28,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// running for minutes, and the list is read while the add dialog is opening.
 const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const UPLOAD_SCRIPT: &str = r#"set -eu; umask 077; mkdir -p "$(dirname "$1")"; cat > "$1""#;
+/// Launch script for the WSL foreground runtime keepalive. Rotates the runtime
+/// log file to `.1` before appending when it already exceeds 10 MiB.
+const WSL_RUNTIME_LAUNCH_SCRIPT: &str = r#"set -a; . "$1"; set +a; mkdir -p "$(dirname "$3")"; if [ -f "$3" ] && [ "$(wc -c < "$3" 2>/dev/null || echo 0)" -gt 10485760 ]; then mv -f "$3" "$3.1" 2>/dev/null || true; fi; exec "$2" serve --no-pairing >> "$3" 2>&1"#;
 const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 /// How much of a child's output travels with an error. `wsl.exe` prints one
 /// actionable sentence, and the point of keeping it is that the reader can
@@ -411,7 +414,7 @@ impl WslKeepalive {
                 "--exec",
                 "/bin/sh",
                 "-c",
-                "set -a; . \"$1\"; set +a; mkdir -p \"$(dirname \"$3\")\"; exec \"$2\" serve --no-pairing >> \"$3\" 2>&1",
+                WSL_RUNTIME_LAUNCH_SCRIPT,
                 "sh",
                 env_file,
                 binary,
@@ -1070,6 +1073,159 @@ mod tests {
         assert!(
             !keepalive_impl.contains(".spawn()"),
             "WslKeepalive must not bypass spawn_wsl_keepalive_command with raw .spawn()"
+        );
+
+        let (_, drop_impl) = production
+            .split_once("impl Drop for WslKeepalive {")
+            .expect("impl Drop for WslKeepalive must exist");
+        let drop_impl = drop_impl
+            .split_once("#[derive(Debug)]")
+            .map(|(head, _)| head)
+            .unwrap_or(drop_impl);
+        assert!(
+            drop_impl.contains("self.child.kill()"),
+            "WslKeepalive Drop must kill its process group"
+        );
+        assert!(
+            drop_impl.contains("self.child.wait()"),
+            "WslKeepalive Drop must reap its child to avoid zombies"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_runtime_rotates_oversized_log_and_appends_small_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let wsl = fake_wsl(dir.path(), "#!/bin/sh\nshift 5\nexec \"$@\"\n");
+        let env_file = dir.path().join("runtime.env");
+        std::fs::write(&env_file, "VIBEX_TEST_FLAG=rotated\n").unwrap();
+        let binary = fake_wsl(
+            dir.path(),
+            "#!/bin/sh\nprintf 'started:%s:%s\\n' \"$VIBEX_TEST_FLAG\" \"$*\"\n",
+        );
+
+        let _guard = test_support::process_guard();
+
+        // > 10 MiB existing log rotates to `.1` before appending new output.
+        let large_log = dir.path().join("logs").join("runtime.log");
+        std::fs::create_dir_all(large_log.parent().unwrap()).unwrap();
+        let oversized_len = 10 * 1024 * 1024 + 1;
+        let file = std::fs::File::create(&large_log).unwrap();
+        file.set_len(oversized_len).unwrap();
+        drop(file);
+
+        let mut keepalive = WslKeepalive::spawn_runtime(
+            &wsl,
+            "Ubuntu",
+            env_file.to_str().unwrap(),
+            binary.to_str().unwrap(),
+            large_log.to_str().unwrap(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while keepalive.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(keepalive.try_wait().unwrap().is_some());
+
+        let rotated_log = dir.path().join("logs").join("runtime.log.1");
+        assert!(rotated_log.exists(), "oversized log should rotate to .1");
+        assert_eq!(
+            std::fs::metadata(&rotated_log).unwrap().len(),
+            oversized_len
+        );
+        assert_eq!(
+            std::fs::read_to_string(&large_log).unwrap(),
+            "started:rotated:serve --no-pairing\n"
+        );
+
+        // <= 10 MiB existing log is appended without creating `.1`.
+        let small_log = dir.path().join("logs").join("small.log");
+        std::fs::write(&small_log, "existing-entry\n").unwrap();
+        let mut keepalive_small = WslKeepalive::spawn_runtime(
+            &wsl,
+            "Ubuntu",
+            env_file.to_str().unwrap(),
+            binary.to_str().unwrap(),
+            small_log.to_str().unwrap(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while keepalive_small.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(keepalive_small.try_wait().unwrap().is_some());
+
+        assert!(
+            !dir.path().join("logs").join("small.log.1").exists(),
+            "small log must not be rotated"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&small_log).unwrap(),
+            "existing-entry\nstarted:rotated:serve --no-pairing\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wsl_keepalive_drop_kills_and_reaps_child_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pids_file = dir.path().join("pids");
+        let wsl = fake_wsl(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\nsleep 60 &\ngrandchild=$!\nprintf '%s %s\\n' \"$$\" \"$grandchild\" > \"{}.tmp\"\nmv \"{}.tmp\" \"{}\"\nwait \"$grandchild\"\n",
+                pids_file.display(),
+                pids_file.display(),
+                pids_file.display()
+            ),
+        );
+        let _guard = test_support::process_guard();
+        let keepalive = WslKeepalive::spawn(&wsl, "Ubuntu").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pids_raw = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pids_file) {
+                break raw;
+            }
+            assert!(Instant::now() < deadline, "keepalive child did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut parts = pids_raw.split_whitespace();
+        let child_pid: libc::pid_t = parts.next().unwrap().parse().unwrap();
+        let grandchild_pid: libc::pid_t = parts.next().unwrap().parse().unwrap();
+
+        drop(keepalive);
+
+        // `Drop` calls both `kill()` and `wait()`, so the direct child must be
+        // completely reaped (`ESRCH`, not a lingering zombie) immediately.
+        let child_rc = unsafe { libc::kill(child_pid, 0) };
+        let child_is_esrch =
+            child_rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut grandchild_gone = false;
+        while Instant::now() < deadline {
+            let grandchild_rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if grandchild_rc != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                grandchild_gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !grandchild_gone {
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            child_is_esrch,
+            "WslKeepalive child {child_pid} was not cleanly reaped on Drop"
+        );
+        assert!(
+            grandchild_gone,
+            "WslKeepalive grandchild {grandchild_pid} survived Drop"
         );
     }
 }

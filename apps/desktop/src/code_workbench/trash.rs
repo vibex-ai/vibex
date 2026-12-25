@@ -52,8 +52,10 @@ fn resolve_trash_target_path(path: &Path) -> std::path::PathBuf {
 }
 
 #[cfg(target_os = "linux")]
+const MAX_TRASH_COLLISION_ATTEMPTS: usize = 10_000;
+
+#[cfg(target_os = "linux")]
 fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
-    use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -76,6 +78,15 @@ fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
         .ok_or_else(|| "Unable to determine user Trash directory".to_string())?
         .join("Trash");
 
+    move_to_xdg_trash_dir(path, &trash_root)
+}
+
+#[cfg(target_os = "linux")]
+fn move_to_xdg_trash_dir(path: &Path, trash_root: &Path) -> Result<(), String> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     let files_dir = trash_root.join("files");
     let info_dir = trash_root.join("info");
     fs::create_dir_all(&files_dir).map_err(|error| format!("Failed to prepare Trash: {error}"))?;
@@ -88,26 +99,69 @@ fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
         .and_then(|name| name.to_str())
         .unwrap_or("item");
 
-    let mut candidate_name = base_name.to_string();
-    let mut counter = 1usize;
-    while files_dir.join(&candidate_name).exists()
-        || files_dir.join(&candidate_name).symlink_metadata().is_ok()
-        || info_dir
-            .join(format!("{candidate_name}.trashinfo"))
-            .exists()
-    {
-        counter += 1;
-        candidate_name = format!("{base_name}.{counter}");
-    }
-
     let encoded_path = percent_encode_trash_path(&abs_path.to_string_lossy());
     let deletion_date = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
     let trash_info = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
-    let info_path = info_dir.join(format!("{candidate_name}.trashinfo"));
-    fs::write(&info_path, trash_info)
-        .map_err(|error| format!("Failed to write Trash metadata: {error}"))?;
 
-    let target_path = files_dir.join(&candidate_name);
+    let mut reserved = None;
+    for counter in 1usize..=MAX_TRASH_COLLISION_ATTEMPTS {
+        let candidate_name = if counter == 1 {
+            base_name.to_string()
+        } else {
+            format!("{base_name}.{counter}")
+        };
+        let target_path = files_dir.join(&candidate_name);
+        if target_path.symlink_metadata().is_ok() {
+            continue;
+        }
+
+        let info_path = info_dir.join(format!("{candidate_name}.trashinfo"));
+        let mut info_file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&info_path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Failed to write Trash metadata: {error}")),
+        };
+
+        if let Err(error) = info_file
+            .write_all(trash_info.as_bytes())
+            .and_then(|()| info_file.flush())
+        {
+            drop(info_file);
+            let _ = fs::remove_file(&info_path);
+            return Err(format!("Failed to write Trash metadata: {error}"));
+        }
+        drop(info_file);
+
+        // Re-check `target_path` after acquiring the `.trashinfo` reservation so
+        // `fs::rename` can never silently overwrite an orphan entry in `files/`
+        // that lacked a matching `.trashinfo`.
+        match fs::symlink_metadata(&target_path) {
+            Ok(_) => {
+                let _ = fs::remove_file(&info_path);
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let _ = fs::remove_file(&info_path);
+                return Err(format!("Failed to inspect Trash destination: {error}"));
+            }
+        }
+
+        reserved = Some((info_path, target_path));
+        break;
+    }
+
+    let Some((info_path, target_path)) = reserved else {
+        return Err(format!(
+            "Failed to reserve unique Trash entry for '{base_name}' after {MAX_TRASH_COLLISION_ATTEMPTS} attempts"
+        ));
+    };
+
     if let Err(rename_error) = fs::rename(&abs_path, &target_path) {
         // Cross-device rename fallback: copy then remove original.
         if let Err(copy_error) = copy_recursive(&abs_path, &target_path) {
@@ -281,5 +335,116 @@ mod tests {
             normalize_windows_shell_path("C:/Users/runner/dir/"),
             r"C:\Users\runner\dir"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xdg_trash_retries_past_preexisting_trashinfo_and_orphan_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let trash_root = dir.path().join("Trash");
+        let files_dir = trash_root.join("files");
+        let info_dir = trash_root.join("info");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        std::fs::create_dir_all(&info_dir).unwrap();
+
+        // Pre-existing `.trashinfo` without a matching entry in `files/` must
+        // not be clobbered: atomic `create_new(true)` must advance to `.2`.
+        let existing_info = info_dir.join("foo.txt.trashinfo");
+        std::fs::write(&existing_info, "[Trash Info]\nPath=/existing\n").unwrap();
+        let src_foo = dir.path().join("foo.txt");
+        std::fs::write(&src_foo, "new-foo-payload").unwrap();
+
+        super::move_to_xdg_trash_dir(&src_foo, &trash_root).unwrap();
+
+        assert!(!src_foo.exists());
+        assert_eq!(
+            std::fs::read_to_string(&existing_info).unwrap(),
+            "[Trash Info]\nPath=/existing\n"
+        );
+        assert!(!files_dir.join("foo.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(files_dir.join("foo.txt.2")).unwrap(),
+            "new-foo-payload"
+        );
+        let foo_info_2 = info_dir.join("foo.txt.2.trashinfo");
+        let info_2_contents = std::fs::read_to_string(&foo_info_2).unwrap();
+        assert!(info_2_contents.starts_with("[Trash Info]\nPath="));
+        let mode = std::fs::metadata(&foo_info_2).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Pre-existing orphan in `files/` without a `.trashinfo` must not be
+        // overwritten either: reservation must advance to `bar.txt.2`.
+        let orphan_bar = files_dir.join("bar.txt");
+        std::fs::write(&orphan_bar, "orphan-bar-payload").unwrap();
+        let src_bar = dir.path().join("bar.txt");
+        std::fs::write(&src_bar, "new-bar-payload").unwrap();
+
+        super::move_to_xdg_trash_dir(&src_bar, &trash_root).unwrap();
+
+        assert!(!src_bar.exists());
+        assert_eq!(
+            std::fs::read_to_string(&orphan_bar).unwrap(),
+            "orphan-bar-payload"
+        );
+        assert!(!info_dir.join("bar.txt.trashinfo").exists());
+        assert_eq!(
+            std::fs::read_to_string(files_dir.join("bar.txt.2")).unwrap(),
+            "new-bar-payload"
+        );
+        assert!(info_dir.join("bar.txt.2.trashinfo").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xdg_trash_concurrent_same_basename_never_clobbers() {
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let trash_root = Arc::new(dir.path().join("Trash"));
+        let worker_count = 8usize;
+        let barrier = Arc::new(Barrier::new(worker_count));
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
+            let src_dir = dir.path().join(format!("src-{index}"));
+            std::fs::create_dir_all(&src_dir).unwrap();
+            let src_file = src_dir.join("shared.txt");
+            std::fs::write(&src_file, format!("payload-{index}")).unwrap();
+
+            let trash_root = Arc::clone(&trash_root);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                super::move_to_xdg_trash_dir(&src_file, &trash_root)
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+
+        let files_dir = trash_root.join("files");
+        let info_dir = trash_root.join("info");
+        let mut payloads = BTreeSet::new();
+        let mut info_count = 0usize;
+        for entry in std::fs::read_dir(&files_dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                info_dir.join(format!("{name}.trashinfo")).exists(),
+                "missing matching .trashinfo for {name}"
+            );
+            info_count += 1;
+            payloads.insert(std::fs::read_to_string(entry.path()).unwrap());
+        }
+
+        assert_eq!(info_count, worker_count);
+        assert_eq!(payloads.len(), worker_count);
+        for index in 0..worker_count {
+            assert!(payloads.contains(&format!("payload-{index}")));
+        }
     }
 }
