@@ -9,7 +9,7 @@
 pub(super) mod bot_stage;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use base64::Engine as _;
@@ -4413,10 +4413,7 @@ impl VibexWorkbench {
                     match bytes {
                         Ok(raw) => {
                             let dest = default_bundle_export_path(&exported.file_name);
-                            if let Some(parent) = dest.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            match std::fs::write(&dest, raw) {
+                            match write_exported_bot_bundle_atomic(&dest, &raw) {
                                 Ok(()) => {
                                     this.bot_shell.export_notice = Some(bot_text_filled(
                                         "Exported to {path} ({count} secret(s) scrubbed).",
@@ -7524,6 +7521,100 @@ fn default_bundle_export_path(file_name: &str) -> PathBuf {
     PathBuf::from(file_name)
 }
 
+static BOT_BUNDLE_EXPORT_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn rename_bot_bundle_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_exported_bot_bundle_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::ffi::OsString;
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
+    let Some(file_name) = dest.file_name().filter(|name| !name.is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "export destination must include a file name",
+        ));
+    };
+    if let Some(parent) = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = BOT_BUNDLE_EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = dest.with_file_name(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for bot bundle export",
+        ));
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = rename_bot_bundle_replacing(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
+}
+
 fn merge_saved_agent_defaults_for_topic(
     desired: &SessionRuntimeSelection,
     saved_by_agent: &BTreeMap<AgentId, SessionRuntimeSelection>,
@@ -8867,6 +8958,71 @@ mod tests {
         assert!(
             activate_body.contains("self.ui_state.bot_sidebar.switch_authority(authority);"),
             "activate_sidebar_authority must switch bot_sidebar authority alongside sidebar"
+        );
+    }
+
+    #[test]
+    fn write_exported_bot_bundle_atomic_enforces_0600_overwrites_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("exports").join("nova.tar.gz");
+
+        write_exported_bot_bundle_atomic(&dest, b"bundle-v1").expect("initial atomic export");
+        assert_eq!(std::fs::read(&dest).expect("read v1"), b"bundle-v1");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&dest)
+                .expect("metadata v1")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            // Widen existing file mode before overwrite to confirm atomic replace restores 0600.
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+        }
+
+        write_exported_bot_bundle_atomic(&dest, b"bundle-v2-longer")
+            .expect("atomic overwrite export");
+        assert_eq!(std::fs::read(&dest).expect("read v2"), b"bundle-v2-longer");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&dest)
+                .expect("metadata v2")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let export_dir = dest.parent().expect("export parent");
+        let entries: Vec<String> = std::fs::read_dir(export_dir)
+            .expect("read export dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["nova.tar.gz".to_string()]);
+
+        // Replace destination with a non-empty directory so rename fails and verify temp cleanup.
+        std::fs::remove_file(&dest).expect("remove dest file");
+        std::fs::create_dir_all(&dest).expect("create blocking dir");
+        std::fs::write(dest.join("blocker"), b"busy").expect("write blocker");
+
+        assert!(
+            write_exported_bot_bundle_atomic(&dest, b"bundle-v3").is_err(),
+            "rename onto non-empty directory must fail"
+        );
+        let remaining: Vec<String> = std::fs::read_dir(export_dir)
+            .expect("read export dir after failure")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            remaining,
+            vec!["nova.tar.gz".to_string()],
+            "failed bundle export must remove its sibling temp file"
         );
     }
 }

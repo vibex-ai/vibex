@@ -54,14 +54,89 @@ fn resolve_trash_target_path(path: &Path) -> std::path::PathBuf {
 #[cfg(target_os = "linux")]
 const MAX_TRASH_COLLISION_ATTEMPTS: usize = 10_000;
 
+/// Strip AppImage mount-local entries from GLib/GIO module variables (which
+/// `sanitize_inherited_appimage_environment` does not cover) and clean up
+/// AppImage-only environments when `APPIMAGE` is exported without an absolute
+/// `APPDIR`.
+#[cfg(any(target_os = "linux", test))]
+fn sanitize_linux_gio_extra_appimage_environment(
+    cmd: &mut std::process::Command,
+    inherited_value: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    let app_dir = inherited_value("APPDIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute());
+    if let Some(ref app_dir) = app_dir {
+        #[cfg(target_os = "linux")]
+        for key in ["GIO_MODULE_DIR", "GIO_EXTRA_MODULES"] {
+            let Some(value) = inherited_value(key) else {
+                continue;
+            };
+            let Some(retained) =
+                vibex_core::process_environment::retain_host_paths(&value, app_dir)
+            else {
+                continue;
+            };
+            if retained.is_empty() {
+                cmd.env_remove(key);
+            } else {
+                cmd.env(key, retained);
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = app_dir;
+            for key in [
+                "APPDIR",
+                "APPIMAGE",
+                "ARGV0",
+                "OWD",
+                "LD_LIBRARY_PATH",
+                "GIO_MODULE_DIR",
+                "GIO_EXTRA_MODULES",
+            ] {
+                cmd.env_remove(key);
+            }
+        }
+    } else if inherited_value("APPIMAGE").is_some() {
+        for key in [
+            "APPDIR",
+            "APPIMAGE",
+            "ARGV0",
+            "OWD",
+            "LD_LIBRARY_PATH",
+            "GIO_MODULE_DIR",
+            "GIO_EXTRA_MODULES",
+        ] {
+            cmd.env_remove(key);
+        }
+    }
+}
+
+/// Build an option-safe, AppImage-sanitized `gio trash -- <path>` command so
+/// filenames starting with `-` (such as `--empty` or `-f`) can never be parsed
+/// as `gio` flags and host `/usr/bin/gio` never loads AppImage GLib/GIO libs.
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_gio_trash_command(abs_path: &Path) -> std::process::Command {
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("gio");
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut cmd);
+    sanitize_linux_gio_extra_appimage_environment(&mut cmd, |key| std::env::var_os(key));
+    cmd.stdin(Stdio::null()).args(["trash", "--"]).arg(abs_path);
+    cmd
+}
+
 #[cfg(target_os = "linux")]
 fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
     use std::path::PathBuf;
-    use std::process::Command;
+
+    let abs_path = resolve_trash_target_path(path);
 
     // Prefer `gio trash` when installed since it handles cross-mount trash
     // directories cleanly per the FreeDesktop Trash specification.
-    if let Ok(output) = Command::new("gio").arg("trash").arg(path).output()
+    if let Ok(output) = build_linux_gio_trash_command(&abs_path).output()
         && output.status.success()
     {
         return Ok(());
@@ -78,7 +153,7 @@ fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
         .ok_or_else(|| "Unable to determine user Trash directory".to_string())?
         .join("Trash");
 
-    move_to_xdg_trash_dir(path, &trash_root)
+    move_to_xdg_trash_dir(&abs_path, &trash_root)
 }
 
 #[cfg(target_os = "linux")]
@@ -222,18 +297,33 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Build an `osascript` command that passes `abs_path` as positional `argv`
+/// rather than interpolating the filename into AppleScript source, preventing
+/// control characters (`\r`, `\n`) or quotes from breaking out of string
+/// literals.
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_osascript_trash_command(abs_path: &Path) -> std::process::Command {
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("osascript");
+    cmd.stdin(Stdio::null())
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "tell application \"Finder\" to delete POSIX file (item 1 of argv)",
+            "-e",
+            "end run",
+            "--",
+        ])
+        .arg(abs_path);
+    cmd
+}
+
 #[cfg(target_os = "macos")]
 fn move_to_macos_trash(path: &Path) -> Result<(), String> {
-    use std::process::Command;
-
     let abs_path = resolve_trash_target_path(path);
-    let escaped = abs_path
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    let script = format!("tell application \"Finder\" to delete POSIX file \"{escaped}\"");
-    let output = Command::new("osascript")
-        .args(["-e", &script])
+    let output = build_macos_osascript_trash_command(&abs_path)
         .output()
         .map_err(|error| format!("Failed to invoke Finder Trash: {error}"))?;
     if output.status.success() {
@@ -319,7 +409,182 @@ fn move_to_windows_recycle_bin(path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_windows_shell_path;
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{
+        build_linux_gio_trash_command, build_macos_osascript_trash_command,
+        normalize_windows_shell_path,
+    };
+
+    #[test]
+    fn linux_gio_trash_command_places_end_of_options_before_dash_prefixed_paths() {
+        for raw_path in ["/workspace/--empty", "--empty", "-f"] {
+            let cmd = build_linux_gio_trash_command(Path::new(raw_path));
+            assert_eq!(cmd.get_program(), OsStr::new("gio"));
+            let args: Vec<&OsStr> = cmd.get_args().collect();
+            assert_eq!(
+                args,
+                vec![OsStr::new("trash"), OsStr::new("--"), OsStr::new(raw_path)]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "invoked as a child process by linux_gio_trash_command_strips_appimage_environment"]
+    fn linux_gio_trash_appimage_env_test_helper() {
+        let Ok(mode) = std::env::var("VIBEX_TRASH_APPIMAGE_TEST_MODE") else {
+            return;
+        };
+        let cmd = build_linux_gio_trash_command(Path::new("/workspace/--empty"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("trash"),
+                OsStr::new("--"),
+                OsStr::new("/workspace/--empty")
+            ]
+        );
+        let envs: BTreeMap<OsString, Option<OsString>> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+
+        match mode.as_str() {
+            "appdir_full" => {
+                for key in ["APPDIR", "APPIMAGE", "LD_LIBRARY_PATH", "GIO_MODULE_DIR"] {
+                    assert_eq!(
+                        envs.get(OsStr::new(key)),
+                        Some(&None),
+                        "{key} must be removed when wholly inside APPDIR"
+                    );
+                }
+            }
+            "appdir_mixed_ld" => {
+                for key in ["APPDIR", "APPIMAGE", "GIO_MODULE_DIR"] {
+                    assert_eq!(
+                        envs.get(OsStr::new(key)),
+                        Some(&None),
+                        "{key} must be removed"
+                    );
+                }
+                #[cfg(target_os = "linux")]
+                assert_eq!(
+                    envs.get(OsStr::new("LD_LIBRARY_PATH")),
+                    Some(&Some(OsString::from("/usr/lib"))),
+                    "host LD_LIBRARY_PATH entries must be retained"
+                );
+                #[cfg(not(target_os = "linux"))]
+                assert_eq!(envs.get(OsStr::new("LD_LIBRARY_PATH")), Some(&None));
+            }
+            "appimage_only" => {
+                for key in ["APPDIR", "APPIMAGE", "LD_LIBRARY_PATH", "GIO_MODULE_DIR"] {
+                    assert_eq!(
+                        envs.get(OsStr::new(key)),
+                        Some(&None),
+                        "{key} must be removed when APPIMAGE is set without APPDIR"
+                    );
+                }
+            }
+            other => panic!("unexpected VIBEX_TRASH_APPIMAGE_TEST_MODE: {other}"),
+        }
+    }
+
+    #[test]
+    fn linux_gio_trash_command_strips_appimage_environment() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let base_args = [
+            "--exact",
+            "code_workbench::trash::tests::linux_gio_trash_appimage_env_test_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ];
+
+        let mount = if cfg!(windows) {
+            r"C:\opt\vibex-mount-test"
+        } else {
+            "/opt/vibex-mount-test"
+        };
+
+        let out_full = Command::new(&exe)
+            .args(base_args)
+            .env("VIBEX_TRASH_APPIMAGE_TEST_MODE", "appdir_full")
+            .env("APPDIR", mount)
+            .env("APPIMAGE", "/opt/Vibex.AppImage")
+            .env("LD_LIBRARY_PATH", format!("{mount}/usr/lib"))
+            .env("GIO_MODULE_DIR", format!("{mount}/usr/lib/gio/modules"))
+            .output()
+            .expect("spawn appdir_full helper");
+        assert!(
+            out_full.status.success(),
+            "appdir_full helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out_full.stdout),
+            String::from_utf8_lossy(&out_full.stderr)
+        );
+
+        let out_mixed = Command::new(&exe)
+            .args(base_args)
+            .env("VIBEX_TRASH_APPIMAGE_TEST_MODE", "appdir_mixed_ld")
+            .env("APPDIR", mount)
+            .env("APPIMAGE", "/opt/Vibex.AppImage")
+            .env("LD_LIBRARY_PATH", format!("{mount}/usr/lib:/usr/lib"))
+            .env("GIO_MODULE_DIR", format!("{mount}/usr/lib/gio/modules"))
+            .output()
+            .expect("spawn appdir_mixed_ld helper");
+        assert!(
+            out_mixed.status.success(),
+            "appdir_mixed_ld helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out_mixed.stdout),
+            String::from_utf8_lossy(&out_mixed.stderr)
+        );
+
+        let out_appimage_only = Command::new(&exe)
+            .args(base_args)
+            .env("VIBEX_TRASH_APPIMAGE_TEST_MODE", "appimage_only")
+            .env_remove("APPDIR")
+            .env("APPIMAGE", "/opt/Vibex.AppImage")
+            .env("LD_LIBRARY_PATH", "/opt/bundle/lib")
+            .env("GIO_MODULE_DIR", "/opt/bundle/gio/modules")
+            .output()
+            .expect("spawn appimage_only helper");
+        assert!(
+            out_appimage_only.status.success(),
+            "appimage_only helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out_appimage_only.stdout),
+            String::from_utf8_lossy(&out_appimage_only.stderr)
+        );
+    }
+
+    #[test]
+    fn macos_osascript_trash_command_passes_literal_path_via_positional_argv() {
+        let tricky_path = Path::new("/workspace/evil\"\\\r\n\"--file.txt");
+        let cmd = build_macos_osascript_trash_command(tricky_path);
+        assert_eq!(cmd.get_program(), OsStr::new("osascript"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("-e"),
+                OsStr::new("on run argv"),
+                OsStr::new("-e"),
+                OsStr::new("tell application \"Finder\" to delete POSIX file (item 1 of argv)"),
+                OsStr::new("-e"),
+                OsStr::new("end run"),
+                OsStr::new("--"),
+                tricky_path.as_os_str(),
+            ]
+        );
+        for arg in &args[..args.len() - 1] {
+            let text = arg.to_string_lossy();
+            assert!(!text.contains("evil"));
+            assert!(!text.contains('\r'));
+            assert!(!text.contains('\n'));
+        }
+    }
 
     #[test]
     fn normalize_windows_shell_path_strips_verbatim_prefixes() {

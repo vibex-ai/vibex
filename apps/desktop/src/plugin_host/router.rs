@@ -183,6 +183,95 @@ pub enum PluginUiHostAction {
 }
 
 static KV_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static WORKSPACE_WRITE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn rename_workspace_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_confined_workspace_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::ffi::OsString;
+
+    let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "workspace file path must include a file name",
+        ));
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let existing_permissions = fs::metadata(path).ok().map(|meta| meta.permissions());
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = WORKSPACE_WRITE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(permissions) = existing_permissions.as_ref() {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            options.mode(permissions.mode() & 0o777);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for workspace write",
+        ));
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        file.write_all(contents)?;
+        if let Some(permissions) = existing_permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = rename_workspace_file_replacing(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
+}
 
 fn canonicalize_kv_home_dir(home_dir: Option<&Path>) -> Option<PathBuf> {
     home_dir.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
@@ -787,13 +876,7 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
             ) {
                 Ok(Some(confined)) => {
                     if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
-                        if let Some(parent) = confined.parent()
-                            && let Err(err) = fs::create_dir_all(parent)
-                        {
-                            call.reject(format!("storage/write_failed: {err}"));
-                            return;
-                        }
-                        match fs::write(&confined, content.as_bytes()) {
+                        match write_confined_workspace_file_atomic(&confined, content.as_bytes()) {
                             Ok(()) => call.resolve(json!({ "ok": true, "path": rel_path })),
                             Err(err) => call.reject(format!("storage/write_failed: {err}")),
                         }
@@ -1980,5 +2063,85 @@ mod tests {
             vec![format!("{}.json", plugin_id.as_str())],
             "failed atomic writes must not leave orphan temp files behind"
         );
+    }
+
+    #[test]
+    fn write_confined_workspace_file_atomic_preserves_permissions_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // 1. Fresh nested file creates missing parent dirs cleanly.
+        let nested = root.join("nested").join("dir").join("notes.txt");
+        write_confined_workspace_file_atomic(&nested, b"hello world")
+            .expect("write fresh nested workspace file");
+        assert_eq!(
+            fs::read_to_string(&nested).expect("read nested"),
+            "hello world"
+        );
+
+        // 2. Existing 0755 executable script and 0600 private file retain their permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let script = root.join("deploy.sh");
+            fs::write(&script, b"#!/bin/sh\necho old\n").expect("seed script");
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+            write_confined_workspace_file_atomic(&script, b"#!/bin/sh\necho new\n")
+                .expect("overwrite script");
+            assert_eq!(
+                fs::read_to_string(&script).expect("read script"),
+                "#!/bin/sh\necho new\n"
+            );
+            assert_eq!(
+                fs::metadata(&script)
+                    .expect("script meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "executable script permissions must be preserved"
+            );
+
+            let secret = root.join("secret.env");
+            fs::write(&secret, b"TOKEN=old\n").expect("seed secret");
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+            write_confined_workspace_file_atomic(&secret, b"TOKEN=new\n")
+                .expect("overwrite secret");
+            assert_eq!(
+                fs::read_to_string(&secret).expect("read secret"),
+                "TOKEN=new\n"
+            );
+            assert_eq!(
+                fs::metadata(&secret)
+                    .expect("secret meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "private file permissions must be preserved"
+            );
+        }
+
+        // 3. Rename failure onto a non-empty directory returns Err and cleans up sibling temp file.
+        let blocker_dir = root.join("blocked-dir");
+        fs::create_dir_all(&blocker_dir).expect("create blocking dir");
+        fs::write(blocker_dir.join("child"), b"busy").expect("populate blocking dir");
+        assert!(
+            write_confined_workspace_file_atomic(&blocker_dir, b"cannot overwrite dir").is_err(),
+            "rename onto non-empty directory must fail"
+        );
+
+        for entry in fs::read_dir(root).expect("read root dir") {
+            let name = entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !name.contains(".tmp."),
+                "failed workspace write must not leave sibling temp file: {name}"
+            );
+        }
     }
 }

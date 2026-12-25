@@ -12,9 +12,11 @@
 //! not an error the reader has to see: resolution simply reports "no image" and
 //! the workbench paints the theme's own page color again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use gpui::{
     AnyElement, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels, Size,
@@ -145,7 +147,54 @@ pub(crate) fn resolve(home: Option<&Path>, state: &BackgroundImageUiState) -> Op
         return None;
     }
     let path = path(home?, file_name);
-    path.is_file().then_some(path)
+    is_non_empty_file(&path).then_some(path)
+}
+
+static BACKGROUND_IMAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+fn create_unique_sibling_temp(
+    directory: &Path,
+    prefix: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = BACKGROUND_IMAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = directory.join(format!(".{prefix}.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temp file for background image",
+    ))
+}
+
+fn rename_replacing_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Imports `source` into the managed background directory and returns the file
@@ -256,13 +305,21 @@ fn install_copy(
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("could not create background image storage: {error}"))?;
     let destination = directory.join(&file_name);
-    if !destination.exists() {
-        let temporary = directory.join(format!(".{digest}.tmp"));
-        if let Err(error) = std::fs::copy(source, &temporary) {
+    if !is_non_empty_file(&destination) {
+        let (temporary, mut dest_file) = create_unique_sibling_temp(&directory, digest)
+            .map_err(|error| format!("could not store the background image: {error}"))?;
+        let copy_result = (|| -> std::io::Result<()> {
+            let mut src_file = std::fs::File::open(source)?;
+            std::io::copy(&mut src_file, &mut dest_file)?;
+            dest_file.sync_all()?;
+            Ok(())
+        })();
+        drop(dest_file);
+        if let Err(error) = copy_result {
             let _ = std::fs::remove_file(&temporary);
             return Err(format!("could not store the background image: {error}"));
         }
-        if let Err(error) = std::fs::rename(&temporary, &destination) {
+        if let Err(error) = rename_replacing_file(&temporary, &destination) {
             let _ = std::fs::remove_file(&temporary);
             return Err(format!("could not install the background image: {error}"));
         }
@@ -281,13 +338,18 @@ fn install_bytes(
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("could not create background image storage: {error}"))?;
     let destination = directory.join(&file_name);
-    if !destination.exists() {
-        let temporary = directory.join(format!(".{digest}.tmp"));
-        if let Err(error) = std::fs::write(&temporary, bytes) {
+    if !is_non_empty_file(&destination) {
+        let (temporary, mut dest_file) = create_unique_sibling_temp(&directory, digest)
+            .map_err(|error| format!("could not store the background image: {error}"))?;
+        let write_result = dest_file
+            .write_all(bytes)
+            .and_then(|()| dest_file.sync_all());
+        drop(dest_file);
+        if let Err(error) = write_result {
             let _ = std::fs::remove_file(&temporary);
             return Err(format!("could not store the background image: {error}"));
         }
-        if let Err(error) = std::fs::rename(&temporary, &destination) {
+        if let Err(error) = rename_replacing_file(&temporary, &destination) {
             let _ = std::fs::remove_file(&temporary);
             return Err(format!("could not install the background image: {error}"));
         }
@@ -409,6 +471,11 @@ pub(crate) fn object_fit(fit: BackgroundImageFit) -> ObjectFit {
     }
 }
 
+/// Upper bound on settled (`Ready` / `Unsupported`) blur cache entries kept in
+/// memory across `(home, file_name, blur_percent)` slider positions. In-flight
+/// `Pending` entries are never evicted.
+const MAX_BLUR_CACHE_ENTRIES: usize = 128;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BlurCacheKey {
     home: PathBuf,
@@ -423,9 +490,100 @@ enum BlurCacheEntry {
     Unsupported,
 }
 
-fn blur_cache() -> &'static Mutex<HashMap<BlurCacheKey, BlurCacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<BlurCacheKey, BlurCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct BlurCache {
+    entries: HashMap<BlurCacheKey, BlurCacheEntry>,
+    settled_order: VecDeque<BlurCacheKey>,
+}
+
+impl BlurCache {
+    fn settled_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| !matches!(entry, BlurCacheEntry::Pending))
+            .count()
+    }
+
+    fn insert_pending(&mut self, key: BlurCacheKey) -> bool {
+        if self.entries.contains_key(&key) {
+            return false;
+        }
+        self.entries.insert(key, BlurCacheEntry::Pending);
+        true
+    }
+
+    fn insert_settled(&mut self, key: BlurCacheKey, entry: BlurCacheEntry) {
+        debug_assert!(!matches!(entry, BlurCacheEntry::Pending));
+        let already_settled = self
+            .entries
+            .get(&key)
+            .is_some_and(|existing| !matches!(existing, BlurCacheEntry::Pending));
+        if already_settled {
+            self.settled_order.retain(|existing| existing != &key);
+        }
+
+        let target_limit = if already_settled {
+            MAX_BLUR_CACHE_ENTRIES
+        } else {
+            MAX_BLUR_CACHE_ENTRIES.saturating_sub(1)
+        };
+        while self.settled_count() > target_limit {
+            let Some(oldest) = self.settled_order.pop_front() else {
+                if let Some(evict_key) = self
+                    .entries
+                    .iter()
+                    .find(|(k, v)| *k != &key && !matches!(v, BlurCacheEntry::Pending))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&evict_key);
+                } else {
+                    break;
+                }
+                continue;
+            };
+            if oldest == key {
+                continue;
+            }
+            if matches!(
+                self.entries.get(&oldest),
+                Some(BlurCacheEntry::Ready(_) | BlurCacheEntry::Unsupported)
+            ) {
+                self.entries.remove(&oldest);
+            }
+        }
+
+        self.entries.insert(key.clone(), entry);
+        self.settled_order.push_back(key);
+    }
+
+    fn remove_entry(&mut self, key: &BlurCacheKey) {
+        if let Some(removed) = self.entries.remove(key)
+            && !matches!(removed, BlurCacheEntry::Pending)
+        {
+            self.settled_order.retain(|existing| existing != key);
+        }
+    }
+
+    fn remove_if_pending(&mut self, key: &BlurCacheKey) {
+        if matches!(self.entries.get(key), Some(BlurCacheEntry::Pending)) {
+            self.entries.remove(key);
+        }
+    }
+}
+
+fn lock_mutex_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn blur_cache() -> &'static Mutex<BlurCache> {
+    static CACHE: OnceLock<Mutex<BlurCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BlurCache::default()))
+}
+
+fn lock_blur_cache() -> MutexGuard<'static, BlurCache> {
+    lock_mutex_recover(blur_cache())
 }
 
 struct BlurPendingGuard {
@@ -436,19 +594,14 @@ struct BlurPendingGuard {
 impl BlurPendingGuard {
     fn settle(mut self, entry: BlurCacheEntry) {
         self.settled = true;
-        if let Ok(mut cache) = blur_cache().lock() {
-            cache.insert(self.key.clone(), entry);
-        }
+        lock_blur_cache().insert_settled(self.key.clone(), entry);
     }
 }
 
 impl Drop for BlurPendingGuard {
     fn drop(&mut self) {
-        if !self.settled
-            && let Ok(mut cache) = blur_cache().lock()
-            && matches!(cache.get(&self.key), Some(BlurCacheEntry::Pending))
-        {
-            cache.remove(&self.key);
+        if !self.settled {
+            lock_blur_cache().remove_if_pending(&self.key);
         }
     }
 }
@@ -514,11 +667,14 @@ pub(crate) fn resolve_blurred_cached(
         file_name: file_name.to_string(),
         blur_percent,
     };
-    if let Ok(mut cache) = blur_cache().lock() {
-        match cache.get(&key) {
-            Some(BlurCacheEntry::Ready(path)) if path.is_file() => return Some(path.clone()),
+    {
+        let mut cache = lock_blur_cache();
+        match cache.entries.get(&key) {
+            Some(BlurCacheEntry::Ready(path)) if is_non_empty_file(path) => {
+                return Some(path.clone());
+            }
             Some(BlurCacheEntry::Ready(_)) => {
-                cache.remove(&key);
+                cache.remove_entry(&key);
             }
             Some(BlurCacheEntry::Pending | BlurCacheEntry::Unsupported) => return None,
             None => {}
@@ -526,10 +682,8 @@ pub(crate) fn resolve_blurred_cached(
     }
     let candidates = blurred_cache_candidates(home, file_name, blur_percent)?;
     for candidate in candidates {
-        if candidate.is_file() {
-            if let Ok(mut cache) = blur_cache().lock() {
-                cache.insert(key, BlurCacheEntry::Ready(candidate.clone()));
-            }
+        if is_non_empty_file(&candidate) {
+            lock_blur_cache().insert_settled(key, BlurCacheEntry::Ready(candidate.clone()));
             return Some(candidate);
         }
     }
@@ -553,14 +707,7 @@ pub(crate) fn claim_blur_generation(home: &Path, file_name: &str, blur_percent: 
         file_name: file_name.to_string(),
         blur_percent,
     };
-    let Ok(mut cache) = blur_cache().lock() else {
-        return false;
-    };
-    if cache.contains_key(&key) {
-        return false;
-    }
-    cache.insert(key, BlurCacheEntry::Pending);
-    true
+    lock_blur_cache().insert_pending(key)
 }
 
 /// Generates and atomically caches a blurred proxy for a static wallpaper.
@@ -584,7 +731,7 @@ pub(crate) fn generate_blurred(home: &Path, file_name: &str, blur_percent: u16) 
 
     let candidates = blurred_cache_candidates(home, file_name, blur_percent)?;
     for candidate in &candidates {
-        if candidate.is_file() {
+        if is_non_empty_file(candidate) {
             guard.settle(BlurCacheEntry::Ready(candidate.clone()));
             return Some(candidate.clone());
         }
@@ -656,18 +803,20 @@ pub(crate) fn generate_blurred(home: &Path, file_name: &str, blur_percent: u16) 
         return None;
     }
     let destination = directory.join(format!("{digest}-b{blur_percent}.{extension}"));
-    if !destination.exists() {
-        let temporary = directory.join(format!(
-            ".{digest}-b{blur_percent}-{}.tmp",
-            std::process::id()
-        ));
-        if std::fs::write(&temporary, &encoded).is_err() {
+    if !is_non_empty_file(&destination) {
+        let prefix = format!("{digest}-b{blur_percent}");
+        let Ok((temporary, mut file)) = create_unique_sibling_temp(&directory, &prefix) else {
+            return None;
+        };
+        let write_result = file.write_all(&encoded).and_then(|()| file.sync_all());
+        drop(file);
+        if write_result.is_err() {
             let _ = std::fs::remove_file(&temporary);
             return None;
         }
-        if std::fs::rename(&temporary, &destination).is_err() {
+        if rename_replacing_file(&temporary, &destination).is_err() {
             let _ = std::fs::remove_file(&temporary);
-            if !destination.is_file() {
+            if !is_non_empty_file(&destination) {
                 return None;
             }
         }
@@ -1294,5 +1443,159 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(effective_sidebar_blur_percent(&stronger, true), 80);
+    }
+
+    #[test]
+    fn blur_cache_bounds_settled_entries_preserves_pending_and_recovers_poison() {
+        let mut cache = BlurCache::default();
+        let home = PathBuf::from("/virtual/home");
+
+        let pending_keys: Vec<BlurCacheKey> = (1..=3)
+            .map(|idx| BlurCacheKey {
+                home: home.clone(),
+                file_name: format!("pending-{idx}.png"),
+                blur_percent: 45,
+            })
+            .collect();
+        for key in &pending_keys {
+            assert!(cache.insert_pending(key.clone()));
+            assert!(!cache.insert_pending(key.clone()));
+        }
+
+        let extra = 40usize;
+        let total_settled = MAX_BLUR_CACHE_ENTRIES + extra;
+        for idx in 0..total_settled {
+            let key = BlurCacheKey {
+                home: home.clone(),
+                file_name: format!("settled-{idx}.png"),
+                blur_percent: ((idx % 100) + 1) as u16,
+            };
+            let entry = if idx % 3 == 0 {
+                BlurCacheEntry::Unsupported
+            } else {
+                BlurCacheEntry::Ready(home.join(format!("blur-{idx}.jpg")))
+            };
+            cache.insert_settled(key, entry);
+        }
+
+        assert_eq!(cache.settled_count(), MAX_BLUR_CACHE_ENTRIES);
+        assert_eq!(
+            cache.entries.len(),
+            MAX_BLUR_CACHE_ENTRIES + pending_keys.len()
+        );
+        for key in &pending_keys {
+            assert!(
+                matches!(cache.entries.get(key), Some(BlurCacheEntry::Pending)),
+                "in-flight Pending entry must never be evicted"
+            );
+        }
+        // Oldest settled entries were evicted FIFO while newest remain.
+        assert!(!cache.entries.contains_key(&BlurCacheKey {
+            home: home.clone(),
+            file_name: "settled-0.png".to_string(),
+            blur_percent: 1,
+        }));
+        assert!(cache.entries.contains_key(&BlurCacheKey {
+            home: home.clone(),
+            file_name: format!("settled-{}.png", total_settled - 1),
+            blur_percent: (((total_settled - 1) % 100) + 1) as u16,
+        }));
+
+        // Settling an in-flight Pending entry keeps settled count bounded at MAX_BLUR_CACHE_ENTRIES.
+        cache.insert_settled(
+            pending_keys[0].clone(),
+            BlurCacheEntry::Ready(home.join("pending-1-done.jpg")),
+        );
+        assert_eq!(cache.settled_count(), MAX_BLUR_CACHE_ENTRIES);
+        assert!(matches!(
+            cache.entries.get(&pending_keys[0]),
+            Some(BlurCacheEntry::Ready(_))
+        ));
+        assert!(matches!(
+            cache.entries.get(&pending_keys[1]),
+            Some(BlurCacheEntry::Pending)
+        ));
+
+        // Poisoned mutex recovery must yield the inner BlurCache without panicking.
+        let shared = std::sync::Arc::new(Mutex::new(cache));
+        let shared_for_panic = std::sync::Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared_for_panic.lock().unwrap();
+            panic!("simulated worker panic holding blur cache lock");
+        })
+        .join();
+        assert!(shared.lock().is_err(), "mutex should be poisoned");
+        let recovered = lock_mutex_recover(&shared);
+        assert_eq!(recovered.settled_count(), MAX_BLUR_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn background_and_blur_installers_repair_zero_byte_files_without_temp_leaks() {
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = write_png(source_dir.path(), "wallpaper.png", 64, 40);
+        let digest = file_digest(&source).unwrap();
+
+        // 1. Seed a 0-byte leftover destination for `install_copy` (`import`).
+        let bg_dir = home.path().join(BACKGROUND_IMAGE_DIRECTORY);
+        std::fs::create_dir_all(&bg_dir).unwrap();
+        let copy_dest = bg_dir.join(format!("{digest}.png"));
+        std::fs::write(&copy_dest, b"").unwrap();
+        assert_eq!(std::fs::metadata(&copy_dest).unwrap().len(), 0);
+        assert_eq!(
+            resolve(
+                Some(home.path()),
+                &BackgroundImageUiState {
+                    file: Some(format!("{digest}.png")),
+                    ..Default::default()
+                }
+            ),
+            None,
+            "0-byte wallpaper must not resolve as a valid background image"
+        );
+
+        let imported = import(&source, home.path()).unwrap();
+        assert_eq!(imported, format!("{digest}.png"));
+        assert_eq!(
+            std::fs::read(&copy_dest).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
+
+        // 2. Seed a 0-byte leftover destination for `install_bytes`.
+        let raw_bytes = b"synthetic-encoded-image-payload";
+        let bytes_digest = format!("{:x}", Sha256::digest(raw_bytes));
+        let bytes_dest = bg_dir.join(format!("{bytes_digest}.jpg"));
+        std::fs::write(&bytes_dest, b"").unwrap();
+        let installed = install_bytes(home.path(), &bytes_digest, "jpg", raw_bytes).unwrap();
+        assert_eq!(installed, format!("{bytes_digest}.jpg"));
+        assert_eq!(std::fs::read(&bytes_dest).unwrap(), raw_bytes);
+
+        // Verify zero leftover `.tmp` files in `backgrounds/`.
+        for entry in std::fs::read_dir(&bg_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp"),
+                "unexpected leftover temp file in backgrounds/: {name}"
+            );
+        }
+
+        // 3. Seed a 0-byte leftover blurred proxy and verify `resolve_blurred_cached`
+        // ignores it and `generate_blurred` repairs it without leaving `.tmp` files.
+        let blur_dir = bg_dir.join(BACKGROUND_IMAGE_BLUR_SUBDIRECTORY);
+        std::fs::create_dir_all(&blur_dir).unwrap();
+        let zero_blur = blur_dir.join(format!("{digest}-b45.jpg"));
+        std::fs::write(&zero_blur, b"").unwrap();
+        assert_eq!(resolve_blurred_cached(home.path(), &imported, 45), None);
+
+        let blurred_path =
+            generate_blurred(home.path(), &imported, 45).expect("blur generation repairs 0-byte");
+        assert!(is_non_empty_file(&blurred_path));
+        for entry in std::fs::read_dir(&blur_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp"),
+                "unexpected leftover temp file in backgrounds/blur/: {name}"
+            );
+        }
     }
 }

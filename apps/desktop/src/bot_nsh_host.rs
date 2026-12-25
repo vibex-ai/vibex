@@ -6818,15 +6818,92 @@ fn resolve_bot_doc_path(home_dir: &str, target: &BotDocTarget) -> Option<PathBuf
     }
 }
 
+static BOT_DOC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn rename_bot_doc_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn write_bot_doc_file(path: &Path, raw_content: &str) -> Result<usize, String> {
+    use std::ffi::OsString;
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
     let redacted = redact_secrets(raw_content);
     let normalized = redacted.sanitized.replace('\r', "");
-    if let Some(parent) = path.parent() {
+    let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
+        return Err("bot doc path must include a file name".to_string());
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let tmp_path = path.with_extension("md.tmp");
-    std::fs::write(&tmp_path, normalized.as_bytes()).map_err(|err| err.to_string())?;
-    std::fs::rename(&tmp_path, path).map_err(|err| err.to_string())?;
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = BOT_DOC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err("could not allocate unique temp file for bot doc".to_string());
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(normalized.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error.to_string());
+    }
+
+    if let Err(error) = rename_bot_doc_replacing(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error.to_string());
+    }
+
     Ok(redacted.redaction_count)
 }
 
@@ -9396,5 +9473,75 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn write_bot_doc_file_enforces_0600_overwrites_atomically_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("meta").join("SOUL.md");
+
+        let count = super::write_bot_doc_file(&doc_path, "# Soul\r\nLine 1\r\n")
+            .expect("initial bot doc write");
+        assert_eq!(count, 0);
+        assert_eq!(
+            std::fs::read_to_string(&doc_path).expect("read doc"),
+            "# Soul\nLine 1\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&doc_path)
+                .expect("doc metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            std::fs::set_permissions(&doc_path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+        }
+
+        super::write_bot_doc_file(&doc_path, "# Updated Soul\n").expect("atomic doc overwrite");
+        assert_eq!(
+            std::fs::read_to_string(&doc_path).expect("read updated doc"),
+            "# Updated Soul\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&doc_path)
+                .expect("updated doc metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let parent = doc_path.parent().expect("doc parent");
+        let entries: Vec<String> = std::fs::read_dir(parent)
+            .expect("read doc dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["SOUL.md".to_string()]);
+
+        // Replace target with a non-empty directory so rename fails and verify temp cleanup.
+        std::fs::remove_file(&doc_path).expect("remove doc file");
+        std::fs::create_dir_all(&doc_path).expect("create blocking dir");
+        std::fs::write(doc_path.join("blocker"), b"busy").expect("write blocker");
+
+        assert!(
+            super::write_bot_doc_file(&doc_path, "# Blocked\n").is_err(),
+            "rename onto non-empty directory must fail"
+        );
+        let remaining: Vec<String> = std::fs::read_dir(parent)
+            .expect("read doc dir after failure")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            remaining,
+            vec!["SOUL.md".to_string()],
+            "failed bot doc write must clean up its sibling temp file"
+        );
     }
 }

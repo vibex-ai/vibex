@@ -30,10 +30,28 @@ use super::http_proxy::{BoundedBodyError, read_bounded_response_text};
 
 const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 const OAUTH_CALLBACK_CONN_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const OAUTH_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const OAUTH_MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const OAUTH_MAX_HTTP_REQUEST_BYTES: usize = 8 * 1024;
 const OAUTH_REFRESH_SKEW_MS: i64 = 60_000;
 const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
+
+fn shared_oauth_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(OAUTH_HTTP_CONNECT_TIMEOUT)
+                .timeout(OAUTH_HTTP_TIMEOUT)
+                .user_agent("Vibex-Plugin-OAuth/0.2")
+                .build()
+                .map_err(|err| format!("auth/http_client_failed: {err}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 type OAuthRefreshLockKey = (PathBuf, String);
 
@@ -152,12 +170,7 @@ async fn ensure_fresh_plugin_oauth_access_token_inner(
         _ => None,
     };
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .user_agent("Vibex-Plugin-OAuth/0.2")
-        .build()
-        .map_err(|err| format!("auth/http_client_failed: {err}"))?;
+    let client = shared_oauth_http_client()?;
 
     let use_basic = oauth
         .token_auth_method
@@ -341,12 +354,7 @@ pub async fn run_plugin_oauth_connect(
     let code = await_loopback_callback(listener, &state, &oauth.provider_name).await?;
 
     // Exchange authorization code for access/refresh tokens.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .user_agent("Vibex-Plugin-OAuth/0.2")
-        .build()
-        .map_err(|err| format!("auth/http_client_failed: {err}"))?;
+    let client = shared_oauth_http_client()?;
 
     let use_basic = oauth
         .token_auth_method
@@ -1264,6 +1272,16 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "per-connection timeout must fire promptly"
+        );
+    }
+
+    #[test]
+    fn shared_oauth_http_client_reuses_single_pooled_instance() {
+        let first = shared_oauth_http_client().expect("build pooled oauth client");
+        let second = shared_oauth_http_client().expect("reuse pooled oauth client");
+        assert!(
+            std::ptr::eq(first, second),
+            "OAuth token exchange and refresh flows must share one pooled OnceLock reqwest::Client"
         );
     }
 }

@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -323,14 +323,111 @@ fn save_journal(staging: &ImportStaging, journal: &mut PortJournal) -> Result<()
     write_journal(&journal_path(staging), journal)
 }
 
+static PORT_JOURNAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn rename_journal_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn write_journal(path: &Path, journal: &mut PortJournal) -> Result<(), PortStop> {
+    use std::ffi::OsString;
+    use std::io::Write as _;
+
     journal.updated_at_ms = vibex_core::unix_timestamp_ms();
     let bytes = serde_json::to_vec_pretty(journal)
         .map_err(|error| PortStop::failed("project_port_journal_failed", error.to_string()))?;
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, bytes)
-        .and_then(|()| std::fs::rename(&temp, path))
-        .map_err(|error| PortStop::failed("project_port_journal_failed", error.to_string()))
+    let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
+        return Err(PortStop::failed(
+            "project_port_journal_failed",
+            "journal path must include a file name",
+        ));
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| PortStop::failed("project_port_journal_failed", error.to_string()))?;
+    }
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = PORT_JOURNAL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(PortStop::failed(
+                    "project_port_journal_failed",
+                    error.to_string(),
+                ));
+            }
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(PortStop::failed(
+            "project_port_journal_failed",
+            "could not allocate unique temp file for journal",
+        ));
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(PortStop::failed(
+            "project_port_journal_failed",
+            error.to_string(),
+        ));
+    }
+
+    if let Err(error) = rename_journal_replacing(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(PortStop::failed(
+            "project_port_journal_failed",
+            error.to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 fn read_journal(staging: &ImportStaging) -> Result<PortJournal, PortStop> {
@@ -1142,4 +1239,110 @@ pub(crate) fn stored_manifest(
 ) -> Result<Option<WorkspaceSnapshotManifest>, PortStop> {
     let staging = ImportStaging::open(&target.staging_root, import_id)?;
     Ok(staging.stored_manifest(TargetOs::current())?)
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    fn sample_journal(phase: PortPhase) -> PortJournal {
+        PortJournal {
+            version: JOURNAL_VERSION,
+            import_id: "import-atomic-test".to_string(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            request: PortRequest {
+                source_runtime_id: "peer-1".to_string(),
+                source_label: "Workstation".to_string(),
+                project_id: ProjectId::new(),
+                project_name: "demo".to_string(),
+                selection: SnapshotSelection::default(),
+                include_sessions: true,
+            },
+            phase,
+            transfer_id: Some("transfer-1".to_string()),
+            snapshot_id: None,
+            manifest_part: None,
+            target_primary: None,
+            restored: None,
+            sessions_imported: BTreeSet::new(),
+            sessions_failed: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn write_journal_enforces_0600_overwrites_atomically_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir
+            .path()
+            .join("imports")
+            .join("import-atomic-test")
+            .join(JOURNAL_FILE);
+
+        let mut journal = sample_journal(PortPhase::Preparing);
+        write_journal(&path, &mut journal).expect("initial journal write");
+
+        let parsed_v1: PortJournal =
+            serde_json::from_slice(&std::fs::read(&path).expect("read journal v1"))
+                .expect("parse journal v1");
+        assert_eq!(parsed_v1.phase, PortPhase::Preparing);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("journal metadata v1")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+        }
+
+        journal.phase = PortPhase::Downloading;
+        write_journal(&path, &mut journal).expect("atomic journal overwrite");
+        let parsed_v2: PortJournal =
+            serde_json::from_slice(&std::fs::read(&path).expect("read journal v2"))
+                .expect("parse journal v2");
+        assert_eq!(parsed_v2.phase, PortPhase::Downloading);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("journal metadata v2")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let parent = path.parent().expect("journal parent");
+        let entries: Vec<String> = std::fs::read_dir(parent)
+            .expect("read journal dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![JOURNAL_FILE.to_string()]);
+
+        // Replace job.json with a non-empty directory so rename fails and verify temp cleanup.
+        std::fs::remove_file(&path).expect("remove journal file");
+        std::fs::create_dir_all(&path).expect("create blocking dir");
+        std::fs::write(path.join("blocker"), b"busy").expect("write blocker");
+
+        journal.phase = PortPhase::Restoring;
+        assert!(
+            write_journal(&path, &mut journal).is_err(),
+            "rename onto non-empty directory must fail"
+        );
+        let remaining: Vec<String> = std::fs::read_dir(parent)
+            .expect("read journal dir after failure")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![JOURNAL_FILE.to_string()],
+            "failed journal write must remove its sibling temp file"
+        );
+    }
 }
