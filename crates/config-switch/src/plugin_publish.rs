@@ -57,6 +57,38 @@ const DEFAULT_GITHUB_WEB_BASE: &str = "https://github.com";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const GITHUB_USER_AGENT: &str = "vibex-plugin-publisher/0.2";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_GITHUB_API_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PENDING_DEVICE_FLOWS: usize = 64;
+
+fn read_bounded_github_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    use std::io::Read as _;
+
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "GitHub API response length {len} exceeds {max_bytes} byte limit"
+        ));
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|len| (len as usize).min(64 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    resp.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read GitHub API response body: {err}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "GitHub API response body exceeds {max_bytes} byte limit"
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|err| format!("failed to parse GitHub API JSON response: {err}"))
+}
 
 fn shared_github_https_client() -> VibexResult<&'static Client> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
@@ -126,6 +158,26 @@ struct PendingDeviceFlow {
 fn pending_device_flows() -> &'static Mutex<HashMap<String, PendingDeviceFlow>> {
     static FLOWS: OnceLock<Mutex<HashMap<String, PendingDeviceFlow>>> = OnceLock::new();
     FLOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn insert_pending_device_flow(
+    flows: &mut HashMap<String, PendingDeviceFlow>,
+    device_code_id: String,
+    flow: PendingDeviceFlow,
+    now_ms: i64,
+) {
+    flows.retain(|_, existing| existing.expires_at_ms > now_ms);
+    while flows.len() >= MAX_PENDING_DEVICE_FLOWS {
+        let Some(oldest_key) = flows
+            .iter()
+            .min_by_key(|(key, existing)| (existing.expires_at_ms, key.as_str()))
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        flows.remove(&oldest_key);
+    }
+    flows.insert(device_code_id, flow);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,12 +363,13 @@ impl PluginConfigService {
                 ),
             ));
         }
-        let parsed: GitHubDeviceCodeResponse = resp.json().map_err(|err| {
-            VibexError::provider(
-                "plugin_publisher_device_start_failed",
-                format!("malformed GitHub Device Flow response: {err}"),
-            )
-        })?;
+        let parsed: GitHubDeviceCodeResponse =
+            read_bounded_github_json(resp, MAX_GITHUB_API_JSON_BYTES).map_err(|err| {
+                VibexError::provider(
+                    "plugin_publisher_device_start_failed",
+                    format!("malformed GitHub Device Flow response: {err}"),
+                )
+            })?;
 
         let now = unix_timestamp_ms();
         let expires_at_ms = now.saturating_add((parsed.expires_in as i64).saturating_mul(1000));
@@ -325,13 +378,14 @@ impl PluginConfigService {
             let mut guard = pending_device_flows()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, flow| flow.expires_at_ms > now);
-            guard.insert(
+            insert_pending_device_flow(
+                &mut guard,
                 device_code_id.clone(),
                 PendingDeviceFlow {
                     device_code: parsed.device_code,
                     expires_at_ms,
                 },
+                now,
             );
         }
 
@@ -396,12 +450,13 @@ impl PluginConfigService {
                     format!("failed to poll GitHub Device Flow: {err}"),
                 )
             })?;
-        let token_resp: GitHubDeviceTokenResponse = resp.json().map_err(|err| {
-            VibexError::provider(
-                "plugin_publisher_device_poll_failed",
-                format!("malformed GitHub token response: {err}"),
-            )
-        })?;
+        let token_resp: GitHubDeviceTokenResponse =
+            read_bounded_github_json(resp, MAX_GITHUB_API_JSON_BYTES).map_err(|err| {
+                VibexError::provider(
+                    "plugin_publisher_device_poll_failed",
+                    format!("malformed GitHub token response: {err}"),
+                )
+            })?;
 
         if let Some(access_token) = token_resp.access_token.filter(|t| !t.trim().is_empty()) {
             let profile = self.fetch_github_user_profile(&client, &access_token)?;
@@ -704,12 +759,13 @@ impl PluginConfigService {
                 ),
             ));
         }
-        let release: GitHubReleaseInfo = resp.json().map_err(|err| {
-            VibexError::provider(
-                "plugin_withdraw_failed",
-                format!("invalid release JSON: {err}"),
-            )
-        })?;
+        let release: GitHubReleaseInfo = read_bounded_github_json(resp, MAX_GITHUB_API_JSON_BYTES)
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_withdraw_failed",
+                    format!("invalid release JSON: {err}"),
+                )
+            })?;
         let patch_url = format!(
             "{}/repos/{}/{}/releases/{}",
             self.github_api_base().trim_end_matches('/'),
@@ -897,7 +953,7 @@ impl PluginConfigService {
                 format!("GitHub /user failed with HTTP {}", resp.status()),
             ));
         }
-        resp.json().map_err(|err| {
+        read_bounded_github_json(resp, MAX_GITHUB_API_JSON_BYTES).map_err(|err| {
             VibexError::provider(
                 "plugin_publisher_profile_failed",
                 format!("malformed GitHub /user JSON: {err}"),
@@ -942,7 +998,8 @@ impl PluginConfigService {
                 format!("GitHub /user/repos failed with HTTP {}", resp.status()),
             ));
         }
-        let repos: Vec<GitHubRepoInfo> = resp.json().unwrap_or_default();
+        let repos: Vec<GitHubRepoInfo> =
+            read_bounded_github_json(resp, MAX_GITHUB_API_JSON_BYTES).unwrap_or_default();
         let market_by_id: HashMap<&str, &vibex_core::PluginMarketEntry> = cached_market
             .unwrap_or(&[])
             .iter()
@@ -1064,7 +1121,8 @@ impl PluginConfigService {
         if !resp.status().is_success() {
             return None;
         }
-        let parsed: GitHubLatestReleaseTag = resp.json().ok()?;
+        let parsed: GitHubLatestReleaseTag =
+            read_bounded_github_json(resp, MAX_GITHUB_API_JSON_BYTES).ok()?;
         let trimmed = parsed.tag_name.trim().trim_start_matches('v');
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
@@ -1097,9 +1155,9 @@ impl PluginConfigService {
                 )
             })?;
         if resp.status().is_success() {
-            let existing: GitHubRepoInfo = resp.json().map_err(|err| {
-                VibexError::provider("plugin_publish_repo_failed", err.to_string())
-            })?;
+            let existing: GitHubRepoInfo =
+                read_bounded_github_json(resp, MAX_GITHUB_API_JSON_BYTES)
+                    .map_err(|err| VibexError::provider("plugin_publish_repo_failed", err))?;
             if existing.private != private {
                 self.patch_github_repo_private(client, token, owner, repo_name, private)?;
             }
@@ -1137,9 +1195,8 @@ impl PluginConfigService {
                 ),
             ));
         }
-        create
-            .json()
-            .map_err(|err| VibexError::provider("plugin_publish_repo_failed", err.to_string()))
+        read_bounded_github_json(create, MAX_GITHUB_API_JSON_BYTES)
+            .map_err(|err| VibexError::provider("plugin_publish_repo_failed", err))
     }
 
     fn patch_github_repo_private(
@@ -1246,7 +1303,7 @@ impl PluginConfigService {
             .send()
             .ok()
             .filter(|r| r.status().is_success())
-            .and_then(|r| r.json::<Value>().ok())
+            .and_then(|r| read_bounded_github_json::<Value>(r, MAX_GITHUB_API_JSON_BYTES).ok())
             .and_then(|v| v.get("sha").and_then(Value::as_str).map(str::to_owned));
 
         let mut payload = json!({
@@ -1327,8 +1384,8 @@ impl PluginConfigService {
                 ),
             ));
         }
-        resp.json()
-            .map_err(|err| VibexError::provider("plugin_publish_release_failed", err.to_string()))
+        read_bounded_github_json(resp, MAX_GITHUB_API_JSON_BYTES)
+            .map_err(|err| VibexError::provider("plugin_publish_release_failed", err))
     }
 
     fn upload_github_release_asset(
@@ -1416,9 +1473,17 @@ impl PluginConfigService {
             }))
             .send()
             .map_err(|err| VibexError::new(ErrorCategory::Remote,"plugin_registry_pr_failed", err.to_string()))?;
-        let pr_json: Value = pr_resp
-            .json()
-            .map_err(|err| VibexError::provider("plugin_registry_pr_failed", err.to_string()))?;
+        if !pr_resp.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_registry_pr_failed",
+                format!(
+                    "failed to open registry pull request (HTTP {})",
+                    pr_resp.status()
+                ),
+            ));
+        }
+        let pr_json: Value = read_bounded_github_json(pr_resp, MAX_GITHUB_API_JSON_BYTES)
+            .map_err(|err| VibexError::provider("plugin_registry_pr_failed", err))?;
         pr_json
             .get("html_url")
             .and_then(Value::as_str)
@@ -2047,5 +2112,243 @@ mod tests {
             .filter(|name| name.contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn read_bounded_github_json_rejects_oversized_content_length_and_streaming_bodies() {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("test client");
+
+        // 1. Content-Length exceeding max_bytes is rejected upfront.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_GITHUB_API_JSON_BYTES + 1
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let resp = client
+            .get(format!("http://{addr}/user"))
+            .send()
+            .expect("send oversized content-length");
+        let err = read_bounded_github_json::<Value>(resp, MAX_GITHUB_API_JSON_BYTES)
+            .expect_err("oversized Content-Length must be rejected");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+        let _ = server.join();
+
+        // 2. Streaming body without Content-Length exceeding max_bytes is rejected.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let header =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(header.as_bytes());
+            let body = format!("{{\"pad\":\"{}\"}}", "x".repeat(2048));
+            let _ = stream.write_all(body.as_bytes());
+        });
+        let resp = client
+            .get(format!("http://{addr}/stream"))
+            .send()
+            .expect("send streaming response");
+        let err = read_bounded_github_json::<Value>(resp, 512)
+            .expect_err("oversized streaming body must be rejected");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+        let _ = server.join();
+
+        // 3. Valid JSON within the limit succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let body = r#"{"login":"octo"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let resp = client
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .expect("send ok response");
+        let parsed: Value =
+            read_bounded_github_json(resp, 512).expect("bounded JSON within limit should parse");
+        assert_eq!(parsed["login"], "octo");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn submit_fast_track_registry_pr_rejects_non_2xx_response() {
+        let dir = home_tmp_dir("vibex-publish-pr-err-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock pr server");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let base_for_thread = base.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut sink = vec![0u8; content_len.min(1024 * 1024)];
+                    let _ = reader.read_exact(&mut sink);
+                }
+                let parts: Vec<&str> = request_line.split_whitespace().collect();
+                let method = parts.first().copied().unwrap_or("GET");
+                let path = parts.get(1).copied().unwrap_or("/");
+                let (status, body) = match (method, path) {
+                    ("POST", p) if p.ends_with("/forks") => (
+                        "202 Accepted",
+                        json!({ "full_name": "octodev/vibex-plugins" }).to_string(),
+                    ),
+                    ("GET", p) if p.contains("/contents/") => (
+                        "404 Not Found",
+                        json!({ "message": "Not Found" }).to_string(),
+                    ),
+                    ("PUT", p) if p.contains("/contents/") => (
+                        "201 Created",
+                        json!({ "content": { "sha": "abc123" } }).to_string(),
+                    ),
+                    ("POST", p) if p.ends_with("/pulls") => (
+                        "422 Unprocessable Entity",
+                        // Even if an error body contains html_url, non-2xx must be rejected first.
+                        json!({
+                            "message": "Validation Failed",
+                            "html_url": format!("{base_for_thread}/should-not-accept")
+                        })
+                        .to_string(),
+                    ),
+                    _ => ("200 OK", json!({}).to_string()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let service =
+            PluginConfigService::new(&home, &db_path).with_test_github_bases(&base, &base);
+        let client = service.build_github_client().expect("client");
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "octodev.hello-panel",
+            "slug": "hello-panel",
+            "name": "Hello Panel",
+            "version": "1.0.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "octodev",
+            "license": "MIT",
+            "description": "Demo native panel plugin",
+            "category": "native_ui",
+            "contributes": {},
+            "capabilities": {}
+        }))
+        .unwrap();
+
+        let err = service
+            .submit_fast_track_registry_pr(
+                &client,
+                "gho_mock_token",
+                "octodev",
+                &manifest,
+                "https://github.com/octodev/vibex-plugin-hello-panel",
+            )
+            .expect_err("non-2xx PR response must fail");
+        assert_eq!(err.code, "plugin_registry_pr_failed");
+        assert!(
+            err.message.contains("HTTP 422"),
+            "error should report HTTP status: {}",
+            err.message
+        );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn pending_device_flows_are_bounded_and_evict_expired_and_earliest_expiring() {
+        let mut flows = HashMap::new();
+        let now = 10_000_i64;
+
+        // Pre-populate an already expired entry; it must be pruned on insert.
+        flows.insert(
+            "dev_expired".to_owned(),
+            PendingDeviceFlow {
+                device_code: "old".to_owned(),
+                expires_at_ms: now - 1,
+            },
+        );
+
+        for i in 0..(MAX_PENDING_DEVICE_FLOWS + 10) {
+            insert_pending_device_flow(
+                &mut flows,
+                format!("dev_{i:03}"),
+                PendingDeviceFlow {
+                    device_code: format!("code_{i}"),
+                    expires_at_ms: now + 1_000 + (i as i64) * 100,
+                },
+                now,
+            );
+            assert!(
+                flows.len() <= MAX_PENDING_DEVICE_FLOWS,
+                "pending_device_flows must never exceed {MAX_PENDING_DEVICE_FLOWS}"
+            );
+        }
+
+        assert_eq!(flows.len(), MAX_PENDING_DEVICE_FLOWS);
+        assert!(!flows.contains_key("dev_expired"));
+        // The 10 earliest-expiring active entries (0..10) were evicted.
+        for i in 0..10 {
+            assert!(
+                !flows.contains_key(&format!("dev_{i:03}")),
+                "earliest-expiring entry dev_{i:03} should have been evicted"
+            );
+        }
+        for i in 10..(MAX_PENDING_DEVICE_FLOWS + 10) {
+            assert!(
+                flows.contains_key(&format!("dev_{i:03}")),
+                "newer entry dev_{i:03} should remain"
+            );
+        }
     }
 }

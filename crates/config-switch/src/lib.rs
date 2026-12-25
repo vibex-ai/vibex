@@ -1770,46 +1770,59 @@ impl ProviderConfigService {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let mut probes = Vec::new();
-        for endpoint in &profile.endpoints {
-            let started = std::time::Instant::now();
-            let mut builder = reqwest::blocking::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(8))
-                .timeout(std::time::Duration::from_secs(12));
-            if let Some(proxy) = proxy {
-                if let Ok(proxy) = reqwest::Proxy::all(proxy) {
-                    builder = builder.proxy(proxy);
-                } else {
+        if profile.endpoints.is_empty() {
+            return Ok(vibex_core::ModelProviderEndpointProbeResponse { probes: Vec::new() });
+        }
+        let client_or_failure: Result<reqwest::blocking::Client, (Option<i64>, String)> =
+            match proxy {
+                Some(proxy_url) => match reqwest::Proxy::all(proxy_url) {
+                    Ok(parsed_proxy) => reqwest::blocking::Client::builder()
+                        .connect_timeout(Duration::from_secs(8))
+                        .timeout(Duration::from_secs(12))
+                        .proxy(parsed_proxy)
+                        .build()
+                        .map_err(|error| (Some(0), error.to_string())),
+                    Err(_) => Err((None, "the per-Key proxy URL is not usable".to_string())),
+                },
+                None => shared_endpoint_probe_http_client()
+                    .map_err(|error| (Some(0), error.to_string())),
+            };
+        let mut probes = Vec::with_capacity(profile.endpoints.len());
+        match client_or_failure {
+            Ok(client) => {
+                for endpoint in &profile.endpoints {
+                    let started = Instant::now();
+                    let result = client.get(&endpoint.url).send();
+                    let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+                    let (status, message) = match result {
+                        Ok(response) => (
+                            AgentModelProviderTestStatus::Pass,
+                            format!("HTTP {}", response.status().as_u16()),
+                        ),
+                        Err(error) => (AgentModelProviderTestStatus::Fail, error.to_string()),
+                    };
+                    probes.push(vibex_core::ModelProviderEndpointProbe {
+                        endpoint_id: endpoint.id.clone(),
+                        url: endpoint.url.clone(),
+                        kind: endpoint.kind,
+                        status,
+                        latency_ms: Some(latency_ms),
+                        message,
+                    });
+                }
+            }
+            Err((latency_ms, message)) => {
+                for endpoint in &profile.endpoints {
                     probes.push(vibex_core::ModelProviderEndpointProbe {
                         endpoint_id: endpoint.id.clone(),
                         url: endpoint.url.clone(),
                         kind: endpoint.kind,
                         status: AgentModelProviderTestStatus::Fail,
-                        latency_ms: None,
-                        message: "the per-Key proxy URL is not usable".to_string(),
+                        latency_ms,
+                        message: message.clone(),
                     });
-                    continue;
                 }
             }
-            let result = builder
-                .build()
-                .and_then(|client| client.get(&endpoint.url).send());
-            let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-            let (status, message) = match result {
-                Ok(response) => (
-                    AgentModelProviderTestStatus::Pass,
-                    format!("HTTP {}", response.status().as_u16()),
-                ),
-                Err(error) => (AgentModelProviderTestStatus::Fail, error.to_string()),
-            };
-            probes.push(vibex_core::ModelProviderEndpointProbe {
-                endpoint_id: endpoint.id.clone(),
-                url: endpoint.url.clone(),
-                kind: endpoint.kind,
-                status,
-                latency_ms: Some(latency_ms),
-                message,
-            });
         }
         probes.sort_by_key(|probe| {
             (
@@ -5965,6 +5978,7 @@ fn trusted_version_probe_binary_names(agent_id: &str) -> Option<&'static [&'stat
 }
 
 const CLI_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CLI_VERSION_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
 const AGENT_VERSION_CACHE_TTL_MS: i64 = 5 * 60 * 1_000;
 
 fn agent_version_cache_is_fresh(discovery: &AgentDiscoveryRecord, now_ms: i64) -> bool {
@@ -5974,44 +5988,126 @@ fn agent_version_cache_is_fresh(discovery: &AgentDiscoveryRecord, now_ms: i64) -
         && now_ms.saturating_sub(discovery.discovered_at_ms) < AGENT_VERSION_CACHE_TTL_MS
 }
 
-fn probe_cli_version(binary_path: &Path) -> Result<String, &'static str> {
+fn build_cli_version_probe_command(binary_path: &Path) -> Command {
     let mut command = Command::new(binary_path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-
-        command.creation_flags(0x0800_0000);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    let sanitized_by_appdir = cfg!(target_os = "linux")
+        && env::var_os("APPDIR")
+            .map(PathBuf::from)
+            .is_some_and(|dir| dir.is_absolute());
+    if !sanitized_by_appdir && env::var_os("APPIMAGE").is_some() {
+        for key in ["APPDIR", "APPIMAGE", "OWD", "LD_LIBRARY_PATH"] {
+            command.env_remove(key);
+        }
     }
-    let mut child = command
+    vibex_core::process_environment::apply_windows_no_window(&mut command);
+    command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn drain_bounded_probe_pipe<R: std::io::Read>(mut pipe: R, max_bytes: usize) -> Vec<u8> {
+    use std::io::Read as _;
+
+    let mut captured = Vec::new();
+    let _ = pipe
+        .by_ref()
+        .take(max_bytes as u64)
+        .read_to_end(&mut captured);
+    if captured.len() < max_bytes {
+        return captured;
+    }
+    if parse_cli_version(&captured).is_some() {
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        return captured;
+    }
+    // Keep a bounded rolling tail (<= max_bytes) while draining any remaining
+    // bytes so a CLI wrapper that emits >64 KiB of banner noise before printing
+    // its version neither deadlocks on a full pipe nor triggers EPIPE.
+    let keep_tail = max_bytes / 2;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let to_read = chunk.len().min(max_bytes.max(1));
+        match pipe.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(read) => {
+                if captured.len().saturating_add(read) > max_bytes {
+                    if parse_cli_version(&captured).is_some() {
+                        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                        break;
+                    }
+                    let target_len = keep_tail.min(max_bytes.saturating_sub(read));
+                    let drop_len = captured.len().saturating_sub(target_len);
+                    captured.drain(..drop_len);
+                }
+                captured.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+fn spawn_bounded_probe_pipe_reader<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|pipe| {
+        std::thread::spawn(move || {
+            drain_bounded_probe_pipe(pipe, MAX_CLI_VERSION_PROBE_OUTPUT_BYTES)
+        })
+    })
+}
+
+fn join_probe_pipe_reader(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default()
+}
+
+fn probe_cli_version(binary_path: &Path) -> Result<String, &'static str> {
+    use command_group::CommandGroup as _;
+
+    let mut command = build_cli_version_probe_command(binary_path);
+    let mut group = command.group();
+    #[cfg(windows)]
+    {
+        group.creation_flags(vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW);
+    }
+    let mut child = group
         .spawn()
         .map_err(|_| "agent_version_probe_spawn_failed")?;
+    let stdout_reader = spawn_bounded_probe_pipe_reader(child.inner().stdout.take());
+    let stderr_reader = spawn_bounded_probe_pipe_reader(child.inner().stderr.take());
     let deadline = Instant::now() + CLI_VERSION_PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|_| "agent_version_probe_read_failed")?;
-                if !output.status.success() {
+            Ok(Some(status)) => {
+                let stdout = join_probe_pipe_reader(stdout_reader);
+                let stderr = join_probe_pipe_reader(stderr_reader);
+                if !status.success() {
                     return Err("agent_version_probe_exit_failed");
                 }
-                return parse_cli_version(&output.stdout)
-                    .or_else(|| parse_cli_version(&output.stderr))
+                return parse_cli_version(&stdout)
+                    .or_else(|| parse_cli_version(&stderr))
                     .ok_or("agent_version_probe_output_invalid");
             }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = join_probe_pipe_reader(stdout_reader);
+                let _ = join_probe_pipe_reader(stderr_reader);
                 return Err("agent_version_probe_timeout");
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = join_probe_pipe_reader(stdout_reader);
+                let _ = join_probe_pipe_reader(stderr_reader);
                 return Err("agent_version_probe_wait_failed");
             }
         }
@@ -8512,6 +8608,48 @@ fn fetch_anthropic_profile_models(
     )
 }
 
+const MAX_PROVIDER_MODEL_LIST_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROVIDER_PROBE_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+fn read_bounded_provider_text(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read as _;
+
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "response body length {len} exceeds {max_bytes} byte limit"
+        ));
+    }
+    let initial_cap = response
+        .content_length()
+        .map(|len| (len as usize).min(64 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    response
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!("response body exceeds {max_bytes} byte limit"));
+    }
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
+fn read_bounded_provider_error_body(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> String {
+    use std::io::Read as _;
+
+    let mut buf = Vec::new();
+    let _ = response.take(max_bytes as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn fetch_models_from_endpoints<F>(
     client: &reqwest::blocking::Client,
     endpoints: &[String],
@@ -8528,14 +8666,16 @@ where
         match response {
             Ok(response) if response.status().is_success() => {
                 let status = response.status().as_u16();
-                let body = response.text().map_err(|error| {
-                    VibexError::capability(
-                        "agent_model_provider_model_fetch_body_failed",
-                        "failed to read provider model list response",
-                    )
-                    .with_diagnostic("endpoint", diagnostic_url(endpoint))
-                    .with_diagnostic("error", error.to_string())
-                })?;
+                let body =
+                    read_bounded_provider_text(response, MAX_PROVIDER_MODEL_LIST_RESPONSE_BYTES)
+                        .map_err(|error| {
+                            VibexError::capability(
+                                "agent_model_provider_model_fetch_body_failed",
+                                "failed to read provider model list response",
+                            )
+                            .with_diagnostic("endpoint", diagnostic_url(endpoint))
+                            .with_diagnostic("error", error)
+                        })?;
                 let models = parse_provider_model_ids(&body)?;
                 if models.is_empty() {
                     return Err(VibexError::capability(
@@ -8556,7 +8696,8 @@ where
             }
             Ok(response) => {
                 let status = response.status().as_u16();
-                let body = response.text().unwrap_or_default();
+                let body =
+                    read_bounded_provider_error_body(response, MAX_PROVIDER_PROBE_ERROR_BODY_BYTES);
                 let error = VibexError::capability(
                     "agent_model_provider_model_fetch_http_failed",
                     format!("Provider model list request failed with HTTP {status}"),
@@ -8651,8 +8792,25 @@ fn profile_uses_full_api_url(profile: &ProviderProfile) -> bool {
     provider_option_value(&profile.provider_options, "apiRequestFullUrl").as_deref() == Some("true")
 }
 
+fn shared_endpoint_probe_http_client() -> Result<reqwest::blocking::Client, reqwest::Error> {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(12))
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
 fn provider_probe_http_client() -> VibexResult<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .user_agent("Vibex/0.1 provider-probe")
         .build()
@@ -8662,7 +8820,8 @@ fn provider_probe_http_client() -> VibexResult<reqwest::blocking::Client> {
                 "failed to build provider API probe client",
             )
             .with_diagnostic("error", error.to_string())
-        })
+        })?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 fn provider_api_endpoint_candidates(
@@ -8806,7 +8965,8 @@ where
             }
             Ok(response) => {
                 let status = response.status().as_u16();
-                let body = response.text().unwrap_or_default();
+                let body =
+                    read_bounded_provider_error_body(response, MAX_PROVIDER_PROBE_ERROR_BODY_BYTES);
                 last_failure = provider_api_probe_http_failure(endpoint, status, body, latency_ms);
                 if !matches!(status, 404 | 405) {
                     return Ok(last_failure);
@@ -8852,7 +9012,8 @@ where
             }
             Ok(response) => {
                 let status = response.status().as_u16();
-                let body = response.text().unwrap_or_default();
+                let body =
+                    read_bounded_provider_error_body(response, MAX_PROVIDER_PROBE_ERROR_BODY_BYTES);
                 last_failure = provider_api_probe_http_failure(endpoint, status, body, latency_ms);
                 if !matches!(status, 404 | 405) {
                     return Ok(last_failure);
@@ -16534,5 +16695,470 @@ mod shared_provider_probe_tests {
             .find(|agent| agent.id == omp)
             .expect("omp should still appear after clearing progress");
         assert!(entry.managed_install.progress.is_none());
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write test script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod test script");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_cli_version_drains_large_output_without_pipe_deadlock() {
+        let dir = tempdir().unwrap();
+        let trailing_version_script = write_executable_script(
+            dir.path(),
+            "large-banner-then-version.sh",
+            "#!/bin/sh\n\
+             line='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n\
+             i=0\n\
+             while [ \"$i\" -lt 1400 ]; do\n\
+               printf '%s\\n' \"$line\"\n\
+               printf '%s\\n' \"$line\" >&2\n\
+               i=$((i + 1))\n\
+             done\n\
+             printf 'fake-cli 1.2.3\\n'\n",
+        );
+
+        let started = Instant::now();
+        let version =
+            probe_cli_version(&trailing_version_script).expect("large banner probe should succeed");
+        assert_eq!(version, "1.2.3");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "probe must not block on full stdout/stderr pipe buffers"
+        );
+
+        let leading_version_script = write_executable_script(
+            dir.path(),
+            "version-then-large-noise.sh",
+            "#!/bin/sh\n\
+             printf 'fake-cli 4.5.6\\n'\n\
+             line='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'\n\
+             i=0\n\
+             while [ \"$i\" -lt 1400 ]; do\n\
+               printf '%s\\n' \"$line\"\n\
+               i=$((i + 1))\n\
+             done\n",
+        );
+
+        let started = Instant::now();
+        let version = probe_cli_version(&leading_version_script)
+            .expect("leading version followed by large output should succeed");
+        assert_eq!(version, "4.5.6");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_cli_version_kills_and_reaps_process_group_on_timeout() {
+        let dir = tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = write_executable_script(
+            dir.path(),
+            "hang-with-grandchild.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 sleep 30 &\n\
+                 printf '%s' \"$!\" > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\n\
+                 wait\n",
+                pid = pid_file.display()
+            ),
+        );
+
+        let started = Instant::now();
+        let err = probe_cli_version(&script).expect_err("hanging CLI probe must time out");
+        assert_eq!(err, "agent_version_probe_timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "timeout probe must return promptly after killing the process group"
+        );
+
+        let grandchild_pid = fs::read_to_string(&pid_file)
+            .expect("grandchild pid should be recorded before timeout")
+            .trim()
+            .to_string();
+        assert!(!grandchild_pid.is_empty());
+
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        let mut grandchild_dead = false;
+        while Instant::now() < reap_deadline {
+            let status = Command::new("kill")
+                .args(["-0", &grandchild_pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("run kill -0");
+            if !status.success() {
+                grandchild_dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            grandchild_dead,
+            "background sleep grandchild {grandchild_pid} survived process-group timeout kill"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by probe_cli_version AppImage sanitization tests"]
+    fn probe_cli_version_appimage_sanitization_helper() {
+        let Some(mode) = env::var_os("VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_TEST") else {
+            return;
+        };
+        let script = PathBuf::from(
+            env::var_os("VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_SCRIPT")
+                .expect("VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_SCRIPT"),
+        );
+        let command = build_cli_version_probe_command(&script);
+        let envs = command.get_envs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("APPIMAGE")),
+            Some(&None),
+            "APPIMAGE must be removed"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("APPDIR")),
+            Some(&None),
+            "APPDIR must be removed"
+        );
+        if mode == "with-appdir" {
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(
+                    envs.get(std::ffi::OsStr::new("LD_LIBRARY_PATH")),
+                    Some(&Some(std::ffi::OsStr::new("/usr/lib"))),
+                    "mount-local LD_LIBRARY_PATH must be stripped while preserving host paths"
+                );
+                assert_eq!(
+                    envs.get(std::ffi::OsStr::new("PYTHONHOME")),
+                    Some(&None),
+                    "mount-local PYTHONHOME must be removed"
+                );
+            }
+            assert_eq!(
+                probe_cli_version(&script).expect("probe with appdir"),
+                "2.3.4"
+            );
+        } else if mode == "appimage-only" {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new("LD_LIBRARY_PATH")),
+                Some(&None),
+                "LD_LIBRARY_PATH must be removed when APPIMAGE is set without APPDIR"
+            );
+            assert_eq!(
+                probe_cli_version(&script).expect("probe appimage-only"),
+                "3.4.5"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_cli_version_sanitizes_appimage_environment() {
+        let dir = tempdir().unwrap();
+        let with_appdir_script = write_executable_script(
+            dir.path(),
+            "check-appimage-with-appdir.sh",
+            "#!/bin/sh\n\
+             if [ -n \"${APPIMAGE:-}\" ] || [ -n \"${APPDIR:-}\" ]; then\n\
+               echo 'leaked APPIMAGE/APPDIR' >&2\n\
+               exit 1\n\
+             fi\n\
+             case \"${LD_LIBRARY_PATH:-}\" in\n\
+               */opt/vibex-test-mount*) echo 'leaked mount LD_LIBRARY_PATH' >&2; exit 1 ;;\n\
+             esac\n\
+             if [ -n \"${PYTHONHOME:-}\" ]; then\n\
+               echo 'leaked PYTHONHOME' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf 'fake-cli 2.3.4\\n'\n",
+        );
+        let output = Command::new(env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "shared_provider_probe_tests::probe_cli_version_appimage_sanitization_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_TEST", "with-appdir")
+            .env(
+                "VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_SCRIPT",
+                &with_appdir_script,
+            )
+            .env("APPDIR", "/opt/vibex-test-mount")
+            .env("APPIMAGE", "/opt/vibex-test.AppImage")
+            .env("LD_LIBRARY_PATH", "/opt/vibex-test-mount/usr/lib:/usr/lib")
+            .env("PYTHONHOME", "/opt/vibex-test-mount/usr")
+            .output()
+            .expect("run with-appdir sanitization helper");
+        assert!(
+            output.status.success(),
+            "with-appdir helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let appimage_only_script = write_executable_script(
+            dir.path(),
+            "check-appimage-only.sh",
+            "#!/bin/sh\n\
+             if [ -n \"${APPIMAGE:-}\" ] || [ -n \"${APPDIR:-}\" ] || [ -n \"${LD_LIBRARY_PATH:-}\" ]; then\n\
+               echo 'leaked AppImage vars' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf 'fake-cli 3.4.5\\n'\n",
+        );
+        let output = Command::new(env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "shared_provider_probe_tests::probe_cli_version_appimage_sanitization_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_TEST", "appimage-only")
+            .env(
+                "VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_SCRIPT",
+                &appimage_only_script,
+            )
+            .env_remove("APPDIR")
+            .env("APPIMAGE", "/opt/vibex-test.AppImage")
+            .env("LD_LIBRARY_PATH", "/opt/vibex-test-mount/usr/lib")
+            .output()
+            .expect("run appimage-only sanitization helper");
+        assert!(
+            output.status.success(),
+            "appimage-only helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn fetch_models_from_endpoints_rejects_oversized_2xx_response_bodies() {
+        // 1. Upfront Content-Length rejection (> 16 MiB)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let oversized_len = MAX_PROVIDER_MODEL_LIST_RESPONSE_BYTES + 1;
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {oversized_len}\r\nconnection: close\r\n\r\n"
+            );
+            let _ = std::io::Write::write_all(&mut stream, header.as_bytes());
+        });
+
+        let client = provider_probe_http_client().expect("pooled provider probe client");
+        let err =
+            fetch_models_from_endpoints(&client, &[format!("http://{address}/models")], |r| r)
+                .expect_err("2xx response advertising >16 MiB must be rejected");
+        assert_eq!(err.code, "agent_model_provider_model_fetch_body_failed");
+        let _ = server.join();
+
+        // 2. Streaming body without Content-Length exceeding max_bytes
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let header =
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n";
+            let _ = std::io::Write::write_all(&mut stream, header.as_bytes());
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..((MAX_PROVIDER_MODEL_LIST_RESPONSE_BYTES / chunk.len()) + 2) {
+                if std::io::Write::write_all(&mut stream, &chunk).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let err =
+            fetch_models_from_endpoints(&client, &[format!("http://{address}/models")], |r| r)
+                .expect_err(
+                    "streaming 2xx response >16 MiB without Content-Length must be rejected",
+                );
+        assert_eq!(err.code, "agent_model_provider_model_fetch_body_failed");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn provider_probe_bounds_non_2xx_diagnostic_error_bodies() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let large_body = format!(
+                "{}{}",
+                "E".repeat(MAX_PROVIDER_PROBE_ERROR_BODY_BYTES),
+                "TAIL"
+            );
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let header = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    large_body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, header.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, large_body.as_bytes());
+            }
+        });
+
+        let client = provider_probe_http_client().expect("pooled provider probe client");
+        let endpoint = format!("http://{address}/v1/models");
+
+        // Direct bounded helper truncates strictly at 64 KiB.
+        let resp = client.get(&endpoint).send().expect("500 response");
+        let bounded = read_bounded_provider_error_body(resp, MAX_PROVIDER_PROBE_ERROR_BODY_BYTES);
+        assert_eq!(bounded.len(), MAX_PROVIDER_PROBE_ERROR_BODY_BYTES);
+        assert!(!bounded.contains("TAIL"));
+
+        let fetch_err =
+            fetch_models_from_endpoints(&client, std::slice::from_ref(&endpoint), |r| r)
+                .expect_err("500 must fail model fetch");
+        assert_eq!(
+            fetch_err.code,
+            "agent_model_provider_model_fetch_http_failed"
+        );
+
+        let get_outcome =
+            probe_get_json(&client, std::slice::from_ref(&endpoint), |r| r, "ok", "ok")
+                .expect("probe_get_json returns outcome");
+        assert!(!get_outcome.passed);
+        assert_eq!(get_outcome.code, "agent_model_provider_api_request_failed");
+
+        let post_outcome = probe_post_json(
+            &client,
+            &[endpoint],
+            serde_json::json!({"ping": true}),
+            |r| r,
+            "ok",
+            "ok",
+        )
+        .expect("probe_post_json returns outcome");
+        assert!(!post_outcome.passed);
+        assert_eq!(post_outcome.code, "agent_model_provider_api_request_failed");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn probe_model_provider_endpoints_reuses_client_and_preserves_invalid_proxy_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let service = ProviderConfigService::new(dir.path().join("vibex.db"));
+        let created = service
+            .create_model_provider_profile(vibex_core::ModelProviderProfileCreateRequest {
+                display_name: "Multi-endpoint".to_string(),
+                vendor_hint: None,
+                endpoints: vec![
+                    vibex_core::ModelProviderEndpoint {
+                        id: "ep1".to_string(),
+                        kind: vibex_core::ModelProviderEndpointKind::Api,
+                        url: format!("http://{address}/one"),
+                        wire_protocol_id: None,
+                    },
+                    vibex_core::ModelProviderEndpoint {
+                        id: "ep2".to_string(),
+                        kind: vibex_core::ModelProviderEndpointKind::Api,
+                        url: format!("http://{address}/two"),
+                        wire_protocol_id: None,
+                    },
+                ],
+                proxy_policy: vibex_core::ModelProviderProxyPolicy::InheritSystem,
+                credentials: Vec::new(),
+                configured_models: Vec::new(),
+                default_model_id: None,
+                headers: Vec::new(),
+                status: vibex_core::ModelProviderProfileStatus::Enabled,
+                metadata: Default::default(),
+            })
+            .unwrap();
+        let with_cred = service
+            .add_model_provider_credential(vibex_core::AddModelProviderCredentialRequest {
+                model_provider_profile_id: created.id.clone(),
+                display_name: None,
+                value: "sk-test".to_string(),
+            })
+            .unwrap();
+        let credential_id = with_cred.credentials[0].id.clone();
+
+        // Valid no-proxy probe hits both endpoints using the pooled client.
+        let ok_resp = service
+            .probe_model_provider_endpoints(vibex_core::ModelProviderEndpointProbeRequest {
+                model_provider_profile_id: created.id.clone(),
+                credential_id: credential_id.clone(),
+            })
+            .expect("probe endpoints without proxy");
+        assert_eq!(ok_resp.probes.len(), 2);
+        assert!(
+            ok_resp
+                .probes
+                .iter()
+                .all(|probe| probe.status == AgentModelProviderTestStatus::Pass
+                    && probe.message == "HTTP 200"
+                    && probe.latency_ms.is_some())
+        );
+        let _ = server.join();
+
+        // Invalid per-Key proxy URL fails every endpoint with latency_ms: None and exact message.
+        let mut updated = service
+            .list_model_provider_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == created.id)
+            .unwrap();
+        let expected_revision = updated.revision;
+        updated.credentials[0].proxy_url = Some("://not-a-valid-proxy".to_string());
+        service
+            .update_model_provider_profile(vibex_core::ModelProviderProfileUpdateRequest {
+                profile: updated,
+                expected_revision,
+            })
+            .unwrap();
+
+        let bad_proxy_resp = service
+            .probe_model_provider_endpoints(vibex_core::ModelProviderEndpointProbeRequest {
+                model_provider_profile_id: created.id,
+                credential_id,
+            })
+            .expect("probe endpoints with invalid proxy");
+        assert_eq!(bad_proxy_resp.probes.len(), 2);
+        assert!(bad_proxy_resp.probes.iter().all(|probe| {
+            probe.status == AgentModelProviderTestStatus::Fail
+                && probe.latency_ms.is_none()
+                && probe.message == "the per-Key proxy URL is not usable"
+        }));
     }
 }

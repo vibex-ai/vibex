@@ -490,11 +490,61 @@ fn read_host_secret_file(root: &Path) -> VibexResult<BTreeMap<String, String>> {
     })
 }
 
+const HOST_SECRET_TEMP_RETRIES: usize = 64;
+
+fn create_unique_host_secret_temp(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..HOST_SECRET_TEMP_RETRIES {
+        let temp_path = unique_host_secret_temp_path(path);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Err(error);
+                    }
+                }
+                return Ok((temp_path, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary host secret file",
+    ))
+}
+
+fn write_host_secret_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (temp_path, mut file) = create_unique_host_secret_temp(path)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
 fn write_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) -> VibexResult<()> {
     std::fs::create_dir_all(root)
         .map_err(|error| host_secret_file_error("create", root, &error))?;
     let path = host_secret_path(root);
-    let temp_path = unique_host_secret_temp_path(&path);
     let bytes = serde_json::to_vec_pretty(secrets).map_err(|error| {
         VibexError::storage(
             "provider_secret_host_file_write_failed",
@@ -503,27 +553,8 @@ fn write_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) -> Vi
         .with_diagnostic("backend", "host_file")
         .with_diagnostic("error", error.to_string())
     })?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let result = (|| -> std::io::Result<()> {
-        {
-            let mut file = options.open(&temp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temp_path, &path)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(host_secret_file_error("write", &path, &error));
-    }
-    Ok(())
+    write_host_secret_file_atomic(&path, &bytes)
+        .map_err(|error| host_secret_file_error("write", &path, &error))
 }
 
 fn host_secret_file_error(action: &'static str, path: &Path, error: &std::io::Error) -> VibexError {
@@ -777,7 +808,6 @@ fn write_im_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) ->
     std::fs::create_dir_all(root)
         .map_err(|error| im_host_secret_file_error("create", root, &error))?;
     let path = im_host_secret_path(root);
-    let temp_path = unique_host_secret_temp_path(&path);
     let bytes = serde_json::to_vec_pretty(secrets).map_err(|error| {
         VibexError::storage(
             "im_secret_host_file_write_failed",
@@ -786,27 +816,8 @@ fn write_im_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) ->
         .with_diagnostic("backend", "host_file")
         .with_diagnostic("error", error.to_string())
     })?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let result = (|| -> std::io::Result<()> {
-        {
-            let mut file = options.open(&temp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temp_path, &path)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(im_host_secret_file_error("write", &path, &error));
-    }
-    Ok(())
+    write_host_secret_file_atomic(&path, &bytes)
+        .map_err(|error| im_host_secret_file_error("write", &path, &error))
 }
 
 #[cfg(not(test))]
@@ -940,5 +951,63 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_secret_file_write_skips_preexisting_symlink_and_enforces_0600() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let _guard = lock_host_secret_file();
+        let dir = tempfile::tempdir().unwrap();
+        let path = host_secret_path(dir.path());
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+
+        let next_seq = HOST_SECRET_TEMP_COUNTER.load(Ordering::Relaxed);
+        let trap_tmp = dir.path().join(format!(
+            "{HOST_SECRET_FILE}.{}.{next_seq}.tmp",
+            std::process::id()
+        ));
+        symlink(&victim, &trap_tmp).unwrap();
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert("k".to_string(), "super-secret".to_string());
+        write_host_secret_file(dir.path(), &secrets).expect("retry should skip symlink collision");
+
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "untouched",
+            "symlink target must never be overwritten"
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "secret file must have 0600 permissions");
+        let parsed: BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(parsed.get("k").map(String::as_str), Some("super-secret"));
+    }
+
+    #[test]
+    fn host_secret_file_write_cleans_up_temp_file_on_failure() {
+        let _guard = lock_host_secret_file();
+        let dir = tempfile::tempdir().unwrap();
+        let target_as_dir = host_secret_path(dir.path());
+        std::fs::create_dir_all(&target_as_dir).unwrap();
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert("k".to_string(), "secret".to_string());
+        let err = write_host_secret_file(dir.path(), &secrets)
+            .expect_err("renaming onto a directory must fail");
+        assert_eq!(err.code, "provider_secret_host_file_write_failed");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed write must clean up its temp file, found: {leftovers:?}"
+        );
     }
 }

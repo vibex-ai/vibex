@@ -1,5 +1,7 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value as JsonValue, json};
 use vibex_core::{
@@ -1271,6 +1273,66 @@ fn rollback_preview(preview: ProviderNativeExportPreview) -> ProviderNativeExpor
     }
 }
 
+static NATIVE_EXPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_sibling_temp(target: &Path, suffix: &str) -> std::io::Result<(PathBuf, fs::File)> {
+    let file_name = target
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("native-config");
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NATIVE_EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate =
+            target.with_file_name(format!(".{file_name}.vibex-{suffix}.{pid}.{seq}.tmp"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary native export file",
+    ))
+}
+
+fn atomic_write_file_from_bytes(
+    target: &Path,
+    bytes: &[u8],
+    preserve_permissions: Option<fs::Permissions>,
+    suffix: &str,
+) -> std::io::Result<()> {
+    let (temp_path, mut temp_file) = create_unique_sibling_temp(target, suffix)?;
+    let result = (|| -> std::io::Result<()> {
+        if let Some(perms) = preserve_permissions {
+            temp_file.set_permissions(perms)?;
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                temp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        temp_file.write_all(bytes)?;
+        temp_file.sync_all()?;
+        drop(temp_file);
+        fs::rename(&temp_path, target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
 fn apply_file_plan(file: &ProviderNativeExportFilePlan) -> Result<(), ApplyFileError> {
     let target = PathBuf::from(&file.target_path);
     let before = read_optional(&target).map_err(unrestored)?;
@@ -1309,7 +1371,8 @@ fn apply_file_plan(file: &ProviderNativeExportFilePlan) -> Result<(), ApplyFileE
         })
         .map_err(unrestored)?;
 
-    if target.exists() {
+    let existing_permissions = if target.exists() {
+        let perms = fs::metadata(&target).ok().map(|meta| meta.permissions());
         let backup = file
             .backup_path
             .as_ref()
@@ -1320,7 +1383,23 @@ fn apply_file_plan(file: &ProviderNativeExportFilePlan) -> Result<(), ApplyFileE
                 )
             })
             .map_err(unrestored)?;
-        fs::copy(&target, backup)
+        let backup_path = Path::new(backup);
+        if let Some(backup_parent) = backup_path.parent()
+            && !backup_parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(backup_parent)
+                .map_err(|err| {
+                    VibexError::storage(
+                        "provider_native_export_backup_failed",
+                        "failed to create native export backup directory",
+                    )
+                    .with_diagnostic("targetPath", file.target_path.clone())
+                    .with_diagnostic("backupPath", backup.clone())
+                    .with_diagnostic("error", err.to_string())
+                })
+                .map_err(unrestored)?;
+        }
+        let backup_bytes = fs::read(&target)
             .map_err(|err| {
                 VibexError::storage(
                     "provider_native_export_backup_failed",
@@ -1331,7 +1410,21 @@ fn apply_file_plan(file: &ProviderNativeExportFilePlan) -> Result<(), ApplyFileE
                 .with_diagnostic("error", err.to_string())
             })
             .map_err(unrestored)?;
-    }
+        atomic_write_file_from_bytes(backup_path, &backup_bytes, None, "backup")
+            .map_err(|err| {
+                VibexError::storage(
+                    "provider_native_export_backup_failed",
+                    "failed to back up native config",
+                )
+                .with_diagnostic("targetPath", file.target_path.clone())
+                .with_diagnostic("backupPath", backup.clone())
+                .with_diagnostic("error", err.to_string())
+            })
+            .map_err(unrestored)?;
+        perms
+    } else {
+        None
+    };
 
     let temp = file
         .temp_path
@@ -1343,7 +1436,35 @@ fn apply_file_plan(file: &ProviderNativeExportFilePlan) -> Result<(), ApplyFileE
             )
         })
         .map_err(unrestored)?;
-    if let Err(err) = fs::write(temp, &file.redacted_after) {
+    let temp_path = Path::new(temp);
+    let mut temp_created = false;
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut temp_file = options.open(temp_path)?;
+        temp_created = true;
+        if let Some(perms) = existing_permissions {
+            temp_file.set_permissions(perms)?;
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                temp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        temp_file.write_all(file.redacted_after.as_bytes())?;
+        temp_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        if temp_created {
+            let _ = fs::remove_file(temp_path);
+        }
         let restored = restore_from_backup(file).is_ok();
         return Err(ApplyFileError {
             error: Box::new(
@@ -1357,7 +1478,8 @@ fn apply_file_plan(file: &ProviderNativeExportFilePlan) -> Result<(), ApplyFileE
             restored,
         });
     }
-    if let Err(err) = fs::rename(temp, &target) {
+    if let Err(err) = fs::rename(temp_path, &target) {
+        let _ = fs::remove_file(temp_path);
         let restored = restore_from_backup(file).is_ok();
         return Err(ApplyFileError {
             error: Box::new(
@@ -1437,15 +1559,30 @@ fn restore_from_backup(file: &ProviderNativeExportFilePlan) -> VibexResult<()> {
         )
         .with_diagnostic("backupPath", backup.clone()));
     }
-    fs::copy(&backup_path, &file.target_path).map_err(|err| {
+    let target_path = PathBuf::from(&file.target_path);
+    let existing_permissions = fs::metadata(&target_path)
+        .ok()
+        .map(|meta| meta.permissions());
+    let bytes = fs::read(&backup_path).map_err(|err| {
         VibexError::storage(
             "provider_native_export_restore_failed",
-            "failed to restore native config from Vibex backup",
+            "failed to read Vibex backup while restoring native config",
         )
         .with_diagnostic("targetPath", file.target_path.clone())
         .with_diagnostic("backupPath", backup.clone())
         .with_diagnostic("error", err.to_string())
     })?;
+    atomic_write_file_from_bytes(&target_path, &bytes, existing_permissions, "restore").map_err(
+        |err| {
+            VibexError::storage(
+                "provider_native_export_restore_failed",
+                "failed to restore native config from Vibex backup",
+            )
+            .with_diagnostic("targetPath", file.target_path.clone())
+            .with_diagnostic("backupPath", backup.clone())
+            .with_diagnostic("error", err.to_string())
+        },
+    )?;
     Ok(())
 }
 
@@ -2757,5 +2894,239 @@ mod tests {
         let after = &preview.files[0].redacted_after;
         assert!(after.contains("The user's own instructions."));
         assert!(!after.contains("What this path cannot do"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_export_enforces_0600_for_new_files_and_backups_and_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. Newly created native config file gets 0600 on Unix.
+        let dir = tempdir().unwrap();
+        let new_root = dir.path().join("claude-new");
+        let preview = preview_native_export_with_roots(
+            &profile(ProviderKind::Claude),
+            ProviderNativeExportPreviewRequest {
+                provider_profile_id: ProviderProfileId::parse(
+                    "provider_profile_native_export_test",
+                )
+                .unwrap(),
+                source: ProviderNativeExportSource::Claude,
+                mode: ProviderNativeExportMode::ProviderProfile,
+                persist: false,
+            },
+            NativeExportRoots {
+                claude_root: Some(new_root.clone()),
+                ..Default::default()
+            },
+            NativeExportResources::default(),
+        )
+        .unwrap();
+        let apply = apply_preview(preview);
+        assert_eq!(apply.status, ProviderNativeExportApplyStatus::Applied);
+        let new_settings = new_root.join("settings.json");
+        let new_mode = fs::metadata(&new_settings).unwrap().permissions().mode() & 0o777;
+        assert_eq!(new_mode, 0o600, "newly created native config must be 0600");
+
+        // 2. Existing 0600 target keeps 0600 across apply and atomic rollback, and backup is 0600.
+        let existing_root = dir.path().join("claude-existing");
+        fs::create_dir_all(&existing_root).unwrap();
+        let settings = existing_root.join("settings.json");
+        fs::write(&settings, "{\n  \"theme\": \"dark\"\n}\n").unwrap();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let preview = preview_native_export_with_roots(
+            &profile(ProviderKind::Claude),
+            ProviderNativeExportPreviewRequest {
+                provider_profile_id: ProviderProfileId::parse(
+                    "provider_profile_native_export_test",
+                )
+                .unwrap(),
+                source: ProviderNativeExportSource::Claude,
+                mode: ProviderNativeExportMode::ProviderProfile,
+                persist: false,
+            },
+            NativeExportRoots {
+                claude_root: Some(existing_root.clone()),
+                ..Default::default()
+            },
+            NativeExportResources::default(),
+        )
+        .unwrap();
+        let backup_path = PathBuf::from(preview.files[0].backup_path.as_ref().unwrap());
+        let apply = apply_preview(preview.clone());
+        assert_eq!(apply.status, ProviderNativeExportApplyStatus::Applied);
+        assert_eq!(
+            fs::metadata(&settings).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "existing 0600 target permissions must be preserved after apply"
+        );
+        assert_eq!(
+            fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "backup file must be 0600"
+        );
+
+        let rollback = rollback_preview(preview);
+        assert_eq!(
+            rollback.status,
+            ProviderNativeExportRollbackStatus::Restored
+        );
+        assert_eq!(
+            fs::metadata(&settings).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "restored target must keep 0600 permissions"
+        );
+
+        // 3. Existing custom permissions (0640) are preserved on target while backup is locked to 0600.
+        let custom_root = dir.path().join("claude-custom");
+        fs::create_dir_all(&custom_root).unwrap();
+        let custom_settings = custom_root.join("settings.json");
+        fs::write(&custom_settings, "{\n  \"theme\": \"light\"\n}\n").unwrap();
+        fs::set_permissions(&custom_settings, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let preview = preview_native_export_with_roots(
+            &profile(ProviderKind::Claude),
+            ProviderNativeExportPreviewRequest {
+                provider_profile_id: ProviderProfileId::parse(
+                    "provider_profile_native_export_test",
+                )
+                .unwrap(),
+                source: ProviderNativeExportSource::Claude,
+                mode: ProviderNativeExportMode::ProviderProfile,
+                persist: false,
+            },
+            NativeExportRoots {
+                claude_root: Some(custom_root.clone()),
+                ..Default::default()
+            },
+            NativeExportResources::default(),
+        )
+        .unwrap();
+        let custom_backup = PathBuf::from(preview.files[0].backup_path.as_ref().unwrap());
+        let apply = apply_preview(preview.clone());
+        assert_eq!(apply.status, ProviderNativeExportApplyStatus::Applied);
+        assert_eq!(
+            fs::metadata(&custom_settings).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "existing target permissions must be preserved across apply"
+        );
+        assert_eq!(
+            fs::metadata(&custom_backup).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "backup file must be tightened to 0600 even if source was 0640"
+        );
+
+        let rollback = rollback_preview(preview);
+        assert_eq!(
+            rollback.status,
+            ProviderNativeExportRollbackStatus::Restored
+        );
+        assert_eq!(
+            fs::read_to_string(&custom_settings).unwrap(),
+            "{\n  \"theme\": \"light\"\n}\n"
+        );
+        assert_eq!(
+            fs::metadata(&custom_settings).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "atomic restore must preserve existing target permissions"
+        );
+    }
+
+    #[test]
+    fn native_export_refuses_symlink_temp_cleans_up_on_failure_and_restores_atomically() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("claude");
+        fs::create_dir_all(&root).unwrap();
+        let settings = root.join("settings.json");
+        fs::write(&settings, "{\n  \"theme\": \"dark\"\n}\n").unwrap();
+
+        let mut preview = preview_native_export_with_roots(
+            &profile(ProviderKind::Claude),
+            ProviderNativeExportPreviewRequest {
+                provider_profile_id: ProviderProfileId::parse(
+                    "provider_profile_native_export_test",
+                )
+                .unwrap(),
+                source: ProviderNativeExportSource::Claude,
+                mode: ProviderNativeExportMode::ProviderProfile,
+                persist: false,
+            },
+            NativeExportRoots {
+                claude_root: Some(root.clone()),
+                ..Default::default()
+            },
+            NativeExportResources::default(),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim = dir.path().join("victim.txt");
+            fs::write(&victim, "untouched").unwrap();
+            let temp_link = PathBuf::from(preview.files[0].temp_path.as_ref().unwrap());
+            symlink(&victim, &temp_link).unwrap();
+
+            let apply = apply_preview(preview.clone());
+            assert_eq!(
+                apply.status,
+                ProviderNativeExportApplyStatus::FailedRestored
+            );
+            assert_eq!(
+                fs::read_to_string(&victim).unwrap(),
+                "untouched",
+                "create_new(true) must never follow a preexisting symlink at temp_path"
+            );
+            assert_eq!(
+                fs::read_to_string(&settings).unwrap(),
+                "{\n  \"theme\": \"dark\"\n}\n"
+            );
+            let _ = fs::remove_file(&temp_link);
+        }
+
+        // Atomic helper cleans up temp file when rename fails (target is a directory).
+        let dir_target = root.join("target-is-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        let err = atomic_write_file_from_bytes(&dir_target, b"hello", None, "restore")
+            .expect_err("renaming temp onto a directory must fail");
+        assert!(err.raw_os_error().is_some() || err.kind() != std::io::ErrorKind::NotFound);
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".vibex-restore."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed atomic write must leave no temp files: {leftovers:?}"
+        );
+
+        // Atomic restore recreates a deleted target from backup with 0600 and no leftover temps.
+        let backup = PathBuf::from(preview.files[0].backup_path.as_ref().unwrap());
+        if !backup.exists() {
+            fs::write(&backup, "{\n  \"theme\": \"dark\"\n}\n").unwrap();
+        }
+        fs::remove_file(&settings).unwrap();
+        preview.files[0].status = ProviderNativeExportFileStatus::Applied;
+        restore_from_backup(&preview.files[0]).expect("atomic restore should recreate target");
+        assert_eq!(
+            fs::read_to_string(&settings).unwrap(),
+            "{\n  \"theme\": \"dark\"\n}\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&settings).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "restored missing target must be 0600");
+        }
+        let restore_leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".vibex-restore."))
+            .collect();
+        assert!(
+            restore_leftovers.is_empty(),
+            "atomic restore must leave no temp files: {restore_leftovers:?}"
+        );
     }
 }
