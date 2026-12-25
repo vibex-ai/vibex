@@ -148,7 +148,8 @@ pub struct OfficeParserDiagnostics {
 #[derive(Debug, Default)]
 struct ArchiveStats {
     entries: usize,
-    decoded_bytes: usize,
+    declared_decoded_bytes: usize,
+    actual_decoded_bytes: usize,
     rejected_entries: u64,
 }
 
@@ -353,13 +354,14 @@ impl OfficeDocumentController {
                 return Err(error);
             }
         };
+        let decoded_bytes = stats.declared_decoded_bytes.max(stats.actual_decoded_bytes);
         self.diagnostics.archive_entries = stats.entries;
-        self.diagnostics.decoded_bytes = stats.decoded_bytes;
+        self.diagnostics.decoded_bytes = decoded_bytes;
         self.diagnostics.rejected_entries = stats.rejected_entries;
         self.diagnostics.document_loaded = true;
         self.diagnostics.resources = ContentResourceMetrics {
             resident_items: stats.entries,
-            resident_bytes: stats.decoded_bytes,
+            resident_bytes: decoded_bytes,
             budget_items: OFFICE_MAX_ARCHIVE_ENTRIES,
             budget_bytes: OFFICE_MAX_DECODED_BYTES,
             evictions: stats.rejected_entries,
@@ -440,8 +442,10 @@ fn validate_archive<R: Read + std::io::Seek>(
                 "Office archive compression ratio is unsafe",
             ));
         }
-        stats.decoded_bytes = stats.decoded_bytes.saturating_add(file.size() as usize);
-        if stats.decoded_bytes > OFFICE_MAX_DECODED_BYTES {
+        stats.declared_decoded_bytes = stats
+            .declared_decoded_bytes
+            .saturating_add(file.size() as usize);
+        if stats.declared_decoded_bytes > OFFICE_MAX_DECODED_BYTES {
             return Err(VibexError::capability(
                 "office_archive_decoded_size_exceeded",
                 "Office archive exceeds the decoded byte budget",
@@ -457,6 +461,24 @@ fn read_archive_text<R: Read + std::io::Seek>(
     stats: &mut ArchiveStats,
     guard: &OfficeParseGuard<'_>,
 ) -> VibexResult<String> {
+    read_archive_text_with_limits(
+        archive,
+        name,
+        stats,
+        guard,
+        OFFICE_MAX_ENTRY_BYTES,
+        OFFICE_MAX_DECODED_BYTES,
+    )
+}
+
+fn read_archive_text_with_limits<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    stats: &mut ArchiveStats,
+    guard: &OfficeParseGuard<'_>,
+    max_entry_bytes: u64,
+    max_decoded_bytes: usize,
+) -> VibexResult<String> {
     guard.check()?;
     let file = archive.by_name(name).map_err(|_| {
         VibexError::validation(
@@ -464,30 +486,7 @@ fn read_archive_text<R: Read + std::io::Seek>(
             "Office document is missing a required part",
         )
     })?;
-    if file.size() > OFFICE_MAX_ENTRY_BYTES {
-        stats.rejected_entries = stats.rejected_entries.saturating_add(1);
-        return Err(VibexError::capability(
-            "office_part_too_large",
-            "Office document part exceeds the decoded size limit",
-        ));
-    }
-    let mut text = String::new();
-    file.take(OFFICE_MAX_ENTRY_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|_| {
-            VibexError::validation(
-                "office_part_encoding_unsupported",
-                "Office document part is not valid UTF-8 XML",
-            )
-        })?;
-    guard.check()?;
-    if text.len() as u64 > OFFICE_MAX_ENTRY_BYTES {
-        return Err(VibexError::capability(
-            "office_part_too_large",
-            "Office document part exceeds the decoded size limit",
-        ));
-    }
-    Ok(text)
+    read_zip_file_text_with_limits(file, stats, guard, max_entry_bytes, max_decoded_bytes)
 }
 
 fn read_optional_archive_text<R: Read + std::io::Seek>(
@@ -497,13 +496,104 @@ fn read_optional_archive_text<R: Read + std::io::Seek>(
     guard: &OfficeParseGuard<'_>,
 ) -> VibexResult<Option<String>> {
     guard.check()?;
-    if !archive
-        .file_names()
-        .any(|candidate| candidate.is_ok_and(|candidate| candidate.as_ref() == name))
-    {
-        return Ok(None);
+    match archive.by_name(name) {
+        Ok(file) => read_zip_file_text_with_limits(
+            file,
+            stats,
+            guard,
+            OFFICE_MAX_ENTRY_BYTES,
+            OFFICE_MAX_DECODED_BYTES,
+        )
+        .map(Some),
+        Err(zip::result::ZipError::FileNotFound) => Ok(None),
+        Err(_) => Err(VibexError::validation(
+            "office_archive_entry_invalid",
+            "Office archive entry is invalid",
+        )),
     }
-    read_archive_text(archive, name, stats, guard).map(Some)
+}
+
+fn read_zip_file_text_with_limits<R: Read>(
+    file: zip::read::ZipFile<'_, R>,
+    stats: &mut ArchiveStats,
+    guard: &OfficeParseGuard<'_>,
+    max_entry_bytes: u64,
+    max_decoded_bytes: usize,
+) -> VibexResult<String> {
+    let declared_size = file.size();
+    read_bounded_text_stream(
+        file,
+        declared_size,
+        stats,
+        guard,
+        max_entry_bytes,
+        max_decoded_bytes,
+    )
+}
+
+fn read_bounded_text_stream<R: Read>(
+    reader: R,
+    declared_size: u64,
+    stats: &mut ArchiveStats,
+    guard: &OfficeParseGuard<'_>,
+    max_entry_bytes: u64,
+    max_decoded_bytes: usize,
+) -> VibexResult<String> {
+    if declared_size > max_entry_bytes {
+        stats.rejected_entries = stats.rejected_entries.saturating_add(1);
+        return Err(VibexError::capability(
+            "office_part_too_large",
+            "Office document part exceeds the decoded size limit",
+        ));
+    }
+    let remaining_decoded = max_decoded_bytes.saturating_sub(stats.actual_decoded_bytes);
+    if declared_size > remaining_decoded as u64 {
+        stats.rejected_entries = stats.rejected_entries.saturating_add(1);
+        return Err(VibexError::capability(
+            "office_archive_decoded_size_exceeded",
+            "Office archive exceeds the decoded byte budget",
+        ));
+    }
+
+    let read_cap = (remaining_decoded as u64).min(max_entry_bytes);
+    let mut limited = reader.take(read_cap.saturating_add(1));
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        guard.check()?;
+        let read = limited.read(&mut chunk).map_err(|_| {
+            VibexError::validation(
+                "office_archive_entry_invalid",
+                "Office archive entry could not be decompressed",
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..read]);
+        if stats.actual_decoded_bytes.saturating_add(raw.len()) > max_decoded_bytes {
+            stats.rejected_entries = stats.rejected_entries.saturating_add(1);
+            return Err(VibexError::capability(
+                "office_archive_decoded_size_exceeded",
+                "Office archive exceeds the decoded byte budget",
+            ));
+        }
+        if raw.len() as u64 > max_entry_bytes {
+            stats.rejected_entries = stats.rejected_entries.saturating_add(1);
+            return Err(VibexError::capability(
+                "office_part_too_large",
+                "Office document part exceeds the decoded size limit",
+            ));
+        }
+    }
+    guard.check()?;
+    stats.actual_decoded_bytes = stats.actual_decoded_bytes.saturating_add(raw.len());
+    String::from_utf8(raw).map_err(|_| {
+        VibexError::validation(
+            "office_part_encoding_unsupported",
+            "Office document part is not valid UTF-8 XML",
+        )
+    })
 }
 
 fn extract_text_nodes(
@@ -1417,5 +1507,122 @@ mod tests {
         assert_eq!(document.paragraphs.len(), 1);
         assert!(document.paragraphs[0].len() <= OFFICE_TEXT_LIMIT);
         assert!(document.paragraphs[0].is_char_boundary(document.paragraphs[0].len()));
+    }
+
+    #[test]
+    fn parse_pptx_enforces_cumulative_actual_decoded_bytes_across_slides() {
+        // Three 12 MiB slides are each under OFFICE_MAX_ENTRY_BYTES (16 MiB),
+        // while their cumulative decoded size (~36 MiB) exceeds
+        // OFFICE_MAX_DECODED_BYTES (32 MiB). Calling parse_pptx directly
+        // exercises read_archive_text's cumulative actual byte budget
+        // independently of validate_archive's header check.
+        let padding = " ".repeat(12 * 1024 * 1024);
+        let slide_xml = format!("<p:sld><a:t>hi</a:t><!--{padding}--></p:sld>");
+        let archive_bytes = zip_with_bytes(&[
+            (
+                "ppt/slides/slide1.xml",
+                slide_xml.as_bytes(),
+                CompressionMethod::Deflated,
+            ),
+            (
+                "ppt/slides/slide2.xml",
+                slide_xml.as_bytes(),
+                CompressionMethod::Deflated,
+            ),
+            (
+                "ppt/slides/slide3.xml",
+                slide_xml.as_bytes(),
+                CompressionMethod::Deflated,
+            ),
+        ]);
+
+        let mut archive = open_office_archive(archive_bytes).unwrap();
+        let cancellation = OfficeCancellationToken::default();
+        let guard = OfficeParseGuard::new(&cancellation, Duration::from_secs(5));
+        let mut stats = ArchiveStats::default();
+        let err = parse_pptx(&mut archive, &mut stats, &guard).unwrap_err();
+        assert_eq!(err.code, "office_archive_decoded_size_exceeded");
+        assert!(stats.actual_decoded_bytes <= OFFICE_MAX_DECODED_BYTES);
+        assert_eq!(stats.rejected_entries, 1);
+    }
+
+    #[test]
+    fn spoofed_declared_size_stream_is_capped_by_remaining_decoded_budget() {
+        let cancellation = OfficeCancellationToken::default();
+        let guard = OfficeParseGuard::new(&cancellation, Duration::from_secs(1));
+        let mut stats = ArchiveStats::default();
+
+        // First part claims 4 bytes in its header but actually streams 12 bytes (within 20B budget).
+        let first = read_bounded_text_stream(
+            Cursor::new(b"0123456789ab".as_slice()),
+            4,
+            &mut stats,
+            &guard,
+            16,
+            20,
+        )
+        .unwrap();
+        assert_eq!(first, "0123456789ab");
+        assert_eq!(stats.actual_decoded_bytes, 12);
+
+        // Second part also spoofs declared_size = 4, but streams 100 bytes.
+        // The reader must cap against the 8-byte remaining budget (reading at
+        // most 9 bytes, never all 100) and return office_archive_decoded_size_exceeded.
+        let mut second_cursor = Cursor::new(vec![b'z'; 100]);
+        let err = read_bounded_text_stream(&mut second_cursor, 4, &mut stats, &guard, 16, 20)
+            .unwrap_err();
+        assert_eq!(err.code, "office_archive_decoded_size_exceeded");
+        assert_eq!(second_cursor.position(), 9);
+        assert_eq!(stats.rejected_entries, 1);
+    }
+
+    #[test]
+    fn cumulative_actual_decoded_bytes_enforces_exact_budget_across_parts() {
+        let bytes = zip_with(&[("a.xml", "12345"), ("b.xml", "67890"), ("c.xml", "x")]);
+        let mut archive = open_office_archive(bytes).unwrap();
+        let cancellation = OfficeCancellationToken::default();
+        let guard = OfficeParseGuard::new(&cancellation, Duration::from_secs(1));
+        let mut stats = ArchiveStats::default();
+
+        // Parts a (5B) + b (5B) == exact 10B budget must succeed.
+        assert_eq!(
+            read_archive_text_with_limits(&mut archive, "a.xml", &mut stats, &guard, 16, 10)
+                .unwrap(),
+            "12345"
+        );
+        assert_eq!(stats.actual_decoded_bytes, 5);
+        assert_eq!(
+            read_archive_text_with_limits(&mut archive, "b.xml", &mut stats, &guard, 16, 10)
+                .unwrap(),
+            "67890"
+        );
+        assert_eq!(stats.actual_decoded_bytes, 10);
+
+        // Part c (1B) pushes cumulative actual decoded bytes to 11 > 10 and must fail.
+        let err = read_archive_text_with_limits(&mut archive, "c.xml", &mut stats, &guard, 16, 10)
+            .unwrap_err();
+        assert_eq!(err.code, "office_archive_decoded_size_exceeded");
+        assert_eq!(stats.rejected_entries, 1);
+    }
+
+    #[test]
+    fn read_optional_archive_text_handles_present_and_missing_parts_via_direct_lookup() {
+        let bytes = zip_with(&[("xl/workbook.xml", "<workbook/>")]);
+        let mut archive = open_office_archive(bytes).unwrap();
+        let cancellation = OfficeCancellationToken::default();
+        let guard = OfficeParseGuard::new(&cancellation, Duration::from_secs(1));
+        let mut stats = ArchiveStats::default();
+
+        let present =
+            read_optional_archive_text(&mut archive, "xl/workbook.xml", &mut stats, &guard)
+                .unwrap();
+        assert_eq!(present.as_deref(), Some("<workbook/>"));
+        assert_eq!(stats.actual_decoded_bytes, "<workbook/>".len());
+
+        let missing =
+            read_optional_archive_text(&mut archive, "xl/sharedStrings.xml", &mut stats, &guard)
+                .unwrap();
+        assert_eq!(missing, None);
+        assert_eq!(stats.actual_decoded_bytes, "<workbook/>".len());
     }
 }

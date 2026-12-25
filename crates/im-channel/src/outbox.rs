@@ -50,6 +50,8 @@ impl OutboundPriority {
     }
 }
 
+const RATE_LIMITER_PRUNE_THRESHOLD: usize = 128;
+
 /// A token bucket per chat id.
 ///
 /// Provider limits are per chat, so a per-channel bucket would still let a busy
@@ -60,6 +62,7 @@ pub(crate) struct ChatRateLimiter {
     buckets: Mutex<HashMap<String, Bucket>>,
     capacity: f64,
     refill_per_second: f64,
+    prune_threshold: usize,
 }
 
 struct Bucket {
@@ -69,26 +72,52 @@ struct Bucket {
 
 impl ChatRateLimiter {
     pub(crate) fn new(capacity: f64, refill_per_second: f64) -> Self {
+        Self::with_prune_threshold(capacity, refill_per_second, RATE_LIMITER_PRUNE_THRESHOLD)
+    }
+
+    fn with_prune_threshold(capacity: f64, refill_per_second: f64, prune_threshold: usize) -> Self {
         Self {
             buckets: Mutex::new(HashMap::new()),
             capacity: capacity.max(1.0),
             refill_per_second: refill_per_second.max(0.1),
+            prune_threshold,
         }
+    }
+
+    fn prune_idle_buckets(
+        buckets: &mut HashMap<String, Bucket>,
+        active_chat_id: &str,
+        now: std::time::Instant,
+        capacity: f64,
+        refill_per_second: f64,
+    ) {
+        buckets.retain(|id, bucket| {
+            if id == active_chat_id {
+                return true;
+            }
+            let elapsed = now
+                .saturating_duration_since(bucket.last_refill)
+                .as_secs_f64();
+            (bucket.tokens + elapsed * refill_per_second) < capacity
+        });
     }
 
     async fn acquire(&self, chat_id: &str) {
         loop {
             let wait = {
                 let mut buckets = self.buckets.lock().expect("rate limiter lock");
+                let now = std::time::Instant::now();
                 let capacity = self.capacity;
                 let refill = self.refill_per_second;
+                if buckets.len() >= self.prune_threshold {
+                    Self::prune_idle_buckets(&mut buckets, chat_id, now, capacity, refill);
+                }
                 let bucket = buckets
                     .entry(chat_id.to_string())
                     .or_insert_with(|| Bucket {
                         tokens: capacity,
-                        last_refill: std::time::Instant::now(),
+                        last_refill: now,
                     });
-                let now = std::time::Instant::now();
                 let elapsed = now
                     .saturating_duration_since(bucket.last_refill)
                     .as_secs_f64();
@@ -480,6 +509,79 @@ mod tests {
         let started = std::time::Instant::now();
         limiter.acquire("quiet").await;
         assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn prunes_replenished_idle_buckets_while_preserving_active_depleted_ones() {
+        let limiter = ChatRateLimiter::new(2.0, 10.0);
+        // Populate 127 idle chats (below the 128-entry prune threshold).
+        for idx in 0..(RATE_LIMITER_PRUNE_THRESHOLD - 1) {
+            limiter.acquire(&format!("idle-{idx}")).await;
+        }
+        assert_eq!(
+            limiter.buckets.lock().expect("buckets").len(),
+            RATE_LIMITER_PRUNE_THRESHOLD - 1
+        );
+
+        // Wait past full replenishment (1 spent token / 10 per sec = 100 ms).
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Acquire an active chat; map reaches the 128-entry threshold and keeps it depleted.
+        limiter.acquire("active").await;
+        assert_eq!(
+            limiter.buckets.lock().expect("buckets").len(),
+            RATE_LIMITER_PRUNE_THRESHOLD
+        );
+
+        // Next acquire crosses the threshold, pruning all 127 replenished idle
+        // buckets while preserving the active depleted bucket and the new caller.
+        limiter.acquire("trigger").await;
+        let buckets = limiter.buckets.lock().expect("buckets");
+        assert_eq!(buckets.len(), 2);
+        assert!(
+            buckets.contains_key("active"),
+            "active depleted bucket must not be pruned"
+        );
+        assert!(buckets.contains_key("trigger"));
+        assert!(!buckets.contains_key("idle-0"));
+    }
+
+    #[tokio::test]
+    async fn prune_threshold_retains_acquired_chat_and_depleted_peers_deterministically() {
+        let limiter = ChatRateLimiter::with_prune_threshold(3.0, 1.0, 3);
+        let now = std::time::Instant::now();
+        let old = now.checked_sub(Duration::from_secs(10)).unwrap_or(now);
+        {
+            let mut buckets = limiter.buckets.lock().expect("buckets");
+            buckets.insert(
+                "idle-full".to_string(),
+                Bucket {
+                    tokens: 2.0,
+                    last_refill: old,
+                },
+            );
+            buckets.insert(
+                "still-depleted".to_string(),
+                Bucket {
+                    tokens: 0.5,
+                    last_refill: now,
+                },
+            );
+            buckets.insert(
+                "acquired-self".to_string(),
+                Bucket {
+                    tokens: 3.0,
+                    last_refill: old,
+                },
+            );
+        }
+
+        limiter.acquire("acquired-self").await;
+        let buckets = limiter.buckets.lock().expect("buckets");
+        assert!(!buckets.contains_key("idle-full"));
+        assert!(buckets.contains_key("still-depleted"));
+        assert!(buckets.contains_key("acquired-self"));
+        assert_eq!(buckets.len(), 2);
     }
 
     #[tokio::test]

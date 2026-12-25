@@ -5,12 +5,20 @@
 //! stale file is not an error: it means "no suggestions", and the editor must
 //! work exactly as well without it.
 
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::fetch::{CatalogFetchError, catalog_url, parse_catalog};
 use crate::suggest::{Catalog, CatalogModel, SuggestSource};
 use crate::{CATALOG_SCHEMA_VERSION, CATALOG_TTL_MS};
+
+/// Maximum response payload accepted when fetching the upstream model catalog.
+pub const MAX_CATALOG_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// What a cache read produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +53,25 @@ struct Envelope {
     schema_version: u32,
     fetched_at_ms: i64,
     catalog: Catalog,
+}
+
+/// Borrowing serialization view of [`Envelope`] to avoid cloning the full
+/// catalog tree during [`CatalogCache::store`].
+#[derive(serde::Serialize)]
+struct EnvelopeRef<'a> {
+    schema_version: u32,
+    fetched_at_ms: i64,
+    catalog: &'a Catalog,
+}
+
+/// Lightweight header-only view of [`Envelope`] that validates full JSON syntax
+/// while discarding the 5+ MB `catalog` subtree without heap allocations.
+#[derive(Debug, serde::Deserialize)]
+struct EnvelopeHeader {
+    schema_version: u32,
+    fetched_at_ms: i64,
+    #[serde(rename = "catalog")]
+    _catalog: serde::de::IgnoredAny,
 }
 
 fn bundled_state() -> CatalogState {
@@ -97,51 +124,85 @@ impl CatalogCache {
     /// document. This is what the Config Center shows beside its refresh
     /// control; a missing or unreadable cache is `Missing`, not an error.
     pub fn status(&self, now_ms: i64) -> vibex_core::ModelCatalogStatus {
-        let Ok(encoded) = std::fs::read_to_string(&self.path) else {
-            return vibex_core::ModelCatalogStatus {
-                availability: vibex_core::ModelCatalogAvailability::Bundled,
-                fetched_at_ms: None,
-            };
+        let bundled = || vibex_core::ModelCatalogStatus {
+            availability: vibex_core::ModelCatalogAvailability::Bundled,
+            fetched_at_ms: None,
         };
-        let Ok(envelope) = serde_json::from_str::<Envelope>(&encoded) else {
-            return vibex_core::ModelCatalogStatus {
-                availability: vibex_core::ModelCatalogAvailability::Bundled,
-                fetched_at_ms: None,
-            };
+        let Ok(file) = File::open(&self.path) else {
+            return bundled();
         };
-        if envelope.schema_version != CATALOG_SCHEMA_VERSION {
-            return vibex_core::ModelCatalogStatus {
-                availability: vibex_core::ModelCatalogAvailability::Bundled,
-                fetched_at_ms: None,
-            };
+        let reader = BufReader::new(file);
+        let Ok(header) = serde_json::from_reader::<_, EnvelopeHeader>(reader) else {
+            return bundled();
+        };
+        if header.schema_version != CATALOG_SCHEMA_VERSION {
+            return bundled();
         }
-        let age = now_ms.saturating_sub(envelope.fetched_at_ms);
+        let age = now_ms.saturating_sub(header.fetched_at_ms);
         vibex_core::ModelCatalogStatus {
             availability: if age <= CATALOG_TTL_MS {
                 vibex_core::ModelCatalogAvailability::Fresh
             } else {
                 vibex_core::ModelCatalogAvailability::Stale
             },
-            fetched_at_ms: Some(envelope.fetched_at_ms),
+            fetched_at_ms: Some(header.fetched_at_ms),
         }
     }
 
     /// Writes the cache, creating its directory. A failed write is ignored:
     /// a cache that cannot be written is not a reason to fail a refresh.
     pub fn store(&self, catalog: &Catalog, fetched_at_ms: i64) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
-        let envelope = Envelope {
+        let envelope = EnvelopeRef {
             schema_version: CATALOG_SCHEMA_VERSION,
             fetched_at_ms,
-            catalog: catalog.clone(),
+            catalog,
         };
         let encoded = serde_json::to_vec(&envelope).map_err(std::io::Error::other)?;
-        // Write-then-rename keeps a reader from seeing a half-written document.
-        let temporary = self.path.with_extension("json.tmp");
-        std::fs::write(&temporary, encoded)?;
-        std::fs::rename(&temporary, &self.path)
+
+        // Write to a unique sibling temp file, fsync, and atomically rename so
+        // concurrent writers never collide and readers never see partial writes.
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(Self::FILE_NAME);
+        let pid = std::process::id();
+        let (temporary, mut file) = loop {
+            let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = self
+                .path
+                .with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        };
+
+        let write_result = (|| -> std::io::Result<()> {
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&temporary, &self.path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Fetches the catalogue and stores it.
@@ -153,8 +214,19 @@ impl CatalogCache {
         client: &reqwest::Client,
         now_ms: i64,
     ) -> Result<Catalog, CatalogFetchError> {
-        let response = client
-            .get(catalog_url())
+        self.refresh_from_url(client, catalog_url(), now_ms, MAX_CATALOG_RESPONSE_BYTES)
+            .await
+    }
+
+    async fn refresh_from_url(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        now_ms: i64,
+        max_response_bytes: usize,
+    ) -> Result<Catalog, CatalogFetchError> {
+        let mut response = client
+            .get(url)
             .timeout(Duration::from_secs(20))
             .send()
             .await
@@ -162,14 +234,34 @@ impl CatalogCache {
         if !response.status().is_success() {
             return Err(CatalogFetchError::Unreachable);
         }
-        let body = response
-            .text()
+        if response
+            .content_length()
+            .is_some_and(|len| len > max_response_bytes as u64)
+        {
+            return Err(CatalogFetchError::Unreachable);
+        }
+        let initial_cap = response.content_length().map_or(0, |len| {
+            (len as usize).min(max_response_bytes).min(1024 * 1024)
+        });
+        let mut body = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|_| CatalogFetchError::Unreachable)?;
+            .map_err(|_| CatalogFetchError::Unreachable)?
+        {
+            if body.len().saturating_add(chunk.len()) > max_response_bytes {
+                return Err(CatalogFetchError::Unreachable);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8(body).map_err(|_| CatalogFetchError::InvalidJson)?;
         let catalog = parse_catalog(&body)?;
         // A failed write does not fail the refresh: the freshly parsed document
-        // is still worth returning to the caller that asked for it.
-        let _ = self.store(&catalog, now_ms);
+        // is still worth returning to the caller that asked for it. Run disk
+        // I/O on Tokio's blocking pool so async worker threads are never stalled.
+        let cache = self.clone();
+        let catalog_for_store = catalog.clone();
+        let _ = tokio::task::spawn_blocking(move || cache.store(&catalog_for_store, now_ms)).await;
         Ok(catalog)
     }
 
@@ -341,6 +433,188 @@ mod tests {
         for forbidden in ["price", "cost", "currency", "amount"] {
             assert!(!encoded.contains(forbidden), "cache leaked `{forbidden}`");
         }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn status_matches_load_across_valid_corrupt_and_schema_mismatch_files() {
+        let (directory, cache) = cache();
+        let assert_matches = |now_ms: i64| {
+            let status = cache.status(now_ms);
+            let loaded = cache.load(now_ms);
+            let expected_availability = match loaded {
+                CatalogState::Fresh(_) => vibex_core::ModelCatalogAvailability::Fresh,
+                CatalogState::Stale(_) => vibex_core::ModelCatalogAvailability::Stale,
+                CatalogState::Bundled(_) => vibex_core::ModelCatalogAvailability::Bundled,
+                CatalogState::Missing => vibex_core::ModelCatalogAvailability::Missing,
+            };
+            assert_eq!(status.availability, expected_availability);
+        };
+
+        // Missing file
+        assert_matches(1_000);
+
+        // Fresh and stale valid cache
+        let catalog = parse_catalog(document()).unwrap();
+        cache.store(&catalog, 5_000).unwrap();
+        assert_matches(5_000 + CATALOG_TTL_MS);
+        assert_eq!(cache.status(5_000).fetched_at_ms, Some(5_000));
+        assert_matches(5_000 + CATALOG_TTL_MS + 1);
+        assert_eq!(
+            cache.status(5_000 + CATALOG_TTL_MS + 1).fetched_at_ms,
+            Some(5_000)
+        );
+
+        // Older schema version
+        std::fs::write(
+            cache.path(),
+            r#"{"schema_version":0,"fetched_at_ms":5000,"catalog":{"providers":{}}}"#,
+        )
+        .unwrap();
+        assert_matches(5_000);
+        assert_eq!(cache.status(5_000).fetched_at_ms, None);
+
+        // Missing catalog field
+        std::fs::write(
+            cache.path(),
+            format!(r#"{{"schema_version":{CATALOG_SCHEMA_VERSION},"fetched_at_ms":5000}}"#),
+        )
+        .unwrap();
+        assert_matches(5_000);
+        assert_eq!(cache.status(5_000).fetched_at_ms, None);
+
+        // Truncated/corrupt JSON inside the skipped catalog payload
+        std::fs::write(
+            cache.path(),
+            format!(
+                r#"{{"schema_version":{CATALOG_SCHEMA_VERSION},"fetched_at_ms":5000,"catalog":{{"providers":{{"bad":"#
+            ),
+        )
+        .unwrap();
+        assert_matches(5_000);
+        assert_eq!(cache.status(5_000).fetched_at_ms, None);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_oversized_responses_and_stores_valid_catalog() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_one_shot(response_bytes: Vec<u8>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let _ = stream.write_all(&response_bytes).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            format!("http://{addr}/api.json")
+        }
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (directory, cache) = cache();
+
+        // 1. Oversized Content-Length rejected immediately before reading the body.
+        let oversized_header_url = spawn_one_shot(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let err = cache
+            .refresh_from_url(&client, &oversized_header_url, 10_000, 256)
+            .await
+            .unwrap_err();
+        assert_eq!(err, CatalogFetchError::Unreachable);
+        assert!(!cache.path().exists());
+
+        // 2. Chunked response without Content-Length exceeding the streaming cap is rejected.
+        let chunk_payload = "a".repeat(200);
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             {:x}\r\n{chunk_payload}\r\n\
+             {:x}\r\n{chunk_payload}\r\n\
+             0\r\n\r\n",
+            chunk_payload.len(),
+            chunk_payload.len(),
+        );
+        let oversized_stream_url = spawn_one_shot(chunked.into_bytes()).await;
+        let err = cache
+            .refresh_from_url(&client, &oversized_stream_url, 10_000, 256)
+            .await
+            .unwrap_err();
+        assert_eq!(err, CatalogFetchError::Unreachable);
+        assert!(!cache.path().exists());
+
+        // 3. Valid response within cap succeeds and persists via spawn_blocking.
+        let body = document();
+        let ok_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let valid_url = spawn_one_shot(ok_response.into_bytes()).await;
+        let fetched = cache
+            .refresh_from_url(&client, &valid_url, 20_000, 4096)
+            .await
+            .expect("valid catalog refresh succeeds");
+        assert!(fetched.provider("deepseek").is_some());
+        assert_eq!(
+            cache.status(20_000).availability,
+            vibex_core::ModelCatalogAvailability::Fresh
+        );
+        assert_eq!(cache.status(20_000).fetched_at_ms, Some(20_000));
+        assert_eq!(cache.load(20_000).catalog(), Some(&fetched));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn concurrent_stores_use_unique_temp_files_without_collisions() {
+        let (directory, cache) = cache();
+        let catalog_a = parse_catalog(document()).unwrap();
+        let catalog_b = parse_catalog(
+            r#"{"openai":{"name":"OpenAI","models":{"gpt-5":{"limit":{"context":400000}}}}}"#,
+        )
+        .unwrap();
+
+        std::thread::scope(|scope| {
+            for worker in 0..8usize {
+                let cache = cache.clone();
+                let catalog = if worker % 2 == 0 {
+                    catalog_a.clone()
+                } else {
+                    catalog_b.clone()
+                };
+                scope.spawn(move || {
+                    for iter in 0..10i64 {
+                        cache
+                            .store(&catalog, (worker as i64) * 100 + iter)
+                            .expect("concurrent atomic store must not collide");
+                    }
+                });
+            }
+        });
+
+        let loaded = cache.load(1_000);
+        assert!(loaded.is_fresh());
+        let stored_catalog = loaded.catalog().expect("stored catalog readable");
+        assert!(stored_catalog == &catalog_a || stored_catalog == &catalog_b);
+
+        let leftover_entries: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(
+            leftover_entries,
+            vec![std::ffi::OsString::from(CatalogCache::FILE_NAME)],
+            "atomic stores must not leave any temporary files behind"
+        );
+
         let _ = std::fs::remove_dir_all(directory);
     }
 }

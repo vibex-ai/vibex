@@ -4,7 +4,10 @@
 //! synchronously on Frame 0 using native NSH `canvas` primitives (matching
 //! `vibex-bot-ui`), with clean fallbacks for Emoji and CustomImage avatars.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use nsh_core::{
     ResizeMode,
@@ -18,6 +21,235 @@ use vibex_ui::bot_avatar::{
     DEFAULT_AVATAR_DEPTH, ProjectedEye, ProjectedRibbon, SliceFillRule, compute_static_pose,
     get_or_build_volume, project_frame, resolve_bot_silhouette,
 };
+
+const STATIC_FRAME_CACHE_CAPACITY: usize = 128;
+const CUSTOM_IMAGE_EXISTENCE_CACHE_CAPACITY: usize = 128;
+const CUSTOM_IMAGE_EXISTENCE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum StaticFrameSilhouetteKey {
+    Silhouette {
+        id: String,
+        name: String,
+        body_path: String,
+        eye_x_bits: u32,
+        eye_y_bits: u32,
+        eye_spacing_bits: u32,
+        eye_scale_bits: u32,
+    },
+    Fallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StaticFrameCacheKey {
+    silhouette: StaticFrameSilhouetteKey,
+    tile_color: BotAvatarColor,
+    expression: BotExpressionState,
+    dark: bool,
+}
+
+impl StaticFrameCacheKey {
+    fn from_inputs(avatar: &BotAvatar, expression: BotExpressionState, dark: bool) -> Self {
+        let silhouette = match &avatar.kind {
+            BotAvatarKind::Silhouette { spec } => StaticFrameSilhouetteKey::Silhouette {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                body_path: spec.body_path.clone(),
+                eye_x_bits: spec.eyes.x.to_bits(),
+                eye_y_bits: spec.eyes.y.to_bits(),
+                eye_spacing_bits: spec.eyes.spacing.to_bits(),
+                eye_scale_bits: spec.eyes.scale.to_bits(),
+            },
+            BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
+                StaticFrameSilhouetteKey::Fallback
+            }
+        };
+        Self {
+            silhouette,
+            tile_color: avatar.tile_color,
+            expression,
+            dark,
+        }
+    }
+}
+
+struct StaticAvatarFrameCache {
+    capacity: usize,
+    tick: u64,
+    entries: HashMap<StaticFrameCacheKey, (Arc<AvatarFrame>, u64)>,
+}
+
+impl StaticAvatarFrameCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &StaticFrameCacheKey) -> Option<Arc<AvatarFrame>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.saturating_add(1);
+        entry.1 = self.tick;
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn insert(&mut self, key: StaticFrameCacheKey, frame: Arc<AvatarFrame>) -> Arc<AvatarFrame> {
+        if self.capacity == 0 {
+            return frame;
+        }
+        self.tick = self.tick.saturating_add(1);
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.1 = self.tick;
+            return Arc::clone(&existing.0);
+        }
+        if self.entries.len() >= self.capacity
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&lru_key);
+        }
+        self.entries.insert(key, (Arc::clone(&frame), self.tick));
+        frame
+    }
+
+    fn get_or_insert_with(
+        cache: &Mutex<Self>,
+        key: StaticFrameCacheKey,
+        build: impl FnOnce() -> AvatarFrame,
+    ) -> Arc<AvatarFrame> {
+        {
+            let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(hit) = guard.get(&key) {
+                return hit;
+            }
+        }
+        let frame = Arc::new(build());
+        let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        guard.insert(key, frame)
+    }
+}
+
+fn static_frame_cache() -> &'static Mutex<StaticAvatarFrameCache> {
+    static CACHE: OnceLock<Mutex<StaticAvatarFrameCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(StaticAvatarFrameCache::new(STATIC_FRAME_CACHE_CAPACITY)))
+}
+
+struct CustomImageExistenceEntry {
+    exists: bool,
+    checked_at: Instant,
+    last_used: u64,
+}
+
+struct CustomImageExistenceCache {
+    capacity: usize,
+    ttl: Duration,
+    tick: u64,
+    entries: HashMap<String, CustomImageExistenceEntry>,
+}
+
+impl CustomImageExistenceCache {
+    fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity,
+            ttl,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, path: &str, now: Instant) -> Option<bool> {
+        let is_fresh = self
+            .entries
+            .get(path)
+            .is_some_and(|entry| now.saturating_duration_since(entry.checked_at) < self.ttl);
+        if !is_fresh {
+            return None;
+        }
+        self.tick = self.tick.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.last_used = self.tick;
+            return Some(entry.exists);
+        }
+        None
+    }
+
+    fn insert(&mut self, path: String, exists: bool, now: Instant) {
+        if self.capacity == 0 {
+            return;
+        }
+        self.tick = self.tick.saturating_add(1);
+        if let Some(existing) = self.entries.get_mut(&path) {
+            existing.exists = exists;
+            existing.checked_at = now;
+            existing.last_used = self.tick;
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            let ttl = self.ttl;
+            self.entries
+                .retain(|_, entry| now.saturating_duration_since(entry.checked_at) < ttl);
+        }
+        if self.entries.len() >= self.capacity
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&lru_key);
+        }
+        self.entries.insert(
+            path,
+            CustomImageExistenceEntry {
+                exists,
+                checked_at: now,
+                last_used: self.tick,
+            },
+        );
+    }
+
+    fn check_with(
+        cache: &Mutex<Self>,
+        trimmed_path: &str,
+        now: Instant,
+        probe: impl FnOnce(&Path) -> bool,
+    ) -> bool {
+        {
+            let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(exists) = guard.get(trimmed_path, now) {
+                return exists;
+            }
+        }
+        let exists = probe(Path::new(trimmed_path));
+        let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        guard.insert(trimmed_path.to_string(), exists, now);
+        exists
+    }
+}
+
+fn custom_image_existence_cache() -> &'static Mutex<CustomImageExistenceCache> {
+    static CACHE: OnceLock<Mutex<CustomImageExistenceCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(CustomImageExistenceCache::new(
+            CUSTOM_IMAGE_EXISTENCE_CACHE_CAPACITY,
+            CUSTOM_IMAGE_EXISTENCE_TTL,
+        ))
+    })
+}
+
+fn custom_image_file_exists(trimmed_path: &str) -> bool {
+    CustomImageExistenceCache::check_with(
+        custom_image_existence_cache(),
+        trimmed_path,
+        Instant::now(),
+        Path::is_file,
+    )
+}
 
 #[inline]
 fn avatar_rgba_to_hsla(c: AvatarRgba) -> Hsla {
@@ -38,6 +270,19 @@ pub fn project_static_avatar_frame(
     let pose = compute_static_pose(state, AvatarMood::Neutral, None);
     let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
     project_frame(&volume, &pose, palette)
+}
+
+/// Returns a cached projected static 3D volumetric [`AvatarFrame`] for a Bot avatar,
+/// avoiding per-frame 3D slice re-projection on steady render passes.
+pub fn cached_static_avatar_frame(
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    dark: bool,
+) -> Arc<AvatarFrame> {
+    let key = StaticFrameCacheKey::from_inputs(avatar, expression, dark);
+    StaticAvatarFrameCache::get_or_insert_with(static_frame_cache(), key, || {
+        project_static_avatar_frame(avatar, expression, dark)
+    })
 }
 
 /// Translates a projected 3D [`AvatarFrame`] into direct NSH Canvas [`Painter`] commands.
@@ -193,7 +438,7 @@ pub fn bot_avatar_3d(
             render_emoji_avatar_badge(emoji, avatar.tile_color, size_px, dark).into_element()
         }
         BotAvatarKind::CustomImage { asset_path, .. }
-            if !asset_path.trim().is_empty() && Path::new(asset_path.trim()).is_file() =>
+            if !asset_path.trim().is_empty() && custom_image_file_exists(asset_path.trim()) =>
         {
             image(ImageSrc::from(asset_path.trim().to_string()))
                 .size(px(size_px))
@@ -202,7 +447,7 @@ pub fn bot_avatar_3d(
                 .into_element()
         }
         _ => {
-            let frame = project_static_avatar_frame(avatar, expression, dark);
+            let frame = cached_static_avatar_frame(avatar, expression, dark);
             canvas(move || paint_avatar_frame(&frame, size_px))
                 .size(px(size_px))
                 .into_element()
@@ -221,7 +466,11 @@ pub fn bot_avatar_3d(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
 
     use nsh_core::{
         AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout, ViewKind,
@@ -229,8 +478,13 @@ mod tests {
         prelude::*,
     };
     use vibex_core::{BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState};
+    use vibex_ui::bot_avatar::gallery_presets;
 
-    use super::{bot_avatar_3d, project_static_avatar_frame};
+    use super::{
+        CUSTOM_IMAGE_EXISTENCE_TTL, CustomImageExistenceCache, STATIC_FRAME_CACHE_CAPACITY,
+        StaticAvatarFrameCache, StaticFrameCacheKey, bot_avatar_3d, cached_static_avatar_frame,
+        project_static_avatar_frame, static_frame_cache,
+    };
 
     #[derive(Default)]
     struct NoopTextEngine;
@@ -334,5 +588,148 @@ mod tests {
             image_count, 0,
             "volumetric and emoji Bot avatars should not depend on deferred image nodes"
         );
+    }
+
+    #[test]
+    fn cached_static_avatar_frame_reuses_arc_and_separates_distinct_variants() {
+        let avatar = BotAvatar {
+            tile_color: BotAvatarColor::Sky,
+            ..BotAvatar::default()
+        };
+        let first = cached_static_avatar_frame(&avatar, BotExpressionState::Idle, true);
+        let second = cached_static_avatar_frame(&avatar, BotExpressionState::Idle, true);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "identical (avatar, expression, dark) inputs must reuse the cached Arc<AvatarFrame>"
+        );
+
+        let different_expression =
+            cached_static_avatar_frame(&avatar, BotExpressionState::Working, true);
+        assert!(!Arc::ptr_eq(&first, &different_expression));
+
+        let different_theme = cached_static_avatar_frame(&avatar, BotExpressionState::Idle, false);
+        assert!(!Arc::ptr_eq(&first, &different_theme));
+
+        let different_color = cached_static_avatar_frame(
+            &BotAvatar {
+                tile_color: BotAvatarColor::Coral,
+                ..avatar.clone()
+            },
+            BotExpressionState::Idle,
+            true,
+        );
+        assert!(!Arc::ptr_eq(&first, &different_color));
+
+        let alt_silhouette = gallery_presets()
+            .into_iter()
+            .nth(1)
+            .expect("second gallery preset")
+            .spec;
+        let different_silhouette = cached_static_avatar_frame(
+            &BotAvatar {
+                kind: BotAvatarKind::Silhouette {
+                    spec: alt_silhouette,
+                },
+                ..avatar
+            },
+            BotExpressionState::Idle,
+            true,
+        );
+        assert!(!Arc::ptr_eq(&first, &different_silhouette));
+    }
+
+    #[test]
+    fn static_frame_cache_enforces_bounded_lru_eviction() {
+        let cache = Mutex::new(StaticAvatarFrameCache::new(2));
+        let build_calls = AtomicUsize::new(0);
+
+        let make_avatar = |r: u8| BotAvatar {
+            tile_color: BotAvatarColor::Custom { r, g: 40, b: 80 },
+            ..BotAvatar::default()
+        };
+        let a1 = make_avatar(1);
+        let a2 = make_avatar(2);
+        let a3 = make_avatar(3);
+
+        let fetch = |avatar: &BotAvatar| {
+            let key = StaticFrameCacheKey::from_inputs(avatar, BotExpressionState::Idle, true);
+            StaticAvatarFrameCache::get_or_insert_with(&cache, key, || {
+                build_calls.fetch_add(1, Ordering::SeqCst);
+                project_static_avatar_frame(avatar, BotExpressionState::Idle, true)
+            })
+        };
+
+        let f1 = fetch(&a1);
+        let f2 = fetch(&a2);
+        // Touch a1 so a2 becomes the least-recently-used entry.
+        let f1_hit = fetch(&a1);
+        assert!(Arc::ptr_eq(&f1, &f1_hit));
+        assert_eq!(build_calls.load(Ordering::SeqCst), 2);
+
+        // Inserting a3 must evict a2 while keeping a1 and remaining bounded at 2.
+        let _f3 = fetch(&a3);
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+        assert!(Arc::ptr_eq(&f1, &fetch(&a1)));
+        assert_eq!(build_calls.load(Ordering::SeqCst), 3);
+
+        let f2_rebuilt = fetch(&a2);
+        assert!(!Arc::ptr_eq(&f2, &f2_rebuilt));
+        assert_eq!(build_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+
+        // Process-wide cache also stays bounded at STATIC_FRAME_CACHE_CAPACITY.
+        for idx in 0..=(STATIC_FRAME_CACHE_CAPACITY + 8) {
+            let avatar = make_avatar((idx % 255) as u8);
+            let _ = cached_static_avatar_frame(&avatar, BotExpressionState::Idle, idx % 2 == 0);
+        }
+        assert!(
+            static_frame_cache().lock().unwrap().entries.len() <= STATIC_FRAME_CACHE_CAPACITY,
+            "process-wide static avatar frame cache must stay bounded"
+        );
+    }
+
+    #[test]
+    fn custom_image_existence_cache_avoids_repeated_stats_and_refreshes_after_ttl() {
+        let cache = Mutex::new(CustomImageExistenceCache::new(
+            2,
+            CUSTOM_IMAGE_EXISTENCE_TTL,
+        ));
+        let probes = AtomicUsize::new(0);
+        let disk_exists = AtomicBool::new(true);
+        let t0 = Instant::now();
+
+        let probe = |_: &std::path::Path| {
+            probes.fetch_add(1, Ordering::SeqCst);
+            disk_exists.load(Ordering::SeqCst)
+        };
+
+        assert!(CustomImageExistenceCache::check_with(
+            &cache, "/a.png", t0, probe
+        ));
+        // Flip underlying state; within TTL the cached result must be reused without probing.
+        disk_exists.store(false, Ordering::SeqCst);
+        assert!(CustomImageExistenceCache::check_with(
+            &cache,
+            "/a.png",
+            t0 + Duration::from_secs(2),
+            probe,
+        ));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Once TTL elapses, the cache refreshes from the filesystem probe.
+        assert!(!CustomImageExistenceCache::check_with(
+            &cache,
+            "/a.png",
+            t0 + CUSTOM_IMAGE_EXISTENCE_TTL,
+            probe,
+        ));
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        // Capacity cap evicts the least-recently-used entry.
+        let t_later = t0 + CUSTOM_IMAGE_EXISTENCE_TTL + Duration::from_secs(1);
+        let _ = CustomImageExistenceCache::check_with(&cache, "/b.png", t_later, probe);
+        let _ = CustomImageExistenceCache::check_with(&cache, "/c.png", t_later, probe);
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+        assert!(!cache.lock().unwrap().entries.contains_key("/a.png"));
     }
 }

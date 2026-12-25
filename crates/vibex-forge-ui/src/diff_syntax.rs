@@ -108,11 +108,21 @@ pub fn token_color(kind: TokenKind, theme: ForgeTheme) -> Hsla {
     }
 }
 
+/// Lines exceeding this byte length bail out to a single [`TokenKind::Plain`] span
+/// so minified single-line diffs (JS/JSON/SVG) never stall the UI thread.
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
+
 /// Tokenizes a single code line (without the leading `+`/`-`/` ` diff sign)
 /// into coalesced syntax spans.
 pub fn highlight_line(path: &str, line: &str) -> Vec<HighlightToken> {
     if line.is_empty() {
         return Vec::new();
+    }
+    if line.len() > MAX_HIGHLIGHT_LINE_BYTES {
+        return vec![HighlightToken {
+            text: line.to_string(),
+            kind: TokenKind::Plain,
+        }];
     }
     let lang = detect_language(path);
     match lang {
@@ -904,5 +914,43 @@ mod tests {
             py.iter()
                 .any(|t| t.kind == TokenKind::Number && t.text == "42")
         );
+    }
+
+    #[test]
+    fn long_lines_over_4kib_bail_out_to_single_plain_span() {
+        let prefix = "export const payload = \"";
+        let suffix = "\";";
+        let exact_pad = MAX_HIGHLIGHT_LINE_BYTES - prefix.len() - suffix.len();
+        let at_limit = format!("{prefix}{}{suffix}", "a".repeat(exact_pad));
+        assert_eq!(at_limit.len(), MAX_HIGHLIGHT_LINE_BYTES);
+
+        let highlighted = roundtrip("dist/bundle.js", &at_limit);
+        assert!(
+            highlighted
+                .iter()
+                .any(|t| t.kind == TokenKind::Keyword && t.text.contains("export")),
+            "lines <= MAX_HIGHLIGHT_LINE_BYTES must highlight normally"
+        );
+        assert!(
+            highlighted.iter().any(|t| t.kind == TokenKind::String),
+            "lines <= MAX_HIGHLIGHT_LINE_BYTES must highlight string literals"
+        );
+
+        let over_limit = format!("{at_limit};");
+        assert_eq!(over_limit.len(), MAX_HIGHLIGHT_LINE_BYTES + 1);
+        let bailed = highlight_line("dist/bundle.js", &over_limit);
+        assert_eq!(
+            bailed,
+            vec![HighlightToken {
+                text: over_limit,
+                kind: TokenKind::Plain,
+            }]
+        );
+
+        let minified_json = format!("{{\"data\":\"{}\"}}", "x".repeat(200 * 1024));
+        let bailed_json = highlight_line("payload.json", &minified_json);
+        assert_eq!(bailed_json.len(), 1);
+        assert_eq!(bailed_json[0].kind, TokenKind::Plain);
+        assert_eq!(bailed_json[0].text, minified_json);
     }
 }
