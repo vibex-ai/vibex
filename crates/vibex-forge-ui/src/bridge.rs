@@ -8,9 +8,9 @@ use std::sync::{
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
-    BotId, ChangeRequestDetail, ChangeRequestSummary, CiTriageOutcome, ForgeAutomationRun,
-    ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeIssueDetail, ForgeIssueSummary,
-    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    BotAvatar, BotId, ChangeRequestDetail, ChangeRequestSummary, CiTriageOutcome,
+    ForgeAutomationRun, ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeIssueDetail,
+    ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
     ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeStewardWorkflow,
     ForgeWorkflowDefinition, ForgeWorkflowRun, GitBranchSummary, GitCommitDetail, GitCommitSummary,
     GitRemoteSummary, MergeMethod, PreviewPrOutcome, RedactedLogTail, RepoAutomationPolicy,
@@ -232,11 +232,12 @@ pub struct PendingForkPreviewConfirmation {
 }
 
 /// Lightweight Bot descriptor projected into the Repo Hub Steward picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ForgeStewardBotOption {
     pub id: BotId,
     pub name: String,
     pub slug: String,
+    pub avatar: BotAvatar,
     pub paused: bool,
     pub is_repo_steward_template: bool,
 }

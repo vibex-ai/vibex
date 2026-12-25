@@ -2422,6 +2422,7 @@ impl ForgeHubView {
                     id: bot.id,
                     name: bot.name,
                     slug: bot.slug,
+                    avatar: bot.avatar,
                     paused: bot.paused,
                     is_repo_steward_template: bot.template_id == Some(BotTemplateId::RepoSteward),
                 })

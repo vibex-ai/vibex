@@ -6,8 +6,9 @@ use std::sync::Arc;
 use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{
-    AutomationRuleMode, BotId, ForgeAutomationRun, ForgeStewardWorkflow, RepoAutomationPolicy,
-    RepoStewardBinding, ReviewStrictness, StewardWatchScope, StewardWorkflowStage,
+    AutomationRuleMode, BotExpressionState, BotId, ForgeAutomationRun, ForgeStewardWorkflow,
+    RepoAutomationPolicy, RepoStewardBinding, ReviewStrictness, StewardWatchScope,
+    StewardWorkflowStage,
 };
 use vibex_ui::{
     ForgeStatusTone, StewardActivityFilter, StewardHealthSummary, StewardPendingOffer,
@@ -21,7 +22,8 @@ use vibex_ui::{
 };
 
 use crate::{
-    bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
+    bot_avatar::bot_avatar_3d,
+    bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot, ForgeStewardBotOption},
     controls::{
         danger_btn, empty_state, forge_tone_color, format_relative_time, ghost_btn, muted_chip,
         primary_btn, secondary_btn, spinning_icon_btn, status_pill, toggle_switch,
@@ -232,12 +234,8 @@ fn render_config_column(
     let locale = snap.locale;
     let shared_locale = locale.shared();
     let binding = snap.steward_binding.as_ref();
-    let bound_bot_name = binding.and_then(|b| {
-        snap.steward_bots
-            .iter()
-            .find(|opt| opt.id == b.bot_id)
-            .map(|opt| opt.name.as_str())
-    });
+    let bound_bot = binding.and_then(|b| snap.steward_bots.iter().find(|opt| opt.id == b.bot_id));
+    let bound_bot_name = bound_bot.map(|opt| opt.name.as_str());
     let summary = project_steward_status(
         binding,
         bound_bot_name,
@@ -286,6 +284,7 @@ fn render_config_column(
         &summary,
         &health,
         binding,
+        bound_bot,
         confirm_unbind,
         saving,
         theme,
@@ -440,6 +439,7 @@ fn render_health_card(
     summary: &vibex_ui::StewardStatusSummary,
     health: &StewardHealthSummary,
     binding: Option<&RepoStewardBinding>,
+    bound_bot: Option<&ForgeStewardBotOption>,
     confirm_unbind: bool,
     saving: bool,
     theme: ForgeTheme,
@@ -449,58 +449,81 @@ fn render_health_card(
 ) -> impl IntoElement {
     let tone_color = forge_tone_color(health.effective_tone, theme);
 
+    let subtitle_text = match (binding, bound_bot) {
+        (Some(_), Some(bot)) => format!("{} · {repo_name}", bot.name),
+        _ => repo_name.to_string(),
+    };
+
+    let mut title_block = view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .min_w(px(0.0))
+        .flex_1();
+
+    if let (Some(active_binding), Some(bot)) = (binding, bound_bot) {
+        let expr = if !active_binding.enabled || bot.paused {
+            BotExpressionState::Paused
+        } else {
+            BotExpressionState::Idle
+        };
+        title_block = title_block.child(bot_avatar_3d(&bot.avatar, expr, 34.0, theme.dark));
+    }
+
+    title_block = title_block.child(
+        view()
+            .flex_col()
+            .gap(px(3.0))
+            .min_w(px(0.0))
+            .flex_1()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text(locale.tr("Repo Steward", "仓库管家", "倉庫管家"))
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                    )
+                    .child(status_pill(
+                        health.effective_status_label.clone(),
+                        tone_color,
+                        theme.dark,
+                    ))
+                    .child(
+                        if binding.is_some_and(|b| {
+                            b.policy.watch_scope == StewardWatchScope::AuthoredByMe
+                        }) {
+                            muted_chip(locale.tr("Contributor", "贡献者", "貢獻者"), theme)
+                                .into_element()
+                        } else {
+                            view().into_element()
+                        },
+                    )
+                    .child(if summary.remote_only {
+                        muted_chip(locale.tr("Remote-only", "仅远程模式", "僅遠端模式"), theme)
+                            .into_element()
+                    } else {
+                        view().into_element()
+                    }),
+            )
+            .child(
+                text(subtitle_text)
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            ),
+    );
+
     let mut header_row = view()
         .w_full()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(12.0))
-        .child(
-            view()
-                .flex_col()
-                .gap(px(3.0))
-                .min_w(px(0.0))
-                .flex_1()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(locale.tr("Repo Steward", "仓库管家", "倉庫管家"))
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                        )
-                        .child(status_pill(
-                            health.effective_status_label.clone(),
-                            tone_color,
-                            theme.dark,
-                        ))
-                        .child(
-                            if binding.is_some_and(|b| {
-                                b.policy.watch_scope == StewardWatchScope::AuthoredByMe
-                            }) {
-                                muted_chip(locale.tr("Contributor", "贡献者", "貢獻者"), theme)
-                                    .into_element()
-                            } else {
-                                view().into_element()
-                            },
-                        )
-                        .child(if summary.remote_only {
-                            muted_chip(locale.tr("Remote-only", "仅远程模式", "僅遠端模式"), theme)
-                                .into_element()
-                        } else {
-                            view().into_element()
-                        }),
-                )
-                .child(
-                    text(repo_name.to_string())
-                        .text_size(px(12.0))
-                        .text_color(theme.fg_muted)
-                        .truncate(),
-                ),
-        );
+        .child(title_block);
 
     if let Some(binding) = binding {
         let enabled = binding.enabled;
@@ -1087,15 +1110,22 @@ fn render_bot_selector_card(
                 theme.border_subtle
             };
 
+            let expr = if bot.paused {
+                BotExpressionState::Paused
+            } else {
+                BotExpressionState::Idle
+            };
+
             let mut chip = button()
                 .on_press(move || {
                     draft.selected_bot_id.set(Some(bot_id.clone()));
                 })
                 .flex_row()
                 .items_center()
-                .gap(px(7.0))
+                .gap(px(6.5))
                 .h(px(34.0))
-                .px(px(11.0))
+                .pl(px(9.0))
+                .pr(px(11.0))
                 .rounded(px(9.0))
                 .bg(if is_selected {
                     theme.surface_active
@@ -1108,11 +1138,7 @@ fn render_bot_selector_card(
                 .duration(110.0)
                 .ease_out()
                 .hover(move |s| s.bg(hover))
-                .child(svg(icons::bot()).size(px(14.0)).text_color(if is_selected {
-                    theme.primary
-                } else {
-                    theme.fg_muted
-                }))
+                .child(bot_avatar_3d(&bot.avatar, expr, 22.0, theme.dark))
                 .child(
                     text(bot.name.clone())
                         .text_size(px(12.5))

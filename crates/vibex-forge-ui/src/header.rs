@@ -9,9 +9,11 @@ use std::sync::Arc;
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
+use vibex_core::BotExpressionState;
 use vibex_ui::visible_repo_hub_tabs_for_workspace;
 
 use crate::{
+    bot_avatar::bot_avatar_3d,
     bridge::{
         CreateComposerMode, ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot,
         ForgeHubWorkspaceOption,
@@ -462,12 +464,11 @@ fn render_steward_header_capsule(
     layout_tier: HeaderLayoutTier,
 ) -> AnyElement {
     let locale = snap.locale;
-    let bot_name = snap.steward_binding.as_ref().and_then(|binding| {
-        snap.steward_bots
-            .iter()
-            .find(|b| b.id == binding.bot_id)
-            .map(|b| b.name.as_str())
-    });
+    let bound_bot = snap
+        .steward_binding
+        .as_ref()
+        .and_then(|binding| snap.steward_bots.iter().find(|b| b.id == binding.bot_id));
+    let bot_name = bound_bot.map(|b| b.name.as_str());
     let summary = vibex_ui::project_steward_status(
         snap.steward_binding.as_ref(),
         bot_name,
@@ -547,9 +548,15 @@ fn render_steward_header_capsule(
     let pause_bg = with_alpha(tone_color, if theme.dark { 0.16 } else { 0.11 });
 
     let summary_max_w = match layout_tier {
-        HeaderLayoutTier::Wide => 268.0,
-        HeaderLayoutTier::Medium => 164.0,
-        HeaderLayoutTier::Compact => 84.0,
+        HeaderLayoutTier::Wide => 292.0,
+        HeaderLayoutTier::Medium => 188.0,
+        HeaderLayoutTier::Compact => 92.0,
+    };
+
+    let avatar_expr = if !enabled || bound_bot.is_some_and(|b| b.paused) {
+        BotExpressionState::Paused
+    } else {
+        BotExpressionState::Idle
     };
 
     let mut summary_btn = button()
@@ -580,14 +587,18 @@ fn render_steward_header_capsule(
                 .bg(tone_color),
         );
 
-    if layout_tier == HeaderLayoutTier::Compact {
+    if let Some(bot) = bound_bot {
+        summary_btn = summary_btn.child(bot_avatar_3d(&bot.avatar, avatar_expr, 19.0, theme.dark));
+    } else if layout_tier == HeaderLayoutTier::Compact {
         summary_btn = summary_btn.child(
             svg(icons::bot())
                 .size(px(13.0))
                 .flex_shrink_0()
                 .text_color(theme.fg_secondary),
         );
-    } else {
+    }
+
+    if layout_tier != HeaderLayoutTier::Compact {
         summary_btn = summary_btn.child(
             text(summary.bot_name.unwrap_or_default())
                 .text_size(px(12.0))

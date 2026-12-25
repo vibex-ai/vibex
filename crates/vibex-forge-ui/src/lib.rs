@@ -4,6 +4,7 @@
 //! using a typed bidirectional [`ForgeHubBridge`]. Owns zero runtime or GPUI
 //! dependencies and renders a calm, Apple / Linear-grade master–detail workbench.
 
+pub mod bot_avatar;
 pub mod branches;
 pub mod bridge;
 pub mod ci_release;
