@@ -1,6 +1,7 @@
 use std::{
     error::Error,
     fs,
+    io::Write as _,
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -21,6 +22,111 @@ pub const PDF_WORKER_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
 pub const PDF_WORKER_TIMEOUT: Duration = Duration::from_secs(15);
 const PDF_WORKER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 static PDF_WORKER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static PDF_WORKER_ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_PDF_WORKER_TEMP_ATTEMPTS: usize = 64;
+
+fn create_unique_private_temp(
+    dir: &Path,
+    file_name: &str,
+    seq_counter: &AtomicU64,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_PDF_WORKER_TEMP_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary PDF worker file in {}",
+            dir.display()
+        ),
+    ))
+}
+
+fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_bytes_atomic_with_seq(
+    path: &Path,
+    bytes: &[u8],
+    seq_counter: &AtomicU64,
+) -> std::io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PDF worker output path must include a file name",
+            )
+        })?;
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (tmp_path, mut file) = create_unique_private_temp(dir, &file_name, seq_counter)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = rename_replacing(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_bytes_atomic_with_seq(path, bytes, &PDF_WORKER_ATOMIC_SEQ)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -432,7 +538,9 @@ pub fn run_pdf_worker_once(
     }
     let output_directory = output_directory.as_ref();
     let report_path = report_path.as_ref();
-    fs::create_dir_all(output_directory)?;
+    if !output_directory.as_os_str().is_empty() {
+        fs::create_dir_all(output_directory)?;
+    }
     let mut controller = PdfDocumentController::with_cache_budget(
         PDF_WORKER_CACHE_PAGE_LIMIT,
         PDF_WORKER_CACHE_BUDGET_BYTES,
@@ -459,7 +567,7 @@ pub fn run_pdf_worker_once(
             let mut page_files = Vec::with_capacity(pages.len());
             for page in pages {
                 let file_name = format!("page-{}-{}.rgba", page.page_index, target_width);
-                fs::write(output_directory.join(&file_name), &page.rgba)?;
+                write_bytes_atomic(&output_directory.join(&file_name), &page.rgba)?;
                 page_files.push(PdfWorkerPageFile {
                     page_index: page.page_index,
                     width: page.width,
@@ -489,7 +597,7 @@ pub fn run_pdf_worker_once(
             }),
         },
     };
-    fs::write(report_path, serde_json::to_vec_pretty(&report)?)?;
+    write_bytes_atomic(report_path, &serde_json::to_vec_pretty(&report)?)?;
     Ok(())
 }
 
@@ -969,5 +1077,156 @@ mod tests {
         assert!(production.contains("apply_windows_no_window"));
         assert!(production.contains("spawn_std_command_with_parent_death_signal"));
         assert!(!production.contains("command.spawn()"));
+        assert!(!production.contains("fs::write("));
+    }
+
+    fn worker_tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn pdf_worker_atomic_write_enforces_0600_overwrites_and_cleans_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let page_path = dir.path().join("pages").join("page-0-960.rgba");
+        let report_path = dir.path().join("reports").join("report.json");
+
+        write_bytes_atomic(&page_path, &[1, 2, 3, 4]).expect("write page");
+        write_bytes_atomic(&report_path, br#"{"status":"initial"}"#).expect("write report");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&page_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&report_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        write_bytes_atomic(&page_path, &[5, 6, 7, 8]).expect("overwrite page");
+        write_bytes_atomic(&report_path, br#"{"status":"success"}"#).expect("overwrite report");
+        assert_eq!(fs::read(&page_path).expect("read page"), vec![5, 6, 7, 8]);
+        assert_eq!(
+            fs::read(&report_path).expect("read report"),
+            br#"{"status":"success"}"#
+        );
+        assert!(worker_tmp_entries(page_path.parent().unwrap()).is_empty());
+        assert!(worker_tmp_entries(report_path.parent().unwrap()).is_empty());
+
+        let blocking_dir = dir.path().join("blocked.rgba");
+        fs::create_dir(&blocking_dir).expect("create blocking dir");
+        assert!(write_bytes_atomic(&blocking_dir, &[9, 9, 9, 9]).is_err());
+        assert!(worker_tmp_entries(dir.path()).is_empty());
+        assert!(write_bytes_atomic(Path::new(""), &[1]).is_err());
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by pdf_worker bare-relative test"]
+    fn pdf_worker_bare_relative_helper() {
+        if std::env::var_os("VIBEX_PDF_WORKER_BARE_RELATIVE").is_none() {
+            return;
+        }
+        let report = Path::new("report.json");
+        let page = Path::new("page-0-960.rgba");
+        assert_eq!(report.parent(), Some(Path::new("")));
+        write_bytes_atomic(page, &[10, 20, 30, 40]).expect("bare relative page");
+        write_bytes_atomic(report, br#"{"status":"success"}"#).expect("bare relative report");
+    }
+
+    #[test]
+    fn pdf_worker_atomic_write_supports_bare_relative_filenames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "pdf_worker::tests::pdf_worker_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_PDF_WORKER_BARE_RELATIVE", "1")
+            .output()
+            .expect("run pdf_worker bare-relative helper");
+        assert!(
+            output.status.success(),
+            "pdf_worker bare-relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let page = dir.path().join("page-0-960.rgba");
+        let report = dir.path().join("report.json");
+        assert_eq!(fs::read(&page).expect("read page"), vec![10, 20, 30, 40]);
+        assert_eq!(
+            fs::read(&report).expect("read report"),
+            br#"{"status":"success"}"#
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&page).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&report).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(worker_tmp_entries(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdf_worker_atomic_write_skips_and_rejects_symlink_temp_collisions() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("page-0-960.rgba");
+        let victim = dir.path().join("victim.rgba");
+        let pid = std::process::id();
+
+        let seq = AtomicU64::new(0);
+        symlink(
+            &victim,
+            dir.path().join(format!(".page-0-960.rgba.tmp.{pid}.0")),
+        )
+        .expect("create colliding symlink");
+        write_bytes_atomic_with_seq(&target, &[1, 2, 3, 4], &seq)
+            .expect("should skip symlink slot 0");
+        assert!(
+            !victim.exists(),
+            "dangling temp symlink must not be followed"
+        );
+        assert_eq!(fs::read(&target).expect("read target"), vec![1, 2, 3, 4]);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let exhausted_dir = dir.path().join("exhausted");
+        fs::create_dir(&exhausted_dir).expect("mkdir exhausted");
+        let victim_exhausted = dir.path().join("victim-exhausted.rgba");
+        for slot in 0..MAX_PDF_WORKER_TEMP_ATTEMPTS {
+            symlink(
+                &victim_exhausted,
+                exhausted_dir.join(format!(".report.json.tmp.{pid}.{slot}")),
+            )
+            .expect("seed symlink collision");
+        }
+        let seq_exhausted = AtomicU64::new(0);
+        let err =
+            write_bytes_atomic_with_seq(&exhausted_dir.join("report.json"), b"{}", &seq_exhausted)
+                .expect_err("exhausted symlink collisions must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!victim_exhausted.exists());
     }
 }

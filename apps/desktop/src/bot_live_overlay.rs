@@ -56,6 +56,96 @@ pub const CIRCLE_FEEDBACK_DURATION_MS: u64 = 1_500;
 /// Default confirm countdown total window (ms) when calculating bar ratio.
 const CONFIRM_DEFAULT_DURATION_MS: i64 = 15_000;
 
+#[cfg(target_os = "linux")]
+const HYPRCTL_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(target_os = "linux")]
+const MAX_HYPRCTL_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const HYPRCTL_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+#[cfg(target_os = "linux")]
+fn run_command_bounded(
+    program: &std::ffi::OsStr,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child =
+        vibex_core::process_environment::spawn_std_command_with_parent_death_signal(command)
+            .ok()?;
+
+    let stdout_reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let _ = (&mut stdout)
+                .take(max_stdout as u64)
+                .read_to_end(&mut captured);
+            // Drain any remaining bytes so large IPC responses never deadlock
+            // the child on a full pipe before exiting.
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+            captured
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = stdout_reader {
+                        let _ = reader.join();
+                    }
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(HYPRCTL_POLL_INTERVAL));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
+                return None;
+            }
+        }
+    };
+
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        return None;
+    }
+    Some(stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn run_hyprctl_bounded(args: &[&str], timeout: Duration) -> Option<String> {
+    let stdout = run_command_bounded(
+        std::ffi::OsStr::new("hyprctl"),
+        args,
+        timeout,
+        MAX_HYPRCTL_STDOUT_BYTES,
+    )?;
+    String::from_utf8(stdout).ok()
+}
+
 /// Returns `true` when running inside a Linux Wayland session.
 pub fn is_wayland_session() -> bool {
     #[cfg(target_os = "linux")]
@@ -93,24 +183,17 @@ pub fn ensure_hyprland_layer_rules() {
         APPLIED.call_once(|| {
             // Hyprland 0.57+ Lua config runtime (`hyprctl eval`).
             let lua_rule = r#"hl.layer_rule({ match = { namespace = "^vibex-bot-live-(pill|overlay)$" }, blur = false, ignore_alpha = 0, no_anim = true })"#;
-            let lua_ok = std::process::Command::new("hyprctl")
-                .args(["eval", lua_rule])
-                .output()
-                .ok()
-                .is_some_and(|out| {
-                    out.status.success()
-                        && String::from_utf8_lossy(&out.stdout)
-                            .trim()
-                            .eq_ignore_ascii_case("ok")
-                });
+            let lua_ok = run_hyprctl_bounded(&["eval", lua_rule], HYPRCTL_TIMEOUT)
+                .is_some_and(|stdout| stdout.trim().eq_ignore_ascii_case("ok"));
             if !lua_ok {
                 // Classic Hyprland (< 0.57) keyword runtime fallback.
-                let _ = std::process::Command::new("hyprctl")
-                    .args([
+                let _ = run_hyprctl_bounded(
+                    &[
                         "--batch",
                         "keyword layerrule unset,^vibex-bot-live-pill$ ; keyword layerrule unset,^vibex-bot-live-overlay$ ; keyword layerrule noanim,^vibex-bot-live-pill$ ; keyword layerrule noanim,^vibex-bot-live-overlay$",
-                    ])
-                    .output();
+                    ],
+                    HYPRCTL_TIMEOUT,
+                );
             }
         });
     }
@@ -310,28 +393,9 @@ pub fn hyprland_process_window_placement() -> Option<HyprlandWindowPlacement> {
         if !has_hyprland {
             return None;
         }
-        let clients_out = std::process::Command::new("hyprctl")
-            .args(["-j", "clients"])
-            .output()
-            .ok()?;
-        if !clients_out.status.success() {
-            return None;
-        }
-        let monitors_out = std::process::Command::new("hyprctl")
-            .args(["-j", "monitors"])
-            .output()
-            .ok()?;
-        if !monitors_out.status.success() {
-            return None;
-        }
-        let layers_str = std::process::Command::new("hyprctl")
-            .args(["-j", "layers"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok());
-        let clients_str = String::from_utf8(clients_out.stdout).ok()?;
-        let monitors_str = String::from_utf8(monitors_out.stdout).ok()?;
+        let clients_str = run_hyprctl_bounded(&["-j", "clients"], HYPRCTL_TIMEOUT)?;
+        let monitors_str = run_hyprctl_bounded(&["-j", "monitors"], HYPRCTL_TIMEOUT)?;
+        let layers_str = run_hyprctl_bounded(&["-j", "layers"], HYPRCTL_TIMEOUT);
         parse_hyprland_window_placement(
             &clients_str,
             &monitors_str,
@@ -2096,6 +2160,110 @@ mod tests {
         assert_eq!(
             with_layer.resolve_in_layer_surface((1440.0, 2526.0)),
             (2.0, 2.0)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_command_bounded_kills_and_reaps_hanging_command_on_timeout() {
+        let started = Instant::now();
+        let out = run_command_bounded(
+            std::ffi::OsStr::new("/bin/sh"),
+            &["-c", "exec sleep 30"],
+            Duration::from_millis(120),
+            MAX_HYPRCTL_STDOUT_BYTES,
+        );
+        assert!(out.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timed-out command was not killed and reaped promptly"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_command_bounded_drains_over_128_kib_stdout_without_deadlock() {
+        let script = "\
+chunk='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+chunk=\"$chunk$chunk$chunk$chunk\"
+i=0
+while [ \"$i\" -lt 768 ]; do
+    printf '%s' \"$chunk\"
+    i=$((i + 1))
+done
+";
+        let cap = 64 * 1024;
+        let out = run_command_bounded(
+            std::ffi::OsStr::new("/bin/sh"),
+            &["-c", script],
+            Duration::from_secs(5),
+            cap,
+        )
+        .expect("large stdout should drain without deadlock");
+        assert_eq!(out.len(), cap);
+
+        let failed = run_command_bounded(
+            std::ffi::OsStr::new("/bin/sh"),
+            &["-c", "exit 1"],
+            Duration::from_secs(2),
+            cap,
+        );
+        assert!(failed.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by bot_live_overlay AppImage env test"]
+    fn run_command_bounded_appimage_env_helper() {
+        if std::env::var_os("VIBEX_BOT_LIVE_OVERLAY_APPIMAGE_TEST").is_none() {
+            return;
+        }
+        let out = run_command_bounded(
+            std::ffi::OsStr::new("/bin/sh"),
+            &[
+                "-c",
+                "printf '%s|%s' \"${APPDIR:-}\" \"${LD_LIBRARY_PATH:-}\"",
+            ],
+            Duration::from_secs(5),
+            4096,
+        )
+        .expect("sanitized child should succeed");
+        assert_eq!(String::from_utf8(out).expect("utf8"), "|/usr/lib");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprctl_helper_sanitizes_appimage_env_and_avoids_blocking_output() {
+        let source = include_str!("bot_live_overlay.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("bot_live_overlay.rs test boundary");
+        assert!(production.contains("sanitize_inherited_appimage_environment"));
+        assert!(production.contains("spawn_std_command_with_parent_death_signal"));
+        assert!(production.contains("stdin(Stdio::null())"));
+        assert!(production.contains("run_hyprctl_bounded"));
+        assert!(!production.contains("Command::new(\"hyprctl\")"));
+        assert!(!production.contains(".output()"));
+
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "bot_live_overlay::tests::run_command_bounded_appimage_env_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_BOT_LIVE_OVERLAY_APPIMAGE_TEST", "1")
+            .env("APPDIR", "/fake/.mount_vibex")
+            .env("LD_LIBRARY_PATH", "/fake/.mount_vibex/usr/lib:/usr/lib")
+            .output()
+            .expect("spawn AppImage sanitization helper");
+        assert!(
+            output.status.success(),
+            "AppImage sanitization helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

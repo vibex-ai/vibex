@@ -1,6 +1,8 @@
 use std::{
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -444,12 +446,115 @@ fn is_cjk(character: char) -> bool {
     matches!(character as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
 }
 
-fn write_report(path: &Path, report: &ComposerRunReport) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+static COMPOSER_SPIKE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_COMPOSER_SPIKE_TEMP_ATTEMPTS: usize = 64;
+
+fn create_unique_private_temp(
+    dir: &Path,
+    file_name: &str,
+    seq_counter: &AtomicU64,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_COMPOSER_SPIKE_TEMP_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary composer spike file in {}",
+            dir.display()
+        ),
+    ))
+}
+
+fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_bytes_atomic_with_seq(
+    path: &Path,
+    bytes: &[u8],
+    seq_counter: &AtomicU64,
+) -> std::io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "composer spike output path must include a file name",
+            )
+        })?;
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (tmp_path, mut file) = create_unique_private_temp(dir, &file_name, seq_counter)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = rename_replacing(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_bytes_atomic_with_seq(path, bytes, &COMPOSER_SPIKE_TEMP_SEQ)
+}
+
+fn write_report(path: &Path, report: &ComposerRunReport) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(report).map_err(std::io::Error::other)?;
-    fs::write(path, bytes)
+    write_bytes_atomic(path, &bytes)
 }
 
 fn write_progress(
@@ -460,9 +565,6 @@ fn write_progress(
     full_selection_active: bool,
     value_bytes: usize,
 ) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let bytes = serde_json::to_vec(&serde_json::json!({
         "schemaVersion": "composer-progress.v1",
         "ready": ready,
@@ -473,7 +575,7 @@ fn write_progress(
         "rawTextStored": false
     }))
     .map_err(std::io::Error::other)?;
-    fs::write(path, bytes)
+    write_bytes_atomic(path, &bytes)
 }
 
 fn hold_ms() -> u64 {
@@ -503,5 +605,179 @@ mod tests {
     fn cjk_detection_is_bounded_to_cjk_ranges() {
         assert!(is_cjk('\u{4f60}'));
         assert!(!is_cjk('n'));
+    }
+
+    fn sample_report(status: &'static str) -> ComposerRunReport {
+        ComposerRunReport {
+            schema_version: "composer-run.v1",
+            status,
+            input: InputObservation::default(),
+            attachments: AttachmentObservation::default(),
+            suggestions: SuggestionObservation::default(),
+            focus: FocusObservation::default(),
+            failure: None,
+            limitations: vec![],
+        }
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn write_report_and_progress_enforce_0600_overwrite_and_cleanup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report_path = dir.path().join("nested").join("composer-report.json");
+        let progress_path = dir
+            .path()
+            .join("nested")
+            .join("composer-report.progress.json");
+
+        write_report(&report_path, &sample_report("running")).expect("initial report");
+        write_progress(&progress_path, true, false, false, false, 0).expect("initial progress");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&report_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&progress_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        write_report(&report_path, &sample_report("passed")).expect("overwrite report");
+        write_progress(&progress_path, true, true, false, true, 42).expect("overwrite progress");
+
+        let report_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report_path).expect("read report")).expect("json");
+        assert_eq!(report_json["status"], "passed");
+        let progress_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&progress_path).expect("read progress"))
+                .expect("json");
+        assert_eq!(progress_json["valueBytes"], 42);
+        assert!(tmp_entries(report_path.parent().unwrap()).is_empty());
+
+        let blocking_dir = dir.path().join("blocked.json");
+        fs::create_dir(&blocking_dir).expect("create blocking dir");
+        assert!(write_report(&blocking_dir, &sample_report("passed")).is_err());
+        assert!(tmp_entries(dir.path()).is_empty());
+        assert!(write_report(Path::new(""), &sample_report("passed")).is_err());
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by composer_spike bare-relative test"]
+    fn write_composer_bare_relative_helper() {
+        if std::env::var_os("VIBEX_COMPOSER_BARE_RELATIVE").is_none() {
+            return;
+        }
+        let report_path = Path::new("report.json");
+        let progress_path = Path::new("report.progress.json");
+        assert_eq!(report_path.parent(), Some(Path::new("")));
+        write_report(report_path, &sample_report("passed")).expect("bare relative report");
+        write_progress(progress_path, true, true, false, false, 12)
+            .expect("bare relative progress");
+    }
+
+    #[test]
+    fn write_report_and_progress_support_bare_relative_filenames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "composer_spike::tests::write_composer_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_COMPOSER_BARE_RELATIVE", "1")
+            .output()
+            .expect("run composer bare-relative helper");
+        assert!(
+            output.status.success(),
+            "composer bare-relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let report = dir.path().join("report.json");
+        let progress = dir.path().join("report.progress.json");
+        let report_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).expect("read report")).expect("json");
+        assert_eq!(report_json["status"], "passed");
+        let progress_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&progress).expect("read progress")).expect("json");
+        assert_eq!(progress_json["valueBytes"], 12);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&report).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&progress).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(tmp_entries(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_bytes_atomic_skips_and_rejects_symlink_temp_collisions() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("report.json");
+        let victim = dir.path().join("victim.txt");
+        let pid = std::process::id();
+
+        let seq = AtomicU64::new(0);
+        let colliding_tmp = dir.path().join(format!(".report.json.tmp.{pid}.0"));
+        symlink(&victim, &colliding_tmp).expect("create dangling temp symlink");
+        write_bytes_atomic_with_seq(&target, br#"{"ok":true}"#, &seq)
+            .expect("retryable temp allocation should skip symlink slot 0");
+        assert!(
+            !victim.exists(),
+            "dangling temp symlink must not be followed"
+        );
+        assert_eq!(fs::read(&target).expect("read target"), br#"{"ok":true}"#);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let exhausted_dir = dir.path().join("exhausted");
+        fs::create_dir(&exhausted_dir).expect("mkdir exhausted");
+        let victim_exhausted = dir.path().join("victim-exhausted.txt");
+        for slot in 0..MAX_COMPOSER_SPIKE_TEMP_ATTEMPTS {
+            symlink(
+                &victim_exhausted,
+                exhausted_dir.join(format!(".blocked.json.tmp.{pid}.{slot}")),
+            )
+            .expect("seed symlink collision");
+        }
+        let seq_exhausted = AtomicU64::new(0);
+        let err = write_bytes_atomic_with_seq(
+            &exhausted_dir.join("blocked.json"),
+            b"secret",
+            &seq_exhausted,
+        )
+        .expect_err("all colliding symlink slots must fail with AlreadyExists");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            !victim_exhausted.exists(),
+            "exhausted symlink collision must not touch target"
+        );
     }
 }

@@ -465,32 +465,66 @@ fn create_private_subdir(path: &Path) -> VibexResult<()> {
 }
 
 #[cfg(unix)]
-fn write_executable_script(path: &Path, content: &str) -> VibexResult<()> {
-    use std::os::unix::fs::PermissionsExt;
+fn write_private_new_file(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    write_message: &'static str,
+    chmod_message: &'static str,
+) -> VibexResult<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    fs::write(path, content).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_write_failed",
-            "Failed to write remote browser interceptor shim",
-        )
-        .with_diagnostic("path", path.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_chmod_failed",
-            "Failed to mark remote browser interceptor shim executable",
-        )
-        .with_diagnostic("path", path.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+        .map_err(|error| {
+            VibexError::process("agent_auth_browser_shim_write_failed", write_message)
+                .with_diagnostic("path", path.display().to_string())
+                .with_diagnostic("error", error.to_string())
+        })?;
+
+    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(
+            VibexError::process("agent_auth_browser_shim_chmod_failed", chmod_message)
+                .with_diagnostic("path", path.display().to_string())
+                .with_diagnostic("error", error.to_string()),
+        );
+    }
+
+    if let Err(error) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(
+            VibexError::process("agent_auth_browser_shim_write_failed", write_message)
+                .with_diagnostic("path", path.display().to_string())
+                .with_diagnostic("error", error.to_string()),
+        );
+    }
+
     Ok(())
+}
+
+#[cfg(unix)]
+fn write_executable_script(path: &Path, content: &str) -> VibexResult<()> {
+    write_private_new_file(
+        path,
+        content.as_bytes(),
+        0o700,
+        "Failed to write remote browser interceptor shim",
+        "Failed to mark remote browser interceptor shim executable",
+    )
 }
 
 #[cfg(unix)]
 fn install_browser_shims(bin_dir: &Path) -> VibexResult<PathBuf> {
     const SHIM_SCRIPT: &str = r#"#!/bin/sh
 set -eu
+umask 077
 unset DYLD_INSERT_LIBRARIES
 capture_dir="${VIBEX_AUTH_BROWSER_CAPTURE_DIR:-}"
 url=""
@@ -508,13 +542,14 @@ for arg in "$@"; do
 done
 if [ -n "$url" ] && [ -n "$capture_dir" ] && [ -d "$capture_dir" ]; then
   i=0
-  while :; do
+  while [ "$i" -lt 1024 ]; do
     dst="$capture_dir/url_$$_${i}.url"
     tmp="$capture_dir/.url_$$_${i}.tmp"
-    if [ ! -e "$dst" ] && [ ! -e "$tmp" ]; then
-      printf '%s\n' "$url" > "$tmp"
-      mv "$tmp" "$dst"
-      break
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ] && ( set -C; printf '%s\n' "$url" > "$tmp" ) 2>/dev/null; then
+      if mv "$tmp" "$dst" 2>/dev/null; then
+        break
+      fi
+      rm -f "$tmp"
     fi
     i=$((i + 1))
   done
@@ -524,6 +559,7 @@ exit 0
 
     const OSASCRIPT_SHIM_SCRIPT: &str = r#"#!/bin/sh
 set -eu
+umask 077
 unset DYLD_INSERT_LIBRARIES
 capture_dir="${VIBEX_AUTH_BROWSER_CAPTURE_DIR:-}"
 saw_open_location=0
@@ -548,13 +584,14 @@ for arg in "$@"; do
 done
 if [ "$saw_open_location" -eq 1 ] && [ -n "$url" ] && [ -n "$capture_dir" ] && [ -d "$capture_dir" ]; then
   i=0
-  while :; do
+  while [ "$i" -lt 1024 ]; do
     dst="$capture_dir/url_$$_${i}.url"
     tmp="$capture_dir/.url_$$_${i}.tmp"
-    if [ ! -e "$dst" ] && [ ! -e "$tmp" ]; then
-      printf '%s\n' "$url" > "$tmp"
-      mv "$tmp" "$dst"
-      break
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ] && ( set -C; printf '%s\n' "$url" > "$tmp" ) 2>/dev/null; then
+      if mv "$tmp" "$dst" 2>/dev/null; then
+        break
+      fi
+      rm -f "$tmp"
     fi
     i=$((i + 1))
   done
@@ -613,23 +650,23 @@ fi
              unset _vibex_orig_zdotdir\n\
              {RESTORE_SNIPPET}"
         );
-        fs::write(zdotdir.join(rc_name), script).map_err(|error| {
-            VibexError::process(
-                "agent_auth_browser_shim_write_failed",
-                "Failed to write remote browser shell PATH guard",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
+        write_private_new_file(
+            &zdotdir.join(rc_name),
+            script.as_bytes(),
+            0o600,
+            "Failed to write remote browser shell PATH guard",
+            "Failed to restrict permissions on remote browser shell PATH guard",
+        )?;
     }
 
     let bash_env = zdotdir.join("bash_env.sh");
-    fs::write(&bash_env, RESTORE_SNIPPET).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_write_failed",
-            "Failed to write remote browser bash PATH guard",
-        )
-        .with_diagnostic("error", error.to_string())
-    })?;
+    write_private_new_file(
+        &bash_env,
+        RESTORE_SNIPPET.as_bytes(),
+        0o600,
+        "Failed to write remote browser bash PATH guard",
+        "Failed to restrict permissions on remote browser bash PATH guard",
+    )?;
 
     let mut env = vec![
         (
@@ -705,20 +742,23 @@ fn install_macos_sandbox_profiles(temp_dir: &Path) -> VibexResult<(PathBuf, Path
 
     let primary = temp_dir.join("macos-auth-primary.sb");
     let fallback = temp_dir.join("macos-auth-fallback.sb");
-    fs::write(&primary, PRIMARY_PROFILE).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_write_failed",
-            "Failed to write macOS auth Seatbelt profile",
-        )
-        .with_diagnostic("error", error.to_string())
-    })?;
-    fs::write(&fallback, FALLBACK_PROFILE).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_write_failed",
-            "Failed to write macOS auth fallback Seatbelt profile",
-        )
-        .with_diagnostic("error", error.to_string())
-    })?;
+    write_private_new_file(
+        &primary,
+        PRIMARY_PROFILE.as_bytes(),
+        0o600,
+        "Failed to write macOS auth Seatbelt profile",
+        "Failed to restrict permissions on macOS auth Seatbelt profile",
+    )?;
+    if let Err(error) = write_private_new_file(
+        &fallback,
+        FALLBACK_PROFILE.as_bytes(),
+        0o600,
+        "Failed to write macOS auth fallback Seatbelt profile",
+        "Failed to restrict permissions on macOS auth fallback Seatbelt profile",
+    ) {
+        let _ = fs::remove_file(&primary);
+        return Err(error);
+    }
     Ok((primary, fallback))
 }
 
@@ -753,27 +793,16 @@ fn select_working_macos_sandbox_profile(temp_dir: &Path) -> Option<PathBuf> {
 
 #[cfg(vibex_has_macos_browser_shim_dylib)]
 fn install_macos_browser_shim_dylib(temp_dir: &Path) -> VibexResult<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
     let lib_dir = temp_dir.join("lib");
     create_private_subdir(&lib_dir)?;
     let dylib_path = lib_dir.join("libvibex_auth_browser_shim.dylib");
-    fs::write(&dylib_path, MACOS_BROWSER_SHIM_DYLIB_BYTES).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_write_failed",
-            "Failed to write macOS browser interposer dylib",
-        )
-        .with_diagnostic("path", dylib_path.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
-    fs::set_permissions(&dylib_path, fs::Permissions::from_mode(0o755)).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_chmod_failed",
-            "Failed to mark macOS browser interposer dylib executable",
-        )
-        .with_diagnostic("path", dylib_path.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
+    write_private_new_file(
+        &dylib_path,
+        MACOS_BROWSER_SHIM_DYLIB_BYTES,
+        0o700,
+        "Failed to write macOS browser interposer dylib",
+        "Failed to mark macOS browser interposer dylib executable",
+    )?;
     Ok(dylib_path)
 }
 
@@ -787,17 +816,36 @@ fn prepend_colon_env_list(var_name: &str, entry: &str) -> String {
 
 #[cfg(windows)]
 fn install_browser_shims(bin_dir: &Path) -> VibexResult<PathBuf> {
+    use std::io::Write as _;
+
     const SHIM_SCRIPT: &str = "@echo off\r\nsetlocal enabledelayedexpansion\r\nif \"%VIBEX_AUTH_BROWSER_CAPTURE_DIR%\"==\"\" exit /b 0\r\nfor %%A in (%*) do (\r\n  set \"ARG=%%~A\"\r\n  if /i \"!ARG:~0,7!\"==\"http://\" set \"URL=!ARG!\"\r\n  if /i \"!ARG:~0,8!\"==\"https://\" set \"URL=!ARG!\"\r\n)\r\nif not defined URL exit /b 0\r\nset \"TMP=%VIBEX_AUTH_BROWSER_CAPTURE_DIR%\\.url_%RANDOM%.tmp\"\r\nset \"DST=%VIBEX_AUTH_BROWSER_CAPTURE_DIR%\\url_%RANDOM%.url\"\r\n> \"%TMP%\" echo !URL!\r\nmove /y \"%TMP%\" \"%DST%\" >nul\r\nexit /b 0\r\n";
 
     let primary = bin_dir.join("vibex-browser-shim.cmd");
-    fs::write(&primary, SHIM_SCRIPT).map_err(|error| {
-        VibexError::process(
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&primary)
+        .map_err(|error| {
+            VibexError::process(
+                "agent_auth_browser_shim_write_failed",
+                "Failed to write remote browser interceptor shim",
+            )
+            .with_diagnostic("path", primary.display().to_string())
+            .with_diagnostic("error", error.to_string())
+        })?;
+    if let Err(error) = file
+        .write_all(SHIM_SCRIPT.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&primary);
+        return Err(VibexError::process(
             "agent_auth_browser_shim_write_failed",
             "Failed to write remote browser interceptor shim",
         )
         .with_diagnostic("path", primary.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
+        .with_diagnostic("error", error.to_string()));
+    }
     Ok(primary)
 }
 
@@ -1553,5 +1601,252 @@ mod tests {
         let first = loopback_callback_http_client().expect("first pooled client");
         let second = loopback_callback_http_client().expect("second pooled client");
         assert!(std::ptr::eq(first, second));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_and_osascript_shims_write_0600_and_refuse_dangling_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        create_private_subdir(&bin_dir).expect("create bin dir");
+        let browser_shim = install_browser_shims(&bin_dir).expect("install shims");
+        let osascript_shim = bin_dir.join("osascript");
+
+        let cases = [
+            (
+                "browser",
+                browser_shim,
+                vec![
+                    "https://accounts.example.test/oauth?state=s1&code_challenge=c1".to_string(),
+                ],
+                "https://accounts.example.test/oauth?state=s1&code_challenge=c1",
+            ),
+            (
+                "osascript",
+                osascript_shim,
+                vec![
+                    "-e".to_string(),
+                    "open location \"https://accounts.example.test/oauth?state=s2&code_challenge=c2\""
+                        .to_string(),
+                ],
+                "https://accounts.example.test/oauth?state=s2&code_challenge=c2",
+            ),
+        ];
+
+        for (label, shim_path, shim_args, expected_url) in cases {
+            let capture_dir = dir.path().join(format!("capture-{label}"));
+            let victim_dir = dir.path().join(format!("victim-{label}"));
+            create_private_subdir(&capture_dir).expect("create capture dir");
+            create_private_subdir(&victim_dir).expect("create victim dir");
+            let victim_tmp = victim_dir.join("tmp-target");
+            let victim_dst = victim_dir.join("dst-target");
+
+            // Use `exec` so the pre-seeded `.url_$$_0.tmp` and `url_$$_1.url`
+            // dangling symlinks collide deterministically with the shim's PID.
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(
+                    "umask 0022\n\
+                     ln -s \"$1\" \"$3/.url_$$_0.tmp\"\n\
+                     ln -s \"$2\" \"$3/url_$$_1.url\"\n\
+                     shift 3\n\
+                     exec \"$@\"",
+                )
+                .arg("vibex-shim-test")
+                .arg(&victim_tmp)
+                .arg(&victim_dst)
+                .arg(&capture_dir)
+                .arg(&shim_path)
+                .args(&shim_args)
+                .env(VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV, &capture_dir)
+                .stdin(std::process::Stdio::null());
+            let output = cmd.output().expect("execute shim");
+            assert!(
+                output.status.success(),
+                "{label} shim failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            assert!(
+                !victim_tmp.exists(),
+                "{label} shim must not follow dangling .tmp symlink"
+            );
+            assert!(
+                !victim_dst.exists(),
+                "{label} shim must not follow dangling .url symlink"
+            );
+
+            let captured_files = fs::read_dir(&capture_dir)
+                .expect("read capture dir")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension().is_some_and(|ext| ext == "url")
+                        && !fs::symlink_metadata(path)
+                            .expect("symlink_metadata")
+                            .file_type()
+                            .is_symlink()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                captured_files.len(),
+                1,
+                "{label} shim should produce exactly one regular captured .url file"
+            );
+            let captured = &captured_files[0];
+            assert!(
+                captured
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.ends_with("_2.url")),
+                "{label} shim should skip slots 0 and 1, got {}",
+                captured.display()
+            );
+            let mode = fs::metadata(captured)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{label} captured .url file must be mode 0600");
+            assert_eq!(
+                fs::read_to_string(captured)
+                    .expect("read captured url")
+                    .trim(),
+                expected_url
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shim_guard_and_sandbox_writers_enforce_0700_0600_and_reject_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        create_private_subdir(&bin_dir).expect("create bin dir");
+        install_browser_shims(&bin_dir).expect("install shims");
+        let wrapper = install_macos_auth_exec_wrapper(&bin_dir).expect("install exec wrapper");
+
+        for name in UNIX_BROWSER_SHIM_NAMES
+            .iter()
+            .copied()
+            .chain(std::iter::once("osascript"))
+        {
+            let mode = fs::metadata(bin_dir.join(name))
+                .expect("shim metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "shim {name} must have mode 0700");
+        }
+        assert_eq!(
+            fs::metadata(&wrapper)
+                .expect("wrapper metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let victim = dir.path().join("symlink-victim");
+        let blocked_script = bin_dir.join("blocked-script");
+        symlink(&victim, &blocked_script).expect("create dangling script symlink");
+        let err = write_executable_script(&blocked_script, "#!/bin/sh\nexit 0\n")
+            .expect_err("write_executable_script must reject pre-existing symlink");
+        assert_eq!(err.code, "agent_auth_browser_shim_write_failed");
+        assert!(
+            !victim.exists(),
+            "dangling symlink target must not be created"
+        );
+
+        let guard_root = dir.path().join("guards-ok");
+        create_private_subdir(&guard_root).expect("create guard_root");
+        install_macos_shell_path_guards(&guard_root, None).expect("install shell guards");
+        let zdotdir = guard_root.join("zdotdir");
+        for name in [".zshenv", ".zprofile", ".zshrc", "bash_env.sh"] {
+            let mode = fs::metadata(zdotdir.join(name))
+                .expect("guard metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "shell guard {name} must have mode 0600");
+        }
+
+        let guard_blocked = dir.path().join("guards-blocked");
+        let blocked_zdotdir = guard_blocked.join("zdotdir");
+        create_private_subdir(&blocked_zdotdir).expect("create blocked zdotdir");
+        symlink(&victim, blocked_zdotdir.join(".zshenv")).expect("create .zshenv symlink");
+        let err = install_macos_shell_path_guards(&guard_blocked, None)
+            .expect_err("install_macos_shell_path_guards must reject pre-existing symlink");
+        assert_eq!(err.code, "agent_auth_browser_shim_write_failed");
+        assert!(
+            !victim.exists(),
+            "shell guard symlink target must not be created"
+        );
+
+        let sb_root = dir.path().join("sb-ok");
+        create_private_subdir(&sb_root).expect("create sb_root");
+        let (primary, fallback) =
+            install_macos_sandbox_profiles(&sb_root).expect("install sandbox profiles");
+        for path in [&primary, &fallback] {
+            let mode = fs::metadata(path)
+                .expect("sandbox profile metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "Seatbelt profile {} must be 0600",
+                path.display()
+            );
+        }
+
+        let sb_blocked_primary = dir.path().join("sb-blocked-primary");
+        create_private_subdir(&sb_blocked_primary).expect("create sb_blocked_primary");
+        symlink(&victim, sb_blocked_primary.join("macos-auth-primary.sb"))
+            .expect("create primary symlink");
+        let err = install_macos_sandbox_profiles(&sb_blocked_primary)
+            .expect_err("install_macos_sandbox_profiles must reject primary symlink");
+        assert_eq!(err.code, "agent_auth_browser_shim_write_failed");
+        assert!(
+            !victim.exists(),
+            "primary Seatbelt symlink target must not be created"
+        );
+
+        let sb_blocked_fallback = dir.path().join("sb-blocked-fallback");
+        create_private_subdir(&sb_blocked_fallback).expect("create sb_blocked_fallback");
+        symlink(&victim, sb_blocked_fallback.join("macos-auth-fallback.sb"))
+            .expect("create fallback symlink");
+        let err = install_macos_sandbox_profiles(&sb_blocked_fallback)
+            .expect_err("install_macos_sandbox_profiles must reject fallback symlink");
+        assert_eq!(err.code, "agent_auth_browser_shim_write_failed");
+        assert!(
+            !victim.exists(),
+            "fallback Seatbelt symlink target must not be created"
+        );
+        assert!(
+            !sb_blocked_fallback.join("macos-auth-primary.sb").exists(),
+            "primary profile should be cleaned up when fallback profile creation fails"
+        );
+    }
+
+    #[test]
+    fn browser_bridge_production_code_avoids_raw_fs_write_for_shims_and_profiles() {
+        let source = include_str!("agent_auth_browser_bridge.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("agent_auth_browser_bridge.rs test boundary");
+        assert!(
+            !production.contains("fs::write("),
+            "production code must use create_new(true) private writers instead of fs::write"
+        );
+        assert!(production.contains("umask 077"));
+        assert!(production.contains("set -C"));
+        assert!(production.contains(".create_new(true)"));
     }
 }

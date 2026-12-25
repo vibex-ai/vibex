@@ -2,7 +2,9 @@ use std::{
     collections::{BTreeMap, HashSet},
     error::Error,
     fs,
-    path::Path,
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
 
@@ -16,6 +18,111 @@ const EXPECTED_PAGE_COUNT: i32 = 12;
 const FIT_WIDTH: i32 = 960;
 const ZOOM_WIDTH: i32 = 1440;
 const CACHE_BUDGET_BYTES: usize = 24 * 1024 * 1024;
+static PDF_SPIKE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_PDF_SPIKE_TEMP_ATTEMPTS: usize = 64;
+
+fn create_unique_private_temp(
+    dir: &Path,
+    file_name: &str,
+    seq_counter: &AtomicU64,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_PDF_SPIKE_TEMP_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary PDF preview file in {}",
+            dir.display()
+        ),
+    ))
+}
+
+fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_bytes_atomic_with_seq(
+    path: &Path,
+    bytes: &[u8],
+    seq_counter: &AtomicU64,
+) -> std::io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PDF preview output path must include a file name",
+            )
+        })?;
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (tmp_path, mut file) = create_unique_private_temp(dir, &file_name, seq_counter)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = rename_replacing(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_bytes_atomic_with_seq(path, bytes, &PDF_SPIKE_TEMP_SEQ)
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -239,7 +346,7 @@ pub fn run_pdf_feasibility(
     }
 
     let (fit, fit_rgba) = render_page(&document, 0, FIT_WIDTH)?;
-    fs::write(preview_path.as_ref(), &fit_rgba)?;
+    write_bytes_atomic(preview_path.as_ref(), &fit_rgba)?;
     let (zoom, _) = render_page(&document, 0, ZOOM_WIDTH)?;
     let expected_zoom_height = (fit.height as f64 * ZOOM_WIDTH as f64 / FIT_WIDTH as f64).round();
     let aspect_ratio_preserved = (zoom.height as f64 - expected_zoom_height).abs() <= 1.0;
@@ -460,5 +567,144 @@ mod tests {
         let center = 0_i32;
         let start = (center - 1).max(0);
         assert_eq!(start, 0);
+    }
+
+    fn preview_tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn pdf_spike_atomic_preview_enforces_0600_overwrites_and_cleans_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let preview = dir.path().join("nested").join("preview.rgba");
+
+        write_bytes_atomic(&preview, &[1, 2, 3, 4]).expect("write initial preview");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&preview).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        write_bytes_atomic(&preview, &[9, 8, 7, 6]).expect("overwrite preview");
+        assert_eq!(fs::read(&preview).expect("read preview"), vec![9, 8, 7, 6]);
+        assert!(preview_tmp_entries(preview.parent().unwrap()).is_empty());
+
+        let blocking_dir = dir.path().join("blocked.rgba");
+        fs::create_dir(&blocking_dir).expect("create blocking dir");
+        assert!(write_bytes_atomic(&blocking_dir, &[0, 0, 0, 0]).is_err());
+        assert!(preview_tmp_entries(dir.path()).is_empty());
+        assert!(write_bytes_atomic(Path::new(""), &[0]).is_err());
+
+        let source = include_str!("pdf_spike.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("pdf_spike.rs test boundary");
+        assert!(!production.contains("fs::write("));
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by pdf_spike bare-relative test"]
+    fn pdf_spike_bare_relative_helper() {
+        if std::env::var_os("VIBEX_PDF_SPIKE_BARE_RELATIVE").is_none() {
+            return;
+        }
+        let preview = Path::new("preview.rgba");
+        assert_eq!(preview.parent(), Some(Path::new("")));
+        write_bytes_atomic(preview, &[11, 22, 33, 44]).expect("bare relative preview");
+    }
+
+    #[test]
+    fn pdf_spike_atomic_preview_supports_bare_relative_filename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "pdf_spike::tests::pdf_spike_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_PDF_SPIKE_BARE_RELATIVE", "1")
+            .output()
+            .expect("run pdf_spike bare-relative helper");
+        assert!(
+            output.status.success(),
+            "pdf_spike bare-relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let preview = dir.path().join("preview.rgba");
+        assert_eq!(
+            fs::read(&preview).expect("read preview"),
+            vec![11, 22, 33, 44]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&preview).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(preview_tmp_entries(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdf_spike_atomic_preview_skips_and_rejects_symlink_temp_collisions() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("preview.rgba");
+        let victim = dir.path().join("victim.rgba");
+        let pid = std::process::id();
+
+        let seq = AtomicU64::new(0);
+        symlink(
+            &victim,
+            dir.path().join(format!(".preview.rgba.tmp.{pid}.0")),
+        )
+        .expect("create colliding symlink");
+        write_bytes_atomic_with_seq(&target, &[4, 3, 2, 1], &seq)
+            .expect("should skip symlink slot 0");
+        assert!(
+            !victim.exists(),
+            "dangling temp symlink must not be followed"
+        );
+        assert_eq!(fs::read(&target).expect("read target"), vec![4, 3, 2, 1]);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let exhausted_dir = dir.path().join("exhausted");
+        fs::create_dir(&exhausted_dir).expect("mkdir exhausted");
+        let victim_exhausted = dir.path().join("victim-exhausted.rgba");
+        for slot in 0..MAX_PDF_SPIKE_TEMP_ATTEMPTS {
+            symlink(
+                &victim_exhausted,
+                exhausted_dir.join(format!(".preview.rgba.tmp.{pid}.{slot}")),
+            )
+            .expect("seed symlink collision");
+        }
+        let seq_exhausted = AtomicU64::new(0);
+        let err = write_bytes_atomic_with_seq(
+            &exhausted_dir.join("preview.rgba"),
+            &[1, 2, 3, 4],
+            &seq_exhausted,
+        )
+        .expect_err("exhausted symlink collisions must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!victim_exhausted.exists());
     }
 }

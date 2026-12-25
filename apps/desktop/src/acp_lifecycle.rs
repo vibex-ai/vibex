@@ -1,9 +1,9 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -586,24 +586,92 @@ fn find_binary(name: &str) -> VibexResult<PathBuf> {
         })
 }
 
+const ACP_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ACP_VERSION_STDOUT_BYTES: usize = 64 * 1024;
+const ACP_VERSION_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 fn command_version(binary: &Path) -> VibexResult<String> {
+    command_version_within(binary, ACP_VERSION_PROBE_TIMEOUT)
+}
+
+fn command_version_within(binary: &Path, timeout: Duration) -> VibexResult<String> {
     let mut command = Command::new(binary);
-    command.arg("--version");
     sanitize_inherited_appimage_environment(&mut command);
-    let output = command.output().map_err(|error| {
-        VibexError::process(
-            "acp_version_probe_failed",
-            "ACP executable version probe failed",
-        )
-        .with_diagnostic("error", error.kind().to_string())
-    })?;
-    if !output.status.success() {
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    vibex_core::process_environment::apply_windows_no_window(&mut command);
+
+    let mut child =
+        vibex_core::process_environment::spawn_std_command_with_parent_death_signal(command)
+            .map_err(|error| {
+                VibexError::process(
+                    "acp_version_probe_failed",
+                    "ACP executable version probe failed",
+                )
+                .with_diagnostic("error", error.kind().to_string())
+            })?;
+
+    let stdout_reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let _ = (&mut stdout)
+                .take(MAX_ACP_VERSION_STDOUT_BYTES as u64)
+                .read_to_end(&mut captured);
+            // Drain any remaining bytes so unexpected verbose output never
+            // deadlocks the probe child on a full pipe before exiting.
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+            captured
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = stdout_reader {
+                        let _ = reader.join();
+                    }
+                    return Err(VibexError::process(
+                        "acp_version_probe_failed",
+                        "ACP executable version probe timed out",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(ACP_VERSION_PROBE_POLL_INTERVAL));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
+                return Err(VibexError::process(
+                    "acp_version_probe_failed",
+                    "ACP executable version probe failed while waiting for process",
+                )
+                .with_diagnostic("error", error.kind().to_string()));
+            }
+        }
+    };
+
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
         return Err(VibexError::process(
             "acp_version_probe_failed",
             "ACP executable version probe returned a failure status",
         ));
     }
-    let version = String::from_utf8_lossy(&output.stdout)
+    let version = String::from_utf8_lossy(&stdout)
         .lines()
         .next()
         .unwrap_or("unknown")
@@ -900,5 +968,91 @@ mod tests {
             );
         }
         assert!(report_tmp_entries(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    fn write_test_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write test executable");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+            .expect("chmod test executable");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_version_returns_first_trimmed_line_and_propagates_failures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ok_bin = write_test_executable(
+            dir.path(),
+            "ok-version.sh",
+            "#!/bin/sh\nprintf '  opencode 1.2.3  \\nignored second line\\n'\n",
+        );
+        assert_eq!(command_version(&ok_bin).expect("version"), "opencode 1.2.3");
+
+        let failing_bin =
+            write_test_executable(dir.path(), "fail-version.sh", "#!/bin/sh\nexit 2\n");
+        let err = command_version(&failing_bin).expect_err("non-zero exit must fail");
+        assert_eq!(err.code, "acp_version_probe_failed");
+
+        let missing_err = command_version(&dir.path().join("does-not-exist"))
+            .expect_err("missing binary must fail");
+        assert_eq!(missing_err.code, "acp_version_probe_failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_version_drains_over_128_kib_verbose_output_without_deadlock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let noisy_bin = write_test_executable(
+            dir.path(),
+            "noisy-version.sh",
+            "\
+#!/bin/sh
+printf 'opencode 9.9.9\\n'
+chunk='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+chunk=\"$chunk$chunk$chunk$chunk\"
+i=0
+while [ \"$i\" -lt 768 ]; do
+    printf '%s' \"$chunk\"
+    i=$((i + 1))
+done
+",
+        );
+        let version = command_version_within(&noisy_bin, Duration::from_secs(5))
+            .expect("verbose version output must not pipe-deadlock");
+        assert_eq!(version, "opencode 9.9.9");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_version_within_times_out_hanging_binary_with_probe_failed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hanging_bin =
+            write_test_executable(dir.path(), "hang-version.sh", "#!/bin/sh\nexec sleep 30\n");
+        let started = Instant::now();
+        let err = command_version_within(&hanging_bin, Duration::from_millis(150))
+            .expect_err("hanging binary must time out");
+        assert_eq!(err.code, "acp_version_probe_failed");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hanging version probe was not killed and reaped promptly"
+        );
+    }
+
+    #[test]
+    fn command_version_configures_null_stdin_no_window_pdeathsig_and_bounded_drain() {
+        let source = include_str!("acp_lifecycle.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("acp_lifecycle.rs test boundary");
+        assert!(production.contains("stdin(Stdio::null())"));
+        assert!(production.contains("apply_windows_no_window"));
+        assert!(production.contains("sanitize_inherited_appimage_environment"));
+        assert!(production.contains("spawn_std_command_with_parent_death_signal"));
+        assert!(!production.contains("command.output()"));
     }
 }
