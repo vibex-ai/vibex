@@ -75,13 +75,15 @@ impl PromptTargets {
 impl ImChannelService {
     /// Remembers which chat message a submitted prompt came from.
     pub(super) fn note_prompt_target(&self, correlation: &CorrelationId, target: PromptTarget) {
-        let Ok(mut targets) = self.inner.prompt_targets.lock() else {
-            return;
-        };
-        targets.prune(unix_timestamp_ms());
+        let mut targets = self
+            .inner
+            .prompt_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         targets
             .pending
             .insert(correlation.as_str().to_string(), target);
+        targets.prune(unix_timestamp_ms());
     }
 
     /// Moves a pending target onto the user timeline item it became.
@@ -91,9 +93,11 @@ impl ImChannelService {
         item_id: &str,
         correlation: &str,
     ) {
-        let Ok(mut targets) = self.inner.prompt_targets.lock() else {
-            return;
-        };
+        let mut targets = self
+            .inner
+            .prompt_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(target) = targets.pending.remove(correlation) else {
             return;
         };
@@ -101,6 +105,7 @@ impl ImChannelService {
             (session_id.as_str().to_string(), item_id.to_string()),
             target,
         );
+        targets.prune(unix_timestamp_ms());
     }
 
     fn prompt_target_for(
@@ -108,7 +113,11 @@ impl ImChannelService {
         session_id: &VibexSessionId,
         item_id: &str,
     ) -> Option<PromptTarget> {
-        let targets = self.inner.prompt_targets.lock().ok()?;
+        let targets = self
+            .inner
+            .prompt_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         targets
             .by_item
             .get(&(session_id.as_str().to_string(), item_id.to_string()))
@@ -159,5 +168,142 @@ impl ImChannelService {
                 "IM reaction was not mirrored"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_port::AdministrativeAgent;
+
+    fn test_service() -> (ImChannelService, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-im-reactions-{}",
+            vibex_core::RequestId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let service = ImChannelService::new(ImChannelServiceConfig {
+            db_path: dir.join("im.db"),
+            home_dir: dir.clone(),
+            agent: Arc::new(AdministrativeAgent),
+            telegram_api_base: None,
+            lark_api_base: None,
+            locale: None,
+        })
+        .expect("build ImChannelService");
+        (service, dir)
+    }
+
+    fn sample_target(channel_id: &ImChannelId, idx: usize, created_at_ms: i64) -> PromptTarget {
+        PromptTarget {
+            channel_id: channel_id.clone(),
+            external_chat_id: format!("chat-{idx}"),
+            thread_key: String::new(),
+            external_message_id: format!("msg-{idx}"),
+            created_at_ms,
+        }
+    }
+
+    #[test]
+    fn pending_and_by_item_never_exceed_prompt_target_limit() {
+        let (service, dir) = test_service();
+        let channel_id = ImChannelId::new();
+        let session_id = VibexSessionId::new();
+        let base_ts = unix_timestamp_ms();
+
+        // Insert past PROMPT_TARGET_LIMIT into `pending`: length must never exceed the cap.
+        let total = PROMPT_TARGET_LIMIT + 32;
+        for i in 0..total {
+            let corr = CorrelationId::parse(format!("correlation_pending_{i}"))
+                .expect("valid correlation id");
+            service.note_prompt_target(
+                &corr,
+                sample_target(&channel_id, i, base_ts.saturating_add(i as i64)),
+            );
+            let targets = service
+                .inner
+                .prompt_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                targets.pending.len() <= PROMPT_TARGET_LIMIT,
+                "pending exceeded limit at insert {i}: {}",
+                targets.pending.len()
+            );
+        }
+        {
+            let targets = service
+                .inner
+                .prompt_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(targets.pending.len(), PROMPT_TARGET_LIMIT);
+            assert!(
+                !targets.pending.contains_key("correlation_pending_0"),
+                "oldest pending target must be evicted"
+            );
+            assert!(
+                targets
+                    .pending
+                    .contains_key(&format!("correlation_pending_{}", total - 1)),
+                "newest pending target must be retained"
+            );
+        }
+
+        // Now bind more than PROMPT_TARGET_LIMIT items into `by_item`: length must never exceed the cap.
+        for i in 0..total {
+            let corr_str = format!("correlation_bind_{i}");
+            let corr = CorrelationId::parse(corr_str.clone()).expect("valid correlation id");
+            service.note_prompt_target(
+                &corr,
+                sample_target(&channel_id, i, base_ts.saturating_add((total + i) as i64)),
+            );
+            service.bind_prompt_item(&session_id, &format!("item-{i}"), &corr_str);
+            let targets = service
+                .inner
+                .prompt_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                targets.by_item.len() <= PROMPT_TARGET_LIMIT,
+                "by_item exceeded limit at bind {i}: {}",
+                targets.by_item.len()
+            );
+        }
+
+        assert!(
+            service.prompt_target_for(&session_id, "item-0").is_none(),
+            "oldest bound item must be evicted"
+        );
+        let newest = service
+            .prompt_target_for(&session_id, &format!("item-{}", total - 1))
+            .expect("newest bound item must remain retrievable");
+        assert_eq!(newest.external_message_id, format!("msg-{}", total - 1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_targets_recover_from_poisoned_mutex() {
+        let (service, dir) = test_service();
+        let channel_id = ImChannelId::new();
+        let session_id = VibexSessionId::new();
+
+        let inner = Arc::clone(&service.inner);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = inner.prompt_targets.lock().expect("lock before poison");
+            panic!("poison prompt_targets mutex");
+        }));
+        assert!(service.inner.prompt_targets.lock().is_err());
+
+        let corr = CorrelationId::parse("correlation_after_poison").expect("valid correlation id");
+        service.note_prompt_target(&corr, sample_target(&channel_id, 7, unix_timestamp_ms()));
+        service.bind_prompt_item(&session_id, "item-after-poison", corr.as_str());
+        let recovered = service
+            .prompt_target_for(&session_id, "item-after-poison")
+            .expect("prompt target operations must recover poisoned mutex");
+        assert_eq!(recovered.external_message_id, "msg-7");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

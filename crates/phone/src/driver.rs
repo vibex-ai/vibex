@@ -242,10 +242,12 @@ impl MockPhoneDriver {
         driver
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, MockPhoneState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn insert_device(&self, device: MockDevice) {
-        self.state
-            .lock()
-            .unwrap()
+        self.lock_state()
             .devices
             .insert(device.info.device_id.clone(), device);
     }
@@ -256,7 +258,7 @@ impl MockPhoneDriver {
         control_state: PhoneControlState,
         bump_epoch: bool,
     ) {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         if let Some(device) = guard.devices.get_mut(device_id) {
             device.info.control_state = control_state;
             device.status.control_state = control_state;
@@ -272,7 +274,7 @@ impl MockPhoneDriver {
         screen_on: Option<bool>,
         device_locked: Option<bool>,
     ) {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         if let Some(device) = guard.devices.get_mut(device_id) {
             device.status.screen_on = screen_on;
             device.status.device_locked = device_locked;
@@ -280,7 +282,7 @@ impl MockPhoneDriver {
     }
 
     pub fn set_act_failure(&self, device_id: &str, error: Option<PhoneError>) {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         match error {
             Some(err) => {
                 guard.act_failures.insert(device_id.to_string(), err);
@@ -292,7 +294,7 @@ impl MockPhoneDriver {
     }
 
     pub fn set_launch_failure(&self, device_id: &str, error: Option<PhoneError>) {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         match error {
             Some(err) => {
                 guard.launch_failures.insert(device_id.to_string(), err);
@@ -304,25 +306,25 @@ impl MockPhoneDriver {
     }
 
     pub fn recorded_actions(&self) -> Vec<(String, PhoneActRequest)> {
-        self.state.lock().unwrap().recorded_actions.clone()
+        self.lock_state().recorded_actions.clone()
     }
 
     pub fn ended_sessions(&self) -> Vec<String> {
-        self.state.lock().unwrap().ended_sessions.clone()
+        self.lock_state().ended_sessions.clone()
     }
 }
 
 #[async_trait]
 impl PhoneDriver for MockPhoneDriver {
     async fn list_devices(&self) -> PhoneResult<Vec<PhoneDeviceInfo>> {
-        let guard = self.state.lock().unwrap();
+        let guard = self.lock_state();
         let mut devices: Vec<_> = guard.devices.values().map(|d| d.info.clone()).collect();
         devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         Ok(devices)
     }
 
     async fn status(&self, device_id: &str) -> PhoneResult<PhoneStatusSnapshot> {
-        let guard = self.state.lock().unwrap();
+        let guard = self.lock_state();
         let device = guard
             .devices
             .get(device_id)
@@ -338,7 +340,7 @@ impl PhoneDriver for MockPhoneDriver {
         device_id: &str,
         request: PhoneListAppsRequest,
     ) -> PhoneResult<Vec<PhoneAppEntry>> {
-        let guard = self.state.lock().unwrap();
+        let guard = self.lock_state();
         let device = guard
             .devices
             .get(device_id)
@@ -366,7 +368,7 @@ impl PhoneDriver for MockPhoneDriver {
         device_id: &str,
         request: PhoneLaunchAppRequest,
     ) -> PhoneResult<PhoneLaunchAppResult> {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         if let Some(error) = guard.launch_failures.get(device_id).cloned() {
             return Err(error);
         }
@@ -405,7 +407,7 @@ impl PhoneDriver for MockPhoneDriver {
         device_id: &str,
         _request: PhoneTakeUserAppRequest,
     ) -> PhoneResult<PhoneTakeUserAppResult> {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         let device = guard
             .devices
             .get_mut(device_id)
@@ -457,7 +459,7 @@ impl PhoneDriver for MockPhoneDriver {
         device_id: &str,
         request: PhonePresentToUserRequest,
     ) -> PhoneResult<PhonePresentToUserResult> {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         let device = guard
             .devices
             .get_mut(device_id)
@@ -497,7 +499,7 @@ impl PhoneDriver for MockPhoneDriver {
         device_id: &str,
         request: PhoneObserveRequest,
     ) -> PhoneResult<PhoneObserveResult> {
-        let guard = self.state.lock().unwrap();
+        let guard = self.lock_state();
         let device = guard
             .devices
             .get(device_id)
@@ -535,7 +537,7 @@ impl PhoneDriver for MockPhoneDriver {
     }
 
     async fn act(&self, device_id: &str, request: PhoneActRequest) -> PhoneResult<PhoneActResult> {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         if let Some(error) = guard.act_failures.get(device_id).cloned() {
             return Err(error);
         }
@@ -601,7 +603,7 @@ impl PhoneDriver for MockPhoneDriver {
         device_id: &str,
         request: PhoneHandoffRequest,
     ) -> PhoneResult<PhoneHandoffResult> {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         let device = guard
             .devices
             .get_mut(device_id)
@@ -646,7 +648,7 @@ impl PhoneDriver for MockPhoneDriver {
         device_id: &str,
         _request: PhoneSessionEndRequest,
     ) -> PhoneResult<PhoneSessionEndResult> {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         let device = guard
             .devices
             .get_mut(device_id)
@@ -670,7 +672,7 @@ impl PhoneDriver for MockPhoneDriver {
     }
 
     async fn ocr_status(&self, device_id: &str) -> PhoneResult<PhoneOcrStatus> {
-        let guard = self.state.lock().unwrap();
+        let guard = self.lock_state();
         if !guard.devices.contains_key(device_id) {
             return Err(PhoneError::new(codes::DEVICE_NOT_FOUND, "device not found"));
         }
@@ -686,7 +688,7 @@ impl PhoneDriver for MockPhoneDriver {
         device_id: &str,
         request: PhoneStreamStartRequest,
     ) -> PhoneResult<PhoneStreamResult> {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         let device = guard
             .devices
             .get(device_id)
@@ -715,7 +717,7 @@ impl PhoneDriver for MockPhoneDriver {
     }
 
     async fn stream_stop(&self, device_id: &str) -> PhoneResult<PhoneStreamResult> {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.lock_state();
         let previous = guard.active_streams.remove(device_id);
         Ok(PhoneStreamResult {
             ok: true,
@@ -726,5 +728,34 @@ impl PhoneDriver for MockPhoneDriver {
             skip_unchanged: previous.as_ref().map(|p| p.skip_unchanged).unwrap_or(true),
             stopped: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mock_phone_driver_recovers_from_poisoned_mutex() {
+        let driver = Arc::new(MockPhoneDriver::with_default_device("dev-1", "Pixel 9"));
+        let poisoned = Arc::clone(&driver);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.state.lock().unwrap();
+            panic!("poison mock phone driver state");
+        })
+        .join();
+        assert!(driver.state.lock().is_err());
+
+        let devices = driver
+            .list_devices()
+            .await
+            .expect("list_devices must recover poisoned state");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device_id, "dev-1");
+        let status = driver
+            .status("dev-1")
+            .await
+            .expect("status must recover poisoned state");
+        assert!(status.ready);
     }
 }

@@ -43,20 +43,83 @@ impl ForgejoForgeProvider {
         &self,
         host: &str,
         args: Vec<String>,
+        ctx: &ForgeCallContext,
         is_write: bool,
     ) -> ForgeResult<CliOutput> {
+        if let Some(reset_at) = self
+            .breaker
+            .active_reset_at_ms(host, ctx.account_login.as_deref())
+        {
+            return Err(ForgeError::RateLimited {
+                host: host.to_string(),
+                reset_at_ms: Some(reset_at),
+                detail: "rate-limit circuit breaker active".to_string(),
+            });
+        }
         let req = CliRequest::new("tea", args).with_host(host);
         let out = self.runner.run(req).await?;
         if out.success() {
-            Ok(out)
-        } else {
-            Err(ForgeError::CommandFailed {
-                exit_code: out.exit_code,
-                message: redact_text(out.stderr.trim()),
-                definitely_not_executed: !is_write,
-            })
+            self.breaker
+                .record_success(host, ctx.account_login.as_deref());
+            return Ok(out);
         }
+        let combined = format!("{}\n{}", out.stderr, out.stdout);
+        if let Some((explicit_reset, secondary)) =
+            crate::rate_limit::detect_rate_limit_signal(&combined)
+        {
+            let reset_at = self.breaker.record_rate_limit(
+                host,
+                ctx.account_login.as_deref(),
+                explicit_reset,
+                secondary,
+            );
+            return Err(ForgeError::RateLimited {
+                host: host.to_string(),
+                reset_at_ms: Some(reset_at),
+                detail: redact_text(out.stderr.trim()),
+            });
+        }
+        Err(ForgeError::CommandFailed {
+            exit_code: out.exit_code,
+            message: redact_text(out.stderr.trim()),
+            definitely_not_executed: !is_write,
+        })
     }
+}
+
+fn tea_logins_output_mentions_host(stdout: &str, host: &str) -> bool {
+    let needle = host.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack = stdout.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(rel) = haystack[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '/' | '|' | '"' | '\''));
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ':' | '/' | '|' | '"' | '\''));
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        search_from = start + step;
+    }
+    false
+}
+
+fn parse_tea_json_list(stdout: &str) -> ForgeResult<Vec<Value>> {
+    if stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<Value>>(stdout)
+        .map_err(|e| ForgeError::ParseError(format!("invalid tea JSON: {e}")))
 }
 
 #[async_trait]
@@ -121,11 +184,8 @@ impl ForgeProvider for ForgejoForgeProvider {
                 CliRequest::new("tea", vec!["logins".into(), "list".into()]).with_timeout_ms(5_000),
             )
             .await?;
-        let authenticated = logins.success()
-            && logins
-                .stdout
-                .to_ascii_lowercase()
-                .contains(&host.to_ascii_lowercase());
+        let authenticated =
+            logins.success() && tea_logins_output_mentions_host(&logins.stdout, host);
         Ok(ForgeReadiness {
             kind: self.kind,
             host: host.to_string(),
@@ -161,7 +221,7 @@ impl ChangeRequestProvider for ForgejoForgeProvider {
         &self,
         repo: &ForgeRepoRef,
         query: &ChangeRequestListQuery,
-        _ctx: &ForgeCallContext,
+        ctx: &ForgeCallContext,
     ) -> ForgeResult<ChangeRequestPage> {
         let state = query.state.as_deref().unwrap_or("open");
         let args = vec![
@@ -176,8 +236,8 @@ impl ChangeRequestProvider for ForgejoForgeProvider {
             "--limit".to_string(),
             query.limit.clamp(1, 50).to_string(),
         ];
-        let out = self.run_tea(&repo.host, args, false).await?;
-        let arr: Vec<Value> = serde_json::from_str(&out.stdout).unwrap_or_default();
+        let out = self.run_tea(&repo.host, args, ctx, false).await?;
+        let arr = parse_tea_json_list(&out.stdout)?;
         let items = arr
             .iter()
             .filter_map(|v| {
@@ -219,7 +279,9 @@ impl ChangeRequestProvider for ForgejoForgeProvider {
             items,
             next_cursor: None,
             stale: false,
-            rate_limit_reset_at_ms: None,
+            rate_limit_reset_at_ms: self
+                .breaker
+                .active_reset_at_ms(&repo.host, ctx.account_login.as_deref()),
         })
     }
 
@@ -329,7 +391,7 @@ impl ChangeRequestProvider for ForgejoForgeProvider {
             "--description".to_string(),
             body,
         ];
-        self.run_tea(&input.repo.host, args, true).await?;
+        self.run_tea(&input.repo.host, args, ctx, true).await?;
         Ok(RemoteWriteOutcome {
             entity_number: None,
             html_url: None,
@@ -340,7 +402,7 @@ impl ChangeRequestProvider for ForgejoForgeProvider {
     async fn submit_review(
         &self,
         input: &SubmitReviewInput,
-        _ctx: &ForgeCallContext,
+        ctx: &ForgeCallContext,
     ) -> ForgeResult<RemoteWriteOutcome> {
         if input.event == ReviewEvent::Approve && !input.human_confirmed {
             return Err(ForgeError::PolicyRejected(
@@ -358,9 +420,10 @@ impl ChangeRequestProvider for ForgejoForgeProvider {
             input.pr_number.to_string(),
             "--repo".to_string(),
             input.repo.full_name(),
+            "--".to_string(),
             input.body.clone(),
         ];
-        self.run_tea(&input.repo.host, args, true).await?;
+        self.run_tea(&input.repo.host, args, ctx, true).await?;
         Ok(RemoteWriteOutcome {
             entity_number: Some(input.pr_number),
             html_url: None,
@@ -371,7 +434,7 @@ impl ChangeRequestProvider for ForgejoForgeProvider {
     async fn merge_change_request(
         &self,
         input: &MergeChangeRequestInput,
-        _ctx: &ForgeCallContext,
+        ctx: &ForgeCallContext,
     ) -> ForgeResult<RemoteWriteOutcome> {
         if input.expected_head_sha.trim().is_empty() {
             return Err(ForgeError::PolicyRejected(
@@ -387,7 +450,7 @@ impl ChangeRequestProvider for ForgejoForgeProvider {
             "--style".to_string(),
             input.method.as_str().to_string(),
         ];
-        self.run_tea(&input.repo.host, args, true).await?;
+        self.run_tea(&input.repo.host, args, ctx, true).await?;
         Ok(RemoteWriteOutcome {
             entity_number: Some(input.pr_number),
             html_url: None,
@@ -409,9 +472,10 @@ impl ChangeRequestProvider for ForgejoForgeProvider {
             input.entity_number.to_string(),
             "--repo".to_string(),
             input.repo.full_name(),
+            "--".to_string(),
             body,
         ];
-        self.run_tea(&input.repo.host, args, true).await?;
+        self.run_tea(&input.repo.host, args, ctx, true).await?;
         Ok(RemoteWriteOutcome {
             entity_number: Some(input.entity_number),
             html_url: None,
@@ -437,7 +501,7 @@ impl IssueProvider for ForgejoForgeProvider {
         &self,
         repo: &ForgeRepoRef,
         query: &IssueListQuery,
-        _ctx: &ForgeCallContext,
+        ctx: &ForgeCallContext,
     ) -> ForgeResult<IssuePage> {
         let args = vec![
             "issues".to_string(),
@@ -451,8 +515,8 @@ impl IssueProvider for ForgejoForgeProvider {
             "--limit".to_string(),
             query.limit.clamp(1, 50).to_string(),
         ];
-        let out = self.run_tea(&repo.host, args, false).await?;
-        let arr: Vec<Value> = serde_json::from_str(&out.stdout).unwrap_or_default();
+        let out = self.run_tea(&repo.host, args, ctx, false).await?;
+        let arr = parse_tea_json_list(&out.stdout)?;
         let items = arr
             .iter()
             .filter_map(|v| {
@@ -477,7 +541,9 @@ impl IssueProvider for ForgejoForgeProvider {
             items,
             next_cursor: None,
             stale: false,
-            rate_limit_reset_at_ms: None,
+            rate_limit_reset_at_ms: self
+                .breaker
+                .active_reset_at_ms(&repo.host, ctx.account_login.as_deref()),
         })
     }
 
@@ -540,11 +606,369 @@ impl IssueProvider for ForgejoForgeProvider {
             "--description".to_string(),
             body,
         ];
-        self.run_tea(&input.repo.host, args, true).await?;
+        self.run_tea(&input.repo.host, args, ctx, true).await?;
         Ok(RemoteWriteOutcome {
             entity_number: None,
             html_url: None,
             message: Some("Issue created".to_string()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli_runner::MockCliRunner;
+
+    fn sample_repo(host: &str) -> ForgeRepoRef {
+        ForgeRepoRef {
+            kind: ForgeKind::Forgejo,
+            host: host.to_string(),
+            owner: "acme".to_string(),
+            name: "demo".to_string(),
+            remote_name: "origin".to_string(),
+        }
+    }
+
+    fn ok_output(stdout: &str) -> CliOutput {
+        CliOutput {
+            exit_code: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    fn err_output(exit_code: i32, stderr: &str, stdout: &str) -> CliOutput {
+        CliOutput {
+            exit_code: Some(exit_code),
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tea_enforces_rate_limit_breaker_and_fast_fails() {
+        let mock = Arc::new(MockCliRunner::new());
+        let breaker = Arc::new(RateLimitBreaker::new());
+        let provider = ForgejoForgeProvider::new(ForgeKind::Forgejo, mock.clone(), breaker.clone());
+        let repo = sample_repo("codeberg.org");
+        let alice_ctx = ForgeCallContext {
+            account_login: Some("alice".to_string()),
+            ..Default::default()
+        };
+        let bob_ctx = ForgeCallContext {
+            account_login: Some("bob".to_string()),
+            ..Default::default()
+        };
+
+        mock.push_match(
+            |req| req.program == "tea" && req.args.first().map(String::as_str) == Some("pulls"),
+            Ok(err_output(
+                1,
+                "HTTP 429 Too Many Requests. Retry-After: 45",
+                "",
+            )),
+        );
+        mock.push_match(
+            |req| req.program == "tea" && req.args.first().map(String::as_str) == Some("issues"),
+            Ok(ok_output("[]")),
+        );
+
+        let pr_query = ChangeRequestListQuery {
+            workspace_id: None,
+            repo: Some(repo.clone()),
+            state: Some("open".to_string()),
+            author: None,
+            review_requested: false,
+            search: None,
+            limit: 10,
+            cursor: None,
+        };
+        let err = provider
+            .list_change_requests(&repo, &pr_query, &alice_ctx)
+            .await
+            .expect_err("rate limit stderr must trip breaker");
+        let reset_at = match err {
+            ForgeError::RateLimited {
+                host,
+                reset_at_ms: Some(reset),
+                ..
+            } => {
+                assert_eq!(host, "codeberg.org");
+                reset
+            }
+            other => panic!("expected RateLimited with reset_at_ms, got {other:?}"),
+        };
+        assert_eq!(
+            breaker.active_reset_at_ms("codeberg.org", Some("alice")),
+            Some(reset_at)
+        );
+        assert_eq!(mock.recorded_requests().len(), 1);
+
+        // Subsequent call for alice fast-fails without invoking the CLI runner.
+        let issue_query = IssueListQuery {
+            workspace_id: None,
+            repo: Some(repo.clone()),
+            state: Some("open".to_string()),
+            author: None,
+            assignee: None,
+            label: None,
+            search: None,
+            limit: 10,
+            cursor: None,
+        };
+        let fast_fail = provider
+            .list_issues(&repo, &issue_query, &alice_ctx)
+            .await
+            .expect_err("open breaker must fast-fail");
+        assert!(matches!(
+            fast_fail,
+            ForgeError::RateLimited {
+                reset_at_ms: Some(ts),
+                ref detail,
+                ..
+            } if ts == reset_at && detail.contains("circuit breaker active")
+        ));
+        assert_eq!(
+            mock.recorded_requests().len(),
+            1,
+            "fast-fail must not execute tea subprocess"
+        );
+
+        // Another account is unaffected and succeeds cleanly.
+        let bob_page = provider
+            .list_issues(&repo, &issue_query, &bob_ctx)
+            .await
+            .expect("bob should not be blocked by alice's breaker");
+        assert!(bob_page.items.is_empty());
+        assert_eq!(bob_page.rate_limit_reset_at_ms, None);
+        assert_eq!(mock.recorded_requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn submit_review_and_post_comment_insert_double_dash_before_leading_hyphen_body() {
+        let mock = Arc::new(MockCliRunner::new());
+        let breaker = Arc::new(RateLimitBreaker::new());
+        let provider = ForgejoForgeProvider::new(ForgeKind::Forgejo, mock.clone(), breaker);
+        let repo = sample_repo("codeberg.org");
+
+        mock.push_match(
+            |req| req.args.first().map(String::as_str) == Some("pulls"),
+            Ok(ok_output("")),
+        );
+        mock.push_match(
+            |req| req.args.first().map(String::as_str) == Some("comment"),
+            Ok(ok_output("")),
+        );
+
+        let review_body = "- Fixed race condition\n- Added regression tests".to_string();
+        provider
+            .submit_review(
+                &SubmitReviewInput {
+                    repo: repo.clone(),
+                    pr_number: 17,
+                    event: ReviewEvent::Comment,
+                    body: review_body.clone(),
+                    human_confirmed: false,
+                    include_local_drafts: false,
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("submit_review should succeed");
+
+        let comment_body = "- Looks good to merge".to_string();
+        provider
+            .post_comment(
+                &PostCommentInput {
+                    repo: repo.clone(),
+                    entity_kind: ForgeEntityKind::Pr,
+                    entity_number: 17,
+                    body: comment_body.clone(),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("post_comment should succeed");
+
+        let recorded = mock.recorded_requests();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0].args,
+            vec![
+                "pulls",
+                "comment",
+                "17",
+                "--repo",
+                "acme/demo",
+                "--",
+                review_body.as_str(),
+            ]
+        );
+        assert_eq!(
+            recorded[1].args,
+            vec![
+                "comment",
+                "17",
+                "--repo",
+                "acme/demo",
+                "--",
+                comment_body.as_str(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_endpoints_return_parse_error_on_malformed_json_and_accept_empty_stdout() {
+        let mock = Arc::new(MockCliRunner::new());
+        let breaker = Arc::new(RateLimitBreaker::new());
+        let provider = ForgejoForgeProvider::new(ForgeKind::Forgejo, mock.clone(), breaker);
+        let repo = sample_repo("codeberg.org");
+        let ctx = ForgeCallContext::default();
+        let pr_query = ChangeRequestListQuery {
+            workspace_id: None,
+            repo: Some(repo.clone()),
+            state: Some("open".to_string()),
+            author: None,
+            review_requested: false,
+            search: None,
+            limit: 10,
+            cursor: None,
+        };
+        let issue_query = IssueListQuery {
+            workspace_id: None,
+            repo: Some(repo.clone()),
+            state: Some("open".to_string()),
+            author: None,
+            assignee: None,
+            label: None,
+            search: None,
+            limit: 10,
+            cursor: None,
+        };
+
+        mock.push_match(
+            |req| req.args.first().map(String::as_str) == Some("pulls"),
+            Ok(ok_output("   \n")),
+        );
+        mock.push_match(
+            |req| req.args.first().map(String::as_str) == Some("pulls"),
+            Ok(ok_output("{not-a-json-array")),
+        );
+        mock.push_match(
+            |req| req.args.first().map(String::as_str) == Some("issues"),
+            Ok(ok_output("")),
+        );
+        mock.push_match(
+            |req| req.args.first().map(String::as_str) == Some("issues"),
+            Ok(ok_output("invalid-json")),
+        );
+
+        let empty_prs = provider
+            .list_change_requests(&repo, &pr_query, &ctx)
+            .await
+            .expect("whitespace stdout should yield empty PR page");
+        assert!(empty_prs.items.is_empty());
+
+        let bad_prs = provider
+            .list_change_requests(&repo, &pr_query, &ctx)
+            .await
+            .expect_err("malformed PR JSON must fail with ParseError");
+        assert!(matches!(bad_prs, ForgeError::ParseError(_)));
+
+        let empty_issues = provider
+            .list_issues(&repo, &issue_query, &ctx)
+            .await
+            .expect("empty stdout should yield empty issue page");
+        assert!(empty_issues.items.is_empty());
+
+        let bad_issues = provider
+            .list_issues(&repo, &issue_query, &ctx)
+            .await
+            .expect_err("malformed issue JSON must fail with ParseError");
+        assert!(matches!(bad_issues, ForgeError::ParseError(_)));
+    }
+
+    #[test]
+    fn host_boundary_matcher_rejects_partial_domains_and_accepts_exact_hosts() {
+        assert!(tea_logins_output_mentions_host(
+            "| main | https://git.io | alice | true |",
+            "git.io"
+        ));
+        assert!(tea_logins_output_mentions_host(
+            "| main | https://GIT.IO:3000/org | alice |",
+            "git.io"
+        ));
+        assert!(tea_logins_output_mentions_host("|git.io|", "git.io"));
+        assert!(tea_logins_output_mentions_host("\"git.io\"", "git.io"));
+        assert!(tea_logins_output_mentions_host("'git.io'", "git.io"));
+        assert!(tea_logins_output_mentions_host("git.io", "git.io"));
+        assert!(tea_logins_output_mentions_host(
+            "| decoy | https://notgit.io |\n| real | https://git.io |",
+            "git.io"
+        ));
+
+        for non_match in [
+            "| a | https://notgit.io | alice |",
+            "| b | https://sub.git.io | alice |",
+            "| c | https://my-git.io | alice |",
+            "| d | https://git.io.evil.com | alice |",
+            "| e | https://git.io-evil.com | alice |",
+            "| f | https://git.io2 | alice |",
+        ] {
+            assert!(
+                !tea_logins_output_mentions_host(non_match, "git.io"),
+                "must not match substring host in: {non_match}"
+            );
+        }
+        assert!(!tea_logins_output_mentions_host("https://git.io", ""));
+        assert!(!tea_logins_output_mentions_host("https://git.io", "   "));
+    }
+
+    #[tokio::test]
+    async fn probe_readiness_uses_host_boundary_matching() {
+        let mock = Arc::new(MockCliRunner::new());
+        let breaker = Arc::new(RateLimitBreaker::new());
+        let provider = ForgejoForgeProvider::new(ForgeKind::Forgejo, mock.clone(), breaker);
+
+        // First probe: only substring decoy hosts appear -> not authenticated.
+        mock.push_match(
+            |req| req.args == vec!["--version"],
+            Ok(ok_output("Version: 0.9.2")),
+        );
+        mock.push_match(
+            |req| req.args == vec!["logins", "list"],
+            Ok(ok_output(
+                "| decoy1 | https://notgit.io | alice |\n| decoy2 | https://git.io.evil.com | alice |\n",
+            )),
+        );
+        let unauth = provider
+            .probe_readiness("git.io", Some("alice"))
+            .await
+            .expect("probe_readiness should succeed");
+        assert!(!unauth.authenticated);
+        assert!(unauth.diagnostic.is_some());
+
+        // Second probe: decoy followed by exact host with port -> authenticated.
+        mock.push_match(
+            |req| req.args == vec!["--version"],
+            Ok(ok_output("Version: 0.9.2")),
+        );
+        mock.push_match(
+            |req| req.args == vec!["logins", "list"],
+            Ok(ok_output(
+                "| decoy | https://git.io.evil.com | alice |\n| real | https://GIT.IO:3000/ | alice |\n",
+            )),
+        );
+        let auth = provider
+            .probe_readiness("git.io", Some("alice"))
+            .await
+            .expect("probe_readiness should succeed");
+        assert!(auth.authenticated);
+        assert!(auth.diagnostic.is_none());
     }
 }

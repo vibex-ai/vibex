@@ -1609,7 +1609,22 @@ fn meta_path(meta_dir: &Path, job_id: &str) -> PathBuf {
 
 fn write_meta(meta_dir: &Path, meta: &JobMeta) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
-    jobfs::write_private(&meta_path(meta_dir, &meta.job_id), &bytes)
+    let target = meta_path(meta_dir, &meta.job_id);
+    let temporary = meta_dir.join(format!(
+        ".{}.json.{}.tmp",
+        meta.job_id,
+        vibex_core::RequestId::new().as_str()
+    ));
+    if let Err(error) = jobfs::write_private_new(&temporary, &bytes) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temporary, &target) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    jobfs::sync_parent(&target);
+    Ok(())
 }
 
 fn read_meta(meta_dir: &Path, job_id: &str) -> std::io::Result<JobMeta> {
@@ -1797,3 +1812,105 @@ fn materialize(
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod write_meta_tests {
+    use super::*;
+
+    fn scratch_meta_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-worker-meta-{label}-{}",
+            vibex_core::RequestId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch meta dir");
+        dir
+    }
+
+    fn dir_entry_names(dir: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(dir)
+            .expect("read meta dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn write_meta_atomically_updates_existing_file_with_0600_and_leaves_no_tmp() {
+        let meta_dir = scratch_meta_dir("atomic-update");
+        let initial = JobMeta {
+            job_id: "job-atomic-1".to_string(),
+            client: "srv-1".to_string(),
+            manifest_sha256: "abc123".to_string(),
+            created_at_ms: 1_700_000_000_000,
+            pgid: None,
+        };
+        write_meta(&meta_dir, &initial).expect("write initial meta");
+
+        let target = meta_path(&meta_dir, &initial.job_id);
+        let read_initial = read_meta(&meta_dir, &initial.job_id).expect("read initial meta");
+        assert_eq!(read_initial.job_id, initial.job_id);
+        assert_eq!(read_initial.pgid, None);
+        assert_eq!(dir_entry_names(&meta_dir), vec!["job-atomic-1.json"]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&target)
+                .expect("stat initial meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let updated = JobMeta {
+            pgid: Some(4242),
+            ..initial
+        };
+        write_meta(&meta_dir, &updated).expect("atomically overwrite meta");
+
+        let read_updated = read_meta(&meta_dir, &updated.job_id).expect("read updated meta");
+        assert_eq!(read_updated.pgid, Some(4242));
+        assert_eq!(dir_entry_names(&meta_dir), vec!["job-atomic-1.json"]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&target)
+                .expect("stat updated meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&meta_dir);
+    }
+
+    #[test]
+    fn write_meta_cleans_up_temp_file_on_rename_error() {
+        let meta_dir = scratch_meta_dir("rename-fail");
+        let target = meta_path(&meta_dir, "job-blocked");
+        // Replacing a regular file onto an existing directory fails rename().
+        std::fs::create_dir(&target).expect("create blocking directory at target path");
+
+        let meta = JobMeta {
+            job_id: "job-blocked".to_string(),
+            client: "srv-1".to_string(),
+            manifest_sha256: "def456".to_string(),
+            created_at_ms: 1_700_000_000_000,
+            pgid: Some(9001),
+        };
+        let err = write_meta(&meta_dir, &meta).expect_err("rename over directory must fail");
+        assert!(err.raw_os_error().is_some() || err.kind() != std::io::ErrorKind::NotFound);
+
+        let entries = dir_entry_names(&meta_dir);
+        assert_eq!(
+            entries,
+            vec!["job-blocked.json"],
+            "no sibling .tmp files may be left behind after rename failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&meta_dir);
+    }
+}
