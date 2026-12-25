@@ -73,13 +73,13 @@ impl CdpWriter {
     /// no `id` it cannot be matched to the pending command — every command then
     /// dies as a timeout instead of an error, which is exactly how the Windows
     /// panel failed to open a tab while the pipe-based platforms were fine.
-    async fn write_message(&self, payload: &[u8]) -> BrowserResult<()> {
+    async fn write_message(&self, payload: String) -> BrowserResult<()> {
         match self {
             #[cfg(unix)]
             Self::Pipe(stream) => {
                 use tokio::io::AsyncWriteExt;
                 let mut guard = stream.lock().await;
-                guard.write_all(payload).await?;
+                guard.write_all(payload.as_bytes()).await?;
                 guard.write_all(&[0u8]).await?;
                 guard.flush().await?;
                 Ok(())
@@ -89,7 +89,7 @@ impl CdpWriter {
                 let mut guard = sink.lock().await;
                 guard
                     .send(tokio_tungstenite::tungstenite::Message::Text(
-                        String::from_utf8_lossy(payload).into_owned().into(),
+                        payload.into(),
                     ))
                     .await
                     .map_err(|error| {
@@ -295,7 +295,7 @@ impl CdpConnection {
         if let Some(session_id) = session_id {
             message["sessionId"] = Value::String(session_id.to_string());
         }
-        let encoded = serde_json::to_vec(&message)
+        let encoded = serde_json::to_string(&message)
             .map_err(|error| BrowserError::cdp("cdp_message_encode_failed", error.to_string()))?;
         if encoded.len() > MAX_CDP_MESSAGE_BYTES {
             self.forget(id);
@@ -304,7 +304,7 @@ impl CdpConnection {
                 "the CDP command exceeds the maximum message size",
             ));
         }
-        if let Err(error) = self.inner.writer.write_message(&encoded).await {
+        if let Err(error) = self.inner.writer.write_message(encoded).await {
             self.forget(id);
             return Err(error);
         }
@@ -694,5 +694,53 @@ mod tests {
             .expect("the browser answers");
         assert_eq!(result["ok"], true);
         answer.await.expect("the server task");
+    }
+
+    #[tokio::test]
+    async fn websocket_command_preserves_utf8_payload_without_reencoding() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("a client");
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let frame = socket.next().await.expect("a frame").expect("a message");
+            let text = frame.into_text().expect("a text frame");
+            socket
+                .send(Message::text("{\"id\":1,\"result\":{\"ok\":true}}"))
+                .await
+                .expect("the reply");
+            text
+        });
+
+        let (sink, read) = connect_websocket(&format!("ws://{address}/devtools/browser/utf8"))
+            .await
+            .expect("the client connects");
+        let connection = CdpConnection::from_websocket(sink, read);
+        let result = connection
+            .command(
+                "Runtime.evaluate",
+                json!({ "expression": "'你好 🚀'" }),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("the browser answers");
+        assert_eq!(result["ok"], true);
+
+        let sent = server.await.expect("the server task");
+        assert_eq!(
+            serde_json::from_str::<Value>(&sent).expect("valid utf-8 json"),
+            json!({
+                "id": 1,
+                "method": "Runtime.evaluate",
+                "params": { "expression": "'你好 🚀'" }
+            })
+        );
     }
 }

@@ -9,6 +9,7 @@
 //! its empty transcript once the probe shuts down, and sweeps any orphaned
 //! entries left behind by a crash on the next startup.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +48,8 @@ pub struct PreparedSessionEntry {
 struct PreparedSessionLedgerFile {
     #[serde(default)]
     entries: Vec<PreparedSessionEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owner_pids: BTreeMap<String, u32>,
 }
 
 /// Atomic JSON ledger for hidden ACP discovery/probe sessions.
@@ -85,6 +88,10 @@ impl PreparedSessionLedger {
     /// Records a hidden probe session in the ledger so a crash still leaves a
     /// sweepable trail for the next startup.
     pub fn register(&self, entry: PreparedSessionEntry) {
+        self.register_with_owner_pid(entry, Some(std::process::id()));
+    }
+
+    fn register_with_owner_pid(&self, entry: PreparedSessionEntry, owner_pid: Option<u32>) {
         if entry.native_session_id.trim().is_empty() {
             return;
         }
@@ -92,7 +99,16 @@ impl PreparedSessionLedger {
         let mut file = self.load_file();
         file.entries
             .retain(|existing| existing.native_session_id != entry.native_session_id);
+        match owner_pid {
+            Some(pid) => {
+                file.owner_pids.insert(entry.native_session_id.clone(), pid);
+            }
+            None => {
+                file.owner_pids.remove(&entry.native_session_id);
+            }
+        }
         file.entries.push(entry);
+        prune_orphan_owner_pids(&mut file);
         self.save_file(&file);
     }
 
@@ -110,11 +126,13 @@ impl PreparedSessionLedger {
         let before = file.entries.len();
         file.entries
             .retain(|entry| entry.native_session_id != native_session_id);
-        if file.entries.len() == before {
-            return false;
+        let removed_entry = file.entries.len() != before;
+        let removed_owner_pid = file.owner_pids.remove(native_session_id).is_some();
+        let pruned = prune_orphan_owner_pids(&mut file);
+        if removed_entry || removed_owner_pid || pruned {
+            self.save_file(&file);
         }
-        self.save_file(&file);
-        true
+        removed_entry
     }
 
     /// Marks `native_session_id` finished, removes it from the ledger, and
@@ -134,7 +152,12 @@ impl PreparedSessionLedger {
                 true
             }
         });
+        let removed_owner_pid = file.owner_pids.remove(native_session_id).is_some();
+        let pruned = prune_orphan_owner_pids(&mut file);
         let Some(entry) = removed else {
+            if removed_owner_pid || pruned {
+                self.save_file(&file);
+            }
             return false;
         };
         let deleted = cleanup_entry_transcript(&entry, home_dir);
@@ -169,6 +192,8 @@ impl PreparedSessionLedger {
             }
         });
         let had_entry = removed.is_some();
+        let removed_owner_pid = file.owner_pids.remove(native_session_id).is_some();
+        let pruned = prune_orphan_owner_pids(&mut file);
         let entry = removed.unwrap_or_else(|| PreparedSessionEntry {
             native_session_id: native_session_id.to_string(),
             agent_id: agent_id.to_string(),
@@ -176,7 +201,7 @@ impl PreparedSessionLedger {
             created_at_ms: 0,
         });
         let deleted = cleanup_entry_transcript(&entry, home_dir);
-        if had_entry {
+        if had_entry || removed_owner_pid || pruned {
             self.save_file(&file);
         }
         deleted
@@ -185,25 +210,42 @@ impl PreparedSessionLedger {
     /// Sweeps stale prepared-session entries older than `max_age_ms`, deleting
     /// any safe native probe transcripts left behind by a previous crash.
     ///
+    /// Entries whose recorded owner PID is still alive are skipped so a
+    /// standby or probe session held by a running process is never deleted out
+    /// from under it.
+    ///
     /// Returns the number of stale entries removed from the ledger.
     pub fn sweep_stale(&self, max_age_ms: i64, now_ms: i64, home_dir: Option<&Path>) -> usize {
         let _guard = lock_ledger_io();
         let mut file = self.load_file();
         if file.entries.is_empty() {
+            if !file.owner_pids.is_empty() {
+                file.owner_pids.clear();
+                self.save_file(&file);
+            }
             return 0;
         }
         let mut kept = Vec::with_capacity(file.entries.len());
         let mut swept = 0usize;
         for entry in file.entries {
-            if now_ms.saturating_sub(entry.created_at_ms) >= max_age_ms {
+            let is_old = now_ms.saturating_sub(entry.created_at_ms) >= max_age_ms;
+            let owned_by_live_process = is_old
+                && file
+                    .owner_pids
+                    .get(&entry.native_session_id)
+                    .copied()
+                    .is_some_and(owner_pid_is_alive);
+            if is_old && !owned_by_live_process {
                 let _ = cleanup_entry_transcript(&entry, home_dir);
+                file.owner_pids.remove(&entry.native_session_id);
                 swept += 1;
             } else {
                 kept.push(entry);
             }
         }
-        if swept > 0 {
-            file.entries = kept;
+        file.entries = kept;
+        let pruned = prune_orphan_owner_pids(&mut file);
+        if swept > 0 || pruned {
             self.save_file(&file);
         }
         swept
@@ -262,6 +304,106 @@ impl PreparedSessionLedger {
             let _ = fs::remove_file(&tmp_path);
         }
     }
+}
+
+fn prune_orphan_owner_pids(file: &mut PreparedSessionLedgerFile) -> bool {
+    let before = file.owner_pids.len();
+    let active_ids: HashSet<&str> = file
+        .entries
+        .iter()
+        .map(|entry| entry.native_session_id.as_str())
+        .collect();
+    file.owner_pids
+        .retain(|session_id, _| active_ids.contains(session_id.as_str()));
+    file.owner_pids.len() != before
+}
+
+fn owner_pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/proc").is_dir() {
+            return match fs::metadata(format!("/proc/{pid}")) {
+                Ok(_) => match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(stat) => !stat
+                        .rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.chars().next())
+                        .is_some_and(|state| matches!(state, 'Z' | 'X')),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            };
+        }
+        unix_kill_zero_is_alive(pid)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        unix_kill_zero_is_alive(pid)
+    }
+    #[cfg(windows)]
+    {
+        windows_pid_is_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+#[cfg(unix)]
+fn unix_kill_zero_is_alive(pid: u32) -> bool {
+    if i32::try_from(pid).is_err() {
+        return false;
+    }
+    let pid_arg = pid.to_string();
+    let probe = |program: &str| {
+        std::process::Command::new(program)
+            .args(["-0", &pid_arg])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+    };
+    let Ok(output) = probe("/bin/kill").or_else(|_| probe("kill")) else {
+        return true;
+    };
+    if output.status.success() {
+        return true;
+    }
+    !String::from_utf8_lossy(&output.stderr)
+        .to_ascii_lowercase()
+        .contains("no such process")
+}
+
+#[cfg(windows)]
+fn windows_pid_is_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt as _;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let filter = format!("PID eq {pid}");
+    let Ok(output) = std::process::Command::new("tasklist")
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let needle = format!(",\"{pid}\",");
+    String::from_utf8_lossy(&output.stdout).contains(&needle)
 }
 
 fn cleanup_entry_transcript(entry: &PreparedSessionEntry, home_dir: Option<&Path>) -> bool {
@@ -472,18 +614,24 @@ mod tests {
         fs::create_dir_all(stale_transcript.parent().expect("parent")).expect("mkdir");
         fs::write(&stale_transcript, "{}\n").expect("write");
 
-        ledger.register(PreparedSessionEntry {
-            native_session_id: "stale-1".to_string(),
-            agent_id: "claude".to_string(),
-            transcript_path: Some(stale_transcript.clone()),
-            created_at_ms: 1_000,
-        });
-        ledger.register(PreparedSessionEntry {
-            native_session_id: "fresh-2".to_string(),
-            agent_id: "claude".to_string(),
-            transcript_path: None,
-            created_at_ms: 950_000,
-        });
+        ledger.register_with_owner_pid(
+            PreparedSessionEntry {
+                native_session_id: "stale-1".to_string(),
+                agent_id: "claude".to_string(),
+                transcript_path: Some(stale_transcript.clone()),
+                created_at_ms: 1_000,
+            },
+            Some(u32::MAX),
+        );
+        ledger.register_with_owner_pid(
+            PreparedSessionEntry {
+                native_session_id: "fresh-2".to_string(),
+                agent_id: "claude".to_string(),
+                transcript_path: None,
+                created_at_ms: 950_000,
+            },
+            Some(u32::MAX),
+        );
 
         let swept = ledger.sweep_stale(600_000, 1_000_000, Some(&fake_home));
         assert_eq!(swept, 1);
@@ -491,6 +639,95 @@ mod tests {
         let remaining = ledger.entries();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].native_session_id, "fresh-2");
+    }
+
+    #[test]
+    fn stale_sweep_skips_sessions_owned_by_a_live_process_and_sweeps_legacy_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = PreparedSessionLedger::new(dir.path().join("prepared-sessions.json"));
+        let fake_home = dir.path().join("home");
+        let projects_dir = fake_home.join(".claude").join("projects").join("-proj");
+        fs::create_dir_all(&projects_dir).expect("mkdir");
+
+        let live_transcript = projects_dir.join("live-standby-1.jsonl");
+        let legacy_transcript = projects_dir.join("legacy-orphan-2.jsonl");
+        fs::write(&live_transcript, "{}\n").expect("write live");
+        fs::write(&legacy_transcript, "{}\n").expect("write legacy");
+
+        // `register` records the current live process PID.
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "live-standby-1".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: Some(live_transcript.clone()),
+            created_at_ms: 1_000,
+        });
+        // A legacy entry from before `ownerPids` existed has no recorded PID.
+        ledger.register_with_owner_pid(
+            PreparedSessionEntry {
+                native_session_id: "legacy-orphan-2".to_string(),
+                agent_id: "claude".to_string(),
+                transcript_path: Some(legacy_transcript.clone()),
+                created_at_ms: 1_000,
+            },
+            None,
+        );
+
+        let swept = ledger.sweep_stale(600_000, 1_000_000, Some(&fake_home));
+        assert_eq!(swept, 1);
+        assert!(
+            live_transcript.exists(),
+            "sweep must not delete a transcript owned by a live process"
+        );
+        assert!(!legacy_transcript.exists());
+
+        let loaded = ledger.load_file();
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].native_session_id, "live-standby-1");
+        assert_eq!(
+            loaded.owner_pids.get("live-standby-1"),
+            Some(&std::process::id())
+        );
+        assert!(!loaded.owner_pids.contains_key("legacy-orphan-2"));
+    }
+
+    #[test]
+    fn removal_paths_prune_owner_pids_and_orphan_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = PreparedSessionLedger::new(dir.path().join("prepared-sessions.json"));
+
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "sess-a".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: None,
+            created_at_ms: 1_000,
+        });
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "sess-b".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: None,
+            created_at_ms: 2_000,
+        });
+
+        // Inject an orphan key in owner_pids to verify pruning.
+        let mut corrupted = ledger.load_file();
+        corrupted
+            .owner_pids
+            .insert("orphan-ghost".to_string(), 12_345);
+        ledger.save_file(&corrupted);
+
+        assert!(ledger.unregister("sess-a"));
+        let after_unregister = ledger.load_file();
+        assert!(!after_unregister.owner_pids.contains_key("sess-a"));
+        assert!(!after_unregister.owner_pids.contains_key("orphan-ghost"));
+        assert_eq!(
+            after_unregister.owner_pids.get("sess-b"),
+            Some(&std::process::id())
+        );
+
+        let _ = ledger.finish_and_cleanup("sess-b", None);
+        let after_finish = ledger.load_file();
+        assert!(after_finish.entries.is_empty());
+        assert!(after_finish.owner_pids.is_empty());
     }
 
     #[test]

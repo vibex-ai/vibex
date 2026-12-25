@@ -10,6 +10,36 @@ use crate::{AppUpdateError, AppUpdateResult, InstallMode, UpdateArtifact};
 
 const PENDING_INSTALL_FILE: &str = "pending-install.json";
 
+#[cfg(any(unix, test))]
+const UNIX_RESTART_WAIT_SCRIPT: &str = "i=0; while kill -0 \"$1\" 2>/dev/null; do i=$((i + 1)); if [ \"$i\" -ge 300 ]; then exit 1; fi; sleep 0.1; done; exec \"$2\"";
+
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_RESTART_WAIT_SCRIPT: &str =
+    "Wait-Process -Id $args[0] -Timeout 30 -ErrorAction Stop; Start-Process -FilePath $args[1]";
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const APPIMAGE_PATH_LIST_KEYS: &[&str] = &[
+    "PATH",
+    "LD_LIBRARY_PATH",
+    "GSETTINGS_SCHEMA_DIR",
+    "GST_PLUGIN_SYSTEM_PATH",
+    "GST_PLUGIN_SYSTEM_PATH_1_0",
+    "PERLLIB",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "QT_PLUGIN_PATH",
+    "XDG_DATA_DIRS",
+];
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const APPIMAGE_LAUNCHER_KEYS: &[&str] = &[
+    "APPDIR",
+    "APPIMAGE",
+    "ARGV0",
+    "OWD",
+    "PYTHONDONTWRITEBYTECODE",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallationKind {
     AppImage,
@@ -273,7 +303,7 @@ impl Installation {
         #[cfg(unix)]
         let result = Command::new("sh")
             .arg("-c")
-            .arg("while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec \"$2\"")
+            .arg(UNIX_RESTART_WAIT_SCRIPT)
             .arg("vibex-update-restart")
             .arg(std::process::id().to_string())
             .arg(target)
@@ -290,7 +320,7 @@ impl Installation {
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "Wait-Process -Id $args[0]; Start-Process -FilePath $args[1]",
+                    WINDOWS_RESTART_WAIT_SCRIPT,
                 ])
                 .arg(std::process::id().to_string())
                 .arg(target)
@@ -528,6 +558,67 @@ fn appimage_backup_path(target: &Path) -> AppUpdateResult<PathBuf> {
     Ok(parent.join(format!(".{file_name}.vibex-backup")))
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn retain_host_paths(value: &std::ffi::OsStr, app_dir: &Path) -> Option<std::ffi::OsString> {
+    let paths = std::env::split_paths(value).collect::<Vec<_>>();
+    let retained = paths
+        .iter()
+        .filter(|path| !path.starts_with(app_dir))
+        .cloned()
+        .collect::<Vec<_>>();
+    if retained.len() == paths.len() {
+        return None;
+    }
+    match std::env::join_paths(retained) {
+        Ok(joined) if !joined.is_empty() => Some(joined),
+        _ => Some(std::ffi::OsString::new()),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn sanitize_appimage_env_with(
+    cmd: &mut Command,
+    app_dir: &Path,
+    inherited_value: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    if !app_dir.is_absolute() {
+        return;
+    }
+    for key in APPIMAGE_PATH_LIST_KEYS {
+        let Some(value) = inherited_value(key) else {
+            continue;
+        };
+        let Some(retained) = retain_host_paths(&value, app_dir) else {
+            continue;
+        };
+        if retained.is_empty() {
+            cmd.env_remove(key);
+        } else {
+            cmd.env(key, retained);
+        }
+    }
+    for key in APPIMAGE_LAUNCHER_KEYS {
+        cmd.env_remove(key);
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn sanitize_appimage_env_for_host_launcher(cmd: &mut Command) {
+    let Some(app_dir) = std::env::var_os("APPDIR").map(PathBuf::from) else {
+        return;
+    };
+    sanitize_appimage_env_with(cmd, &app_dir, |key| std::env::var_os(key));
+}
+
+#[cfg(unix)]
+fn reap_detached_child(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("vibex-installer-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 fn launch_system_installer(path: &Path) -> AppUpdateResult<()> {
     #[cfg(target_os = "macos")]
     let result = Command::new("open").arg(path).spawn();
@@ -545,18 +636,30 @@ fn launch_system_installer(path: &Path) -> AppUpdateResult<()> {
         command.spawn()
     };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let result = Command::new("xdg-open").arg(path).spawn();
+    let result = {
+        let mut command = Command::new("xdg-open");
+        command.arg(path);
+        sanitize_appimage_env_for_host_launcher(&mut command);
+        command.spawn()
+    };
     #[cfg(not(any(unix, target_os = "windows")))]
     let result: std::io::Result<std::process::Child> = Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "unsupported platform",
     ));
-    result.map(|_| ()).map_err(|_| {
-        AppUpdateError::new(
+    match result {
+        Ok(child) => {
+            #[cfg(unix)]
+            reap_detached_child(child);
+            #[cfg(not(unix))]
+            let _ = child;
+            Ok(())
+        }
+        Err(_) => Err(AppUpdateError::new(
             "app_update_system_installer_launch_failed",
             "the system installer could not be opened",
-        )
-    })
+        )),
+    }
 }
 
 fn sync_file(path: &Path) -> AppUpdateResult<()> {
@@ -836,5 +939,138 @@ mod tests {
             ),
             Some((InstallationKind::ExternalPackage, "nix"))
         );
+    }
+
+    #[test]
+    fn restart_wait_scripts_are_bounded_to_thirty_seconds() {
+        assert!(UNIX_RESTART_WAIT_SCRIPT.contains("-ge 300"));
+        assert!(UNIX_RESTART_WAIT_SCRIPT.contains("exit 1"));
+        assert!(UNIX_RESTART_WAIT_SCRIPT.contains("exec \"$2\""));
+        assert!(WINDOWS_RESTART_WAIT_SCRIPT.contains("-Timeout 30"));
+        assert!(WINDOWS_RESTART_WAIT_SCRIPT.contains("-ErrorAction Stop"));
+        assert!(WINDOWS_RESTART_WAIT_SCRIPT.contains("Start-Process -FilePath $args[1]"));
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn appimage_host_launcher_sanitization_strips_mount_entries_and_launcher_keys() {
+        use std::collections::BTreeMap;
+        use std::ffi::{OsStr, OsString};
+
+        let app_dir = Path::new("/tmp/.mount_vibex-test");
+        let inherited = BTreeMap::from([
+            (
+                "PATH",
+                OsString::from("/tmp/.mount_vibex-test/usr/bin:/usr/local/bin:/usr/bin"),
+            ),
+            (
+                "LD_LIBRARY_PATH",
+                OsString::from("/tmp/.mount_vibex-test/usr/lib:/opt/host/lib"),
+            ),
+            (
+                "GSETTINGS_SCHEMA_DIR",
+                OsString::from("/tmp/.mount_vibex-test/usr/share/glib-2.0/schemas"),
+            ),
+            (
+                "GST_PLUGIN_SYSTEM_PATH",
+                OsString::from("/tmp/.mount_vibex-test/usr/lib/gstreamer:/usr/lib/gstreamer"),
+            ),
+            (
+                "GST_PLUGIN_SYSTEM_PATH_1_0",
+                OsString::from("/tmp/.mount_vibex-test/usr/lib/gstreamer-1.0"),
+            ),
+            (
+                "QT_PLUGIN_PATH",
+                OsString::from("/tmp/.mount_vibex-test/usr/plugins:/usr/lib/qt/plugins"),
+            ),
+            (
+                "XDG_DATA_DIRS",
+                OsString::from("/tmp/.mount_vibex-test/usr/share:/usr/local/share:/usr/share"),
+            ),
+            ("PYTHONPATH", OsString::from("/opt/host/python")),
+            ("VIBEX_UNRELATED", OsString::from("keep-me")),
+        ]);
+
+        let mut command = Command::new("xdg-open");
+        sanitize_appimage_env_with(&mut command, app_dir, |key| inherited.get(key).cloned());
+
+        let overrides: BTreeMap<OsString, Option<OsString>> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect();
+
+        assert_eq!(
+            overrides.get(OsStr::new("PATH")),
+            Some(&Some(OsString::from("/usr/local/bin:/usr/bin")))
+        );
+        assert_eq!(
+            overrides.get(OsStr::new("LD_LIBRARY_PATH")),
+            Some(&Some(OsString::from("/opt/host/lib")))
+        );
+        assert_eq!(
+            overrides.get(OsStr::new("GSETTINGS_SCHEMA_DIR")),
+            Some(&None)
+        );
+        assert_eq!(
+            overrides.get(OsStr::new("GST_PLUGIN_SYSTEM_PATH")),
+            Some(&Some(OsString::from("/usr/lib/gstreamer")))
+        );
+        assert_eq!(
+            overrides.get(OsStr::new("GST_PLUGIN_SYSTEM_PATH_1_0")),
+            Some(&None)
+        );
+        assert_eq!(
+            overrides.get(OsStr::new("QT_PLUGIN_PATH")),
+            Some(&Some(OsString::from("/usr/lib/qt/plugins")))
+        );
+        assert_eq!(
+            overrides.get(OsStr::new("XDG_DATA_DIRS")),
+            Some(&Some(OsString::from("/usr/local/share:/usr/share")))
+        );
+        assert!(
+            !overrides.contains_key(OsStr::new("PYTHONPATH")),
+            "host-only path lists must not be rewritten"
+        );
+        assert!(!overrides.contains_key(OsStr::new("VIBEX_UNRELATED")));
+        for key in [
+            "APPDIR",
+            "APPIMAGE",
+            "ARGV0",
+            "OWD",
+            "PYTHONDONTWRITEBYTECODE",
+        ] {
+            assert_eq!(overrides.get(OsStr::new(key)), Some(&None), "{key}");
+        }
+
+        // Non-absolute APPDIR values are ignored safely.
+        let mut relative_cmd = Command::new("xdg-open");
+        sanitize_appimage_env_with(&mut relative_cmd, Path::new("relative/appdir"), |key| {
+            inherited.get(key).cloned()
+        });
+        assert_eq!(relative_cmd.get_envs().count(), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn reap_detached_child_does_not_leave_zombie_process() {
+        let child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        reap_detached_child(child);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut reaped = false;
+        while std::time::Instant::now() < deadline {
+            if fs::metadata(format!("/proc/{pid}"))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(reaped, "child {pid} remained unreaped");
     }
 }

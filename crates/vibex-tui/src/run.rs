@@ -46,6 +46,21 @@ pub const INPUT_BATCH_LIMIT: usize = 256;
 /// Wall-clock budget for one input batch.
 pub const INPUT_BATCH_BUDGET: Duration = Duration::from_millis(4);
 
+/// Poll timeout for one iteration of the input batch loop.
+///
+/// Only the initial idle poll (`!dirty && drained == 0`) blocks up to 16ms;
+/// once a frame is already dirty or at least one event has been drained in the
+/// current batch, subsequent polls use a zero timeout so non-dirty events
+/// (such as focus changes, key releases, or mouse moves) never incur a trailing
+/// 16ms stall.
+const fn input_poll_timeout(dirty: bool, drained: usize) -> Duration {
+    if dirty || drained > 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(16)
+    }
+}
+
 /// How the session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitReason {
@@ -135,7 +150,7 @@ fn event_loop(
             let mut drained = 0usize;
             let batch_start = Instant::now();
             while drained < INPUT_BATCH_LIMIT && batch_start.elapsed() < INPUT_BATCH_BUDGET {
-                match event::poll(Duration::from_millis(if dirty { 0 } else { 16 })) {
+                match event::poll(input_poll_timeout(dirty, drained)) {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(error) => {
@@ -8974,5 +8989,13 @@ mod tests {
         .unwrap();
         assert_eq!(app.composer.text(), "a\nhalf-written\ndraft");
         assert_ne!(app.composer.cursor(), app.composer.text().len());
+    }
+
+    #[test]
+    fn input_poll_timeout_is_zero_when_dirty_or_events_already_drained() {
+        assert_eq!(input_poll_timeout(false, 0), Duration::from_millis(16));
+        assert_eq!(input_poll_timeout(true, 0), Duration::ZERO);
+        assert_eq!(input_poll_timeout(false, 1), Duration::ZERO);
+        assert_eq!(input_poll_timeout(true, 3), Duration::ZERO);
     }
 }

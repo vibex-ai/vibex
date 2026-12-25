@@ -19,6 +19,7 @@ use crate::git::{Git, ObjectFormat};
 
 pub const STAGING_REPO_PREFIX: &str = "vibex-snapshot-";
 pub const STAGING_REPO_SUFFIX: &str = ".git";
+const STAGING_OWNER_PID_FILE: &str = "vibex-owner.pid";
 
 pub(crate) struct StagingRepo {
     path: PathBuf,
@@ -38,6 +39,14 @@ impl StagingRepo {
         ));
         let _ = remove_tree(&path);
         let repo = Self { path };
+        // Record the live owning PID before initializing the bare repo so a
+        // concurrent sweep with `Duration::ZERO` never deletes an in-flight
+        // staging repository.
+        fs::create_dir_all(&repo.path)
+            .map_err(|error| io_error("snapshot_staging_failed", &repo.path, &error))?;
+        let owner_pid = repo.path.join(STAGING_OWNER_PID_FILE);
+        fs::write(&owner_pid, format!("{}\n", std::process::id()))
+            .map_err(|error| io_error("snapshot_staging_failed", &owner_pid, &error))?;
         // The alternates only resolve when both stores use one object format.
         let mut init: Vec<std::ffi::OsString> = vec!["init".into(), "--bare".into(), "-q".into()];
         if let Some(flag) = object_format.init_flag() {
@@ -95,11 +104,115 @@ pub fn sweep_stale_staging_repos(staging_root: &Path, min_age: Duration) -> usiz
         if !metadata.is_dir() {
             continue;
         }
-        if is_stale(metadata.modified().ok(), now, min_age) && remove_tree(&entry.path()).is_ok() {
+        if !is_stale(metadata.modified().ok(), now, min_age) {
+            continue;
+        }
+        if staging_repo_has_live_owner(&entry.path()) {
+            continue;
+        }
+        if remove_tree(&entry.path()).is_ok() {
             removed += 1;
         }
     }
     removed
+}
+
+fn staging_repo_has_live_owner(repo_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(repo_path.join(STAGING_OWNER_PID_FILE)) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    owner_pid_is_alive(pid)
+}
+
+fn owner_pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/proc").is_dir() {
+            return match fs::metadata(format!("/proc/{pid}")) {
+                Ok(_) => match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(stat) => !stat
+                        .rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.chars().next())
+                        .is_some_and(|state| matches!(state, 'Z' | 'X')),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            };
+        }
+        unix_kill_zero_is_alive(pid)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        unix_kill_zero_is_alive(pid)
+    }
+    #[cfg(windows)]
+    {
+        windows_pid_is_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+#[cfg(unix)]
+fn unix_kill_zero_is_alive(pid: u32) -> bool {
+    if i32::try_from(pid).is_err() {
+        return false;
+    }
+    let pid_arg = pid.to_string();
+    let probe = |program: &str| {
+        std::process::Command::new(program)
+            .args(["-0", &pid_arg])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+    };
+    let Ok(output) = probe("/bin/kill").or_else(|_| probe("kill")) else {
+        return true;
+    };
+    if output.status.success() {
+        return true;
+    }
+    !String::from_utf8_lossy(&output.stderr)
+        .to_ascii_lowercase()
+        .contains("no such process")
+}
+
+#[cfg(windows)]
+fn windows_pid_is_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt as _;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let filter = format!("PID eq {pid}");
+    let Ok(output) = std::process::Command::new("tasklist")
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let needle = format!(",\"{pid}\",");
+    String::from_utf8_lossy(&output.stdout).contains(&needle)
 }
 
 /// Whether a staging repository last modified at `modified` is at least
@@ -132,5 +245,56 @@ mod tests {
         assert!(!is_stale(Some(now - Duration::from_secs(5)), now, hour));
         assert!(is_stale(None, now, Duration::ZERO));
         assert!(!is_stale(None, now, hour));
+    }
+
+    #[test]
+    fn owner_pid_liveness_distinguishes_self_zero_and_exited_process() {
+        assert!(!owner_pid_is_alive(0));
+        assert!(owner_pid_is_alive(std::process::id()));
+        assert!(!owner_pid_is_alive(u32::MAX));
+    }
+
+    #[test]
+    fn sweep_skips_active_staging_repo_owned_by_live_pid_and_cleans_dead_or_legacy_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_objects = temp.path().join("source-objects");
+        fs::create_dir_all(&source_objects).unwrap();
+
+        let active =
+            StagingRepo::create(temp.path(), "live-1", &source_objects, ObjectFormat::Sha1)
+                .expect("create staging repo");
+        let active_path = active.path().to_path_buf();
+        assert_eq!(
+            fs::read_to_string(active_path.join(STAGING_OWNER_PID_FILE))
+                .unwrap()
+                .trim(),
+            std::process::id().to_string()
+        );
+
+        let dead_owner_repo = temp.path().join(format!(
+            "{STAGING_REPO_PREFIX}dead-owner{STAGING_REPO_SUFFIX}"
+        ));
+        fs::create_dir_all(&dead_owner_repo).unwrap();
+        fs::write(
+            dead_owner_repo.join(STAGING_OWNER_PID_FILE),
+            format!("{}\n", u32::MAX),
+        )
+        .unwrap();
+
+        let legacy_repo = temp
+            .path()
+            .join(format!("{STAGING_REPO_PREFIX}legacy{STAGING_REPO_SUFFIX}"));
+        fs::create_dir_all(&legacy_repo).unwrap();
+
+        assert_eq!(sweep_stale_staging_repos(temp.path(), Duration::ZERO), 2);
+        assert!(
+            active_path.exists(),
+            "sweep must never delete an active staging repo owned by a live process"
+        );
+        assert!(!dead_owner_repo.exists());
+        assert!(!legacy_repo.exists());
+
+        drop(active);
+        assert!(!active_path.exists());
     }
 }
