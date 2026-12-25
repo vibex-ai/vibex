@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -20,8 +29,66 @@ const FORBIDDEN_SOURCE_REFERENCES = [
   "apps/desktop/src/styles.css"
 ];
 
+let atomicWriteSeq = 0;
+
 function fail(message) {
   throw new Error(message);
+}
+
+function resolveTempBaseDir() {
+  const configured = process.env.TMPDIR?.trim();
+  if (configured) {
+    mkdirSync(configured, { recursive: true, mode: 0o700 });
+    return configured;
+  }
+  try {
+    const home = homedir()?.trim();
+    if (home) {
+      const homeTmp = join(home, "tmp");
+      mkdirSync(homeTmp, { recursive: true, mode: 0o700 });
+      return homeTmp;
+    }
+  } catch {
+    // Fall back to os.tmpdir() only if homedir() is unavailable or unwritable.
+  }
+  return tmpdir();
+}
+
+function writeFileAtomic(targetPath, content) {
+  const dir = dirname(targetPath);
+  mkdirSync(dir, { recursive: true });
+  const writeOptions =
+    typeof content === "string"
+      ? { encoding: "utf8", flag: "wx" }
+      : { flag: "wx" };
+  let tempPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = atomicWriteSeq++;
+    const candidate = join(
+      dir,
+      `.${basename(targetPath)}.tmp-${process.pid}-${Date.now()}-${seq}`
+    );
+    try {
+      writeFileSync(candidate, content, writeOptions);
+      tempPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tempPath) {
+    fail(`could not allocate unique temporary file for ${targetPath}`);
+  }
+  try {
+    renameSync(tempPath, targetPath);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
 }
 
 function object(value, label) {
@@ -496,6 +563,42 @@ function selfTest(raw) {
     }
     if (!rejected) fail(`token generator self-test accepted ${label}`);
   }
+
+  const scratchDir = mkdtempSync(join(resolveTempBaseDir(), "vibex-tokens-selftest-"));
+  try {
+    const nestedTarget = join(scratchDir, "nested", "generated_tokens.rs");
+    writeFileAtomic(nestedTarget, "// v1\n");
+    if (readFileSync(nestedTarget, "utf8") !== "// v1\n") {
+      fail("writeFileAtomic self-test did not persist initial file content");
+    }
+    writeFileAtomic(nestedTarget, "// v2\n");
+    if (readFileSync(nestedTarget, "utf8") !== "// v2\n") {
+      fail("writeFileAtomic self-test did not replace file content atomically");
+    }
+    const nestedEntries = readdirSync(dirname(nestedTarget));
+    if (nestedEntries.length !== 1 || nestedEntries[0] !== "generated_tokens.rs") {
+      fail(`writeFileAtomic self-test left unexpected files: ${JSON.stringify(nestedEntries)}`);
+    }
+
+    const dirTarget = join(scratchDir, "occupied-dir");
+    mkdirSync(dirTarget);
+    let renameFailed = false;
+    try {
+      writeFileAtomic(dirTarget, "// should fail\n");
+    } catch {
+      renameFailed = true;
+    }
+    if (!renameFailed) {
+      fail("writeFileAtomic self-test unexpectedly overwrote a directory");
+    }
+    const leftovers = readdirSync(scratchDir).filter((name) => name.includes(".tmp-"));
+    if (leftovers.length > 0) {
+      fail(`writeFileAtomic self-test leaked temp files on error: ${JSON.stringify(leftovers)}`);
+    }
+  } finally {
+    rmSync(scratchDir, { recursive: true, force: true });
+  }
+
   console.log("GPUI token generator negative-case self-test passed");
 }
 
@@ -505,7 +608,7 @@ if (process.argv.includes("--self-test")) {
   selfTest(raw);
 } else if (process.argv.includes("--write")) {
   const generated = generate(raw);
-  writeFileSync(resolve(ROOT, OUTPUT), generated.content);
+  writeFileAtomic(resolve(ROOT, OUTPUT), generated.content);
   console.log(`Wrote ${OUTPUT} from ${SOURCE} (${generated.hash})`);
 } else {
   const generated = generate(raw);

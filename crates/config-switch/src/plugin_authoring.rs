@@ -6,7 +6,9 @@
 //! `docs/specs/surfaces/plugins.md` §6.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -174,11 +176,238 @@ pub fn validate_agent_tool_arguments(schema: &Value, args: &Value) -> VibexResul
     Ok(())
 }
 
+static SCAFFOLD_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct StagingDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("staging dir accessed after disarm")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn inspect_scaffold_target(target_dir: &Path) -> VibexResult<bool> {
+    match fs::symlink_metadata(target_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(VibexError::conflict(
+                    "plugin_scaffold_dir_exists",
+                    format!(
+                        "target path `{}` already exists and is not a directory",
+                        target_dir.display()
+                    ),
+                ));
+            }
+            let mut entries = fs::read_dir(target_dir)
+                .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+            if let Some(entry) = entries.next() {
+                entry.map_err(|err| {
+                    VibexError::storage("plugin_scaffold_failed", err.to_string())
+                })?;
+                return Err(VibexError::conflict(
+                    "plugin_scaffold_dir_exists",
+                    format!(
+                        "target directory `{}` already exists and is not empty",
+                        target_dir.display()
+                    ),
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(VibexError::storage(
+            "plugin_scaffold_failed",
+            err.to_string(),
+        )),
+    }
+}
+
+fn create_unique_staging_dir(parent: &Path, slug: &str) -> VibexResult<StagingDirGuard> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = SCAFFOLD_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".scaffold-{slug}-{pid}-{seq}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(StagingDirGuard::new(candidate)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "plugin_scaffold_failed",
+                    err.to_string(),
+                ));
+            }
+        }
+    }
+    Err(VibexError::storage(
+        "plugin_scaffold_failed",
+        format!(
+            "could not allocate unique staging directory in `{}`",
+            parent.display()
+        ),
+    ))
+}
+
+fn commit_staging_dir(
+    staging_guard: &mut StagingDirGuard,
+    target_dir: &Path,
+    target_existed_empty: bool,
+) -> VibexResult<()> {
+    if target_existed_empty {
+        match fs::symlink_metadata(target_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(VibexError::conflict(
+                        "plugin_scaffold_dir_exists",
+                        format!(
+                            "target path `{}` already exists and is not a directory",
+                            target_dir.display()
+                        ),
+                    ));
+                }
+                match fs::remove_dir(target_dir) {
+                    Ok(()) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
+                        ) =>
+                    {
+                        return Err(VibexError::conflict(
+                            "plugin_scaffold_dir_exists",
+                            format!(
+                                "target directory `{}` already exists and is not empty",
+                                target_dir.display()
+                            ),
+                        ));
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(VibexError::storage(
+                            "plugin_scaffold_failed",
+                            err.to_string(),
+                        ));
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "plugin_scaffold_failed",
+                    err.to_string(),
+                ));
+            }
+        }
+    } else {
+        match fs::symlink_metadata(target_dir) {
+            Ok(_) => {
+                return Err(VibexError::conflict(
+                    "plugin_scaffold_dir_exists",
+                    format!("target path `{}` already exists", target_dir.display()),
+                ));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "plugin_scaffold_failed",
+                    err.to_string(),
+                ));
+            }
+        }
+    }
+
+    match fs::rename(staging_guard.path(), target_dir) {
+        Ok(()) => {
+            staging_guard.disarm();
+            Ok(())
+        }
+        Err(err) => {
+            if target_existed_empty {
+                let _ = fs::create_dir(target_dir);
+            }
+            if matches!(
+                err.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+            ) {
+                Err(VibexError::conflict(
+                    "plugin_scaffold_dir_exists",
+                    format!("target directory `{}` already exists", target_dir.display()),
+                ))
+            } else {
+                Err(VibexError::storage(
+                    "plugin_scaffold_failed",
+                    err.to_string(),
+                ))
+            }
+        }
+    }
+}
+
+fn write_starter_template(
+    dir: &Path,
+    template: PluginStarterTemplate,
+    plugin_id: &PluginId,
+    slug: &str,
+    publisher: &str,
+    display_name: &str,
+    description: &str,
+) -> VibexResult<()> {
+    match template {
+        PluginStarterTemplate::NativeUi => {
+            write_native_ui_starter(dir, plugin_id, slug, publisher, display_name, description)
+        }
+        PluginStarterTemplate::Theme => {
+            write_theme_starter(dir, plugin_id, slug, publisher, display_name, description)
+        }
+        PluginStarterTemplate::McpBundle => {
+            write_mcp_bundle_starter(dir, plugin_id, slug, publisher, display_name, description)
+        }
+    }
+}
+
 impl PluginConfigService {
     /// Scaffolds a validated starter plugin folder (`native-ui`, `theme`, or
     /// `mcp-bundle`) and returns its `plugin_check` report plus pre-seeded AI
     /// authoring prompt.
     pub fn scaffold_plugin(&self, req: PluginScaffoldRequest) -> VibexResult<PluginScaffoldResult> {
+        self.scaffold_plugin_with_writer(req, write_starter_template)
+    }
+
+    fn scaffold_plugin_with_writer<F>(
+        &self,
+        req: PluginScaffoldRequest,
+        write_starter: F,
+    ) -> VibexResult<PluginScaffoldResult>
+    where
+        F: FnOnce(
+            &Path,
+            PluginStarterTemplate,
+            &PluginId,
+            &str,
+            &str,
+            &str,
+            &str,
+        ) -> VibexResult<()>,
+    {
         let slug = req.slug.trim().to_ascii_lowercase();
         if !is_plugin_segment(&slug, 48) {
             return Err(VibexError::validation(
@@ -230,53 +459,23 @@ impl PluginConfigService {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.plugins_root().join("dev"));
         let target_dir = parent.join(&slug);
-        if target_dir.exists() && fs::read_dir(&target_dir).is_ok_and(|mut it| it.next().is_some())
-        {
-            return Err(VibexError::conflict(
-                "plugin_scaffold_dir_exists",
-                format!(
-                    "target directory `{}` already exists and is not empty",
-                    target_dir.display()
-                ),
-            ));
-        }
-        fs::create_dir_all(&target_dir)
+        let target_existed_empty = inspect_scaffold_target(&target_dir)?;
+
+        fs::create_dir_all(&parent)
             .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+        let mut staging_guard = create_unique_staging_dir(&parent, &slug)?;
 
-        match req.template {
-            PluginStarterTemplate::NativeUi => {
-                write_native_ui_starter(
-                    &target_dir,
-                    &plugin_id,
-                    &slug,
-                    &publisher,
-                    &display_name,
-                    &description,
-                )?;
-            }
-            PluginStarterTemplate::Theme => {
-                write_theme_starter(
-                    &target_dir,
-                    &plugin_id,
-                    &slug,
-                    &publisher,
-                    &display_name,
-                    &description,
-                )?;
-            }
-            PluginStarterTemplate::McpBundle => {
-                write_mcp_bundle_starter(
-                    &target_dir,
-                    &plugin_id,
-                    &slug,
-                    &publisher,
-                    &display_name,
-                    &description,
-                )?;
-            }
-        }
+        write_starter(
+            staging_guard.path(),
+            req.template,
+            &plugin_id,
+            &slug,
+            &publisher,
+            &display_name,
+            &description,
+        )?;
 
-        let check_report = self.check_local_plugin(&target_dir)?;
+        let check_report = self.check_local_plugin(staging_guard.path())?;
         if !check_report.valid {
             return Err(VibexError::validation(
                 "plugin_scaffold_invalid",
@@ -287,6 +486,8 @@ impl PluginConfigService {
             .manifest
             .clone()
             .ok_or_else(|| VibexError::validation("plugin_manifest_missing", "manifest missing"))?;
+
+        commit_staging_dir(&mut staging_guard, &target_dir, target_existed_empty)?;
 
         let starter_prompt = format!(
             "Build and refine the Vibex plugin `{display_name}` (`{plugin_id}`) in `{}` using the `vibex-plugin-dev` guidelines. Run `plugin_check` after edits and preview live changes in Vibex.",
@@ -792,5 +993,237 @@ mod tests {
             .expect("publish preview");
         assert_eq!(preview["requiresUserConfirmation"], json!(true));
         assert!(preview["preview"]["archiveSha256"].as_str().is_some());
+    }
+
+    fn has_leftover_staging_dirs(parent: &Path) -> bool {
+        fs::read_dir(parent)
+            .expect("read parent")
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".scaffold-")
+            })
+    }
+
+    #[test]
+    fn scaffold_rejects_existing_regular_file_without_modifying_it() {
+        let dir = home_tmp_dir("vibex-scaffold-file-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+        let service = PluginConfigService::new(&home, &db_path);
+
+        let parent = dir.path().join("plugins");
+        fs::create_dir_all(&parent).expect("parent");
+        let target_file = parent.join("blocked-plugin");
+        fs::write(&target_file, "keep-my-bytes").expect("write file");
+
+        let err = service
+            .scaffold_plugin(PluginScaffoldRequest {
+                template: PluginStarterTemplate::NativeUi,
+                slug: "blocked-plugin".to_owned(),
+                name: "Blocked".to_owned(),
+                publisher: Some("acme".to_owned()),
+                description: None,
+                target_parent_dir: Some(parent.to_string_lossy().into_owned()),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "plugin_scaffold_dir_exists");
+        assert_eq!(
+            fs::read_to_string(&target_file).expect("file preserved"),
+            "keep-my-bytes"
+        );
+        assert!(!has_leftover_staging_dirs(&parent));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scaffold_rejects_broken_and_empty_dir_symlinks_without_traversing() {
+        use std::os::unix::fs::symlink;
+
+        let dir = home_tmp_dir("vibex-scaffold-symlink-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+        let service = PluginConfigService::new(&home, &db_path);
+
+        let parent = dir.path().join("plugins");
+        fs::create_dir_all(&parent).expect("parent");
+
+        // 1. Broken symlink at target_dir.
+        let broken_link = parent.join("broken-link");
+        symlink(dir.path().join("does-not-exist"), &broken_link).expect("broken symlink");
+        let broken_err = service
+            .scaffold_plugin(PluginScaffoldRequest {
+                template: PluginStarterTemplate::Theme,
+                slug: "broken-link".to_owned(),
+                name: "Broken Link".to_owned(),
+                publisher: Some("acme".to_owned()),
+                description: None,
+                target_parent_dir: Some(parent.to_string_lossy().into_owned()),
+            })
+            .unwrap_err();
+        assert_eq!(broken_err.code, "plugin_scaffold_dir_exists");
+        assert!(
+            fs::symlink_metadata(&broken_link)
+                .expect("symlink preserved")
+                .file_type()
+                .is_symlink()
+        );
+
+        // 2. Symlink pointing to an outside empty directory.
+        let external_empty = dir.path().join("external-empty");
+        fs::create_dir_all(&external_empty).expect("external empty");
+        let dir_link = parent.join("dir-link");
+        symlink(&external_empty, &dir_link).expect("dir symlink");
+        let dir_link_err = service
+            .scaffold_plugin(PluginScaffoldRequest {
+                template: PluginStarterTemplate::McpBundle,
+                slug: "dir-link".to_owned(),
+                name: "Dir Link".to_owned(),
+                publisher: Some("acme".to_owned()),
+                description: None,
+                target_parent_dir: Some(parent.to_string_lossy().into_owned()),
+            })
+            .unwrap_err();
+        assert_eq!(dir_link_err.code, "plugin_scaffold_dir_exists");
+        assert!(
+            fs::read_dir(&external_empty)
+                .expect("read external")
+                .next()
+                .is_none(),
+            "symlink target directory must remain completely untouched"
+        );
+        assert!(!has_leftover_staging_dirs(&parent));
+    }
+
+    #[test]
+    fn scaffold_succeeds_for_preexisting_empty_directory() {
+        let dir = home_tmp_dir("vibex-scaffold-empty-dir-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+        let service = PluginConfigService::new(&home, &db_path);
+
+        let parent = dir.path().join("plugins");
+        let empty_target = parent.join("empty-starter");
+        fs::create_dir_all(&empty_target).expect("empty target");
+
+        let res = service
+            .scaffold_plugin(PluginScaffoldRequest {
+                template: PluginStarterTemplate::Theme,
+                slug: "empty-starter".to_owned(),
+                name: "Empty Starter".to_owned(),
+                publisher: Some("acme".to_owned()),
+                description: None,
+                target_parent_dir: Some(parent.to_string_lossy().into_owned()),
+            })
+            .expect("scaffolding into pre-existing empty dir should succeed");
+        assert!(res.check_report.valid);
+        assert!(empty_target.join("vibex-plugin.json").is_file());
+        assert!(!has_leftover_staging_dirs(&parent));
+    }
+
+    #[test]
+    fn scaffold_rolls_back_staging_dir_on_write_or_validation_failure() {
+        let dir = home_tmp_dir("vibex-scaffold-rollback-");
+        let home = dir.path().join("home");
+        let db_path = home.join("vibex.db");
+        fs::create_dir_all(&home).expect("home");
+        let service = PluginConfigService::new(&home, &db_path);
+
+        let parent = dir.path().join("plugins");
+        fs::create_dir_all(&parent).expect("parent");
+
+        // 1. Simulated I/O failure partway through writing starter files.
+        let io_target = parent.join("partial-io");
+        let io_err = service
+            .scaffold_plugin_with_writer(
+                PluginScaffoldRequest {
+                    template: PluginStarterTemplate::NativeUi,
+                    slug: "partial-io".to_owned(),
+                    name: "Partial IO".to_owned(),
+                    publisher: Some("acme".to_owned()),
+                    description: None,
+                    target_parent_dir: Some(parent.to_string_lossy().into_owned()),
+                },
+                |staging_dir, _, _, _, _, _, _| {
+                    fs::write(staging_dir.join("README.md"), "partial\n").unwrap();
+                    Err(VibexError::storage(
+                        "plugin_scaffold_failed",
+                        "simulated disk failure",
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(io_err.code, "plugin_scaffold_failed");
+        assert!(
+            fs::symlink_metadata(&io_target).is_err(),
+            "target_dir must not be created after staged write failure"
+        );
+        assert!(!has_leftover_staging_dirs(&parent));
+
+        // 2. Simulated validation failure (`check_local_plugin` returns invalid report).
+        let invalid_target = parent.join("invalid-check");
+        let invalid_err = service
+            .scaffold_plugin_with_writer(
+                PluginScaffoldRequest {
+                    template: PluginStarterTemplate::Theme,
+                    slug: "invalid-check".to_owned(),
+                    name: "Invalid Check".to_owned(),
+                    publisher: Some("acme".to_owned()),
+                    description: None,
+                    target_parent_dir: Some(parent.to_string_lossy().into_owned()),
+                },
+                |staging_dir, _, _, _, _, _, _| {
+                    fs::write(staging_dir.join("vibex-plugin.json"), "{ invalid json").unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(invalid_err.code, "plugin_scaffold_invalid");
+        assert!(
+            fs::symlink_metadata(&invalid_target).is_err(),
+            "target_dir must not exist after staged validation failure"
+        );
+        assert!(!has_leftover_staging_dirs(&parent));
+
+        // 3. Pre-existing empty target populated concurrently before commit fails with conflict
+        //    without clobbering the concurrent file or leaking staging dir.
+        let raced_target = parent.join("raced-target");
+        fs::create_dir_all(&raced_target).expect("raced target");
+        let raced_err = service
+            .scaffold_plugin_with_writer(
+                PluginScaffoldRequest {
+                    template: PluginStarterTemplate::Theme,
+                    slug: "raced-target".to_owned(),
+                    name: "Raced Target".to_owned(),
+                    publisher: Some("acme".to_owned()),
+                    description: None,
+                    target_parent_dir: Some(parent.to_string_lossy().into_owned()),
+                },
+                |staging_dir, template, plugin_id, slug, publisher, display_name, description| {
+                    write_starter_template(
+                        staging_dir,
+                        template,
+                        plugin_id,
+                        slug,
+                        publisher,
+                        display_name,
+                        description,
+                    )?;
+                    fs::write(raced_target.join("concurrent.txt"), "do-not-overwrite").unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(raced_err.code, "plugin_scaffold_dir_exists");
+        assert_eq!(
+            fs::read_to_string(raced_target.join("concurrent.txt")).unwrap(),
+            "do-not-overwrite"
+        );
+        assert!(!has_leftover_staging_dirs(&parent));
     }
 }

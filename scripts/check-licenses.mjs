@@ -6,9 +6,11 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
+  rmSync,
   writeFileSync
 } from "node:fs";
-import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -50,13 +52,64 @@ function sha256(content) {
   return createHash("sha256").update(content).digest("hex");
 }
 
+const CARGO_METADATA_TIMEOUT_MS = 60_000;
+let atomicWriteSeq = 0;
+
+export function writeFileAtomic(targetPath, content) {
+  const dir = dirname(targetPath);
+  mkdirSync(dir, { recursive: true });
+  const writeOptions =
+    typeof content === "string"
+      ? { encoding: "utf8", flag: "wx" }
+      : { flag: "wx" };
+  let tempPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = atomicWriteSeq++;
+    const candidate = join(
+      dir,
+      `.${basename(targetPath)}.tmp-${process.pid}-${Date.now()}-${seq}`
+    );
+    try {
+      writeFileSync(candidate, content, writeOptions);
+      tempPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tempPath) {
+    throw new Error(`could not allocate unique temporary file for ${targetPath}`);
+  }
+  try {
+    renameSync(tempPath, targetPath);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
+
 function metadata() {
   const result = spawnSync(
     "cargo",
     ["metadata", "--locked", "--format-version", "1"],
-    { cwd: ROOT, encoding: "utf8", maxBuffer: 128 * 1024 * 1024 }
+    {
+      cwd: ROOT,
+      encoding: "utf8",
+      maxBuffer: 128 * 1024 * 1024,
+      timeout: CARGO_METADATA_TIMEOUT_MS,
+      windowsHide: true
+    }
   );
   if (result.error) {
+    if (result.error.code === "ETIMEDOUT") {
+      throw new Error(
+        `cargo metadata timed out after ${CARGO_METADATA_TIMEOUT_MS}ms: ${result.error.message}`
+      );
+    }
     throw new Error(`cargo metadata failed to start: ${result.error.message}`);
   }
   if (result.status !== 0) {
@@ -798,8 +851,7 @@ function generateNotices(runtime, licenses, auditedInputs, policy, unapprovedSel
 function verifyOrWrite(path, content, write, errors) {
   const absolute = join(ROOT, path);
   if (write) {
-    mkdirSync(dirname(absolute), { recursive: true });
-    writeFileSync(absolute, content);
+    writeFileAtomic(absolute, content);
     return;
   }
   if (!existsSync(absolute)) {

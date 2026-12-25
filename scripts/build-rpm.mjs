@@ -14,17 +14,21 @@
 
 import { spawnSync } from "node:child_process";
 import {
+  accessSync,
+  constants as fsConstants,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   writeFileSync
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as nodeZlib from "node:zlib";
 
@@ -33,26 +37,97 @@ import { parseAr } from "./compress-deb.mjs";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_LICENSE = "AGPL-3.0-or-later";
 const DEFAULT_URL = "https://github.com/vibex-ai/vibex";
+const DEFAULT_COMMAND_TIMEOUT_MS = 300_000;
 const HOST_TRIPLES = {
   x64: "x86_64-unknown-linux-gnu",
   arm64: "aarch64-unknown-linux-gnu"
 };
+let atomicStageSeq = 0;
 
 function fail(message) {
   throw new Error(message);
 }
 
-function run(command, args, options = {}) {
+export function resolveTempBaseDir({
+  env = process.env,
+  getHomeDir = homedir,
+  getFallbackTmpDir = tmpdir
+} = {}) {
+  const configured = env?.TMPDIR?.trim();
+  if (configured) {
+    mkdirSync(configured, { recursive: true, mode: 0o700 });
+    return configured;
+  }
+  try {
+    const home = getHomeDir()?.trim();
+    if (home) {
+      const homeTmp = join(home, "tmp");
+      mkdirSync(homeTmp, { recursive: true, mode: 0o700 });
+      accessSync(homeTmp, fsConstants.W_OK);
+      return homeTmp;
+    }
+  } catch {
+    // Fall back to os.tmpdir() only when homedir()/tmp is unavailable or unwritable.
+  }
+  const fallback = getFallbackTmpDir();
+  mkdirSync(fallback, { recursive: true, mode: 0o700 });
+  return fallback;
+}
+
+export function copyFileAtomically(sourcePath, destinationPath) {
+  const outputDirectory = dirname(destinationPath);
+  mkdirSync(outputDirectory, { recursive: true });
+  let stagedPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = atomicStageSeq++;
+    const candidate = join(
+      outputDirectory,
+      `.${basename(destinationPath)}.tmp-${process.pid}-${Date.now()}-${seq}`
+    );
+    try {
+      copyFileSync(sourcePath, candidate, fsConstants.COPYFILE_EXCL);
+      stagedPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!stagedPath) {
+    fail(`could not allocate unique staging file for ${destinationPath}`);
+  }
+  try {
+    if (statSync(stagedPath).size <= 0) {
+      fail(`staged RPM output is empty: ${stagedPath}`);
+    }
+    renameSync(stagedPath, destinationPath);
+  } catch (error) {
+    rmSync(stagedPath, { force: true });
+    throw error;
+  }
+}
+
+export function run(command, args, options = {}) {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
   const result = spawnSync(command, args, {
     cwd: options.cwd ?? ROOT,
     input: options.input,
     encoding: options.encoding ?? "utf8",
     maxBuffer: 1024 * 1024 * 1024,
+    timeout: timeoutMs,
     env: options.env ?? process.env,
     stdio: options.stdio ?? (options.input ? ["pipe", "pipe", "inherit"] : "inherit"),
     windowsHide: true
   });
-  if (result.error) fail(`${command} failed to start: ${result.error.message}`);
+  if (result.error) {
+    if (result.error.code === "ETIMEDOUT") {
+      fail(`${command} ${args.join(" ")} timed out after ${timeoutMs}ms: ${result.error.message}`);
+    }
+    fail(`${command} failed to start: ${result.error.message}`);
+  }
   if (result.status !== 0) fail(`${command} ${args.join(" ")} exited with status ${result.status ?? "unknown"}`);
   return result.stdout ?? "";
 }
@@ -252,7 +327,7 @@ export function buildRpmPackage({
   const outputDirectory = resolve(ROOT, outDir);
   mkdirSync(outputDirectory, { recursive: true });
 
-  const temporary = mkdtempSync(join(tmpdir(), "vibex-rpm-"));
+  const temporary = mkdtempSync(join(resolveTempBaseDir(), "vibex-rpm-"));
   try {
     const staging = join(temporary, "stage");
     mkdirSync(staging, { recursive: true });
@@ -300,8 +375,10 @@ export function buildRpmPackage({
     const built = findBuiltRpm(join(topdir, "RPMS"));
     const destination = join(outputDirectory, `${metadata.name}-${version}-1.${arch}.rpm`);
     // rpmbuild's temporary topdir and the package directory can live on
-    // different filesystems, where rename(2) returns EXDEV.
-    copyFileSync(built, destination);
+    // different filesystems, where rename(2) returns EXDEV. Stage into a unique
+    // sibling file inside outputDirectory first, verify it is non-empty, then
+    // atomically rename into place so destination is never half-written.
+    copyFileAtomically(built, destination);
     rmSync(built, { force: true });
     console.log(`Built ${destination}`);
     return destination;

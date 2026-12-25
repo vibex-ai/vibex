@@ -190,6 +190,8 @@ const DEFAULT_OPENCODE_SMOKE_PROMPT: &str =
     "Reply with a one-line ACP smoke marker and do not edit files.";
 const OPENCODE_ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const OPENCODE_ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
+const OPENCODE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const OPENCODE_VERSION_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
 const OPENCODE_ACP_MODEL_SAMPLE_LIMIT: usize = 5;
 const OPENCODE_ACP_CATEGORY_SAMPLE_LIMIT: usize = 12;
 const OPENCODE_ACP_PERMISSION_DETAIL_LIMIT: usize = 6;
@@ -3428,7 +3430,8 @@ pub async fn run_opencode_acp_smoke(
     let workspace_path = resolve_agent_smoke_workspace("opencode-acp", "direct")
         .map_err(|err| OpenCodeAcpSmokeError::Workspace(err.to_string()))?;
     let prompt = prompt.unwrap_or_else(|| DEFAULT_OPENCODE_SMOKE_PROMPT.to_string());
-    let service = ProviderConfigService::new(temp_smoke_db_path());
+    let _smoke_db_guard = TempSmokeDbGuard::new();
+    let service = ProviderConfigService::new(_smoke_db_guard.path().to_path_buf());
     let profile = service
         .create_acp_profile(AcpProviderProfileCreateRequest {
             agent_id: None,
@@ -3459,7 +3462,7 @@ pub async fn run_opencode_acp_smoke(
             binary_path.display().to_string(),
         ));
     }
-    let provider_version = probe_opencode_version(&binary_path)?;
+    let provider_version = probe_opencode_version(&binary_path).await?;
     let runtime_config = OpenCodeAcpRuntimeConfig::from_acp_config(&config)
         .map_err(|err| OpenCodeAcpSmokeError::Config(err.to_string()))?;
     let runtime_client = OpenCodeAcpClient::new(runtime_config);
@@ -3534,27 +3537,190 @@ impl RedactedAcpProviderConfig {
     }
 }
 
+fn non_empty_env_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let value = value?;
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    Some(PathBuf::from(value))
+}
+
+fn ensure_temp_dir(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        if builder.create(path).is_err() && !path.is_dir() {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::create_dir_all(path).is_err() && !path.is_dir() {
+            return false;
+        }
+    }
+    path.is_dir()
+}
+
+fn resolve_smoke_temp_dir_from(
+    tmpdir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+    fallback: PathBuf,
+) -> PathBuf {
+    if let Some(dir) = non_empty_env_path(tmpdir)
+        && ensure_temp_dir(&dir)
+    {
+        return dir;
+    }
+    if let Some(home_dir) = non_empty_env_path(home).or_else(|| non_empty_env_path(userprofile)) {
+        let home_tmp = home_dir.join("tmp");
+        if ensure_temp_dir(&home_tmp) {
+            return home_tmp;
+        }
+    }
+    let _ = ensure_temp_dir(&fallback);
+    fallback
+}
+
+fn resolve_smoke_temp_dir() -> PathBuf {
+    #[cfg(windows)]
+    let userprofile = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let userprofile = None;
+    resolve_smoke_temp_dir_from(
+        std::env::var_os("TMPDIR"),
+        std::env::var_os("HOME"),
+        userprofile,
+        std::env::temp_dir(),
+    )
+}
+
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut path = db_path.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
 fn temp_smoke_db_path() -> PathBuf {
-    std::env::temp_dir().join(format!(
+    resolve_smoke_temp_dir().join(format!(
         "vibex-acp-opencode-smoke-{}.db",
         RequestId::new().as_str()
     ))
 }
 
-fn probe_opencode_version(binary_path: &Path) -> OpenCodeAcpSmokeRunResult<String> {
-    let mut command = std::process::Command::new(binary_path);
-    command.arg("--version").stdin(Stdio::null());
-    process_environment::sanitize_inherited_appimage_environment(&mut command);
-    let output = command
-        .output()
+struct TempSmokeDbGuard {
+    path: PathBuf,
+}
+
+impl TempSmokeDbGuard {
+    fn new() -> Self {
+        Self {
+            path: temp_smoke_db_path(),
+        }
+    }
+
+    #[cfg(test)]
+    fn in_dir(base_dir: &Path) -> Self {
+        Self {
+            path: base_dir.join(format!(
+                "vibex-acp-opencode-smoke-{}.db",
+                RequestId::new().as_str()
+            )),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempSmokeDbGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(sqlite_sidecar_path(&self.path, "-wal"));
+        let _ = std::fs::remove_file(sqlite_sidecar_path(&self.path, "-shm"));
+    }
+}
+
+async fn read_bounded_probe_stdout(
+    mut stdout: tokio::process::ChildStdout,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut captured = Vec::new();
+    (&mut stdout)
+        .take(limit as u64)
+        .read_to_end(&mut captured)
+        .await?;
+    let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+    Ok(captured)
+}
+
+async fn probe_opencode_version(binary_path: &Path) -> OpenCodeAcpSmokeRunResult<String> {
+    probe_opencode_version_within(binary_path, OPENCODE_VERSION_PROBE_TIMEOUT).await
+}
+
+async fn probe_opencode_version_within(
+    binary_path: &Path,
+    timeout: Duration,
+) -> OpenCodeAcpSmokeRunResult<String> {
+    let mut cmd = tokio::process::Command::new(binary_path);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
+    let mut child = process_environment::spawn_acp_tokio_command(cmd)
         .map_err(|err| OpenCodeAcpSmokeError::VersionProbe(err.to_string()))?;
-    if !output.status.success() {
+    let stdout = child.stdout.take();
+    let outcome = tokio::time::timeout(timeout, async {
+        let stdout_fut = async {
+            match stdout {
+                Some(stdout) => {
+                    read_bounded_probe_stdout(stdout, OPENCODE_VERSION_PROBE_MAX_STDOUT_BYTES).await
+                }
+                None => Ok(Vec::new()),
+            }
+        };
+        tokio::join!(child.wait(), stdout_fut)
+    })
+    .await;
+
+    let (status_result, stdout_result) = match outcome {
+        Ok(results) => results,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(OpenCodeAcpSmokeError::VersionProbe(format!(
+                "version probe timed out after {}ms",
+                timeout.as_millis()
+            )));
+        }
+    };
+
+    let status =
+        status_result.map_err(|err| OpenCodeAcpSmokeError::VersionProbe(err.to_string()))?;
+    if !status.success() {
         return Err(OpenCodeAcpSmokeError::VersionProbe(format!(
             "exit code {:?}",
-            output.status.code()
+            status.code()
         )));
     }
-    Ok(output_summary(&output.stdout).unwrap_or_else(|| "unknown".to_string()))
+    let stdout_bytes =
+        stdout_result.map_err(|err| OpenCodeAcpSmokeError::VersionProbe(err.to_string()))?;
+    Ok(output_summary(&stdout_bytes).unwrap_or_else(|| "unknown".to_string()))
 }
 
 async fn attempt_acp_adapter_boundary(
@@ -5932,5 +6098,176 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn opencode_version_probe_reports_missing_binary() {
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-opencode-probe-missing-")
+            .tempdir_in(resolve_smoke_temp_dir())
+            .unwrap();
+        let missing = dir.path().join("does-not-exist-opencode");
+        let err = probe_opencode_version_within(&missing, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OpenCodeAcpSmokeError::VersionProbe(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_version_probe_handles_success_large_stdout_failure_and_timeout() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-opencode-probe-")
+            .tempdir_in(resolve_smoke_temp_dir())
+            .unwrap();
+
+        // Successful `--version` probe.
+        let ok_script = write_script(
+            dir.path(),
+            "opencode-ok.sh",
+            "#!/bin/sh\nif [ \"$1\" != \"--version\" ]; then exit 2; fi\nprintf 'opencode 1.4.0\\n'\n",
+        );
+        let version = probe_opencode_version_within(&ok_script, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(version, "opencode 1.4.0");
+
+        // >128 KiB stdout drains concurrently without pipe deadlock.
+        let large_script = write_script(
+            dir.path(),
+            "opencode-large.sh",
+            "#!/bin/sh\nprintf 'opencode 9.9.9 '\ndd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'x'\n",
+        );
+        let large_version = probe_opencode_version_within(&large_script, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(large_version.starts_with("opencode 9.9.9 "));
+        assert!(large_version.ends_with("...(truncated)"));
+
+        // Non-zero exit status fails with `VersionProbe`.
+        let fail_script = write_script(dir.path(), "opencode-fail.sh", "#!/bin/sh\nexit 7\n");
+        let fail_err = probe_opencode_version_within(&fail_script, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        match fail_err {
+            OpenCodeAcpSmokeError::VersionProbe(msg) => {
+                assert!(
+                    msg.contains("exit code Some(7)"),
+                    "expected exit status diagnostic, got: {msg}"
+                );
+            }
+            other => panic!("expected VersionProbe on non-zero exit, got: {other:?}"),
+        }
+
+        // Hanging probe times out promptly and kills/reaps the child.
+        let pid_file = dir.path().join("hang.pid");
+        let hang_script = write_script(
+            dir.path(),
+            "opencode-hang.sh",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let started = Instant::now();
+        let timeout_err = probe_opencode_version_within(&hang_script, Duration::from_millis(250))
+            .await
+            .unwrap_err();
+        match timeout_err {
+            OpenCodeAcpSmokeError::VersionProbe(msg) => {
+                assert!(
+                    msg.contains("timed out"),
+                    "expected timeout diagnostic in error message, got: {msg}"
+                );
+            }
+            other => panic!("expected VersionProbe on timeout, got: {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hanging version probe should time out promptly, elapsed={:?}",
+            started.elapsed()
+        );
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>()
+        {
+            // SAFETY: signal 0 only checks process existence.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!alive, "timed-out probe child pid {pid} must be killed");
+        }
+    }
+
+    #[test]
+    fn temp_smoke_db_guard_prefers_home_tmp_and_cleans_up_sidecars() {
+        let scratch = tempfile::Builder::new()
+            .prefix("vibex-smoke-db-guard-")
+            .tempdir_in(resolve_smoke_temp_dir())
+            .unwrap();
+
+        let fake_home = scratch.path().join("home");
+        let fallback = scratch.path().join("fallback");
+        let home_tmp = resolve_smoke_temp_dir_from(
+            None,
+            Some(fake_home.as_os_str().to_os_string()),
+            None,
+            fallback.clone(),
+        );
+        assert_eq!(home_tmp, fake_home.join("tmp"));
+        assert!(home_tmp.is_dir());
+
+        // Blank TMPDIR also resolves to $HOME/tmp rather than fallback.
+        let blank_tmpdir_resolved = resolve_smoke_temp_dir_from(
+            Some(std::ffi::OsString::from("   ")),
+            Some(fake_home.as_os_str().to_os_string()),
+            None,
+            fallback.clone(),
+        );
+        assert_eq!(blank_tmpdir_resolved, fake_home.join("tmp"));
+
+        // Explicit TMPDIR takes precedence over $HOME/tmp.
+        let explicit_tmp = scratch.path().join("explicit-tmp");
+        let explicit_resolved = resolve_smoke_temp_dir_from(
+            Some(explicit_tmp.as_os_str().to_os_string()),
+            Some(fake_home.as_os_str().to_os_string()),
+            None,
+            fallback.clone(),
+        );
+        assert_eq!(explicit_resolved, explicit_tmp);
+        assert!(explicit_tmp.is_dir());
+
+        // Dropping TempSmokeDbGuard removes .db, .db-wal, and .db-shm.
+        let guard = TempSmokeDbGuard::in_dir(&home_tmp);
+        let db_path = guard.path().to_path_buf();
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        let shm_path = sqlite_sidecar_path(&db_path, "-shm");
+        assert!(db_path.starts_with(&home_tmp));
+        assert!(wal_path.to_string_lossy().ends_with(".db-wal"));
+        assert!(shm_path.to_string_lossy().ends_with(".db-shm"));
+
+        std::fs::write(&db_path, b"db").unwrap();
+        std::fs::write(&wal_path, b"wal").unwrap();
+        std::fs::write(&shm_path, b"shm").unwrap();
+        assert!(db_path.exists());
+        assert!(wal_path.exists());
+        assert!(shm_path.exists());
+
+        drop(guard);
+        assert!(!db_path.exists(), "smoke db file must be removed on drop");
+        assert!(
+            !wal_path.exists(),
+            "smoke db-wal file must be removed on drop"
+        );
+        assert!(
+            !shm_path.exists(),
+            "smoke db-shm file must be removed on drop"
+        );
     }
 }
