@@ -58,11 +58,11 @@ pub fn render_plugin_detail_workbench(
             })
         })
         .or_else(|| plugins.selected_detail_id.clone())
-        .unwrap_or_else(|| i18n::nav_plugins_label(locale).to_string());
+        .unwrap_or_else(|| i18n::plugins_section_title(locale).to_string());
 
     let b_back = bridge.clone();
     let breadcrumb = workbench_breadcrumb_bar(
-        i18n::nav_plugins_label(locale),
+        i18n::plugins_section_title(locale),
         display_name,
         installed_detail.map(|d| {
             status_pill(

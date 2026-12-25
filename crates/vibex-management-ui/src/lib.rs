@@ -1310,6 +1310,7 @@ mod tests {
         assert!(nav_src.contains("border_b_1()"));
         assert_eq!(i18n::nav_agents_label(NshLocale::ZhCn), "Agents");
         assert_eq!(i18n::nav_providers_label(NshLocale::ZhCn), "Provider");
+        assert_eq!(i18n::nav_plugins_label(NshLocale::ZhCn), "Plugins");
         assert_eq!(i18n::nav_mcp_label(NshLocale::ZhCn), "MCP");
         assert_eq!(i18n::nav_skills_label(NshLocale::ZhCn), "Skills");
         assert_eq!(i18n::nav_prompts_label(NshLocale::ZhCn), "Prompt");
@@ -2024,10 +2025,12 @@ mod tests {
 
         // Localization labels & nav presence.
         assert_eq!(i18n::nav_plugins_label(NshLocale::En), "Plugins");
-        assert_eq!(i18n::nav_plugins_label(NshLocale::ZhCn), "插件");
+        assert_eq!(i18n::nav_plugins_label(NshLocale::ZhCn), "Plugins");
+        assert_eq!(i18n::nav_plugins_label(NshLocale::ZhTw), "Plugins");
+        assert_eq!(i18n::plugins_section_title(NshLocale::ZhCn), "插件");
         assert_eq!(
             nav::section_title(ManagementSection::Plugins, NshLocale::ZhCn),
-            "插件"
+            "Plugins"
         );
     }
 }

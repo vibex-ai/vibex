@@ -37,7 +37,11 @@ pub fn nav_prompts_label(_locale: NshLocale) -> &'static str {
     "Prompt"
 }
 
-pub fn nav_plugins_label(locale: NshLocale) -> &'static str {
+pub fn nav_plugins_label(_locale: NshLocale) -> &'static str {
+    "Plugins"
+}
+
+pub fn plugins_section_title(locale: NshLocale) -> &'static str {
     locale.tr("Plugins", "插件", "外掛")
 }
 

@@ -378,7 +378,7 @@ fn render_plugins_overview(
     let b_import = bridge.clone();
     let b_create = bridge.clone();
     let header = workbench_section_header(
-        i18n::nav_plugins_label(locale),
+        i18n::plugins_section_title(locale),
         summary,
         vec![
             view()
