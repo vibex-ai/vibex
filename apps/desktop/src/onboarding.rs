@@ -4594,8 +4594,23 @@ fn marquee_agent_row_order(
     reversed_order: bool,
 ) -> Vec<&'static str> {
     let count = USER_VISIBLE_AGENT_IDS.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut step = stride.max(1);
+    while {
+        let (mut a, mut b) = (step, count);
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        a != 1
+    } {
+        step += 1;
+    }
     let mut ordered: Vec<&'static str> = (0..count)
-        .map(|index| USER_VISIBLE_AGENT_IDS[(offset + index * stride) % count])
+        .map(|index| USER_VISIBLE_AGENT_IDS[(offset + index * step) % count])
         .collect();
     if reversed_order {
         ordered.reverse();
@@ -6444,12 +6459,12 @@ mod tests {
 
     #[test]
     fn welcome_agent_marquee_rows_include_all_visible_agents_with_brand_icons() {
-        assert_eq!(USER_VISIBLE_AGENT_IDS.len(), 59);
+        assert_eq!(USER_VISIBLE_AGENT_IDS.len(), 60);
         let expected: BTreeSet<&str> = USER_VISIBLE_AGENT_IDS.iter().copied().collect();
 
         for &(offset, stride, reversed) in &[(0, 1, false), (6, 1, true), (11, 5, true)] {
             let row = marquee_agent_row_order(offset, stride, reversed);
-            assert_eq!(row.len(), 59);
+            assert_eq!(row.len(), 60);
             let unique: BTreeSet<&str> = row.iter().copied().collect();
             assert_eq!(unique, expected);
         }

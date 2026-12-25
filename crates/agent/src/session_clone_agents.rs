@@ -457,6 +457,12 @@ const GENERIC_AGENT_CLONE_SPECS: &[GenericAgentCloneSpec] = &[
         default_relative: &[".aider"],
         sessions_subdir: "sessions",
     },
+    GenericAgentCloneSpec {
+        agent_id: "jcode",
+        env_key: "JCODE_HOME",
+        default_relative: &[".jcode"],
+        sessions_subdir: "sessions",
+    },
 ];
 
 fn generic_agent_clone_spec(agent_id: &str) -> Option<&'static GenericAgentCloneSpec> {

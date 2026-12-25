@@ -313,6 +313,13 @@ pub(crate) fn append_known_terminal_auth_fallback(
             "Configure goose",
             "Open the goose provider configuration flow in a terminal.",
         ),
+        "jcode" => (
+            &["acp"],
+            &["login"],
+            Vec::new(),
+            "Sign in to Jcode",
+            "Open the Jcode login flow in a terminal.",
+        ),
         "kilo" => (
             &["acp"],
             &["auth", "login"],

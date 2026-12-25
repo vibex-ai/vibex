@@ -326,6 +326,16 @@ const SURFACE_ROWS: &[SurfaceRow] = &[
         }),
         mcp_absent_reason: NO_MCP_FILE,
     },
+    SurfaceRow {
+        agent_id: "jcode",
+        mcp: Some(NativeMcpSurface {
+            relative_path: "mcp.json",
+            format: NativeFileFormat::Json,
+            container: "mcpServers",
+            file_kind: ProviderNativeConfigFileKind::AgentMcpJson,
+        }),
+        mcp_absent_reason: NO_MCP_FILE,
+    },
 ];
 
 /// The native MCP file for `agent_id`, when Vibex knows one.

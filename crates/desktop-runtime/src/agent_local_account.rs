@@ -302,6 +302,28 @@ pub fn detect_local_agent_account(
             &[],
             &["GENERIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
         ),
+        "jcode" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Jcode Account",
+            &[
+                ".jcode/auth.json",
+                ".jcode/openai-auth.json",
+                ".config/jcode/jcode-subscription.env",
+                ".config/jcode/anthropic.env",
+                ".config/jcode/openai.env",
+                ".config/jcode/openrouter.env",
+                ".config/jcode/openai-compatible.env",
+                ".config/jcode/gemini.env",
+                ".config/jcode/deepseek.env",
+            ],
+            &[
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+                "OPENROUTER_API_KEY",
+                "GEMINI_API_KEY",
+            ],
+        ),
         "sigit" | "cagent" | "command-code" | "autodev" | "stakpak" | "vtcode" | "crow-cli"
         | "dirac" | "dimcode" | "deepagents" | "minion-code" | "nova" | "autohand" | "harn" => {
             detect_local_files_or_env(

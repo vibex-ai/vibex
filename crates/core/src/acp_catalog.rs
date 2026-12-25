@@ -401,6 +401,20 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         &["hermes", "acp"],
     ),
     AcpAgentCatalogEntry::new(
+        "jcode",
+        "Jcode",
+        "High-performance Rust coding agent with shared daemon, built-in ACP, and native swarm workflows",
+        // 1.11.7 ships built-in ACP v1 (`jcode acp`), isolated `JCODE_HOME` /
+        // `JCODE_SOCKET` / temporary daemon lifecycle, `[providers.<name>]`
+        // profiles in `config.toml`, and native `$JCODE_HOME/mcp.json` loading.
+        // Keep the compatibility floor at 1.11.0 so recent 1.11.x PATH
+        // installations retain full typed provider projection.
+        "1.11.7",
+        "https://jcode.sh",
+        &["jcode", "--no-update", "--no-serverless", "acp"],
+    )
+    .with_compatible_version("1.11.0"),
+    AcpAgentCatalogEntry::new(
         "junie",
         "Junie",
         "AI Coding Agent by JetBrains",
@@ -941,7 +955,7 @@ mod tests {
     #[test]
     fn catalog_ids_and_presets_are_unique_and_commands_are_complete() {
         let entries = acp_agent_catalog_entries();
-        assert_eq!(entries.len(), 55);
+        assert_eq!(entries.len(), 56);
 
         let ids = entries
             .iter()
@@ -984,6 +998,7 @@ mod tests {
             &["npx", "-y", "@openma/deepseek-harness-acp@0.4.44"]
         );
         assert!(entries.iter().any(|entry| entry.id == "gitlab-duo"));
+        assert!(entries.iter().any(|entry| entry.id == "jcode"));
         assert!(entries.iter().any(|entry| entry.id == "trae"));
         assert!(entries.iter().any(|entry| entry.id == "openhands"));
     }
@@ -1030,6 +1045,7 @@ mod tests {
             ("deepseek-harness", "0.4.44", "0.4.32"),
             ("gemini", "0.74.1", "0.47.0"),
             ("grok", "1.0.117", "1.0.8"),
+            ("jcode", "1.11.7", "1.11.0"),
             ("kimi", "2.10.1", "2.2.0"),
             ("pi", "0.0.36", "0.0.33"),
         ] {

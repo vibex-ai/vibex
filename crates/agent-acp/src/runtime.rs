@@ -1473,6 +1473,110 @@ fn mcp_servers_json(mcp_servers: &[AcpMcpServerDescriptor]) -> Value {
     Value::Array(mcp_servers.iter().map(mcp_server_json).collect())
 }
 
+/// Materialize Vibex's resolved MCP servers into Jcode's private `$JCODE_HOME/mcp.json`.
+///
+/// Jcode loads MCP servers from `$JCODE_HOME/mcp.json` when its daemon starts
+/// (supporting stdio, Streamable HTTP, SSE, and `${VAR}` environment expansion),
+/// ignores `session/new.mcpServers`, and rejects non-empty `session/fork.mcpServers`.
+/// Writing only into a Vibex-projected `JCODE_HOME` keeps the user's real
+/// `~/.jcode/mcp.json` untouched, stops Jcode's one-time Codex MCP importer from
+/// running against the private directory, and keeps resolved env/header secrets
+/// out of disk files via `${VIBEX_JCODE_MCP_*}` references.
+fn materialize_jcode_private_mcp_config(
+    env_overlays: &[(String, String)],
+    mcp_servers: &[AcpMcpServerDescriptor],
+) -> VibexResult<Vec<(String, String)>> {
+    let Some(jcode_home) = env_overlays
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "JCODE_HOME")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_absolute())
+    else {
+        return Ok(Vec::new());
+    };
+    crate::private_fs::ensure_private_runtime_directory(&jcode_home)?;
+
+    let mut seen_ids = Vec::<String>::with_capacity(mcp_servers.len());
+    let mut servers_map = serde_json::Map::new();
+    let mut extra_env = Vec::<(String, String)>::new();
+
+    for (server_idx, server) in mcp_servers.iter().enumerate() {
+        if seen_ids.contains(&server.id) {
+            continue;
+        }
+        seen_ids.push(server.id.clone());
+        let entry = match &server.transport {
+            AcpMcpTransportDescriptor::Stdio { command, args, env } => {
+                let mut env_map = serde_json::Map::new();
+                for (env_idx, (key, value)) in env.iter().enumerate() {
+                    let placeholder_key = format!("VIBEX_JCODE_MCP_{server_idx}_ENV_{env_idx}");
+                    env_map.insert(
+                        key.clone(),
+                        Value::String(format!("${{{placeholder_key}}}")),
+                    );
+                    extra_env.push((placeholder_key, value.clone()));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("command".to_string(), Value::String(command.clone()));
+                obj.insert("args".to_string(), json!(args));
+                if !env_map.is_empty() {
+                    obj.insert("env".to_string(), Value::Object(env_map));
+                }
+                Value::Object(obj)
+            }
+            AcpMcpTransportDescriptor::Http { url, headers } => {
+                let mut headers_map = serde_json::Map::new();
+                for (hdr_idx, (key, value)) in headers.iter().enumerate() {
+                    let placeholder_key = format!("VIBEX_JCODE_MCP_{server_idx}_HDR_{hdr_idx}");
+                    headers_map.insert(
+                        key.clone(),
+                        Value::String(format!("${{{placeholder_key}}}")),
+                    );
+                    extra_env.push((placeholder_key, value.clone()));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".to_string(), Value::String("http".to_string()));
+                obj.insert("url".to_string(), Value::String(url.clone()));
+                if !headers_map.is_empty() {
+                    obj.insert("headers".to_string(), Value::Object(headers_map));
+                }
+                Value::Object(obj)
+            }
+            AcpMcpTransportDescriptor::Sse { url, headers } => {
+                let mut headers_map = serde_json::Map::new();
+                for (hdr_idx, (key, value)) in headers.iter().enumerate() {
+                    let placeholder_key = format!("VIBEX_JCODE_MCP_{server_idx}_HDR_{hdr_idx}");
+                    headers_map.insert(
+                        key.clone(),
+                        Value::String(format!("${{{placeholder_key}}}")),
+                    );
+                    extra_env.push((placeholder_key, value.clone()));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".to_string(), Value::String("sse".to_string()));
+                obj.insert("url".to_string(), Value::String(url.clone()));
+                if !headers_map.is_empty() {
+                    obj.insert("headers".to_string(), Value::Object(headers_map));
+                }
+                Value::Object(obj)
+            }
+        };
+        servers_map.insert(server.name.clone(), entry);
+    }
+
+    let payload =
+        serde_json::to_vec_pretty(&json!({ "mcpServers": servers_map })).map_err(|error| {
+            VibexError::validation(
+                "acp_jcode_mcp_config_serialize_failed",
+                "Jcode private MCP config could not be serialized",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    crate::private_fs::write_private_runtime_file_atomic(&jcode_home.join("mcp.json"), &payload)?;
+    Ok(extra_env)
+}
+
 /// Serialize a forwarded MCP server through the pinned ACP schema.
 ///
 /// The wire shape is discriminated (`type: "http" | "sse"`, untagged for
@@ -9675,11 +9779,14 @@ impl AcpProcess {
         if self.mcp_servers.is_empty() {
             return Vec::new();
         }
-        let delivery = agent_dialect_profile(self.agent_id.as_str()).mcp_wire_delivery;
+        let profile = agent_dialect_profile(self.agent_id.as_str());
+        let delivery = profile.mcp_wire_delivery;
+        let forwards_builtins =
+            delivery.forwards_builtin_servers() && profile.forwards_builtin_mcp_on_wire;
         if !delivery.forwards_servers() {
             self.log_context.for_operation("session/new").emit(
                 RuntimeLogLevel::Info,
-                if delivery.forwards_builtin_servers() {
+                if forwards_builtins {
                     // The native-file tier still receives the built-ins.
                     "acp_mcp_wire_forwarding_builtin_only"
                 } else {
@@ -9694,7 +9801,7 @@ impl AcpProcess {
                 }),
                 None,
             );
-            if !delivery.forwards_builtin_servers() {
+            if !forwards_builtins {
                 return Vec::new();
             }
         }
@@ -19013,6 +19120,16 @@ impl AcpRuntimeClient {
         {
             claude_session::attach_connection_environment(&mut session_request_meta, &env_overlays);
         }
+        let mcp_servers = if purpose == AcpProcessPurpose::Session {
+            resolve_acp_mcp_descriptors(config, runtime_resources)?
+        } else {
+            Vec::new()
+        };
+        if agent_id.as_str() == "jcode" && purpose == AcpProcessPurpose::Session {
+            for (key, value) in materialize_jcode_private_mcp_config(&env_overlays, &mcp_servers)? {
+                command.env(key, value);
+            }
+        }
         if purpose == AcpProcessPurpose::Probe {
             for (key, value) in PROBE_ENV {
                 command.env(key, value);
@@ -19053,11 +19170,6 @@ impl AcpRuntimeClient {
             self.terminal_host.clone()
         } else {
             self.terminal_host_for_config(config)
-        };
-        let mcp_servers = if purpose == AcpProcessPurpose::Session {
-            resolve_acp_mcp_descriptors(config, runtime_resources)?
-        } else {
-            Vec::new()
         };
 
         let provider_auth_method =
@@ -24038,6 +24150,19 @@ fn native_agent_config_env_keys(agent_id: &str) -> &'static [&'static str] {
             "DEEPSEEK_API_KEY",
             "NOUS_API_KEY",
         ],
+        "jcode" => &[
+            "JCODE_HOME",
+            "JCODE_SOCKET",
+            "JCODE_RUNTIME_DIR",
+            "JCODE_PROVIDER_PROFILE_NAME",
+            "JCODE_ANTHROPIC_API_BASE",
+            "JCODE_OPENROUTER_API_BASE",
+            "JCODE_OPENAI_COMPAT_API_BASE",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GEMINI_API_KEY",
+        ],
         "cline" => &[
             "CLINE_DIR",
             "OPENAI_API_KEY",
@@ -24307,6 +24432,10 @@ where
                 hermes_dir.join("config.yaml"),
                 hermes_dir.join("settings.json"),
             ]
+        }
+        "jcode" => {
+            let jcode_dir = env_dir("JCODE_HOME").unwrap_or_else(|| home.join(".jcode"));
+            vec![jcode_dir.join("config.toml"), jcode_dir.join("mcp.json")]
         }
         "pi" => {
             let pi_dir =
@@ -35496,6 +35625,78 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
                 "cwd": "/tmp/vibex-workspace",
                 "mcpServers": []
             })
+        );
+    }
+
+    #[test]
+    fn materialize_jcode_private_mcp_config_uses_env_placeholders_and_isolates_private_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("jcode-private");
+        let servers = vec![
+            AcpMcpServerDescriptor {
+                id: "srv-stdio".to_string(),
+                name: "local_tools".to_string(),
+                transport: AcpMcpTransportDescriptor::Stdio {
+                    command: "/usr/bin/mcp-server".to_string(),
+                    args: vec!["--stdio".to_string()],
+                    env: vec![("API_TOKEN".to_string(), "super-secret-token".to_string())],
+                },
+            },
+            AcpMcpServerDescriptor {
+                id: "srv-http".to_string(),
+                name: "builtin_browser".to_string(),
+                transport: AcpMcpTransportDescriptor::Http {
+                    url: "http://127.0.0.1:41234/mcp".to_string(),
+                    headers: vec![(
+                        "Authorization".to_string(),
+                        "Bearer browser-secret-token".to_string(),
+                    )],
+                },
+            },
+        ];
+
+        // Without JCODE_HOME in overlays, nothing is written (protects user's real ~/.jcode).
+        let skipped = materialize_jcode_private_mcp_config(&[], &servers).unwrap();
+        assert!(skipped.is_empty());
+        assert!(!home.join("mcp.json").exists());
+
+        let env_overlays = vec![(
+            "JCODE_HOME".to_string(),
+            home.to_string_lossy().into_owned(),
+        )];
+        let injected = materialize_jcode_private_mcp_config(&env_overlays, &servers).unwrap();
+        let raw = std::fs::read_to_string(home.join("mcp.json")).unwrap();
+        assert!(!raw.contains("super-secret-token"));
+        assert!(!raw.contains("browser-secret-token"));
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["local_tools"]["command"].as_str(),
+            Some("/usr/bin/mcp-server")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["local_tools"]["env"]["API_TOKEN"].as_str(),
+            Some("${VIBEX_JCODE_MCP_0_ENV_0}")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["builtin_browser"]["type"].as_str(),
+            Some("http")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["builtin_browser"]["headers"]["Authorization"].as_str(),
+            Some("${VIBEX_JCODE_MCP_1_HDR_0}")
+        );
+        assert_eq!(
+            injected,
+            vec![
+                (
+                    "VIBEX_JCODE_MCP_0_ENV_0".to_string(),
+                    "super-secret-token".to_string(),
+                ),
+                (
+                    "VIBEX_JCODE_MCP_1_HDR_0".to_string(),
+                    "Bearer browser-secret-token".to_string(),
+                ),
+            ]
         );
     }
 

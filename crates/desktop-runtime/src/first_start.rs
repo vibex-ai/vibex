@@ -68,6 +68,7 @@ const DEFAULT_AGENT_PRIORITY: &[&str] = &[
     "cagent",
     "crush",
     "aider",
+    "jcode",
     "hermes",
 ];
 

@@ -377,6 +377,23 @@ pub(crate) fn native_config_watch_targets_with_overrides(
         watch_target(xdg_config.join("crush"), &["crush.json"]),
         // GitLab Duo
         watch_target(xdg_config.join("gitlab-duo"), &["auth.json", "config.json"]),
+        // Jcode
+        watch_target(
+            home_dir.join(".jcode"),
+            &["config.toml", "mcp.json", "auth.json", "openai-auth.json"],
+        ),
+        watch_target(
+            xdg_config.join("jcode"),
+            &[
+                "jcode-subscription.env",
+                "anthropic.env",
+                "openai.env",
+                "openrouter.env",
+                "openai-compatible.env",
+                "gemini.env",
+                "deepseek.env",
+            ],
+        ),
     ];
 
     if let Some(catalog_path) = resolve_codex_model_catalog_path(&codex_dir, home_dir) {

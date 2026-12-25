@@ -577,6 +577,7 @@ pub fn resolve_model_brand_mark(identity: &str) -> Option<vibex_brands::Mark> {
                 | "kiro"
                 | "antigravity"
                 | "devin"
+                | "jcode"
                 | "junie"
                 | "auggie"
                 | "qoder"

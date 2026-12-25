@@ -234,6 +234,12 @@ pub fn discover_lightweight_models_with_env(
                 extract_simple_yaml_models(&raw, &mut ids);
             }
         }
+        "jcode" => {
+            let dir = env_dir("JCODE_HOME").unwrap_or_else(|| home_dir.join(".jcode"));
+            if let Ok(raw) = fs::read_to_string(dir.join("config.toml")) {
+                extract_jcode_toml_models(&raw, &mut ids);
+            }
+        }
         _ => {}
     }
 
@@ -252,6 +258,35 @@ fn push_model_id(ids: &mut BTreeSet<String>, raw: &str) {
     let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
     if !trimmed.is_empty() && trimmed.len() <= 160 && !trimmed.contains('\n') {
         ids.insert(trimmed.to_string());
+    }
+}
+
+fn extract_jcode_toml_models(raw: &str, ids: &mut BTreeSet<String>) {
+    let mut section = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed
+                .trim_matches(|ch| ch == '[' || ch == ']')
+                .trim()
+                .to_string();
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.split('#').next().unwrap_or("").trim();
+        let is_default_model =
+            key == "default_model" && (section == "provider" || section.starts_with("providers."));
+        let is_named_model_id =
+            key == "id" && section.starts_with("providers.") && section.ends_with(".models");
+        if is_default_model || is_named_model_id {
+            push_model_id(ids, value);
+        }
     }
 }
 

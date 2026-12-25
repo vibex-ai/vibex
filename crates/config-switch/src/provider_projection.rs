@@ -252,6 +252,12 @@ impl AgentProviderProjectionEngine {
                 key.to_string(),
                 runtime_home_env_value(key, &overlay_root, &plan.overlay_files),
             );
+            if key == "JCODE_HOME" {
+                non_secret_env.insert(
+                    "JCODE_SOCKET".to_string(),
+                    jcode_isolated_socket_path(&overlay_root),
+                );
+            }
         }
         Ok(non_secret_env)
     }
@@ -559,6 +565,11 @@ impl AgentProviderProjectionEngine {
         }
         let non_secret_env =
             Self::non_secret_environment_for_plan(plan, runtime_root, workspace_key)?;
+        if let Some(socket_path) = non_secret_env.get("JCODE_SOCKET")
+            && let Some(parent) = Path::new(socket_path).parent()
+        {
+            ensure_private_directory(parent)?;
+        }
         let process_args = process_args_for_overlay_root(&plan.process_args, &overlay_root);
         Ok(ResolvedAgentProviderProjection {
             binding_id: plan.binding_id.clone(),
@@ -2235,6 +2246,9 @@ fn private_home_env_key(agent_id: &str) -> Option<&'static str> {
         "goose" => Some("GOOSE_PATH_ROOT"),
         "grok" => Some("GROK_HOME"),
         "hermes" => Some("HERMES_HOME"),
+        // Keep Jcode profile config, MCP servers, and isolated daemon state
+        // inside Vibex's private projection home rather than mutating ~/.jcode.
+        "jcode" => Some("JCODE_HOME"),
         "kilo" => None,
         "kimchi" => Some("KIMCHI_CODING_AGENT_DIR"),
         // Kimi Code CLI resolves its state root from `KIMI_CODE_HOME` and
@@ -2290,6 +2304,7 @@ fn process_args_for_overlay_root(args: &[String], overlay_root: &Path) -> Vec<St
 fn projection_process_arg_templates(agent_id: &str) -> Vec<String> {
     match agent_id {
         "crow-cli" => vec!["--config-dir".to_string(), "{projectionRoot}".to_string()],
+        "jcode" => vec!["--provider-profile".to_string(), "vibex".to_string()],
         "stakpak" => vec![
             "--profile".to_string(),
             "vibex".to_string(),
@@ -2312,6 +2327,15 @@ fn apply_agent_projection_defaults(
     match agent_id {
         "codewhale" => {
             env.insert("CODEWHALE_PROVIDER".to_string(), "openai".to_string());
+        }
+        "jcode" => {
+            // Isolate Vibex-launched Jcode daemons from the user's terminal
+            // daemon and make them self-retire after idle disconnect. Also
+            // prevent `~/.claude.json` MCP entries from leaking into the
+            // private projection home.
+            env.insert("JCODE_TEMP_SERVER".to_string(), "1".to_string());
+            env.insert("JCODE_TEMP_SERVER_IDLE_SECS".to_string(), "120".to_string());
+            env.insert("JCODE_DISABLE_CLAUDE_MCP".to_string(), "1".to_string());
         }
         "goose" => {
             env.insert("GOOSE_PROVIDER".to_string(), goose_provider_id(provider));
@@ -2814,6 +2838,18 @@ fn build_overlay(
             "config.yaml",
             "yaml",
             hermes_overlay(
+                provider,
+                binding,
+                endpoint,
+                model,
+                require_secret_env_key(secret_env_key)?,
+            )?,
+            true,
+        ),
+        ConfigOverlayStrategy::JcodeConfigToml => (
+            "config.toml",
+            "toml",
+            jcode_overlay(
                 provider,
                 binding,
                 endpoint,
@@ -5031,6 +5067,218 @@ fn hermes_overlay(
         "custom_providers": [provider_config],
         "model": {"provider": provider_id, "default": model_id},
     }))
+}
+
+fn jcode_isolated_socket_path(overlay_root: &Path) -> String {
+    #[cfg(unix)]
+    {
+        let digest =
+            hex_digest(Sha256::digest(overlay_root.to_string_lossy().as_bytes()).as_slice());
+        let file_name = format!("{}.sock", &digest[..16]);
+        let candidates = [
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .map(|dir| dir.join("vx-jc")),
+            Some(std::env::temp_dir().join("vx-jc")),
+            Some(PathBuf::from("/tmp/vx-jc")),
+        ];
+        for dir in candidates.into_iter().flatten() {
+            let candidate = dir.join(&file_name);
+            // Unix domain sockets have a 104-byte SUN_LEN ceiling on macOS
+            // (108 on Linux), so keep the path short and deterministic.
+            if candidate.to_string_lossy().len() <= 92 {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+        format!("/tmp/vx-jc/{file_name}")
+    }
+    #[cfg(not(unix))]
+    {
+        overlay_root
+            .join("jcode.sock")
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn jcode_provider_type(model: Option<&AgentConfiguredModelBinding>) -> &'static str {
+    match projection_wire_protocol(model) {
+        vibex_core::WIRE_PROTOCOL_ANTHROPIC_MESSAGES => "anthropic-compatible",
+        _ => "openai-compatible",
+    }
+}
+
+fn json_value_to_toml_value(value: &serde_json::Value) -> Option<toml::Value> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(value) => Some(toml::Value::Boolean(*value)),
+        serde_json::Value::Number(value) => value
+            .as_i64()
+            .map(toml::Value::Integer)
+            .or_else(|| value.as_f64().map(toml::Value::Float)),
+        serde_json::Value::String(value) => Some(toml::Value::String(value.clone())),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(json_value_to_toml_value)
+            .collect::<Option<Vec<_>>>()
+            .map(toml::Value::Array),
+        serde_json::Value::Object(entries) => {
+            let mut table = toml::map::Map::new();
+            for (key, item) in entries {
+                if let Some(converted) = json_value_to_toml_value(item) {
+                    table.insert(key.clone(), converted);
+                }
+            }
+            Some(toml::Value::Table(table))
+        }
+    }
+}
+
+fn jcode_model_entry(
+    provider: &ModelProviderProfile,
+    model_binding: Option<&AgentConfiguredModelBinding>,
+    model_id: &str,
+) -> toml::Value {
+    let configured_model = model_binding.and_then(|binding| {
+        provider.configured_models.iter().find(|configured| {
+            configured.id == binding.provider_model_id || configured.id == binding.agent_model_id
+        })
+    });
+    let capabilities = configured_model.map(|entry| &entry.capabilities);
+    let mut table = toml::map::Map::new();
+    table.insert("id".to_string(), toml::Value::String(model_id.to_string()));
+    if let Some(context_tokens) = capabilities.and_then(|cap| cap.context_tokens) {
+        table.insert(
+            "context_window".to_string(),
+            toml::Value::Integer(i64::from(context_tokens)),
+        );
+    }
+    if let Some(reasoning) = capabilities.and_then(|cap| cap.reasoning) {
+        table.insert("reasoning".to_string(), toml::Value::Boolean(reasoning));
+    }
+    if let Some(image_input) = capabilities.and_then(|cap| cap.image_input) {
+        let mut modalities = vec![toml::Value::String("text".to_string())];
+        if image_input {
+            modalities.push(toml::Value::String("image".to_string()));
+        }
+        table.insert("input".to_string(), toml::Value::Array(modalities));
+    }
+    toml::Value::Table(table)
+}
+
+fn jcode_overlay(
+    provider: &ModelProviderProfile,
+    binding: &AgentModelProviderBinding,
+    endpoint: Option<&ModelProviderEndpoint>,
+    model: Option<&AgentConfiguredModelBinding>,
+    secret_env_key: &str,
+) -> VibexResult<String> {
+    let model_id = projection_model_id(model).unwrap_or("vibex-model");
+    let provider_type = jcode_provider_type(model);
+    let is_anthropic = provider_type == "anthropic-compatible";
+
+    let mut provider_table = toml::map::Map::new();
+    provider_table.insert(
+        "type".to_string(),
+        toml::Value::String(provider_type.to_string()),
+    );
+    if let Some(raw_url) = endpoint
+        .map(|endpoint| endpoint.url.trim())
+        .filter(|url| !url.is_empty())
+    {
+        let base_url = if is_anthropic {
+            opencode_base_url_for_model(raw_url, vibex_core::WIRE_PROTOCOL_ANTHROPIC_MESSAGES)
+        } else {
+            raw_url.trim_end_matches('/').to_string()
+        };
+        provider_table.insert("base_url".to_string(), toml::Value::String(base_url));
+    }
+    provider_table.insert(
+        "api_key_env".to_string(),
+        toml::Value::String(secret_env_key.to_string()),
+    );
+    if is_anthropic {
+        provider_table.insert(
+            "auth".to_string(),
+            toml::Value::String("header".to_string()),
+        );
+        provider_table.insert(
+            "auth_header".to_string(),
+            toml::Value::String("x-api-key".to_string()),
+        );
+        let literal = literal_headers(&provider.headers);
+        if !literal.is_empty() {
+            let mut headers_table = toml::map::Map::new();
+            for (name, value) in literal {
+                headers_table.insert(name, toml::Value::String(value));
+            }
+            provider_table.insert("headers".to_string(), toml::Value::Table(headers_table));
+        }
+    } else {
+        provider_table.insert(
+            "auth".to_string(),
+            toml::Value::String("bearer".to_string()),
+        );
+    }
+    provider_table.insert(
+        "default_model".to_string(),
+        toml::Value::String(model_id.to_string()),
+    );
+    provider_table.insert("model_catalog".to_string(), toml::Value::Boolean(false));
+
+    let extra_body = vibex_core::ModelProviderExtraBody::for_request(&provider.metadata);
+    if !extra_body.is_empty() {
+        let mut extra_table = toml::map::Map::new();
+        for (key, value) in extra_body.fields() {
+            if let Some(converted) = json_value_to_toml_value(value) {
+                extra_table.insert(key.to_string(), converted);
+            }
+        }
+        if !extra_table.is_empty() {
+            provider_table.insert("extra_body".to_string(), toml::Value::Table(extra_table));
+        }
+    }
+
+    let group = overlay_model_group(binding, model, |item| jcode_provider_type(Some(item)));
+    let models = if group.is_empty() {
+        vec![jcode_model_entry(provider, model, model_id)]
+    } else {
+        group
+            .into_iter()
+            .map(|item| {
+                let id = projection_model_id(Some(item)).unwrap_or("vibex-model");
+                jcode_model_entry(provider, Some(item), id)
+            })
+            .collect()
+    };
+    provider_table.insert("models".to_string(), toml::Value::Array(models));
+
+    let mut providers_table = toml::map::Map::new();
+    providers_table.insert("vibex".to_string(), toml::Value::Table(provider_table));
+
+    let mut default_provider_table = toml::map::Map::new();
+    default_provider_table.insert(
+        "default_provider".to_string(),
+        toml::Value::String("vibex".to_string()),
+    );
+    default_provider_table.insert(
+        "default_model".to_string(),
+        toml::Value::String(model_id.to_string()),
+    );
+
+    let mut root = toml::map::Map::new();
+    root.insert(
+        "provider".to_string(),
+        toml::Value::Table(default_provider_table),
+    );
+    root.insert("providers".to_string(), toml::Value::Table(providers_table));
+    toml::to_string_pretty(&toml::Value::Table(root)).map_err(|error| {
+        VibexError::validation(
+            "agent_projection_overlay_serialize_failed",
+            "Jcode TOML overlay could not be serialized",
+        )
+        .with_diagnostic("error", error.to_string())
+    })
 }
 
 /// Kilo's inline provider options, with dynamic values spelled as the
@@ -8563,7 +8811,7 @@ mod tests {
         }
     }
 
-    fn typed_projection_expectations() -> [TypedProjectionExpectation; 35] {
+    fn typed_projection_expectations() -> [TypedProjectionExpectation; 36] {
         [
             TypedProjectionExpectation {
                 agent_id: "aider",
@@ -8718,6 +8966,16 @@ mod tests {
                 overlay_path: Some("config.yaml"),
                 overlay_format: Some("yaml"),
                 runtime_home_env_key: Some("HERMES_HOME"),
+            },
+            TypedProjectionExpectation {
+                agent_id: "jcode",
+                base_url_key: None,
+                fixed_base_url: None,
+                secret_env_key: "VIBEX_JCODE_API_KEY",
+                model_env_key: None,
+                overlay_path: Some("config.toml"),
+                overlay_format: Some("toml"),
+                runtime_home_env_key: Some("JCODE_HOME"),
             },
             TypedProjectionExpectation {
                 agent_id: "kilo",
@@ -9154,6 +9412,31 @@ mod tests {
                 assert_eq!(value["model"]["default"], "agent-model");
                 assert!(value.get("providers").is_none());
             }
+            "jcode" => {
+                let value: toml::Value = toml::from_str(&overlay.content).unwrap();
+                assert_eq!(
+                    value["provider"]["default_provider"].as_str(),
+                    Some("vibex")
+                );
+                assert_eq!(
+                    value["provider"]["default_model"].as_str(),
+                    Some("agent-model")
+                );
+                let provider = &value["providers"]["vibex"];
+                assert_eq!(provider["type"].as_str(), Some("openai-compatible"));
+                assert_eq!(
+                    provider["base_url"].as_str(),
+                    Some(ENDPOINT.trim_end_matches('/'))
+                );
+                assert_eq!(
+                    provider["api_key_env"].as_str(),
+                    Some("VIBEX_JCODE_API_KEY")
+                );
+                assert_eq!(provider["auth"].as_str(), Some("bearer"));
+                assert_eq!(provider["default_model"].as_str(), Some("agent-model"));
+                assert_eq!(provider["model_catalog"].as_bool(), Some(false));
+                assert_eq!(provider["models"][0]["id"].as_str(), Some("agent-model"));
+            }
             "kilo" => {
                 let value: serde_json::Value = serde_json::from_str(&overlay.content).unwrap();
                 let provider = &value["provider"]["matrix-provider"];
@@ -9492,7 +9775,7 @@ mod tests {
     fn all_typed_catalog_projectors_map_provider_env_secret_model_and_private_state() {
         let descriptors = vibex_core::catalog_projection_descriptors().unwrap();
         let expectations = typed_projection_expectations();
-        assert_eq!(expectations.len(), 35);
+        assert_eq!(expectations.len(), 36);
         // Every catalog Agent that owns an automatic projector must be covered
         // here, so a new Agent cannot silently ship without assertions.
         let covered = expectations
@@ -9699,6 +9982,32 @@ mod tests {
                     non_secret_env.get("CODEWHALE_PROVIDER").map(String::as_str),
                     Some("openai")
                 ),
+                "jcode" => {
+                    assert_eq!(
+                        non_secret_env.get("JCODE_TEMP_SERVER").map(String::as_str),
+                        Some("1")
+                    );
+                    assert_eq!(
+                        non_secret_env
+                            .get("JCODE_TEMP_SERVER_IDLE_SECS")
+                            .map(String::as_str),
+                        Some("120")
+                    );
+                    assert_eq!(
+                        non_secret_env
+                            .get("JCODE_DISABLE_CLAUDE_MCP")
+                            .map(String::as_str),
+                        Some("1")
+                    );
+                    let socket = non_secret_env
+                        .get("JCODE_SOCKET")
+                        .expect("jcode projection must isolate JCODE_SOCKET");
+                    assert!(socket.ends_with(".sock"), "{socket}");
+                    assert_eq!(
+                        plan.process_args,
+                        vec!["--provider-profile".to_string(), "vibex".to_string()]
+                    );
+                }
                 "goose" => {
                     assert_eq!(
                         non_secret_env.get("GOOSE_PROVIDER").map(String::as_str),
@@ -9734,6 +10043,9 @@ mod tests {
                     assert!(
                         process_args[1].starts_with(runtime_root.path().to_string_lossy().as_ref())
                     );
+                }
+                "jcode" => {
+                    assert_eq!(process_args, vec!["--provider-profile", "vibex"]);
                 }
                 "stakpak" => {
                     assert_eq!(process_args.len(), 4);
@@ -10353,6 +10665,74 @@ mod tests {
 
         let error = opencode_overlay(&provider, &binding, Some(endpoint)).unwrap_err();
         assert_eq!(error.code, "opencode_model_reasoning_efforts_invalid");
+    }
+
+    #[test]
+    fn jcode_anthropic_overlay_normalizes_base_url_headers_and_capabilities() {
+        let descriptors = vibex_core::catalog_projection_descriptors().unwrap();
+        let descriptor = descriptors
+            .iter()
+            .find(|descriptor| descriptor.route.agent_id.as_str() == "jcode")
+            .expect("jcode descriptor");
+        let (mut provider, runtime, mut binding) = typed_projection_fixture(descriptor);
+        provider.endpoints[0].url = "https://anthropic-proxy.example".to_string();
+        provider.headers.push(ModelProviderHeaderReference {
+            name: "X-Custom-Tenant".to_string(),
+            value: ModelProviderHeaderValue::NonSecretLiteral("team-a".to_string()),
+            redacted_hint: "team-a".to_string(),
+        });
+        provider.configured_models[0].capabilities.context_tokens = Some(200_000);
+        provider.configured_models[0].capabilities.reasoning = Some(true);
+        provider.configured_models[0].capabilities.image_input = Some(true);
+        provider.metadata.extra_body_json = Some(r#"{"top_k":40}"#.to_string());
+        binding.configured_models[0].wire_protocol_id =
+            vibex_core::WIRE_PROTOCOL_ANTHROPIC_MESSAGES.to_string();
+
+        let plan = AgentProviderProjectionEngine::plan(
+            &provider,
+            &runtime,
+            &binding,
+            descriptor,
+            "jcode-anthropic",
+        )
+        .unwrap();
+        let parsed: toml::Value = toml::from_str(&plan.overlay_files[0].content).unwrap();
+        let projected = &parsed["providers"]["vibex"];
+        assert_eq!(projected["type"].as_str(), Some("anthropic-compatible"));
+        assert_eq!(
+            projected["base_url"].as_str(),
+            Some("https://anthropic-proxy.example/v1")
+        );
+        assert_eq!(projected["auth"].as_str(), Some("header"));
+        assert_eq!(projected["auth_header"].as_str(), Some("x-api-key"));
+        assert_eq!(
+            projected["headers"]["X-Custom-Tenant"].as_str(),
+            Some("team-a")
+        );
+        assert_eq!(projected["extra_body"]["top_k"].as_integer(), Some(40));
+        assert_eq!(
+            projected["models"][0]["context_window"].as_integer(),
+            Some(200_000)
+        );
+        assert_eq!(projected["models"][0]["reasoning"].as_bool(), Some(true));
+        let input = projected["models"][0]["input"]
+            .as_array()
+            .expect("jcode input modalities");
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0].as_str(), Some("text"));
+        assert_eq!(input[1].as_str(), Some("image"));
+
+        let runtime_root = tempdir().unwrap();
+        let env = AgentProviderProjectionEngine::non_secret_environment_for_plan(
+            &plan,
+            runtime_root.path(),
+            "jcode-anthropic",
+        )
+        .unwrap();
+        let socket = env.get("JCODE_SOCKET").expect("JCODE_SOCKET");
+        #[cfg(unix)]
+        assert!(socket.len() <= 92, "socket path too long: {socket}");
+        assert!(socket.ends_with(".sock"));
     }
 
     #[test]

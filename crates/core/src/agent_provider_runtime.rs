@@ -476,6 +476,20 @@ fn catalog_projection_shape(
                     catalog_interface(WIRE_PROTOCOL_AWS_BEDROCK_CONVERSE, true, true),
                 ],
             )),
+            // Jcode reads `[providers.<name>]` from `$JCODE_HOME/config.toml`
+            // via `--provider-profile vibex`. Its named provider profiles
+            // support OpenAI-compatible Chat Completions and
+            // Anthropic-compatible Messages with explicit `models` allowlists
+            // (so arbitrary and gateway route ids converge cleanly) and
+            // `api_key_env` secret indirection.
+            "jcode" => Ok(overlay_projection_shape(
+                ConfigOverlayStrategy::JcodeConfigToml,
+                "VIBEX_JCODE_API_KEY",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                ],
+            )),
             "kilo" => Ok(overlay_projection_shape(
                 ConfigOverlayStrategy::KiloInlineJson,
                 "VIBEX_KILO_API_KEY",
@@ -1543,7 +1557,7 @@ mod tests {
     fn manifest_has_exact_catalog_coverage_and_unique_routes() {
         let manifest = agent_provider_rollout_manifest().unwrap();
         validate_rollout_manifest(&manifest).unwrap();
-        assert_eq!(manifest.len(), 59);
+        assert_eq!(manifest.len(), 60);
         assert!(manifest.iter().any(|entry| entry.agent_id.as_str() == "pi"));
         let antigravity = manifest
             .iter()
@@ -1858,6 +1872,7 @@ mod tests {
             "goose",
             "grok",
             "hermes",
+            "jcode",
             "kilo",
             "kimchi",
             "kimi",
@@ -1882,7 +1897,7 @@ mod tests {
             "minion-code",
             "nova",
         ];
-        assert_eq!(typed_projectors.len(), 33);
+        assert_eq!(typed_projectors.len(), 34);
         assert_eq!(blocked_projectors.len(), 6);
 
         for descriptor in descriptors

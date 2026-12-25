@@ -40,6 +40,7 @@ const CATALOG_AGENT_BRANDS: &[(&str, Mark)] = &[
     ("grok", mark!("agents/grok.svg", true)),
     ("harn", mark!("agents/harn.svg", false)),
     ("hermes", mark!("agents/hermes.svg", true)),
+    ("jcode", mark!("agents/jcode.svg", true)),
     ("junie", mark!("agents/junie.svg", false)),
     ("kilo", mark!("agents/kilo.svg", true)),
     ("kimchi", mark!("agents/kimchi.svg", false)),
@@ -192,6 +193,10 @@ const MARK_ASSETS: &[(&str, &[u8])] = &[
     (
         "agents/hermes.svg",
         include_bytes!("../../../apps/desktop/assets/icons/agents/hermes.svg"),
+    ),
+    (
+        "agents/jcode.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/jcode.svg"),
     ),
     (
         "agents/junie.svg",

@@ -1011,6 +1011,7 @@ const AGENT_BRAND_ASSETS: &[(&str, &[u8])] = &[
     bundled_icon_asset!("agents/grok.svg"),
     bundled_icon_asset!("agents/harn.svg"),
     bundled_icon_asset!("agents/hermes.svg"),
+    bundled_icon_asset!("agents/jcode.svg"),
     bundled_icon_asset!("agents/junie.svg"),
     bundled_icon_asset!("agents/kilo.svg"),
     bundled_icon_asset!("agents/kimchi.svg"),
@@ -2364,6 +2365,7 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
         "hermes",
         themed_agent_asset("icons/vibex/agents/hermes.svg"),
     ),
+    ("jcode", themed_agent_asset("icons/vibex/agents/jcode.svg")),
     ("junie", colored_agent_asset("icons/vibex/agents/junie.svg")),
     ("kilo", themed_agent_asset("icons/vibex/agents/kilo.svg")),
     (
@@ -3270,6 +3272,7 @@ mod tests {
             "goose",
             "grok",
             "hermes",
+            "jcode",
             "kilo",
             "minion-code",
             "nova",

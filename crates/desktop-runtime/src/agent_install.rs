@@ -58,6 +58,7 @@ const TRAE_MANIFEST_URL: &str =
 const OMP_MANIFEST_BASE_URL: &str = "https://build.stencil.so/api/products/omp/latest";
 const DOCKER_AGENT_LATEST_RELEASE_URL: &str =
     "https://github.com/docker/docker-agent/releases/latest";
+const JCODE_LATEST_RELEASE_URL: &str = "https://github.com/1jehuang/jcode/releases/latest";
 const REGISTRY_CACHE_MAX_AGE_MS: i64 = 60 * 60 * 1_000;
 const REGISTRY_MAX_BYTES: usize = 5 * 1024 * 1024;
 const DOWNLOAD_MAX_BYTES: u64 = 768 * 1024 * 1024;
@@ -1494,6 +1495,7 @@ impl AgentInstallService {
                 self.fetch_latest_docker_agent_entry(agent.registry_id())
                     .await?
             }
+            ManagedCliAgent::Jcode => self.fetch_latest_jcode_entry(agent.registry_id()).await?,
             ManagedCliAgent::QoderCn => {
                 self.load_latest_npm_entry(
                     agent.registry_id(),
@@ -2745,6 +2747,96 @@ impl AgentInstallService {
         })
     }
 
+    async fn fetch_latest_jcode_entry(&self, id: &str) -> VibexResult<RegistryEntry> {
+        let platform_key = current_platform_key()?;
+        let (asset_name, cmd) = match platform_key {
+            "darwin-aarch64" => ("jcode-macos-aarch64.tar.gz", "./jcode-macos-aarch64"),
+            "darwin-x86_64" => ("jcode-macos-x86_64.tar.gz", "./jcode-macos-x86_64"),
+            "linux-aarch64" => ("jcode-linux-aarch64.tar.gz", "./jcode-linux-aarch64"),
+            "linux-x86_64" => ("jcode-linux-x86_64.tar.gz", "./jcode-linux-x86_64"),
+            "windows-aarch64" => ("jcode-windows-aarch64.exe", "./jcode.exe"),
+            "windows-x86_64" => ("jcode-windows-x86_64.exe", "./jcode.exe"),
+            _ => {
+                return Err(VibexError::capability(
+                    "agent_jcode_platform_unsupported",
+                    "Jcode is not available for this platform",
+                ));
+            }
+        };
+        let response = self
+            .http_client()?
+            .head(JCODE_LATEST_RELEASE_URL)
+            .send()
+            .await
+            .map_err(|error| {
+                VibexError::process(
+                    "agent_jcode_release_lookup_failed",
+                    "Jcode latest release lookup failed",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
+        let tag = response
+            .url()
+            .path_segments()
+            .and_then(|mut segments| segments.rfind(|part| !part.is_empty()))
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "agent_jcode_release_tag_missing",
+                    "Jcode release tag could not be parsed",
+                )
+            })?
+            .to_string();
+        let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
+        validate_npm_version(&version, "latest Jcode version")?;
+        let archive =
+            format!("https://github.com/1jehuang/jcode/releases/download/{tag}/{asset_name}");
+        validate_https_url(&archive, "Jcode release archive")?;
+        let sums_url =
+            format!("https://github.com/1jehuang/jcode/releases/download/{tag}/SHA256SUMS");
+        validate_https_url(&sums_url, "Jcode SHA256SUMS")?;
+        let sums_bytes = self.fetch_limited(&sums_url, REGISTRY_MAX_BYTES).await?;
+        let sums_text = std::str::from_utf8(&sums_bytes).map_err(|error| {
+            VibexError::validation(
+                "agent_jcode_checksums_invalid",
+                "Jcode SHA256SUMS was not valid UTF-8",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+        let sha256 = parse_sha256sums_for_asset(sums_text, asset_name)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "agent_jcode_checksum_missing",
+                    "Jcode SHA256SUMS did not list the selected release artifact",
+                )
+                .with_diagnostic("asset", asset_name)
+            })
+            .and_then(|digest| validate_sha256(&digest))?;
+        let mut binary = BTreeMap::new();
+        binary.insert(
+            platform_key.to_string(),
+            RegistryBinaryTarget {
+                archive,
+                cmd: cmd.to_string(),
+                args: vec![
+                    "--no-update".to_string(),
+                    "--no-serverless".to_string(),
+                    "acp".to_string(),
+                ],
+                sha256: Some(sha256),
+            },
+        );
+        Ok(RegistryEntry {
+            id: id.to_string(),
+            version,
+            distribution: RegistryDistribution {
+                binary: Some(binary),
+                npx: None,
+                uvx: None,
+                kiro: None,
+            },
+        })
+    }
+
     async fn resolve_verified_npm_package(
         &self,
         package: &str,
@@ -3629,6 +3721,7 @@ enum ManagedCliAgent {
     DeepSeekHarness,
     Zcode,
     Hermes,
+    Jcode,
     Kiro,
     KimiCode,
     Trae,
@@ -3650,6 +3743,7 @@ impl ManagedCliAgent {
             "deepseek-harness" => Some(Self::DeepSeekHarness),
             "zcode" => Some(Self::Zcode),
             "hermes" => Some(Self::Hermes),
+            "jcode" => Some(Self::Jcode),
             "kiro" => Some(Self::Kiro),
             "kimi" => Some(Self::KimiCode),
             "trae" => Some(Self::Trae),
@@ -3672,6 +3766,7 @@ impl ManagedCliAgent {
             Self::DeepSeekHarness => "deepseek-harness-acp",
             Self::Zcode => "zcode-acp-server",
             Self::Hermes => "hermes",
+            Self::Jcode => "jcode",
             Self::Kiro => "kiro",
             Self::KimiCode => "kimi",
             Self::Trae => "trae",
@@ -6444,6 +6539,15 @@ fn optional_sha256(value: Option<&str>) -> VibexResult<Option<String>> {
         .transpose()
 }
 
+fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    sums_text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let digest = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        (name == asset_name).then(|| digest.to_string())
+    })
+}
+
 fn parse_uv_release_checksum(bytes: &[u8], filename: &str) -> VibexResult<String> {
     let text = std::str::from_utf8(bytes).map_err(|error| {
         VibexError::validation(
@@ -7669,6 +7773,7 @@ mod tests {
             ("deepseek-harness", "deepseek-harness-acp"),
             ("zcode", "zcode-acp-server"),
             ("hermes", "hermes"),
+            ("jcode", "jcode"),
             ("kiro", "kiro"),
         ] {
             assert_eq!(
@@ -7687,6 +7792,20 @@ mod tests {
             semver::Version::new(24, 15, 0)
         );
         assert_eq!(ManagedCliAgent::Zcode.registry_id(), "zcode-acp-server");
+        assert_eq!(ManagedCliAgent::Jcode.registry_id(), "jcode");
+        let sums = "\
+b8188deb7f65b1297570bfff213e8e891538895ecf7719018e89810132c7372f  jcode-linux-x86_64.tar.gz
+1e22ff92826da8984265ff16d21d7a068be12f999f6e30d1ff968f2c2ec5d6b8 *jcode-macos-aarch64.tar.gz
+";
+        assert_eq!(
+            parse_sha256sums_for_asset(sums, "jcode-linux-x86_64.tar.gz").as_deref(),
+            Some("b8188deb7f65b1297570bfff213e8e891538895ecf7719018e89810132c7372f")
+        );
+        assert_eq!(
+            parse_sha256sums_for_asset(sums, "jcode-macos-aarch64.tar.gz").as_deref(),
+            Some("1e22ff92826da8984265ff16d21d7a068be12f999f6e30d1ff968f2c2ec5d6b8")
+        );
+        assert_eq!(parse_sha256sums_for_asset(sums, "missing.tar.gz"), None);
     }
 
     #[test]

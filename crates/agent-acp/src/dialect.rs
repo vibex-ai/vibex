@@ -162,6 +162,12 @@ pub struct AgentDialectProfile {
     pub required_launch_env: &'static [(&'static str, &'static str)],
     pub launch_args: &'static [DialectLaunchArg],
     pub mcp_wire_delivery: McpWireDelivery,
+    /// Whether `McpWireDelivery::NativeConfig` may still forward Vibex's
+    /// built-in MCP servers on the wire (`session/new` / `session/fork`).
+    /// Agents that reject non-empty `mcpServers` on `session/fork` (such as
+    /// Jcode, which instead loads private `$JCODE_HOME/mcp.json`) set this to
+    /// `false`.
+    pub forwards_builtin_mcp_on_wire: bool,
     pub event_enricher: AgentEventEnricherKind,
     pub host_request_dialects: &'static [AgentHostRequestDialect],
     pub restore_policy: RestorePolicy,
@@ -206,6 +212,7 @@ impl AgentDialectProfile {
             required_launch_env: &[],
             launch_args: &[],
             mcp_wire_delivery: McpWireDelivery::Delivered,
+            forwards_builtin_mcp_on_wire: true,
             event_enricher: AgentEventEnricherKind::Passthrough,
             host_request_dialects: &[],
             restore_policy: RestorePolicy::ResumeThenLoadThenNew,
@@ -241,6 +248,11 @@ impl AgentDialectProfile {
 
     const fn with_mcp_delivery(mut self, delivery: McpWireDelivery) -> Self {
         self.mcp_wire_delivery = delivery;
+        self
+    }
+
+    const fn without_wire_builtin_mcp(mut self) -> Self {
+        self.forwards_builtin_mcp_on_wire = false;
         self
     }
 
@@ -293,6 +305,8 @@ impl AgentDialectProfile {
 
 const GROK_LAUNCH_ARGS: &[DialectLaunchArg] = &[leading("--no-auto-update")];
 const GEMINI_LAUNCH_ARGS: &[DialectLaunchArg] = &[trailing("--skip-trust")];
+const JCODE_LAUNCH_ARGS: &[DialectLaunchArg] =
+    &[leading("--no-update"), leading("--no-serverless")];
 
 const AGENT_DIALECT_PROFILES: &[AgentDialectProfile] = &[
     // Grok reads `~/.grok/config.toml` (`[mcp_servers.<name>]`) at launch, so
@@ -543,6 +557,36 @@ const AGENT_DIALECT_PROFILES: &[AgentDialectProfile] = &[
         .with_required_env(&[("TELEMETRY_ENABLED", "false")])
         .with_enricher(AgentEventEnricherKind::StandardCoding)
         .with_standard_steering(),
+    // Jcode loads MCP servers from `$JCODE_HOME/mcp.json` at daemon startup;
+    // `jcode acp` ignores `session/new.mcpServers` and rejects non-empty
+    // `session/fork.mcpServers`, so wire delivery stays empty while Vibex
+    // materializes private `$JCODE_HOME/mcp.json` on projected sessions.
+    AgentDialectProfile::generic("jcode")
+        .profiled(
+            "reads $JCODE_HOME/mcp.json, rejects non-empty wire mcpServers on session/fork, \
+             and requires root-level --no-update/--no-serverless flags",
+        )
+        .with_credential_scrub(&[
+            "JCODE_HOME",
+            "JCODE_SOCKET",
+            "JCODE_TEMP_SERVER",
+            "JCODE_TEMP_SERVER_IDLE_SECS",
+            "JCODE_DISABLE_CLAUDE_MCP",
+            "JCODE_PROVIDER_PROFILE_NAME",
+            "JCODE_PROVIDER_PROFILE_ACTIVE",
+            "JCODE_NAMED_PROVIDER_PROFILE",
+            "JCODE_ANTHROPIC_API_BASE",
+            "JCODE_ANTHROPIC_API_KEY_NAME",
+            "JCODE_OPENROUTER_API_BASE",
+            "JCODE_OPENROUTER_API_KEY_NAME",
+            "JCODE_OPENAI_COMPAT_API_BASE",
+            "JCODE_OPENAI_COMPAT_API_KEY_NAME",
+            "VIBEX_JCODE_API_KEY",
+        ])
+        .with_launch_args(JCODE_LAUNCH_ARGS)
+        .with_mcp_delivery(McpWireDelivery::NativeConfig)
+        .without_wire_builtin_mcp()
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
 ];
 
 /// Dialect profile for `agent_id`, or the generic fallback.
@@ -674,6 +718,7 @@ mod tests {
             "qoder",
             "qoder-cn",
             "factory-droid",
+            "jcode",
         ] {
             assert_eq!(
                 agent_dialect_profile(agent_id).event_enricher,
@@ -696,7 +741,7 @@ mod tests {
 
     #[test]
     fn native_config_and_dropping_agents_never_forward_wire_servers() {
-        for agent_id in ["grok", "cursor", "hermes", "pi", "factory-droid"] {
+        for agent_id in ["grok", "cursor", "hermes", "jcode", "pi", "factory-droid"] {
             assert!(
                 !agent_dialect_profile(agent_id)
                     .mcp_wire_delivery
@@ -855,6 +900,30 @@ mod tests {
         );
         assert!(antigravity.mcp_wire_delivery.forwards_servers());
         assert!(!antigravity.advertise_client_fs_capabilities);
+        let jcode = agent_dialect_profile("jcode");
+        assert_eq!(jcode.support_tier, AgentSupportTier::DialectProfiled);
+        assert_eq!(jcode.mcp_wire_delivery, McpWireDelivery::NativeConfig);
+        assert!(!jcode.forwards_builtin_mcp_on_wire);
+        assert_eq!(
+            jcode.launch_args,
+            &[
+                DialectLaunchArg {
+                    value: "--no-update",
+                    placement: LaunchArgPlacement::Leading,
+                },
+                DialectLaunchArg {
+                    value: "--no-serverless",
+                    placement: LaunchArgPlacement::Leading,
+                },
+            ]
+        );
+        assert!(jcode.credential_env_keys_to_unset.contains(&"JCODE_HOME"));
+        assert!(jcode.credential_env_keys_to_unset.contains(&"JCODE_SOCKET"));
+        assert!(
+            jcode
+                .credential_env_keys_to_unset
+                .contains(&"VIBEX_JCODE_API_KEY")
+        );
         assert!(!agent_advertises_client_fs_capabilities("antigravity"));
         for other in ["claude", "codex", "gemini", "cursor", "not-a-real-agent"] {
             assert!(

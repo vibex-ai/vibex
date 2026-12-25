@@ -48,7 +48,7 @@ pub enum AgentMcpDelivery {
 ///   out of the MCP feature entirely.
 pub fn agent_mcp_delivery(agent_id: &str) -> AgentMcpDelivery {
     match agent_id {
-        "grok" | "cursor" | "hermes" => AgentMcpDelivery::NativeFile,
+        "grok" | "cursor" | "hermes" | "jcode" => AgentMcpDelivery::NativeFile,
         "pi" | "factory-droid" => AgentMcpDelivery::Unsupported,
         _ => AgentMcpDelivery::Wire,
     }
@@ -69,7 +69,7 @@ mod tests {
 
     #[test]
     fn native_config_agents_have_a_file_to_write() {
-        for agent_id in ["grok", "cursor", "hermes"] {
+        for agent_id in ["grok", "cursor", "hermes", "jcode"] {
             assert_eq!(agent_mcp_delivery(agent_id), AgentMcpDelivery::NativeFile);
             assert!(
                 agent_has_native_mcp_file(agent_id),

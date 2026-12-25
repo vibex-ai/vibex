@@ -897,6 +897,7 @@ impl ScreenProfile {
                 "autodev",
                 "crush",
                 "aider",
+                "jcode",
             ]
             .into_iter()
             .map(generic_interactive_cli_profile),

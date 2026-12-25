@@ -4687,6 +4687,9 @@ fn fallback_agent_roots(agent_id: &AgentId) -> Vec<PathBuf> {
         "hermes" => {
             roots.push(non_empty_env_path("HERMES_HOME").unwrap_or_else(|| home.join(".hermes")));
         }
+        "jcode" => {
+            roots.push(non_empty_env_path("JCODE_HOME").unwrap_or_else(|| home.join(".jcode")));
+        }
         "kimi-code" | "kimi" => {
             roots.push(
                 non_empty_env_path("KIMI_CODE_HOME")
@@ -4850,6 +4853,7 @@ fn push_mcp_config_candidates_for_root(
         ],
         "copilot" => &["settings.json", "config.json", "mcp.json"],
         "hermes" => &["config.yaml", "config.yml", "settings.json", "config.json"],
+        "jcode" => &["config.toml", "mcp.json"],
         "kimi-code" | "kimi" => &["mcp.json", "settings.json", "config.json"],
         "cline" => &[
             "cline_mcp_settings.json",
@@ -5925,6 +5929,7 @@ fn trusted_version_probe_binary_names(agent_id: &str) -> Option<&'static [&'stat
         "goose" => Some(&["goose"]),
         "grok" => Some(&["grok"]),
         "hermes" => Some(&["hermes"]),
+        "jcode" => Some(&["jcode"]),
         "kilo" => Some(&["kilo"]),
         "kimi" => Some(&["kimi"]),
         "mistral-vibe" => Some(&["vibe-acp"]),

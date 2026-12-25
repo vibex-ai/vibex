@@ -44,6 +44,7 @@ pub enum TerminalCli {
     Codebuddy,
     Devin,
     Hermes,
+    Jcode,
     QwenCode,
     Kiro,
     FactoryDroid,
@@ -101,6 +102,7 @@ impl TerminalCli {
         Self::Codebuddy,
         Self::Devin,
         Self::Hermes,
+        Self::Jcode,
         Self::QwenCode,
         Self::Kiro,
         Self::FactoryDroid,
@@ -157,6 +159,7 @@ impl TerminalCli {
             "codebuddy-code" => Some(Self::Codebuddy),
             "devin" => Some(Self::Devin),
             "hermes" => Some(Self::Hermes),
+            "jcode" => Some(Self::Jcode),
             "qwen-code" => Some(Self::QwenCode),
             "kiro" => Some(Self::Kiro),
             "factory-droid" => Some(Self::FactoryDroid),
@@ -215,6 +218,7 @@ impl TerminalCli {
             Self::Codebuddy => "codebuddy-code",
             Self::Devin => "devin",
             Self::Hermes => "hermes",
+            Self::Jcode => "jcode",
             Self::QwenCode => "qwen-code",
             Self::Kiro => "kiro",
             Self::FactoryDroid => "factory-droid",
@@ -279,6 +283,7 @@ impl TerminalCli {
             Self::Codebuddy => "codebuddy",
             Self::Devin => "devin",
             Self::Hermes => "hermes",
+            Self::Jcode => "jcode",
             Self::QwenCode => "qwen",
             Self::Kiro => "kiro-cli",
             Self::FactoryDroid => "droid",
@@ -330,6 +335,7 @@ impl TerminalCli {
         match self {
             Self::Cline => &["--tui"],
             Self::Hermes => &["--tui"],
+            Self::Jcode => &["--no-update", "--no-serverless"],
             Self::Kiro => &["chat"],
             Self::Goose => &["session"],
             Self::FastAgent => &["go"],
@@ -374,6 +380,7 @@ impl TerminalCli {
             // types the first turn in the TUI instead of risking a rejected arg.
             Self::Kimi
             | Self::Hermes
+            | Self::Jcode
             | Self::Kiro
             | Self::Goose
             | Self::Amp
@@ -455,6 +462,7 @@ impl TerminalCli {
                 | Self::Codebuddy
                 | Self::Devin
                 | Self::Hermes
+                | Self::Jcode
                 | Self::QwenCode
                 | Self::FactoryDroid
                 | Self::Auggie
@@ -697,6 +705,7 @@ impl TerminalCli {
                 | Self::Codebuddy
                 | Self::Devin
                 | Self::Hermes
+                | Self::Jcode
                 | Self::QwenCode
                 | Self::FactoryDroid
                 | Self::Junie
@@ -777,6 +786,7 @@ impl TerminalCli {
             Self::Codebuddy => &["codebuddy --resume ", "codebuddy -r ", "cbc --resume "],
             Self::Devin => &["devin --resume ", "devin -r "],
             Self::Hermes => &["hermes --resume ", "hermes -r "],
+            Self::Jcode => &["jcode --resume "],
             Self::QwenCode => &["qwen --resume ", "qwen -r "],
             Self::Kiro => &["kiro-cli chat --resume ", "kiro-cli --resume "],
             Self::FactoryDroid => &["droid --resume ", "droid -r "],

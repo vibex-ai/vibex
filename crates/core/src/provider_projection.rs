@@ -1283,6 +1283,7 @@ pub enum ConfigOverlayStrategy {
     GooseJson,
     GrokToml,
     HermesYaml,
+    JcodeConfigToml,
     KiloInlineJson,
     KimchiModelsJson,
     KimiToml,
@@ -2671,6 +2672,7 @@ mod tests {
             ConfigOverlayStrategy::GooseJson,
             ConfigOverlayStrategy::CrowCliYaml,
             ConfigOverlayStrategy::HermesYaml,
+            ConfigOverlayStrategy::JcodeConfigToml,
             ConfigOverlayStrategy::TraeToml,
         ] {
             assert!(!strategy.supports_request_headers(), "{strategy:?}");
@@ -2682,6 +2684,7 @@ mod tests {
             ConfigOverlayStrategy::DiracToml,
             ConfigOverlayStrategy::FactoryDroidJson,
             ConfigOverlayStrategy::MistralVibeToml,
+            ConfigOverlayStrategy::JcodeConfigToml,
             ConfigOverlayStrategy::TraeToml,
         ] {
             assert!(!strategy.supports_dynamic_session_header(), "{strategy:?}");

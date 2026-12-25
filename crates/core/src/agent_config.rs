@@ -373,6 +373,7 @@ impl CliInstallMethod {
             "devin" => (None, Some("devin"), None, None),
             "grok" => (None, Some("@vibe-kit/grok-cli"), None, None),
             "hermes" => (None, None, Some("hermes-agent"), None),
+            "jcode" => (None, None, None, Some("jcode update")),
             "pi" => (None, Some("@earendil-works/pi-coding-agent"), None, None),
             "codebuddy-code" => (None, Some("@tencent-ai/codebuddy-code"), None, None),
             _ => (None, None, None, None),
@@ -741,6 +742,7 @@ pub const USER_VISIBLE_AGENT_IDS: &[&str] = &[
     "grok",
     "harn",
     "hermes",
+    "jcode",
     "junie",
     "kilo",
     "kimchi",
@@ -1005,6 +1007,7 @@ pub fn builtin_agent_user_native_cli_names(agent_id: &AgentId) -> &'static [&'st
         "grok" => &["grok"],
         "harn" => &["harn"],
         "hermes" => &["hermes"],
+        "jcode" => &["jcode"],
         "junie" => &["junie"],
         "kilo" => &["kilo"],
         "kimchi" => &["kimchi"],
@@ -1099,6 +1102,7 @@ pub fn builtin_agent_user_acp_command_candidates(
         "grok" => vec![cmd("grok", &["--no-auto-update", "agent", "stdio"])],
         "harn" => vec![cmd("harn", &["serve", "acp"])],
         "hermes" => vec![cmd("hermes", &["acp"])],
+        "jcode" => vec![cmd("jcode", &["--no-update", "--no-serverless", "acp"])],
         "junie" => vec![cmd("junie", &["--acp", "true"])],
         "kilo" => vec![cmd("kilo", &["acp"])],
         "kimchi" => vec![cmd("kimchi", &["--mode", "acp"])],
@@ -1160,6 +1164,7 @@ pub fn acp_registry_agent_id(agent_id: &AgentId) -> Option<&'static str> {
         "pi" => return Some("pi-acp"),
         "codewhale" => return Some("codewhale"),
         "hermes" => return Some("hermes"),
+        "jcode" => return Some("jcode"),
         "kiro" => return Some("kiro"),
         "trae" => return Some("trae"),
         "qoder-cn" => return Some("qoder-cn"),
@@ -1432,7 +1437,7 @@ mod tests {
             .copied()
             .collect::<std::collections::BTreeSet<_>>();
 
-        assert_eq!(actual.len(), 59);
+        assert_eq!(actual.len(), 60);
         assert_eq!(actual, expected);
     }
 
@@ -1508,7 +1513,7 @@ mod tests {
                 "{managed} must use its Registry binary distribution"
             );
         }
-        for latest_managed in ["codewhale", "deepseek-harness", "hermes", "kiro"] {
+        for latest_managed in ["codewhale", "deepseek-harness", "hermes", "jcode", "kiro"] {
             assert_eq!(
                 acp_registry_agent_id(&AgentId::parse(latest_managed).unwrap()),
                 Some(if latest_managed == "deepseek-harness" {
@@ -1615,7 +1620,7 @@ mod tests {
             pi.managed_install.status,
             AgentManagedInstallStatus::NotInstalled
         );
-        for agent_id in ["codewhale", "hermes", "kiro"] {
+        for agent_id in ["codewhale", "hermes", "jcode", "kiro"] {
             let definition = definitions
                 .iter()
                 .find(|definition| definition.id.as_str() == agent_id)
@@ -1643,7 +1648,7 @@ mod tests {
             .copied()
             .collect::<std::collections::BTreeSet<_>>();
 
-        assert_eq!(visible.len(), 59);
+        assert_eq!(visible.len(), 60);
         assert_eq!(visible, expected);
         assert!(!is_user_visible_agent(
             &AgentId::parse("unlisted-builtin-agent").unwrap()
