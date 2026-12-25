@@ -68,6 +68,8 @@ mod timeline_phone;
 mod timeline_tool_detail;
 #[path = "ui_surface_card.rs"]
 mod ui_surface_card;
+#[path = "user_message_thumbnails.rs"]
+mod user_message_thumbnails;
 use gpui::{
     AccessibleAction, Anchor, AnimationExt as _, AnyElement, AnyWindowHandle, App, AvailableSpace,
     Bounds, BoxShadow, ClickEvent, ClipboardEntry, ClipboardItem, Context, Decorations,
@@ -283,7 +285,7 @@ use vibex_ui::{
 
 use crate::markdown::{
     MarkdownLinkKind, MarkdownPresentation, RangeHighlight, RenderedText, TextView, TextViewState,
-    data_url_image, escape_markdown_literal, is_file_url, is_windows_drive_path, local_file_path,
+    escape_markdown_literal, is_file_url, is_windows_drive_path, local_file_path,
     markdown_link_kind, plain_text as markdown_plain_text, resolve_workspace_path,
     resources as markdown_resources, text_view_style, utf8_prefix,
 };
@@ -3751,15 +3753,46 @@ enum UserMessageInlineSegment {
     Attachment(MessageAttachment),
 }
 
+enum UserMessageInlineSegmentRef<'t, 'a> {
+    Text(&'t str),
+    Attachment {
+        index: usize,
+        attachment: &'a MessageAttachment,
+    },
+}
+
+/// Identifies a user message attachment without cloning potentially multi-MB
+/// inline `data:` URIs while building display elements during `List::prepaint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UserMessageImagePreviewTarget {
+    /// Index into the owning user message's `attachments` vector, resolved on
+    /// click from the timeline or optimistic queue.
+    AttachmentIndex(usize),
+    /// Standalone attachment for non-indexed callers and unit tests.
+    Owned(MessageAttachment),
+}
+
+/// Lightweight pointer back to a rendered user message row so click handlers
+/// (preview, copy, edit, context menu) resolve attachments on demand instead of
+/// cloning raw `MessageAttachment` URIs on every frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UserMessageRowAttachmentLocator {
+    row_id: String,
+    item_ids: Vec<String>,
+    first_sequence: i64,
+    last_sequence: i64,
+    session_id: Option<VibexSessionId>,
+    child_session: Option<VibexSessionId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UserMessageAttachmentAction {
     /// A picture a message carries, opened in the image preview.
     ///
-    /// The message's own attachment travels with the action rather than an
-    /// already-resolved [`ComposerAttachment`]: a picture another client wrote
-    /// has no path yet — its URI is a `data:` URL — so the bytes have to be
-    /// written down before the preview pipeline can read them.
-    PreviewImage(MessageAttachment),
+    /// Indexed timeline rows carry only the attachment slot index so rendering
+    /// avoids cloning multi-megabyte `data:` URIs; standalone callers keep an
+    /// owned attachment directly.
+    PreviewImage(UserMessageImagePreviewTarget),
     OpenFile(String),
     RevealUiSurface(String),
 }
@@ -5026,13 +5059,17 @@ fn insert_bounded_session_view_with_pins<T>(
     budget: SessionViewBudget,
     weight: impl Fn(&T) -> usize,
     pinned: &BTreeSet<String>,
-) {
+) -> Vec<T> {
+    let mut evicted = Vec::new();
     let SessionViewBudget { limit, max_bytes } = budget;
     let entry_bytes = weight(&entry);
-    cache.remove(&key);
+    if let Some(previous) = cache.remove(&key) {
+        evicted.push(previous);
+    }
     lru.retain(|cached| cached != &key);
     if limit == 0 || entry_bytes > max_bytes {
-        return;
+        evicted.push(entry);
+        return evicted;
     }
     cache.insert(key.clone(), entry);
     touch_session_view_lru(lru, &key);
@@ -5058,8 +5095,10 @@ fn insert_bounded_session_view_with_pins<T>(
         lru.remove(index);
         if let Some(entry) = cache.remove(&candidate) {
             total_bytes = total_bytes.saturating_sub(weight(&entry));
+            evicted.push(entry);
         }
     }
+    evicted
 }
 
 fn insert_bounded_timeline_projection<T>(
@@ -9356,19 +9395,14 @@ pub struct SessionView {
     composer_plan_expanded: Option<ComposerPlanIdentity>,
     dismissed_composer_plans: BTreeSet<ComposerPlanIdentity>,
     attachment_image_preview: Option<AttachmentImagePreviewState>,
-    /// Decoded `data:` pictures used as message attachment thumbnails.
+    /// Bounded LRU cache of compact off-UI-thread downscaled `RenderImage`
+    /// thumbnails for this session's 64x64 user message attachment tiles.
     ///
-    /// A message's picture can arrive as a multi-megabyte base64 URI, and the
-    /// strip above its bubble is drawn whenever the row is on screen. Decoding
-    /// that URI every frame would spend the frame's budget on one thumbnail, so
-    /// the decoded bytes stay here. The key fingerprints the URI cheaply; the
-    /// value keeps a failed decode too, so a broken picture is retried only when
-    /// the message that carried it changes. Bounded, and never notifies: it is a
-    /// decode memo, not interface state.
-    user_message_thumbnail_cache: BTreeMap<u64, Option<Arc<gpui::Image>>>,
-    /// Working-image textures whose replacement frame has been presented, kept
-    /// here when the preview closes so the atlas entry can still be released.
-    preview_texture_graveyard: Vec<Arc<RenderImage>>,
+    /// Thumbnails never enter GPUI's unbounded `loading_assets` cache; every
+    /// eviction or session switch drains retired `RenderImage`s into the
+    /// workbench's texture graveyard so `Window::drop_image` frees their GPU
+    /// atlas tiles cleanly.
+    user_message_thumbnail_cache: user_message_thumbnails::UserMessageThumbnailCache,
     composer_queue_editing_id: Option<u64>,
     composer_queue_edit_attachments: Vec<InlineComposerAttachment>,
     composer_queue_edit_geometry: ComposerGeometry,
@@ -9547,8 +9581,9 @@ impl SessionView {
             composer_plan_expanded: None,
             dismissed_composer_plans: BTreeSet::new(),
             attachment_image_preview: None,
-            user_message_thumbnail_cache: BTreeMap::new(),
-            preview_texture_graveyard: Vec::new(),
+            user_message_thumbnail_cache: user_message_thumbnails::UserMessageThumbnailCache::new(
+                USER_MESSAGE_THUMBNAIL_CACHE_LIMIT,
+            ),
             composer_queue_editing_id: None,
             composer_queue_edit_attachments: Vec::new(),
             composer_queue_edit_geometry: ComposerGeometry::default(),
@@ -9796,6 +9831,7 @@ impl SessionView {
                     .map(String::len)
                     .sum::<usize>(),
             )
+            .saturating_add(self.user_message_thumbnail_cache.estimated_bytes())
     }
 }
 
@@ -11108,7 +11144,7 @@ struct UserMessageMenuContext {
     edit_action_state: UserMessageEditActionState,
     row_is_live_view: bool,
     child_session: Option<String>,
-    attachments: Arc<[MessageAttachment]>,
+    has_attachments: bool,
     mentions: Vec<VibexUseMention>,
     timestamp: Option<i64>,
     foldable: bool,
@@ -16578,6 +16614,14 @@ pub struct VibexWorkbench {
     /// reading `self.code_workbench` (which would otherwise bind every
     /// `CodeWorkbench` notify to `VibexWorkbench::own_dependencies`).
     browser_texture_orphans: crate::browser_surface::OrphanTextures,
+    /// Retired preview and thumbnail `RenderImage`s waiting for
+    /// `Window::drop_image` on the next frame. Kept on the workbench rather
+    /// than on `SessionView` so parking or evicting a session never strands
+    /// GPU sprite-atlas tiles.
+    preview_texture_graveyard: Vec<Arc<RenderImage>>,
+    /// Compact thumbnail cache for user messages painted inside the child
+    /// Agent rail, cleared whenever child Agent context is torn down.
+    child_agent_thumbnail_cache: user_message_thumbnails::UserMessageThumbnailCache,
     /// Shared read-only mirror of `code_workbench`'s latest `GitStatusSummary`
     /// so `ComposerView::render_agent_generation_status` does not read
     /// `Entity<CodeWorkbench>` into `ComposerView::own_dependencies`.
@@ -17556,8 +17600,9 @@ impl VibexWorkbench {
             return false;
         }
         let request_session_id = session_id.clone();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            match runtime {
+            let outcome = match runtime {
                 Some(runtime) => {
                     fetch_timeline_page_before_window(
                         runtime,
@@ -17584,6 +17629,25 @@ impl VibexWorkbench {
                     )
                     .await
                 }
+            };
+            match (outcome, clipboard_bucket) {
+                (Ok(mut page), Some(bucket))
+                    if timeline_items_have_data_image_attachment(&page.items) =>
+                {
+                    match tokio::task::spawn_blocking(move || {
+                        materialize_timeline_items_images(&mut page.items, Some(&bucket));
+                        page
+                    })
+                    .await
+                    {
+                        Ok(page) => Ok(page),
+                        Err(error) => Err(vibex_core::VibexError::storage(
+                            "timeline_image_materialize_failed",
+                            error.to_string(),
+                        )),
+                    }
+                }
+                (outcome, _) => outcome,
             }
         });
         cx.spawn(
@@ -19368,6 +19432,10 @@ impl VibexWorkbench {
             session_companion_lane_mirror,
             secondary_session_companions: BTreeMap::new(),
             browser_texture_orphans,
+            preview_texture_graveyard: Vec::new(),
+            child_agent_thumbnail_cache: user_message_thumbnails::UserMessageThumbnailCache::new(
+                USER_MESSAGE_THUMBNAIL_CACHE_LIMIT,
+            ),
             code_git_status_snapshot,
             code_active_side_chat_session_ids,
             title_bar_drag_move: Rc::new(Cell::new(false)),
@@ -27383,12 +27451,28 @@ impl VibexWorkbench {
         let mut events = runtime.subscribe();
         let (signal_tx, mut signal_rx) = mpsc::channel(RUNTIME_UI_SIGNAL_QUEUE_CAPACITY);
         let agent_streaming_surface_visible = self.agent_streaming_surface_visible.clone();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            while let Ok(event) = events.recv().await {
+            while let Ok(mut event) = events.recv().await {
                 if !agent_streaming_surface_visible.load(Ordering::Acquire)
                     && matches!(&event, DesktopEvent::Timeline(event) if timeline_live_event_is_streaming_only(event))
                 {
                     continue;
+                }
+                if let (DesktopEvent::Timeline(timeline_event), Some(bucket)) =
+                    (&mut event, clipboard_bucket.as_ref())
+                    && timeline_item_has_data_image_attachment(&timeline_event.item)
+                {
+                    let bucket = bucket.clone();
+                    let mut item = timeline_event.item.clone();
+                    if let Ok(materialized) = tokio::task::spawn_blocking(move || {
+                        materialize_timeline_item_images(&mut item, Some(&bucket));
+                        item
+                    })
+                    .await
+                    {
+                        timeline_event.item = materialized;
+                    }
                 }
                 let shutdown = matches!(&event, DesktopEvent::Shutdown);
                 let signal = if shutdown {
@@ -32301,10 +32385,10 @@ impl VibexWorkbench {
         self.start_sidebar_organization_bridge(&runtime, cx);
         self.start_session_group_presentation_bridge(&runtime, cx);
         let facade = Arc::new(NativeBackend::new(runtime.clone())).facade();
-        self.plugin_slots.host.tool_bridge.set_runtime_handles(
-            Some(Arc::new(facade.clone())),
-            self.plugin_tokio_handle(cx),
-        );
+        self.plugin_slots
+            .host
+            .tool_bridge
+            .set_runtime_handles(Some(Arc::new(facade.clone())), self.plugin_tokio_handle(cx));
         self.shared_workflow = Some(AgentFileGitController::from_facade(&facade));
         self.shared_terminal = Some(TerminalWorkflowController::new(
             facade.terminal().clone(),
@@ -33562,13 +33646,21 @@ impl VibexWorkbench {
         self.notified_config_degradations.clear();
         self.notified_timeline_sequences.clear();
         self.turn_stall_watches.clear();
-        self.session_views.clear();
+        let retired_views: Vec<SessionView> = std::mem::take(&mut self.session_views)
+            .into_values()
+            .collect();
+        for mut view in retired_views {
+            self.release_session_view_image_resources(&mut view, Some(cx));
+        }
         self.session_view_lru.clear();
         self.view_session_id = None;
         let composer_input = self.view.composer_input.clone();
         let mut fresh_view = SessionView::new(self.ui_state.session.content_width);
         fresh_view.composer_input = composer_input;
-        self.view = fresh_view;
+        let mut previous_view = std::mem::replace(&mut self.view, fresh_view);
+        self.release_session_view_image_resources(&mut previous_view, Some(cx));
+        let child_retired = self.child_agent_thumbnail_cache.clear();
+        self.retire_render_images(child_retired);
         self.session_terminal_surfaces.clear();
         self.active_session_terminal_ids.clear();
         self.session_terminal_view = None;
@@ -40098,6 +40190,7 @@ impl VibexWorkbench {
 
         let (signal_tx, mut signal_rx) = mpsc::channel(RUNTIME_UI_SIGNAL_QUEUE_CAPACITY);
         let agent_streaming_surface_visible = self.agent_streaming_surface_visible.clone();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let pump_backend = backend.clone();
         let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
             // This pump drives the overview, the consumer of the catalogue
@@ -40179,13 +40272,32 @@ impl VibexWorkbench {
                                 {
                                     return;
                                 }
-                                let Some(desktop_event) = map_backend_event(event) else {
+                                let Some(mut desktop_event) = map_backend_event(event) else {
                                     continue;
                                 };
                                 if !agent_streaming_surface_visible.load(Ordering::Acquire)
                                     && matches!(&desktop_event, DesktopEvent::Timeline(event) if timeline_live_event_is_streaming_only(event))
                                 {
                                     continue;
+                                }
+                                if let (DesktopEvent::Timeline(timeline_event), Some(bucket)) =
+                                    (&mut desktop_event, clipboard_bucket.as_ref())
+                                    && timeline_item_has_data_image_attachment(&timeline_event.item)
+                                {
+                                    let bucket = bucket.clone();
+                                    let mut item = timeline_event.item.clone();
+                                    if let Ok(materialized) =
+                                        tokio::task::spawn_blocking(move || {
+                                            materialize_timeline_item_images(
+                                                &mut item,
+                                                Some(&bucket),
+                                            );
+                                            item
+                                        })
+                                        .await
+                                    {
+                                        timeline_event.item = materialized;
+                                    }
                                 }
                                 if signal_tx
                                     .send(RuntimeUiSignal::Event(Box::new(desktop_event)))
@@ -50230,7 +50342,7 @@ impl VibexWorkbench {
         } else {
             BTreeSet::new()
         };
-        insert_bounded_session_view_with_pins(
+        let evicted = insert_bounded_session_view_with_pins(
             &mut self.session_views,
             &mut self.session_view_lru,
             key,
@@ -50242,6 +50354,7 @@ impl VibexWorkbench {
             |entry| entry.resident_bytes,
             &pinned,
         );
+        self.retire_evicted_session_views(evicted);
         if may_evict {
             self.pending_composer_geometries.retain(|session_id, _| {
                 self.session_views.contains_key(session_id)
@@ -50262,12 +50375,15 @@ impl VibexWorkbench {
     /// build the pinned set. The budget stays enforced by
     /// [`Self::store_session_view`], which is what the render pass hands every
     /// pane's view back through.
-    fn insert_session_view(&mut self, key: String, entry: SessionView) {
-        self.session_views.remove(&key);
+    fn insert_session_view(&mut self, key: String, mut entry: SessionView) {
+        if let Some(mut previous) = self.session_views.remove(&key) {
+            self.release_session_view_image_resources(&mut previous, None);
+        }
         self.session_view_lru.retain(|cached| cached != &key);
         if AGENT_SESSION_VIEW_CACHE_LIMIT == 0
             || entry.resident_bytes > AGENT_SESSION_VIEW_CACHE_BYTES
         {
+            self.release_session_view_image_resources(&mut entry, None);
             self.pending_composer_geometries.remove(&key);
             return;
         }
@@ -50310,13 +50426,98 @@ impl VibexWorkbench {
     /// Drops a session's stored view. The borrowed view is left alone; callers
     /// that need it gone borrow another session first.
     fn forget_session_view(&mut self, session_id: &str) {
-        self.session_views.remove(session_id);
+        if let Some(mut view) = self.session_views.remove(session_id) {
+            self.release_session_view_image_resources(&mut view, None);
+        }
         self.session_view_lru.retain(|cached| cached != session_id);
         self.pending_composer_geometries.remove(session_id);
         self.composer_views.remove(session_id);
         self.timeline_surface_views.remove(session_id);
         self.turn_preview_rail_views.remove(session_id);
         self.secondary_session_companions.remove(session_id);
+    }
+
+    fn clipboard_attachment_bucket(&self) -> Option<PathBuf> {
+        self.config
+            .as_ref()
+            .map(|config| config.home_dir.join("clipboard-attachments"))
+    }
+
+    fn retire_render_images(&mut self, images: impl IntoIterator<Item = Arc<RenderImage>>) {
+        self.preview_texture_graveyard.extend(images);
+    }
+
+    fn retire_render_images_with_cx(
+        &mut self,
+        images: impl IntoIterator<Item = Arc<RenderImage>>,
+        cx: &mut App,
+    ) {
+        for image in std::mem::take(&mut self.preview_texture_graveyard) {
+            cx.drop_image(image, None);
+        }
+        for image in images {
+            cx.drop_image(image, None);
+        }
+    }
+
+    fn retire_evicted_session_views(&mut self, evicted: Vec<SessionView>) {
+        for mut view in evicted {
+            self.release_session_view_image_resources(&mut view, None);
+        }
+    }
+
+    /// Release thumbnail and preview GPU textures held by a parked or evicted
+    /// `SessionView` into the workbench graveyard so the next frame drops them
+    /// from the sprite atlas and frees their CPU pixel buffers.
+    fn release_session_view_image_resources(
+        &mut self,
+        view: &mut SessionView,
+        cx: Option<&mut App>,
+    ) {
+        let retired_thumbnails = view.user_message_thumbnail_cache.clear();
+        let had_thumbnails = !retired_thumbnails.is_empty();
+        self.retire_render_images(retired_thumbnails);
+        if had_thumbnails {
+            // Cached turn views retain painted `RenderImage` references inside
+            // GPUI's retained element tree; dropping them guarantees no strong
+            // ref outlives the thumbnail cache clear.
+            view.timeline_turn_views.clear();
+        }
+        if let Some(mut preview) = view.attachment_image_preview.take() {
+            self.retire_render_images(preview.take_pending_textures());
+            if let Some(rendered) = preview.rendered.take() {
+                self.preview_texture_graveyard.push(rendered.render);
+            }
+            if let Some(cx) = cx {
+                gpui::ImageSource::Resource(gpui::Resource::Path(preview.image_source))
+                    .remove_asset(cx);
+            }
+        }
+        if had_thumbnails {
+            view.resident_bytes = view
+                .calculate_estimated_resident_bytes()
+                .saturating_mul(AGENT_SESSION_VIEW_ALLOCATION_OVERHEAD)
+                / 2;
+        }
+    }
+
+    /// Release cached thumbnail textures and preview assets for every parked
+    /// session view that is no longer visibly pinned on screen.
+    fn release_inactive_session_view_image_resources(&mut self, cx: &mut App) {
+        let pinned = self.pinned_session_view_ids();
+        let inactive_keys: Vec<String> = self
+            .session_views
+            .keys()
+            .filter(|key| !pinned.contains(key.as_str()))
+            .cloned()
+            .collect();
+        for key in inactive_keys {
+            if let Some(mut view) = self.session_views.remove(&key) {
+                self.release_session_view_image_resources(&mut view, Some(cx));
+                self.session_views.insert(key, view);
+            }
+        }
+        self.retire_render_images_with_cx(std::iter::empty(), cx);
     }
 
     /// Parks a Composer measurement for the session it was taken for.
@@ -52830,6 +53031,8 @@ impl VibexWorkbench {
     fn clear_child_agent_context(&mut self) {
         self.child_agent_timelines.clear();
         self.child_agent_markdown_states.clear();
+        let retired = self.child_agent_thumbnail_cache.clear();
+        self.retire_render_images(retired);
         self.child_agent_timeline_scrollers.clear();
         self.child_agent_timeline_scroller_revisions.clear();
         self.child_agent_expanded_delegations.clear();
@@ -52967,6 +53170,12 @@ impl VibexWorkbench {
         // conversation. A session that was never opened gets a fresh view here
         // and is loaded below.
         let had_view = self.borrow_session_view(&session_id);
+        if navigation_changed {
+            // Release cached thumbnail GPU textures and full-resolution preview
+            // assets for any parked session that is no longer visibly pinned on
+            // screen so RSS drops back cleanly after leaving an image-heavy session.
+            self.release_inactive_session_view_image_resources(cx);
+        }
         self.sync_management_pairing_context(cx);
         self.queue_agent_ui_state();
         if record_history && navigation_changed {
@@ -53160,6 +53369,7 @@ impl VibexWorkbench {
         // had. Only the window a read fetches can move it.
         let resumed_starts_mid_turn = self.timeline_starts_mid_turn;
         let resumed_leading_turn_start = self.timeline.leading_turn_start;
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let (
                 items,
@@ -53224,7 +53434,7 @@ impl VibexWorkbench {
                     )
                 }
             };
-            PreparedTimeline::prepare_with_older(
+            PreparedTimeline::prepare_with_older_in(
                 request_session_id,
                 items,
                 timeline_has_older,
@@ -53234,6 +53444,7 @@ impl VibexWorkbench {
                 state,
                 pending,
                 reasoning,
+                clipboard_bucket,
             )
             .await
         });
@@ -53360,6 +53571,7 @@ impl VibexWorkbench {
         // had. Only the window a read fetches can move it.
         let resumed_starts_mid_turn = self.timeline_starts_mid_turn;
         let resumed_leading_turn_start = self.timeline.leading_turn_start;
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let (
                 items,
@@ -53427,7 +53639,7 @@ impl VibexWorkbench {
                     )
                 }
             };
-            PreparedTimeline::prepare_with_older(
+            PreparedTimeline::prepare_with_older_in(
                 request_session_id,
                 items,
                 timeline_has_older,
@@ -53437,6 +53649,7 @@ impl VibexWorkbench {
                 state,
                 pending,
                 reasoning,
+                clipboard_bucket,
             )
             .await
         });
@@ -53593,8 +53806,29 @@ impl VibexWorkbench {
             return;
         };
         let request_session_id = session_id.clone();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            fetch_child_agent_session_snapshot_via_backend(backend, request_session_id).await
+            let outcome =
+                fetch_child_agent_session_snapshot_via_backend(backend, request_session_id).await;
+            match (outcome, clipboard_bucket) {
+                (Ok((session, mut items)), Some(bucket))
+                    if timeline_items_have_data_image_attachment(&items) =>
+                {
+                    match tokio::task::spawn_blocking(move || {
+                        materialize_timeline_items_images(&mut items, Some(&bucket));
+                        (session, items)
+                    })
+                    .await
+                    {
+                        Ok(result) => Ok(result),
+                        Err(error) => Err(vibex_core::VibexError::storage(
+                            "timeline_image_materialize_failed",
+                            error.to_string(),
+                        )),
+                    }
+                }
+                (outcome, _) => outcome,
+            }
         });
         cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -54093,6 +54327,7 @@ impl VibexWorkbench {
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
         let poll_session_id = session_id.clone();
         let runner_session_id = poll_session_id.clone();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let mut after_sequence = after_sequence;
             let mut idle_poll_count = 0_u16;
@@ -54116,7 +54351,7 @@ impl VibexWorkbench {
                     continue;
                 }
                 let mut received_items = false;
-                if let Ok(page) = runtime
+                if let Ok(mut page) = runtime
                     .agent()
                     .fetch_timeline(FetchTimelineRequest {
                         session_id: session_id.clone(),
@@ -54130,6 +54365,18 @@ impl VibexWorkbench {
                 {
                     after_sequence = page.end_sequence.or(after_sequence);
                     if !page.items.is_empty() {
+                        if let Some(bucket) = clipboard_bucket.as_ref()
+                            && timeline_items_have_data_image_attachment(&page.items)
+                        {
+                            let bucket = bucket.clone();
+                            let mut items = std::mem::take(&mut page.items);
+                            page.items = tokio::task::spawn_blocking(move || {
+                                materialize_timeline_items_images(&mut items, Some(&bucket));
+                                items
+                            })
+                            .await
+                            .unwrap_or_default();
+                        }
                         received_items = true;
                         let _ = signal_tx.send(AgentPollSignal::Timeline(page));
                         if let Ok(session) =
@@ -61305,9 +61552,9 @@ impl VibexWorkbench {
             .items_center()
             .gap_1();
 
-        for segment in user_message_inline_segments(text, attachments) {
+        for segment in user_message_inline_segment_refs(text, attachments) {
             match segment {
-                UserMessageInlineSegment::Text(value) if !value.is_empty() => {
+                UserMessageInlineSegmentRef::Text(value) if !value.is_empty() => {
                     content = content.child(
                         div()
                             .min_w_0()
@@ -61317,30 +61564,29 @@ impl VibexWorkbench {
                             .line_height(gpui::relative(1.5))
                             .whitespace_normal()
                             .overflow_hidden()
-                            .child(value),
+                            .child(value.to_string()),
                     );
                 }
-                UserMessageInlineSegment::Attachment(attachment) => {
-                    let Some(attachment_index) =
-                        attachments
-                            .iter()
-                            .enumerate()
-                            .find_map(|(index, candidate)| {
-                                (!used_attachments[index] && candidate == &attachment)
-                                    .then_some(index)
-                            })
-                    else {
+                UserMessageInlineSegmentRef::Attachment {
+                    index: attachment_index,
+                    attachment,
+                } => {
+                    if used_attachments
+                        .get(attachment_index)
+                        .copied()
+                        .unwrap_or(true)
+                    {
                         continue;
-                    };
+                    }
                     used_attachments[attachment_index] = true;
                     content = content.child(self.render_composer_queue_attachment_chip(
                         message_id,
                         attachment_index,
-                        &attachment,
+                        attachment,
                         cx,
                     ));
                 }
-                UserMessageInlineSegment::Text(_) => {}
+                UserMessageInlineSegmentRef::Text(_) => {}
             }
         }
 
@@ -62735,13 +62981,171 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_user_message_attachment_for_row(None, action, window, cx);
+    }
+
+    fn open_user_message_attachment_for_row(
+        &mut self,
+        locator: Option<&UserMessageRowAttachmentLocator>,
+        action: UserMessageAttachmentAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             UserMessageAttachmentAction::PreviewImage(attachment) => {
-                self.open_message_attachment_preview(attachment, window, cx)
+                if let Some(attachment) =
+                    self.resolve_user_message_image_preview_target(locator, attachment)
+                {
+                    self.open_message_attachment_preview(attachment, window, cx);
+                }
             }
             UserMessageAttachmentAction::OpenFile(path) => self.open_code_file(path, window, cx),
             UserMessageAttachmentAction::RevealUiSurface(surface_id) => {
                 self.reveal_ui_surface_in_timeline(&surface_id, cx)
+            }
+        }
+    }
+
+    fn user_message_row_attachment_locator(
+        &self,
+        row: &TimelineRow,
+    ) -> UserMessageRowAttachmentLocator {
+        UserMessageRowAttachmentLocator {
+            row_id: row.id.clone(),
+            item_ids: row.item_ids.clone(),
+            first_sequence: row.first_sequence,
+            last_sequence: row.last_sequence,
+            session_id: self
+                .active_timeline()
+                .session_id
+                .clone()
+                .or_else(|| self.view_session_id.clone()),
+            child_session: self.child_agent_render_session.clone(),
+        }
+    }
+
+    fn resolve_user_message_attachments_slice_for_locator<'a>(
+        &'a self,
+        locator: &UserMessageRowAttachmentLocator,
+    ) -> &'a [MessageAttachment] {
+        if let Some(child_session_id) = locator.child_session.as_ref()
+            && let Some(state) = self.child_agent_timelines.get(child_session_id.as_str())
+        {
+            let referenced = |item: &&vibex_core::TimelineItem| {
+                locator.item_ids.iter().any(|id| id == item.id.as_str())
+            };
+            let matched = timeline_item_at_sequence(&state.timeline.items, locator.last_sequence)
+                .filter(referenced)
+                .or_else(|| {
+                    timeline_item_at_sequence(&state.timeline.items, locator.first_sequence)
+                        .filter(referenced)
+                })
+                .or_else(|| {
+                    locator
+                        .item_ids
+                        .iter()
+                        .filter_map(|id| {
+                            state
+                                .timeline
+                                .items
+                                .iter()
+                                .find(|item| item.id.as_str() == id)
+                        })
+                        .max_by_key(|item| item.sequence)
+                });
+            if let Some(vibex_core::TimelinePayload::UserMessage(message)) =
+                matched.map(|item| &item.payload)
+                && !message.attachments.is_empty()
+            {
+                return message.attachments.as_slice();
+            }
+        } else {
+            let timeline_items: Option<&[vibex_core::TimelineItem]> =
+                match locator.session_id.as_ref() {
+                    Some(session_id) if self.timeline.session_id.as_ref() == Some(session_id) => {
+                        Some(&self.timeline.items)
+                    }
+                    Some(session_id) => self
+                        .session_views
+                        .get(session_id.as_str())
+                        .map(|view| view.timeline.items.as_slice()),
+                    None => Some(&self.timeline.items),
+                };
+            if let Some(items) = timeline_items {
+                let referenced = |item: &&vibex_core::TimelineItem| {
+                    locator.item_ids.iter().any(|id| id == item.id.as_str())
+                };
+                let matched = timeline_item_at_sequence(items, locator.last_sequence)
+                    .filter(referenced)
+                    .or_else(|| {
+                        timeline_item_at_sequence(items, locator.first_sequence).filter(referenced)
+                    })
+                    .or_else(|| {
+                        locator.item_ids.iter().find_map(|id| {
+                            items.iter().find(|item| {
+                                item.id.as_str() == id
+                                    && matches!(
+                                        item.payload,
+                                        vibex_core::TimelinePayload::UserMessage(_)
+                                    )
+                            })
+                        })
+                    });
+                if let Some(vibex_core::TimelinePayload::UserMessage(message)) =
+                    matched.map(|item| &item.payload)
+                    && !message.attachments.is_empty()
+                {
+                    return message.attachments.as_slice();
+                }
+            }
+        }
+        let optimistic_session = locator
+            .session_id
+            .as_ref()
+            .or(locator.child_session.as_ref())
+            .or(self.view_session_id.as_ref())
+            .or(self.selected_session_id.as_ref());
+        if let Some(session_id) = optimistic_session
+            && let Some(rows) = self.optimistic_user_messages.get(session_id.as_str())
+            && let Some(message) = rows.iter().find(|message| {
+                locator
+                    .item_ids
+                    .iter()
+                    .any(|item_id| item_id == message.item_id.as_str())
+            })
+        {
+            return message.attachments.as_slice();
+        }
+        &[]
+    }
+
+    fn resolve_user_message_attachments_for_locator(
+        &self,
+        locator: &UserMessageRowAttachmentLocator,
+    ) -> Vec<MessageAttachment> {
+        self.resolve_user_message_attachments_slice_for_locator(locator)
+            .to_vec()
+    }
+
+    fn resolve_user_message_attachment_at(
+        &self,
+        locator: &UserMessageRowAttachmentLocator,
+        index: usize,
+    ) -> Option<MessageAttachment> {
+        self.resolve_user_message_attachments_slice_for_locator(locator)
+            .get(index)
+            .cloned()
+    }
+
+    fn resolve_user_message_image_preview_target(
+        &self,
+        locator: Option<&UserMessageRowAttachmentLocator>,
+        target: UserMessageImagePreviewTarget,
+    ) -> Option<MessageAttachment> {
+        match target {
+            UserMessageImagePreviewTarget::Owned(attachment) => Some(attachment),
+            UserMessageImagePreviewTarget::AttachmentIndex(index) => {
+                locator.and_then(|loc| self.resolve_user_message_attachment_at(loc, index))
             }
         }
     }
@@ -62828,6 +63232,8 @@ impl VibexWorkbench {
         // encode a PNG nobody asked for. Only the editor needs the decoded
         // working pixels.
         let intrinsic_size = image::image_dimensions(&path).ok();
+        let new_image_source =
+            Arc::<std::path::Path>::from(std::path::PathBuf::from(path).into_boxed_path());
         // Opening another picture replaces whatever preview was on screen; its
         // working texture still holds a sprite-atlas entry that only a window
         // can release, so it is parked for the next frame instead of dropped.
@@ -62837,12 +63243,14 @@ impl VibexWorkbench {
             if let Some(rendered) = previous.rendered.take() {
                 self.preview_texture_graveyard.push(rendered.render);
             }
+            if previous.image_source != new_image_source {
+                gpui::ImageSource::Resource(gpui::Resource::Path(previous.image_source))
+                    .remove_asset(cx);
+            }
         }
         self.attachment_image_preview = Some(AttachmentImagePreviewState {
             attachment,
-            image_source: Arc::<std::path::Path>::from(
-                std::path::PathBuf::from(path).into_boxed_path(),
-            ),
+            image_source: new_image_source,
             edit_buffer,
             edit_session: None,
             intrinsic_size,
@@ -63814,6 +64222,11 @@ impl VibexWorkbench {
             if let Some(rendered) = preview.rendered.take() {
                 self.preview_texture_graveyard.push(rendered.render);
             }
+            // Release the full-resolution preview asset from GPUI's unbounded
+            // `loading_assets` cache so closing a 4K preview frees its RGBA
+            // bitmap and lets the sprite atlas drop its tile on the next frame.
+            gpui::ImageSource::Resource(gpui::Resource::Path(preview.image_source))
+                .remove_asset(cx);
         }
         // The next frame's preview render drains the graveyard even while the
         // overlay is closed, so nothing is left holding an atlas entry.
@@ -89228,13 +89641,29 @@ impl VibexWorkbench {
         self.session_group_view_errors.remove(session_id.as_str());
         let loading_id = session_id.clone();
         let authority = self.ui_state.sidebar.active_authority().to_string();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, {
             let backend = backend.clone();
             let session_id = session_id.clone();
             async move {
-                fetch_authoritative_timeline_via_backend(backend, session_id.clone())
+                let mut items =
+                    fetch_authoritative_timeline_via_backend(backend, session_id.clone()).await?;
+                if let Some(bucket) = clipboard_bucket
+                    && timeline_items_have_data_image_attachment(&items)
+                {
+                    items = tokio::task::spawn_blocking(move || {
+                        materialize_timeline_items_images(&mut items, Some(&bucket));
+                        items
+                    })
                     .await
-                    .map(|items| (session_id, items))
+                    .map_err(|error| {
+                        vibex_core::VibexError::storage(
+                            "timeline_image_materialize_failed",
+                            error.to_string(),
+                        )
+                    })?;
+                }
+                Ok::<_, vibex_core::VibexError>((session_id, items))
             }
         });
         cx.spawn(
@@ -108084,7 +108513,18 @@ impl VibexWorkbench {
         }
 
         let has_body = !context.row.body.trim().is_empty();
-        let has_attachments = !context.attachments.is_empty();
+        let has_attachments = context.has_attachments;
+        let menu_locator = UserMessageRowAttachmentLocator {
+            row_id: context.row.id.clone(),
+            item_ids: context.row.item_ids.clone(),
+            first_sequence: context.first_sequence,
+            last_sequence: context.last_sequence,
+            session_id: context.session_id.clone(),
+            child_session: context
+                .child_session
+                .as_deref()
+                .and_then(|id| VibexSessionId::parse(id).ok()),
+        };
         let timestamp = context.timestamp;
         let locale = self.resolved_locale();
         let mut header = locale::text("You", "你", "你").to_string();
@@ -108104,13 +108544,22 @@ impl VibexWorkbench {
             .separator();
 
         if has_body || has_attachments {
+            let copy_entity = entity.clone();
             let copy_body = context.row.body.clone();
-            let copy_attachments = context.attachments.clone();
+            let copy_locator = menu_locator.clone();
             let copy_mentions = context.mentions.clone();
             menu = menu.item(
                 PopupMenuItem::new(locale::text("Copy", "复制", "複製"))
                     .icon(IconName::Copy)
                     .on_click(move |_, _, cx| {
+                        let copy_attachments = copy_entity
+                            .upgrade()
+                            .map(|entity| {
+                                entity
+                                    .read(cx)
+                                    .resolve_user_message_attachments_for_locator(&copy_locator)
+                            })
+                            .unwrap_or_default();
                         let copy_item = user_message_clipboard_item_with_mentions(
                             &copy_body,
                             &copy_attachments,
@@ -108205,7 +108654,7 @@ impl VibexWorkbench {
             let edit_user_sequence = context.first_sequence;
             let edit_end_sequence = context.authoritative_end_sequence;
             let edit_body = context.row.body.clone();
-            let edit_attachments = context.attachments.clone();
+            let edit_locator = menu_locator;
             let edit_mentions = context.mentions.clone();
             menu = menu.item(
                 PopupMenuItem::new(locale::text(
@@ -108222,9 +108671,11 @@ impl VibexWorkbench {
                     let row_id = edit_row_id.clone();
                     let turn_id = edit_turn_id.clone();
                     let body = edit_body.clone();
-                    let attachments = edit_attachments.to_vec();
+                    let locator = edit_locator.clone();
                     let mentions = edit_mentions.clone();
                     let _ = edit_entity.update(cx, |this, cx| {
+                        let attachments =
+                            this.resolve_user_message_attachments_for_locator(&locator);
                         this.begin_inline_user_message_edit(
                             turn_id,
                             row_id,
@@ -110699,13 +111150,13 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
-    fn resolve_user_message_row_metadata(
-        &self,
+    fn resolve_user_message_row_metadata<'a>(
+        &'a self,
         row: &TimelineRow,
     ) -> (
-        Vec<MessageAttachment>,
+        &'a [MessageAttachment],
         UserMessageDelivery,
-        Vec<VibexUseMention>,
+        &'a [VibexUseMention],
         Option<vibex_core::MessageProvenance>,
     ) {
         let (attachments, delivery, mentions, provenance) = if self.rendering_child_agent_timeline()
@@ -110713,43 +111164,52 @@ impl VibexWorkbench {
             self.timeline_row_latest_item(row)
                 .and_then(|item| match &item.payload {
                     vibex_core::TimelinePayload::UserMessage(message) => Some((
-                        message.attachments.clone(),
+                        message.attachments.as_slice(),
                         message.delivery,
-                        message.mentions.clone(),
+                        message.mentions.as_slice(),
                         Some(message.provenance.clone()),
                     )),
                     _ => None,
                 })
-                .unwrap_or_default()
+                .unwrap_or((&[][..], UserMessageDelivery::default(), &[][..], None))
         } else {
             self.sync_timeline_item_index();
-            let timeline_item_index = self.timeline_item_index.borrow();
-            row.item_ids
-                .iter()
-                .filter_map(|item_id| timeline_item_index.positions.get(item_id).copied())
-                .filter_map(|position| self.timeline.items.get(position))
-                .find_map(|item| match &item.payload {
+            let position = {
+                let timeline_item_index = self.timeline_item_index.borrow();
+                row.item_ids
+                    .iter()
+                    .filter_map(|item_id| timeline_item_index.positions.get(item_id).copied())
+                    .find(|&position| {
+                        matches!(
+                            self.timeline.items.get(position).map(|item| &item.payload),
+                            Some(vibex_core::TimelinePayload::UserMessage(_))
+                        )
+                    })
+            };
+            position
+                .and_then(|position| self.timeline.items.get(position))
+                .and_then(|item| match &item.payload {
                     vibex_core::TimelinePayload::UserMessage(message) => Some((
-                        message.attachments.clone(),
+                        message.attachments.as_slice(),
                         message.delivery,
-                        message.mentions.clone(),
+                        message.mentions.as_slice(),
                         Some(message.provenance.clone()),
                     )),
                     _ => None,
                 })
-                .unwrap_or_default()
+                .unwrap_or((&[][..], UserMessageDelivery::default(), &[][..], None))
         };
         let optimistic = self.optimistic_user_message_for_row(row);
         let attachments = if attachments.is_empty() {
             optimistic
-                .map(|message| message.attachments.clone())
+                .map(|message| message.attachments.as_slice())
                 .unwrap_or(attachments)
         } else {
             attachments
         };
         let mentions = if mentions.is_empty() {
             optimistic
-                .map(|message| message.mentions.clone())
+                .map(|message| message.mentions.as_slice())
                 .unwrap_or(mentions)
         } else {
             mentions
@@ -110770,13 +111230,22 @@ impl VibexWorkbench {
         if self.rendering_child_agent_timeline() {
             return self.render_child_agent_user_message_row(row, cx);
         }
-        let (attachments, delivery, mentions, provenance) =
-            self.resolve_user_message_row_metadata(row);
-        let attachments: Arc<[MessageAttachment]> = Arc::from(attachments);
+        let (has_attachments, delivery, mentions, provenance) = {
+            let (attachments, delivery, mentions, provenance) =
+                self.resolve_user_message_row_metadata(row);
+            (
+                !attachments.is_empty(),
+                delivery,
+                mentions.to_vec(),
+                provenance,
+            )
+        };
+        let row_locator = self.user_message_row_attachment_locator(row);
         let copy_text = row.body.clone();
-        let copy_attachments = attachments.clone();
+        let copy_entity = cx.weak_entity();
+        let copy_locator = row_locator.clone();
         let copy_mentions = mentions.clone();
-        let edit_attachments = attachments.clone();
+        let edit_locator = row_locator.clone();
         let timestamp = self.timeline_row_timestamp(row);
         let locale = self.resolved_locale();
         let editing = self
@@ -110801,10 +111270,10 @@ impl VibexWorkbench {
         } else {
             self.user_message_body_max_width()
         };
-        let attachment_strip = if editing {
+        let attachment_strip = if editing || !has_attachments {
             None
         } else {
-            self.render_user_message_attachment_strip(&row.id, &row.body, &attachments, cx)
+            self.render_user_message_attachment_strip(row, &row.body, cx)
         };
         // The Agent sets a reaction explicitly through vibex_react. It is read
         // from the hidden notice the tool wrote, so it appears only when the
@@ -110817,9 +111286,8 @@ impl VibexWorkbench {
             self.render_inline_user_message_editor(&row.id, cx)
         } else {
             let body_el = self.render_user_message_inline_content(
-                &row.id,
+                row,
                 visible_body,
-                &attachments,
                 &mentions,
                 search_highlight,
                 body_max_width,
@@ -110900,7 +111368,7 @@ impl VibexWorkbench {
                 .child_agent_render_session
                 .as_ref()
                 .map(|session_id| session_id.as_str().to_string()),
-            attachments: edit_attachments.clone(),
+            has_attachments,
             mentions: mentions.clone(),
             timestamp,
             foldable: folded.is_some(),
@@ -110957,7 +111425,16 @@ impl VibexWorkbench {
                                 .on_click(move |_, _, cx| {
                                     let copy_item = user_message_clipboard_item_with_mentions(
                                         &copy_text,
-                                        &copy_attachments,
+                                        &copy_entity
+                                            .upgrade()
+                                            .map(|entity| {
+                                                entity
+                                                    .read(cx)
+                                                    .resolve_user_message_attachments_for_locator(
+                                                        &copy_locator,
+                                                    )
+                                            })
+                                            .unwrap_or_default(),
                                         &copy_mentions,
                                     );
                                     cx.write_to_clipboard(copy_item);
@@ -110989,6 +111466,10 @@ impl VibexWorkbench {
                                             else {
                                                 return;
                                             };
+                                            let edit_attachments = this
+                                                .resolve_user_message_attachments_for_locator(
+                                                    &edit_locator,
+                                                );
                                             this.begin_inline_user_message_edit(
                                                 edit_turn_id.clone(),
                                                 edit_row_id.clone(),
@@ -110996,7 +111477,7 @@ impl VibexWorkbench {
                                                 edit_user_sequence,
                                                 source_end_sequence,
                                                 edit_text.clone(),
-                                                edit_attachments.to_vec(),
+                                                edit_attachments,
                                                 mentions.clone(),
                                                 window,
                                                 cx,
@@ -111041,8 +111522,11 @@ impl VibexWorkbench {
         row: &TimelineRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (attachments, _, mentions, provenance) = self.resolve_user_message_row_metadata(row);
-        let attachments: Arc<[MessageAttachment]> = Arc::from(attachments);
+        let (has_attachments, mentions, provenance) = {
+            let (attachments, _, mentions, provenance) =
+                self.resolve_user_message_row_metadata(row);
+            (!attachments.is_empty(), mentions.to_vec(), provenance)
+        };
         let timestamp = self.timeline_row_timestamp(row);
         let search_highlight = self.session_search_highlight_for_rows(std::slice::from_ref(row));
         let search_highlight_active = search_highlight.is_some();
@@ -111052,12 +111536,14 @@ impl VibexWorkbench {
             Some(folded) if !expanded => folded.preview.to_string(),
             _ => row.body.clone(),
         };
-        let attachment_strip =
-            self.render_user_message_attachment_strip(&row.id, &row.body, &attachments, cx);
+        let attachment_strip = if has_attachments {
+            self.render_user_message_attachment_strip(row, &row.body, cx)
+        } else {
+            None
+        };
         let body_el = self.render_user_message_inline_content(
-            &row.id,
+            row,
             visible_body,
-            &attachments,
             &mentions,
             search_highlight,
             None,
@@ -111102,7 +111588,7 @@ impl VibexWorkbench {
                 .child_agent_render_session
                 .as_ref()
                 .map(|session_id| session_id.as_str().to_string()),
-            attachments,
+            has_attachments,
             mentions,
             timestamp,
             foldable: folded.is_some(),
@@ -111171,63 +111657,149 @@ impl VibexWorkbench {
     /// drawn as a control that does nothing.
     fn render_user_message_attachment_strip(
         &mut self,
-        row_id: &str,
+        row: &TimelineRow,
         text: &str,
-        attachments: &[MessageAttachment],
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if attachments.is_empty() {
-            return None;
+        enum StripEntry {
+            UiQuote {
+                index: usize,
+                quote: vibex_core::UiSurfaceQuoteReference,
+                action: UserMessageAttachmentAction,
+            },
+            Image {
+                index: usize,
+                attachment_index: usize,
+                label: SharedString,
+                action: UserMessageAttachmentAction,
+                thumbnail_key: user_message_thumbnails::UserMessageThumbnailKey,
+            },
+            File {
+                index: usize,
+                label: SharedString,
+                type_label: SharedString,
+                action: UserMessageAttachmentAction,
+            },
         }
+
         let workspace_root = self
             .view_session()
             .map(|session| session.workspace_root.clone());
         let locale = self.resolved_locale();
+        let locator = self.user_message_row_attachment_locator(row);
+        let entries = {
+            let (attachments, _, _, _) = self.resolve_user_message_row_metadata(row);
+            if attachments.is_empty() {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(attachments.len());
+            for (index, (attachment_index, attachment)) in
+                user_message_attachments_in_display_order(text, attachments)
+                    .into_iter()
+                    .enumerate()
+            {
+                let Some(action) = user_message_attachment_action_at(
+                    attachment,
+                    Some(attachment_index),
+                    workspace_root.as_deref(),
+                ) else {
+                    continue;
+                };
+                if let Some(quote) = vibex_core::parse_ui_surface_quote_attachment(attachment) {
+                    entries.push(StripEntry::UiQuote {
+                        index,
+                        quote,
+                        action,
+                    });
+                } else if message_attachment_is_image(attachment) {
+                    let Some(thumbnail_key) = user_message_attachment_thumbnail_key(attachment)
+                    else {
+                        continue;
+                    };
+                    entries.push(StripEntry::Image {
+                        index,
+                        attachment_index,
+                        label: SharedString::from(attachment.display_label().to_string()),
+                        action,
+                        thumbnail_key,
+                    });
+                } else {
+                    entries.push(StripEntry::File {
+                        index,
+                        label: SharedString::from(attachment.display_label().to_string()),
+                        type_label: user_message_attachment_type_label(attachment, locale),
+                        action,
+                    });
+                }
+            }
+            entries
+        };
+        if entries.is_empty() {
+            return None;
+        }
         let entity = cx.weak_entity();
         let mut image_tiles = Vec::new();
         let mut file_cards = Vec::new();
-        for (index, attachment) in user_message_attachments_in_display_order(text, attachments)
-            .into_iter()
-            .enumerate()
-        {
-            let Some(action) =
-                user_message_attachment_action(&attachment, workspace_root.as_deref())
-            else {
-                continue;
-            };
-            if let Some(quote) = vibex_core::parse_ui_surface_quote_attachment(&attachment) {
-                file_cards.push(render_user_message_ui_quote_card(
-                    row_id,
+        for entry in entries {
+            match entry {
+                StripEntry::UiQuote {
                     index,
-                    &quote,
+                    quote,
                     action,
-                    entity.clone(),
-                    locale,
-                    cx,
-                ));
-            } else if message_attachment_is_image(&attachment) {
-                let Some(source) = self.user_message_attachment_thumbnail(&attachment) else {
-                    continue;
-                };
-                image_tiles.push(render_user_message_image_tile(
-                    row_id,
+                } => {
+                    file_cards.push(render_user_message_ui_quote_card(
+                        &row.id,
+                        index,
+                        &quote,
+                        action,
+                        entity.clone(),
+                        locale,
+                        cx,
+                    ));
+                }
+                StripEntry::Image {
                     index,
-                    &attachment,
-                    source,
+                    attachment_index,
+                    label,
                     action,
-                    entity.clone(),
-                    cx,
-                ));
-            } else {
-                file_cards.push(render_user_message_file_card(
-                    row_id,
+                    thumbnail_key,
+                } => {
+                    let Some(source) = self.user_message_attachment_thumbnail_for_row(
+                        row,
+                        attachment_index,
+                        thumbnail_key,
+                        cx,
+                    ) else {
+                        continue;
+                    };
+                    image_tiles.push(render_user_message_image_tile(
+                        &row.id,
+                        index,
+                        label,
+                        source,
+                        action,
+                        locator.clone(),
+                        entity.clone(),
+                        cx,
+                    ));
+                }
+                StripEntry::File {
                     index,
-                    &attachment,
+                    label,
+                    type_label,
                     action,
-                    entity.clone(),
-                    locale,
-                    cx,
-                ));
+                } => {
+                    file_cards.push(render_user_message_file_card(
+                        &row.id,
+                        index,
+                        label,
+                        type_label,
+                        action,
+                        entity.clone(),
+                        locale,
+                        cx,
+                    ));
+                }
             }
         }
         if image_tiles.is_empty() && file_cards.is_empty() {
@@ -111265,36 +111837,225 @@ impl VibexWorkbench {
         )
     }
 
-    /// Resolve one message picture to something `img()` can paint.
+    /// Resolve one message picture to a compact off-UI-thread thumbnail.
     ///
-    /// Local files go straight to the asset system; inline `data:` bytes are
-    /// decoded once and remembered for the frame budget. `None` means there is
-    /// no thumbnail to draw, so the strip leaves that attachment to its inline
-    /// label instead of showing a hole.
+    /// Both materialized local files and fallback inline `data:` URIs decode
+    /// and downscale off the UI thread into bounded BGRA `RenderImage`s cached
+    /// in an LRU map rather than passing 4K sources into GPUI's unbounded
+    /// `loading_assets` table. `None` means the source is unreadable or failed
+    /// to decode, so the strip leaves that attachment to its inline label.
+    #[cfg(test)]
     fn user_message_attachment_thumbnail(
         &mut self,
         attachment: &MessageAttachment,
+        cx: &mut Context<Self>,
     ) -> Option<UserMessageThumbnailSource> {
         let uri = attachment.uri.as_deref()?.trim();
-        if let Some(path) = attachment_local_path(uri) {
-            return Some(UserMessageThumbnailSource::Path(PathBuf::from(path)));
-        }
-        if !vibex_core::is_data_image_uri(uri) {
+        let key = if let Some(path) = attachment_local_path(uri) {
+            user_message_thumbnails::UserMessageThumbnailKey::Path(PathBuf::from(path))
+        } else if vibex_core::is_data_image_uri(uri) {
+            user_message_thumbnails::UserMessageThumbnailKey::DataUri(user_message_data_uri_key(
+                uri,
+            ))
+        } else {
             return None;
+        };
+        if let Some(state) = self.active_thumbnail_cache_mut().get_and_touch(&key) {
+            return match state {
+                user_message_thumbnails::UserMessageThumbnailState::Ready(image) => {
+                    Some(UserMessageThumbnailSource::Ready(image))
+                }
+                user_message_thumbnails::UserMessageThumbnailState::Loading => {
+                    Some(UserMessageThumbnailSource::Loading)
+                }
+                user_message_thumbnails::UserMessageThumbnailState::Failed => None,
+            };
         }
-        let key = user_message_data_uri_key(uri);
-        if let Some(cached) = self.user_message_thumbnail_cache.get(&key) {
-            return cached.clone().map(UserMessageThumbnailSource::Decoded);
+        let input = match &key {
+            user_message_thumbnails::UserMessageThumbnailKey::Path(path) => {
+                user_message_thumbnails::UserMessageThumbnailDecodeInput::Path(path.clone())
+            }
+            user_message_thumbnails::UserMessageThumbnailKey::DataUri(_) => {
+                user_message_thumbnails::UserMessageThumbnailDecodeInput::DataUri(uri.to_string())
+            }
+        };
+        self.enqueue_user_message_thumbnail_decode(key, input, cx);
+        Some(UserMessageThumbnailSource::Loading)
+    }
+
+    fn user_message_attachment_thumbnail_for_row(
+        &mut self,
+        row: &TimelineRow,
+        attachment_index: usize,
+        key: user_message_thumbnails::UserMessageThumbnailKey,
+        cx: &mut Context<Self>,
+    ) -> Option<UserMessageThumbnailSource> {
+        if let Some(state) = self.active_thumbnail_cache_mut().get_and_touch(&key) {
+            return match state {
+                user_message_thumbnails::UserMessageThumbnailState::Ready(image) => {
+                    Some(UserMessageThumbnailSource::Ready(image))
+                }
+                user_message_thumbnails::UserMessageThumbnailState::Loading => {
+                    Some(UserMessageThumbnailSource::Loading)
+                }
+                user_message_thumbnails::UserMessageThumbnailState::Failed => None,
+            };
         }
-        let decoded = data_url_image(uri);
-        if self.user_message_thumbnail_cache.len() >= USER_MESSAGE_THUMBNAIL_CACHE_LIMIT
-            && let Some(oldest) = self.user_message_thumbnail_cache.keys().next().copied()
-        {
-            self.user_message_thumbnail_cache.remove(&oldest);
+        let input = match &key {
+            user_message_thumbnails::UserMessageThumbnailKey::Path(path) => {
+                user_message_thumbnails::UserMessageThumbnailDecodeInput::Path(path.clone())
+            }
+            user_message_thumbnails::UserMessageThumbnailKey::DataUri(_) => {
+                let (attachments, _, _, _) = self.resolve_user_message_row_metadata(row);
+                let uri = attachments
+                    .get(attachment_index)
+                    .and_then(|attachment| attachment.uri.as_deref())?
+                    .trim()
+                    .to_string();
+                user_message_thumbnails::UserMessageThumbnailDecodeInput::DataUri(uri)
+            }
+        };
+        self.enqueue_user_message_thumbnail_decode(key, input, cx);
+        Some(UserMessageThumbnailSource::Loading)
+    }
+
+    fn active_thumbnail_cache_target(&self) -> UserMessageThumbnailCacheTarget {
+        if self.rendering_child_agent_timeline() {
+            UserMessageThumbnailCacheTarget::ChildAgent
+        } else {
+            UserMessageThumbnailCacheTarget::Session(
+                self.timeline
+                    .session_id
+                    .clone()
+                    .or_else(|| self.view_session_id.clone()),
+            )
         }
-        self.user_message_thumbnail_cache
-            .insert(key, decoded.clone());
-        decoded.map(UserMessageThumbnailSource::Decoded)
+    }
+
+    fn active_thumbnail_cache_mut(
+        &mut self,
+    ) -> &mut user_message_thumbnails::UserMessageThumbnailCache {
+        if self.rendering_child_agent_timeline() {
+            &mut self.child_agent_thumbnail_cache
+        } else {
+            &mut self.view.user_message_thumbnail_cache
+        }
+    }
+
+    fn thumbnail_cache_for_target_mut(
+        &mut self,
+        target: &UserMessageThumbnailCacheTarget,
+    ) -> Option<&mut user_message_thumbnails::UserMessageThumbnailCache> {
+        match target {
+            UserMessageThumbnailCacheTarget::ChildAgent => {
+                Some(&mut self.child_agent_thumbnail_cache)
+            }
+            UserMessageThumbnailCacheTarget::Session(session_id) => match session_id.as_ref() {
+                Some(session_id)
+                    if self.timeline.session_id.as_ref() == Some(session_id)
+                        || self.view_session_id.as_ref() == Some(session_id) =>
+                {
+                    Some(&mut self.view.user_message_thumbnail_cache)
+                }
+                Some(session_id) => self
+                    .session_views
+                    .get_mut(session_id.as_str())
+                    .map(|view| &mut view.user_message_thumbnail_cache),
+                None => Some(&mut self.view.user_message_thumbnail_cache),
+            },
+        }
+    }
+
+    fn enqueue_user_message_thumbnail_decode(
+        &mut self,
+        key: user_message_thumbnails::UserMessageThumbnailKey,
+        input: user_message_thumbnails::UserMessageThumbnailDecodeInput,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.active_thumbnail_cache_target();
+        let (admitted, retired) = self
+            .active_thumbnail_cache_mut()
+            .enqueue_or_start(key, input);
+        self.retire_render_images_with_cx(retired, cx);
+        if let Some(request) = admitted {
+            self.spawn_user_message_thumbnail_decode(target, request, cx);
+        }
+    }
+
+    fn spawn_user_message_thumbnail_decode(
+        &mut self,
+        target: UserMessageThumbnailCacheTarget,
+        request: user_message_thumbnails::QueuedThumbnailDecode,
+        cx: &mut Context<Self>,
+    ) {
+        let key = request.key.clone();
+        let generation = request.generation;
+        let input = request.input;
+        let decode_task = cx
+            .background_executor()
+            .spawn(async move { user_message_thumbnails::decode_user_message_thumbnail(&input) });
+        let finish_target = target.clone();
+        let finish_key = key.clone();
+        let task = cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let decoded = decode_task.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.finish_user_message_thumbnail_decode(
+                        finish_target,
+                        finish_key,
+                        generation,
+                        decoded,
+                        cx,
+                    );
+                });
+            },
+        );
+        if let Some(cache) = self.thumbnail_cache_for_target_mut(&target) {
+            cache.attach_task(key, task);
+        }
+    }
+
+    fn finish_user_message_thumbnail_decode(
+        &mut self,
+        target: UserMessageThumbnailCacheTarget,
+        key: user_message_thumbnails::UserMessageThumbnailKey,
+        generation: u64,
+        decoded: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cache) = self.thumbnail_cache_for_target_mut(&target) else {
+            if let Some(image) = decoded {
+                self.preview_texture_graveyard.push(image);
+            }
+            return;
+        };
+        let (changed, next, retired) = cache.complete(&key, generation, decoded);
+        self.retire_render_images_with_cx(retired, cx);
+        if let Some(next_request) = next {
+            self.spawn_user_message_thumbnail_decode(target.clone(), next_request, cx);
+        }
+        if !changed {
+            return;
+        }
+        match target {
+            UserMessageThumbnailCacheTarget::ChildAgent => {
+                if let Some(rail) = self.child_agent_rail_view.as_ref() {
+                    rail.update(cx, |_, cx| cx.notify());
+                } else {
+                    cx.notify();
+                }
+            }
+            UserMessageThumbnailCacheTarget::Session(Some(session_id)) => {
+                if let Some(surface) = self.timeline_surface_views.get(session_id.as_str()) {
+                    surface.update(cx, |_, cx| cx.notify());
+                } else {
+                    self.notify_timeline_surface_views_only(cx);
+                }
+            }
+            UserMessageThumbnailCacheTarget::Session(None) => {
+                self.notify_timeline_surface_views_only(cx);
+            }
+        }
     }
 
     /// The definite width this view's user message bodies may wrap at.
@@ -115437,15 +116198,14 @@ impl VibexWorkbench {
     #[allow(clippy::too_many_arguments)]
     fn render_user_message_inline_content(
         &mut self,
-        message_id: &str,
+        row: &TimelineRow,
         text: String,
-        attachments: &[MessageAttachment],
         mentions: &[VibexUseMention],
         search_highlight: Option<SessionSearchHighlight>,
         body_max_width: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let id = format!("user-message-text:{message_id}");
+        let id = format!("user-message-text:{}", row.id);
         let known = self.known_inline_entities();
         let has_inline_tokens = !mentions.is_empty()
             || !vibex_ui::inline_token::scan_inline_tokens(
@@ -115455,27 +116215,38 @@ impl VibexWorkbench {
                 vibex_ui::inline_token::InlineScanOptions::USER_MESSAGE,
             )
             .is_empty();
-        if attachments.is_empty() && !has_inline_tokens {
+        let (has_attachments, inline_doc) = {
+            let (attachments, _, _, _) = self.resolve_user_message_row_metadata(row);
+            if attachments.is_empty() && !has_inline_tokens {
+                (false, None)
+            } else {
+                let workspace_root = self
+                    .view_session()
+                    .map(|session| session.workspace_root.as_str());
+                (
+                    !attachments.is_empty(),
+                    Some(user_message_inline_document_with_mentions(
+                        &text,
+                        attachments,
+                        mentions,
+                        &known,
+                        self.resolved_locale(),
+                        workspace_root,
+                    )),
+                )
+            }
+        };
+        let Some((source, attachment_actions, attachment_kinds)) = inline_doc else {
+            let _ = has_attachments;
             return self.render_user_message_text(id, text, search_highlight, body_max_width, cx);
-        }
-
-        let workspace_root = self
-            .view_session()
-            .map(|session| session.workspace_root.as_str());
-        let (source, attachment_actions, attachment_kinds) =
-            user_message_inline_document_with_mentions(
-                &text,
-                attachments,
-                mentions,
-                &known,
-                self.resolved_locale(),
-                workspace_root,
-            );
+        };
+        let row_locator = self.user_message_row_attachment_locator(row);
         let source: Arc<str> = Arc::from(source);
         let state = self.markdown_text_state(&id, &source, search_highlight.as_ref(), false, cx);
         let view = cx.entity().downgrade();
         let attachment_view = view.clone();
         let plugin_actions = attachment_actions.clone();
+        let plugin_locator = row_locator.clone();
         let on_attachment_activate: inline_tokens::InlineAttachmentActivate =
             Arc::new(move |key, window, cx| {
                 let Some(action) = plugin_actions.get(&key).cloned() else {
@@ -115483,7 +116254,12 @@ impl VibexWorkbench {
                 };
                 let _ = attachment_view.update(cx, |this, cx| match action {
                     UserMessageAttachmentAction::PreviewImage(attachment) => {
-                        this.open_message_attachment_preview(attachment, window, cx)
+                        if let Some(attachment) = this.resolve_user_message_image_preview_target(
+                            Some(&plugin_locator),
+                            attachment,
+                        ) {
+                            this.open_message_attachment_preview(attachment, window, cx)
+                        }
                     }
                     UserMessageAttachmentAction::OpenFile(path) => {
                         this.open_code_file(path, window, cx)
@@ -115509,7 +116285,14 @@ impl VibexWorkbench {
                 if let Some(action) = attachment_actions.get(url.as_ref()).cloned() {
                     let _ = link_view.update(cx, |this, cx| match action {
                         UserMessageAttachmentAction::PreviewImage(attachment) => {
-                            this.open_message_attachment_preview(attachment, window, cx)
+                            if let Some(attachment) = this
+                                .resolve_user_message_image_preview_target(
+                                    Some(&row_locator),
+                                    attachment,
+                                )
+                            {
+                                this.open_message_attachment_preview(attachment, window, cx)
+                            }
                         }
                         UserMessageAttachmentAction::OpenFile(path) => {
                             this.open_code_file(path, window, cx)
@@ -120931,6 +121714,9 @@ impl VibexWorkbench {
             user_row.last_sequence.hash(&mut hasher);
             user_row.body.len().hash(&mut hasher);
             user_row.failed.hash(&mut hasher);
+            self.user_message_thumbnail_cache
+                .revision()
+                .hash(&mut hasher);
             self.timeline_body_reveal
                 .get(&user_row.id)
                 .copied()
@@ -122272,7 +123058,11 @@ impl VibexWorkbench {
                         CommandPaletteEntry::PluginCommand(cmd) => GlobalSearchEntry::Action {
                             section_index,
                             row_index,
-                            action_id: format!("plugin:{}:{}", cmd.plugin_id.as_str(), cmd.command_id),
+                            action_id: format!(
+                                "plugin:{}:{}",
+                                cmd.plugin_id.as_str(),
+                                cmd.command_id
+                            ),
                             label: format!("{} · {}", cmd.plugin_name, cmd.title),
                             icon_kind: "puzzle".to_string(),
                             shortcut: cmd.shortcut,
@@ -129440,13 +130230,12 @@ fn utf16_offset_to_byte_index(text: &str, offset: usize) -> usize {
     text.len()
 }
 
-fn user_message_inline_segments(
-    text: &str,
-    attachments: &[MessageAttachment],
-) -> Vec<UserMessageInlineSegment> {
+fn user_message_inline_segment_refs<'t, 'a>(
+    text: &'t str,
+    attachments: &'a [MessageAttachment],
+) -> Vec<UserMessageInlineSegmentRef<'t, 'a>> {
     let mut positioned = attachments
         .iter()
-        .cloned()
         .enumerate()
         .filter_map(|(index, attachment)| {
             attachment
@@ -129455,21 +130244,21 @@ fn user_message_inline_segments(
         })
         .collect::<Vec<_>>();
     positioned.sort_by_key(|(offset, index, _)| (*offset, *index));
-    let positioned_indexes = positioned
-        .iter()
-        .map(|(_, index, _)| *index)
-        .collect::<BTreeSet<_>>();
-    let mut segments = Vec::new();
+    let mut positioned_flags = vec![false; attachments.len()];
+    for (_, index, _) in &positioned {
+        positioned_flags[*index] = true;
+    }
+    let mut segments = Vec::with_capacity(attachments.len() * 2 + 1);
     let mut cursor = 0;
 
-    for (offset, _, attachment) in positioned {
+    for (offset, index, attachment) in positioned {
         let attachment_byte = utf16_offset_to_byte_index(text, offset).max(cursor);
         if attachment_byte > cursor {
-            segments.push(UserMessageInlineSegment::Text(
-                text[cursor..attachment_byte].to_string(),
+            segments.push(UserMessageInlineSegmentRef::Text(
+                &text[cursor..attachment_byte],
             ));
         }
-        segments.push(UserMessageInlineSegment::Attachment(attachment));
+        segments.push(UserMessageInlineSegmentRef::Attachment { index, attachment });
         cursor = attachment_byte;
         if text[cursor..].starts_with(' ') {
             cursor += 1;
@@ -129477,21 +130266,56 @@ fn user_message_inline_segments(
     }
 
     if cursor < text.len() {
-        segments.push(UserMessageInlineSegment::Text(text[cursor..].to_string()));
+        segments.push(UserMessageInlineSegmentRef::Text(&text[cursor..]));
     }
-    for (index, attachment) in attachments.iter().cloned().enumerate() {
-        if !positioned_indexes.contains(&index) {
-            segments.push(UserMessageInlineSegment::Attachment(attachment));
+    for (index, attachment) in attachments.iter().enumerate() {
+        if !positioned_flags[index] {
+            segments.push(UserMessageInlineSegmentRef::Attachment { index, attachment });
         }
     }
     if segments.is_empty() {
-        segments.push(UserMessageInlineSegment::Text(String::new()));
+        segments.push(UserMessageInlineSegmentRef::Text(""));
     }
     segments
 }
 
+fn user_message_inline_segments(
+    text: &str,
+    attachments: &[MessageAttachment],
+) -> Vec<UserMessageInlineSegment> {
+    user_message_inline_segment_refs(text, attachments)
+        .into_iter()
+        .map(|segment| match segment {
+            UserMessageInlineSegmentRef::Text(value) => {
+                UserMessageInlineSegment::Text(value.to_string())
+            }
+            UserMessageInlineSegmentRef::Attachment { attachment, .. } => {
+                UserMessageInlineSegment::Attachment(attachment.clone())
+            }
+        })
+        .collect()
+}
+
 fn message_attachment_is_image(attachment: &MessageAttachment) -> bool {
-    composer_attachment_from_message(attachment, String::new()).is_image()
+    if attachment.mime_type.as_deref().is_some_and(|mime| {
+        mime.trim()
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"image/"))
+    }) {
+        return true;
+    }
+    let Some(uri) = attachment.uri.as_deref() else {
+        return false;
+    };
+    if vibex_core::is_data_image_uri(uri) {
+        return true;
+    }
+    if vibex_core::is_data_uri(uri) {
+        return false;
+    }
+    attachment_local_path(uri)
+        .is_some_and(|path| attachment_preview_image_format(Path::new(&path), None).is_some())
 }
 
 fn user_message_clipboard_plain_text(text: &str, attachments: &[MessageAttachment]) -> String {
@@ -129780,15 +130604,21 @@ fn timeline_item_has_data_image_attachment(item: &vibex_core::TimelineItem) -> b
     })
 }
 
-/// Materializes inline `data:image/...;base64,...` attachments on a hydrated
-/// remote `UserMessage` item into the content-addressed `clipboard-attachments`
+/// Whether any timeline item in `items` is a `UserMessage` carrying at least
+/// one inline `data:image/...` attachment URI.
+fn timeline_items_have_data_image_attachment(items: &[vibex_core::TimelineItem]) -> bool {
+    items.iter().any(timeline_item_has_data_image_attachment)
+}
+
+/// Materializes inline `data:image/...;base64,...` attachments on a
+/// `UserMessage` item into the content-addressed `clipboard-attachments`
 /// directory and rewrites their URIs to local `file://` URLs.
 ///
 /// Running this off the UI thread keeps multi-megabyte base64 strings out of
-/// resident timeline state and lets GPUI decode thumbnails asynchronously from
-/// disk just like local attachments. When no cache directory is available (or
-/// decoding/writing fails), the original `data:` URI is left intact.
-fn materialize_remote_timeline_item_images(
+/// resident timeline state so local, remote, older, group, and live loads all
+/// share one content-addressed disk cache. When no cache directory is available
+/// (or decoding/writing fails), the original `data:` URI is left intact.
+fn materialize_timeline_item_images(
     item: &mut vibex_core::TimelineItem,
     clipboard_bucket: Option<&Path>,
 ) {
@@ -129813,6 +130643,32 @@ fn materialize_remote_timeline_item_images(
             attachment.uri = Some(file_uri);
         }
     }
+}
+
+/// Materializes inline `data:image/...` attachments across a batch of timeline
+/// items off the UI thread.
+fn materialize_timeline_items_images(
+    items: &mut [vibex_core::TimelineItem],
+    clipboard_bucket: Option<&Path>,
+) {
+    let Some(bucket) = clipboard_bucket else {
+        return;
+    };
+    for item in items {
+        if timeline_item_has_data_image_attachment(item) {
+            materialize_timeline_item_images(item, Some(bucket));
+        }
+    }
+}
+
+/// Materializes inline `data:image/...;base64,...` attachments on a hydrated
+/// remote `UserMessage` item into the content-addressed `clipboard-attachments`
+/// directory and rewrites their URIs to local `file://` URLs.
+fn materialize_remote_timeline_item_images(
+    item: &mut vibex_core::TimelineItem,
+    clipboard_bucket: Option<&Path>,
+) {
+    materialize_timeline_item_images(item, clipboard_bucket);
 }
 
 /// Write picture bytes into the clipboard attachment bucket and answer the
@@ -141735,6 +142591,9 @@ impl Render for VibexWorkbench {
             &self.browser_texture_orphans,
             window,
         );
+        // Drain retired thumbnail and preview textures on every frame, even
+        // when an opaque cover hides `render_attachment_image_preview`.
+        self.release_preview_textures(window);
         self.present_persistence_note(window, cx);
         self.present_settings_operation_notice(window, cx);
         self.present_archive_undo_notice(window, cx);
@@ -144439,17 +145298,45 @@ fn pinned_certificate_fingerprint(encoded: &str) -> Option<String> {
 /// message attachment carries. `None` for anything that is not a base64 image
 /// in a format GPUI can draw.
 fn decode_data_image(data: &str) -> Option<(gpui::ImageFormat, Vec<u8>)> {
-    let data_start = data.find("data:image/")?;
-    let data = &data[data_start..];
+    // 32 MiB binary ceiling matches `persist_clipboard_image`; base64 expands
+    // by 4/3, plus optional whitespace/header bytes.
+    const MAX_ENCODED_DATA_IMAGE_BYTES: usize = 45 * 1024 * 1024;
+    const PREFIX: &[u8] = b"data:image/";
+
+    let trimmed = data.trim();
+    let data = if vibex_core::is_data_image_uri(trimmed) {
+        trimmed
+    } else {
+        let data_start = data
+            .as_bytes()
+            .windows(PREFIX.len())
+            .position(|window| window.eq_ignore_ascii_case(PREFIX))?;
+        &data[data_start..]
+    };
     let (header, encoded) = data.split_once(',')?;
-    let (mime, encoding) = header.split_once(';')?;
-    let mime = mime.strip_prefix("data:")?;
-    if encoding != "base64" {
+    let mut header_parts = header.split(';');
+    let mime = header_parts
+        .next()?
+        .trim()
+        .get(5..)?
+        .trim()
+        .to_ascii_lowercase();
+    if !header_parts.any(|part| part.trim().eq_ignore_ascii_case("base64")) {
         return None;
     }
-    let format = gpui::ImageFormat::from_mime_type(mime)?;
-    let encoded = encoded.split(['"', '\'', '>']).next().unwrap_or_default();
+    let format = gpui::ImageFormat::from_mime_type(&mime)?;
+    let encoded = encoded
+        .split(['"', '\'', '>'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if encoded.is_empty() || encoded.len() > MAX_ENCODED_DATA_IMAGE_BYTES {
+        return None;
+    }
     let bytes = BASE64_STANDARD.decode(encoded).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
     Some((format, bytes))
 }
 
@@ -144728,10 +145615,10 @@ fn user_message_inline_document_with_mentions(
     let mut attachment_actions = BTreeMap::new();
     let mut attachment_kinds = BTreeMap::new();
 
-    let segments = user_message_inline_segments(text, attachments);
+    let segments = user_message_inline_segment_refs(text, attachments);
     for (segment_index, segment) in segments.iter().enumerate() {
         match segment {
-            UserMessageInlineSegment::Text(value) => {
+            UserMessageInlineSegmentRef::Text(value) => {
                 if value.is_empty() {
                     continue;
                 }
@@ -144740,7 +145627,10 @@ fn user_message_inline_document_with_mentions(
                 );
                 source.push_str(&rendered);
             }
-            UserMessageInlineSegment::Attachment(attachment) => {
+            UserMessageInlineSegmentRef::Attachment {
+                index: attachment_index,
+                attachment,
+            } => {
                 let parsed_ui_quote = vibex_core::parse_ui_surface_quote_attachment(attachment);
                 if parsed_ui_quote.is_some() && !text.trim().is_empty() {
                     continue;
@@ -144771,7 +145661,11 @@ fn user_message_inline_document_with_mentions(
                 if label.is_empty() {
                     continue;
                 }
-                if let Some(action) = user_message_attachment_action(attachment, workspace_root) {
+                if let Some(action) = user_message_attachment_action_at(
+                    attachment,
+                    Some(*attachment_index),
+                    workspace_root,
+                ) {
                     let key = format!("vibex-attachment:{segment_index}");
                     attachment_actions.insert(key.clone(), action);
                     attachment_kinds.insert(key.clone(), kind);
@@ -144781,11 +145675,19 @@ fn user_message_inline_document_with_mentions(
                     source.push_str(&key);
                     source.push(')');
                 } else {
+                    // Never copy a multi-megabyte inline `data:` URI into a
+                    // Markdown link target when no action can resolve it.
+                    let target = attachment
+                        .uri
+                        .as_deref()
+                        .filter(|uri| !vibex_core::is_data_uri(uri))
+                        .unwrap_or_default()
+                        .to_string();
                     let token = vibex_ui::inline_token::InlineToken {
                         kind,
                         label: label.clone(),
                         raw: label.clone(),
-                        target: attachment.uri.clone().unwrap_or_default(),
+                        target,
                         agent_identity: None,
                     };
                     let url = vibex_ui::inline_token::encode_inline_token_url(&token);
@@ -144799,11 +145701,11 @@ fn user_message_inline_document_with_mentions(
                     segments
                         .get(segment_index + 1)
                         .is_some_and(|segment| match segment {
-                            UserMessageInlineSegment::Text(value) => value
+                            UserMessageInlineSegmentRef::Text(value) => value
                                 .chars()
                                 .next()
                                 .is_some_and(|character| !character.is_whitespace()),
-                            UserMessageInlineSegment::Attachment(_) => true,
+                            UserMessageInlineSegmentRef::Attachment { .. } => true,
                         });
                 if next_starts_with_text {
                     source.push(' ');
@@ -144819,13 +145721,37 @@ fn user_message_inline_document_with_mentions(
     )
 }
 
-/// Where a message's picture can be read for its thumbnail.
+#[derive(Clone, PartialEq, Eq)]
+enum UserMessageThumbnailCacheTarget {
+    Session(Option<VibexSessionId>),
+    ChildAgent,
+}
+
+/// Compact off-UI-thread thumbnail state for one 64x64 user message tile.
 enum UserMessageThumbnailSource {
-    /// A file the client can read directly; GPUI loads and caches it.
-    Path(PathBuf),
-    /// A `data:` URI decoded in this process, kept in the view's bounded
-    /// thumbnail memo so a redraw does not base64-decode the payload again.
-    Decoded(Arc<gpui::Image>),
+    /// Compact BGRA `RenderImage` ready to paint directly without touching
+    /// GPUI's unbounded `loading_assets` cache.
+    Ready(Arc<RenderImage>),
+    /// Background decode/downscale is currently in flight; draw a static
+    /// placeholder square until completion notifies the timeline surface once.
+    Loading,
+}
+
+fn user_message_attachment_thumbnail_key(
+    attachment: &MessageAttachment,
+) -> Option<user_message_thumbnails::UserMessageThumbnailKey> {
+    let uri = attachment.uri.as_deref()?.trim();
+    if let Some(path) = attachment_local_path(uri) {
+        return Some(user_message_thumbnails::UserMessageThumbnailKey::Path(
+            PathBuf::from(path),
+        ));
+    }
+    if vibex_core::is_data_image_uri(uri) {
+        return Some(user_message_thumbnails::UserMessageThumbnailKey::DataUri(
+            user_message_data_uri_key(uri),
+        ));
+    }
+    None
 }
 
 /// What activating one of a message's attachments does.
@@ -144833,8 +145759,17 @@ enum UserMessageThumbnailSource {
 /// The strip above the bubble and the inline label in its text resolve through
 /// this one function, so a picture and its thumbnail cannot open different
 /// things.
+#[cfg(test)]
 fn user_message_attachment_action(
     attachment: &MessageAttachment,
+    workspace_root: Option<&str>,
+) -> Option<UserMessageAttachmentAction> {
+    user_message_attachment_action_at(attachment, None, workspace_root)
+}
+
+fn user_message_attachment_action_at(
+    attachment: &MessageAttachment,
+    attachment_index: Option<usize>,
     workspace_root: Option<&str>,
 ) -> Option<UserMessageAttachmentAction> {
     if let Some(quote) = vibex_core::parse_ui_surface_quote_attachment(attachment) {
@@ -144842,23 +145777,21 @@ fn user_message_attachment_action(
             quote.surface_id.to_string(),
         ));
     }
-    let composer_attachment = composer_attachment_from_message(attachment, String::new());
-    if composer_attachment.is_image() {
-        // The message's attachment itself travels with the action: a picture
-        // written by another client is a `data:` URL with no path to resolve
-        // yet, and the preview writes it down when the reader asks for it.
-        return Some(UserMessageAttachmentAction::PreviewImage(
-            attachment.clone(),
-        ));
+    if message_attachment_is_image(attachment) {
+        let target = match attachment_index {
+            Some(index) => UserMessageImagePreviewTarget::AttachmentIndex(index),
+            None => UserMessageImagePreviewTarget::Owned(attachment.clone()),
+        };
+        return Some(UserMessageAttachmentAction::PreviewImage(target));
     }
-    let path = composer_attachment.path.as_deref()?;
+    let path = attachment.uri.as_deref().and_then(attachment_local_path)?;
     // A file under the session's workspace travels as a workspace-relative
     // path, which is what the code preview's tab identity expects. A file the
     // reader attached from elsewhere (a packaged plugin beside the project, a
     // download, a sibling checkout) must still get a card: the preview accepts
     // absolute external paths unchanged, so falling back to one keeps the card
     // and its click promise instead of silently dropping the attachment.
-    let destination = agent_file_operation_preview_path(path, workspace_root).or_else(|| {
+    let destination = agent_file_operation_preview_path(&path, workspace_root).or_else(|| {
         let path = path.trim();
         (Path::new(path).is_absolute() || path.starts_with('/') || is_windows_drive_path(path))
             .then(|| path.to_string())
@@ -144866,20 +145799,23 @@ fn user_message_attachment_action(
     Some(UserMessageAttachmentAction::OpenFile(destination))
 }
 
-/// The attachments a message carries, in the order its body mentions them.
+/// The attachments a message carries, in the order its body mentions them,
+/// paired with their original index in `attachments` and without cloning.
 ///
 /// A message with text around its pictures is read in that order; attachments
 /// the sending client wrote without an inline offset follow it, exactly as
 /// [`user_message_inline_document`] lays them out.
-fn user_message_attachments_in_display_order(
+fn user_message_attachments_in_display_order<'a>(
     text: &str,
-    attachments: &[MessageAttachment],
-) -> Vec<MessageAttachment> {
-    user_message_inline_segments(text, attachments)
+    attachments: &'a [MessageAttachment],
+) -> Vec<(usize, &'a MessageAttachment)> {
+    user_message_inline_segment_refs(text, attachments)
         .into_iter()
         .filter_map(|segment| match segment {
-            UserMessageInlineSegment::Attachment(attachment) => Some(attachment),
-            UserMessageInlineSegment::Text(_) => None,
+            UserMessageInlineSegmentRef::Attachment { index, attachment } => {
+                Some((index, attachment))
+            }
+            UserMessageInlineSegmentRef::Text(_) => None,
         })
         .collect()
 }
@@ -144959,25 +145895,42 @@ fn user_message_attachment_rows(count: usize, item_width: f32, column_width: f32
 /// whole control here, so it is a `Button` whose child is the image; focus,
 /// Enter/Space, hover, the tooltip and the accessible name all come from the
 /// component.
+#[allow(clippy::too_many_arguments)]
 fn render_user_message_image_tile(
     row_id: &str,
     index: usize,
-    attachment: &MessageAttachment,
+    label: SharedString,
     source: UserMessageThumbnailSource,
     action: UserMessageAttachmentAction,
+    locator: UserMessageRowAttachmentLocator,
     entity: WeakEntity<VibexWorkbench>,
     cx: &App,
 ) -> Button {
-    let label: SharedString = attachment.display_label().to_string().into();
     let action_label: SharedString = format!(
         "{}: {label}",
         locale::text("Preview image", "预览图片", "預覽圖片")
     )
     .into();
     let fallback_color = cx.theme().muted_foreground;
-    let image = match source {
-        UserMessageThumbnailSource::Path(path) => img(path),
-        UserMessageThumbnailSource::Decoded(image) => img(image),
+    let content = match source {
+        UserMessageThumbnailSource::Ready(image) => img(image)
+            .size_full()
+            .rounded(cx.theme().radius)
+            .object_fit(ObjectFit::Cover)
+            .into_any_element(),
+        UserMessageThumbnailSource::Loading => div()
+            .size_full()
+            .rounded(cx.theme().radius)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::default()
+                    .path("icons/vibex/image.svg")
+                    .size(px(18.0))
+                    .text_color(fallback_color),
+            )
+            .into_any_element(),
     };
     Button::new(SharedString::from(format!(
         "user-message-attachment:{row_id}:{index}"
@@ -144993,29 +145946,12 @@ fn render_user_message_image_tile(
     .accessibility_label(action_label)
     .on_click(move |_, window, cx| {
         let action = action.clone();
+        let locator = locator.clone();
         let _ = entity.update(cx, |this, cx| {
-            this.open_user_message_attachment(action, window, cx);
+            this.open_user_message_attachment_for_row(Some(&locator), action, window, cx);
         });
     })
-    .child(
-        image
-            .size_full()
-            .rounded(cx.theme().radius)
-            .object_fit(ObjectFit::Cover)
-            .with_fallback(move || {
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(IconName::File)
-                            .size(px(20.0))
-                            .text_color(fallback_color),
-                    )
-                    .into_any_element()
-            }),
-    )
+    .child(content)
 }
 
 /// One file in the strip under a user message's pictures.
@@ -145024,17 +145960,17 @@ fn render_user_message_image_tile(
 /// actions slot. The visible `Open` button in that slot is the keyboard path;
 /// the card's own click layer is the pointer shortcut, so an accessible user
 /// never depends on the part that cannot take focus.
+#[allow(clippy::too_many_arguments)]
 fn render_user_message_file_card(
     row_id: &str,
     index: usize,
-    attachment: &MessageAttachment,
+    label: SharedString,
+    type_label: SharedString,
     action: UserMessageAttachmentAction,
     entity: WeakEntity<VibexWorkbench>,
     locale: locale::ResolvedLocale,
     cx: &App,
 ) -> Attachment {
-    let label: SharedString = attachment.display_label().to_string().into();
-    let type_label = user_message_attachment_type_label(attachment, locale);
     let open_label: SharedString = locale::text_for(locale, "Open", "打开", "開啟").into();
     let action_label: SharedString = format!(
         "{}: {label}",
@@ -182293,6 +183229,501 @@ Intro paragraph.
     }
 
     #[test]
+    fn local_timeline_load_and_live_paths_materialize_inline_data_images_off_ui_thread() {
+        let home = tempfile::tempdir().expect("temp home");
+        let bucket = home.path().join("clipboard-attachments");
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 2, image::Rgb([10, 20, 30])))
+            .write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        // Verify case-insensitive DATA:Image/JPEG;BASE64,... handling too.
+        let data_uri = format!(
+            "  DATA:Image/JPEG;BASE64,{} ",
+            BASE64_STANDARD.encode(&jpeg_bytes)
+        );
+        let make_item = || vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 100,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                text: "local photo".into(),
+                attachments: vec![MessageAttachment {
+                    label: "photo.jpg".into(),
+                    mime_type: Some("image/jpeg".into()),
+                    uri: Some(data_uri.clone()),
+                    inline_text_offset: Some(0),
+                }],
+                ..Default::default()
+            }),
+        };
+
+        let mut fallback_items = vec![make_item()];
+        materialize_timeline_items_images(&mut fallback_items, None);
+        assert!(timeline_items_have_data_image_attachment(&fallback_items));
+
+        let mut materialized_items = vec![make_item()];
+        materialize_timeline_items_images(&mut materialized_items, Some(&bucket));
+        assert!(!timeline_items_have_data_image_attachment(
+            &materialized_items
+        ));
+        let vibex_core::TimelinePayload::UserMessage(msg) = &materialized_items[0].payload else {
+            panic!("expected UserMessage");
+        };
+        let uri = msg.attachments[0].uri.as_deref().expect("rewritten uri");
+        assert!(uri.starts_with("file://"));
+        let local = attachment_local_path(uri).expect("local path");
+        assert_eq!(std::fs::read(&local).expect("cached bytes"), jpeg_bytes);
+
+        // Verify all local, remote, older-page, group, child, and live paths
+        // wire clipboard-attachment materialization off the UI thread.
+        let source = include_str!("app.rs");
+        for (name, opener, closer, needle) in [
+            (
+                "local timeline load",
+                "    fn load_agent_session_timeline(",
+                "\n    /// What the rail and a delegation preview read",
+                "prepare_with_older_in(",
+            ),
+            (
+                "remote timeline load",
+                "    fn load_agent_session_timeline_remote(",
+                "\n    /// `window` says how the read may answer",
+                "prepare_with_older_in(",
+            ),
+            (
+                "older timeline load",
+                "    fn load_older_agent_timeline(",
+                "\n    /// Merges an older page into the borrowed view.",
+                "materialize_timeline_items_images(",
+            ),
+            (
+                "group timeline load",
+                "    fn load_session_group_view(",
+                "\n    /// Releases the views of sessions that just left a group.",
+                "materialize_timeline_items_images(",
+            ),
+            (
+                "child agent timeline load",
+                "    fn ensure_child_agent_timeline(",
+                "\n    fn apply_child_agent_timeline_events(",
+                "materialize_timeline_items_images(",
+            ),
+            (
+                "local event stream",
+                "    fn attach_event_stream(",
+                "\n    fn toggle_runtime_manager(",
+                "materialize_timeline_item_images(",
+            ),
+            (
+                "poll fallback",
+                "    fn start_agent_poll(",
+                "\n    fn apply_live_timeline_batch(",
+                "materialize_timeline_items_images(",
+            ),
+        ] {
+            let body = source
+                .split_once(opener)
+                .and_then(|(_, tail)| tail.split_once(closer))
+                .map(|(body, _)| body)
+                .unwrap_or_else(|| panic!("{name} should remain inspectable"));
+            assert!(
+                body.contains(needle),
+                "{name} must materialize inline data:image attachments off the UI thread ({needle})"
+            );
+        }
+    }
+
+    #[test]
+    fn render_user_message_row_avoids_per_frame_attachment_cloning_and_sync_decode() {
+        let large_data_uri = format!("data:image/jpeg;base64,{}", "A".repeat(256 * 1024));
+        let large_blob_uri = format!(
+            "data:application/octet-stream;base64,{}",
+            "B".repeat(64 * 1024)
+        );
+        let attachments = vec![
+            MessageAttachment {
+                label: "shot.jpg".into(),
+                mime_type: Some("image/jpeg".into()),
+                uri: Some(large_data_uri),
+                inline_text_offset: Some(0),
+            },
+            MessageAttachment {
+                label: "blob.bin".into(),
+                mime_type: Some("application/octet-stream".into()),
+                uri: Some(large_blob_uri),
+                inline_text_offset: None,
+            },
+        ];
+
+        // Display-order ordering returns borrowed references and original slot indexes.
+        let ordered = user_message_attachments_in_display_order("check this", &attachments);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].0, 0);
+        assert!(std::ptr::eq(ordered[0].1, &attachments[0]));
+        assert_eq!(ordered[1].0, 1);
+        assert!(std::ptr::eq(ordered[1].1, &attachments[1]));
+
+        // Inline document actions store lightweight AttachmentIndex(0) instead of cloning
+        // the large data URI, and unresolvable data: blobs never copy base64 into Markdown.
+        let (doc, actions, _) = user_message_inline_document_with_mentions(
+            "check this",
+            &attachments,
+            &[],
+            &[],
+            locale::ResolvedLocale::En,
+            Some("/work/vibex"),
+        );
+        assert_eq!(
+            actions.get("vibex-attachment:0"),
+            Some(&UserMessageAttachmentAction::PreviewImage(
+                UserMessageImagePreviewTarget::AttachmentIndex(0),
+            ))
+        );
+        assert!(
+            doc.len() < 1024,
+            "inline user message markdown must not embed raw data: payloads (got {} bytes)",
+            doc.len()
+        );
+
+        let source = include_str!("app.rs");
+        let resolve = source
+            .split_once("    fn resolve_user_message_row_metadata<'a>(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_user_message_row("))
+            .map(|(body, _)| body)
+            .expect("resolve_user_message_row_metadata should remain inspectable");
+        assert!(resolve.contains("&'a [MessageAttachment]"));
+        assert!(!resolve.contains("message.attachments.clone()"));
+
+        let menu_ctx = source
+            .split_once("struct UserMessageMenuContext {")
+            .and_then(|(_, tail)| tail.split_once("\nstruct AgentMessageMenuContext {"))
+            .map(|(body, _)| body)
+            .expect("UserMessageMenuContext should remain inspectable");
+        assert!(!menu_ctx.contains("MessageAttachment"));
+
+        let thumbnail = source
+            .split_once("    fn user_message_attachment_thumbnail(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn user_message_body_max_width("))
+            .map(|(body, _)| body)
+            .expect("user_message_attachment_thumbnail should remain inspectable");
+        assert!(
+            !thumbnail.contains("data_url_image("),
+            "thumbnail path must not synchronously decode data URIs on the UI thread"
+        );
+    }
+
+    #[gpui::test]
+    fn user_message_4k_jpeg_thumbnails_downscale_off_thread_keep_full_res_preview_and_release_on_session_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct ThumbnailRenderProbe {
+            workbench: Entity<VibexWorkbench>,
+            row: Option<TimelineRow>,
+        }
+
+        impl Render for ThumbnailRenderProbe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let row = self.row.clone();
+                self.workbench.update(cx, |this, cx| {
+                    this.release_preview_textures(window);
+                    if let Some(row) = row.as_ref() {
+                        this.render_user_message_row(
+                            row,
+                            Some("turn-1"),
+                            UserMessageTurnState {
+                                latest: true,
+                                complete: true,
+                            },
+                            window,
+                            cx,
+                        )
+                    } else {
+                        div().into_any_element()
+                    }
+                })
+            }
+        }
+
+        cx.update(gpui_component::init);
+        cx.update(gpui_tokio::init);
+        let home = tempfile::tempdir().expect("temp home");
+        let jpeg_path = home.path().join("4k-photo.jpg");
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            3840,
+            2160,
+            image::Rgb([210, 60, 30]),
+        ))
+        .write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+        .expect("encode 4k jpeg");
+        std::fs::write(&jpeg_path, &jpeg_bytes).expect("write 4k jpeg");
+
+        let mut png_2k_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2048,
+            1024,
+            image::Rgba([30, 120, 220, 255]),
+        ))
+        .write_to(&mut Cursor::new(&mut png_2k_bytes), image::ImageFormat::Png)
+        .expect("encode 2k png");
+        let inline_data_uri = format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(&png_2k_bytes)
+        );
+
+        let session_a = VibexSessionId::parse("session_img_heavy").unwrap();
+        let session_b = VibexSessionId::parse("session_regular").unwrap();
+        let item_id = vibex_core::TimelineItemId::new();
+        let file_uri = url::Url::from_file_path(&jpeg_path)
+            .expect("file url")
+            .to_string();
+        let item = vibex_core::TimelineItem {
+            id: item_id.clone(),
+            session_id: session_a.clone(),
+            sequence: 1,
+            timestamp_ms: 1_000,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                text: "inspect both images".into(),
+                attachments: vec![
+                    MessageAttachment {
+                        label: "4k-photo.jpg".into(),
+                        mime_type: Some("image/jpeg".into()),
+                        uri: Some(file_uri),
+                        inline_text_offset: Some(0),
+                    },
+                    MessageAttachment {
+                        label: "2k-inline.png".into(),
+                        mime_type: Some("image/png".into()),
+                        uri: Some(inline_data_uri),
+                        inline_text_offset: None,
+                    },
+                ],
+                ..Default::default()
+            }),
+        };
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            cx.observe(&workbench, |_, _, cx| cx.notify()).detach();
+            ThumbnailRenderProbe {
+                workbench,
+                row: None,
+            }
+        });
+        let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
+
+        // Drain the deferred startup hook from `with_initial_state` and cancel
+        // its background runtime boot so it does not wipe our synthetic session.
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let row = workbench.update(cx, |this, _| {
+            this.boot_task = None;
+            this.config = Some(vibex_desktop_runtime::DesktopRuntimeConfig::isolated_test(
+                home.path(),
+            ));
+            this.selected_session_id = Some(session_a.clone());
+            this.view_session_id = Some(session_a.clone());
+            this.timeline
+                .replace_authoritative(session_a.clone(), vec![item]);
+            this.conversation_turns_cached()[0]
+                .user_row
+                .clone()
+                .expect("projected user row")
+        });
+        probe.update(cx, |probe, cx| {
+            probe.row = Some(row.clone());
+            cx.notify();
+        });
+
+        // Frame 1: triggers off-UI-thread thumbnail decode without entering GPUI's
+        // unbounded `loading_assets` cache.
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let file_resource = gpui::ImageSource::Resource(gpui::Resource::Path(Arc::<Path>::from(
+            jpeg_path.clone().into_boxed_path(),
+        )));
+        cx.update(|_, cx| {
+            assert!(
+                !file_resource.is_asset_cached(cx),
+                "64x64 thumbnails must not decode full 4K files through GPUI loading_assets"
+            );
+        });
+
+        // Finish off-UI-thread decodes and paint the compact thumbnails.
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let (jpeg_thumb_weak, png_thumb_weak, jpeg_thumb_id, rev_after_ready) =
+            workbench.update(cx, |this, cx| {
+                let (attachments, _, _, _) = this.resolve_user_message_row_metadata(&row);
+                let att0 = attachments[0].clone();
+                let att1 = attachments[1].clone();
+                let Some(UserMessageThumbnailSource::Ready(jpeg_thumb)) =
+                    this.user_message_attachment_thumbnail(&att0, cx)
+                else {
+                    panic!("4K JPEG thumbnail should be Ready after background decode");
+                };
+                let Some(UserMessageThumbnailSource::Ready(png_thumb)) =
+                    this.user_message_attachment_thumbnail(&att1, cx)
+                else {
+                    panic!("2K inline PNG thumbnail should be Ready after background decode");
+                };
+                assert_eq!(jpeg_thumb.size(0).width.0, 256);
+                assert_eq!(jpeg_thumb.size(0).height.0, 144);
+                assert_eq!(png_thumb.size(0).width.0, 256);
+                assert_eq!(png_thumb.size(0).height.0, 128);
+                assert!(
+                    !file_resource.is_asset_cached(cx),
+                    "4K file must still stay out of GPUI loading_assets when only thumbnails paint"
+                );
+                (
+                    Arc::downgrade(&jpeg_thumb),
+                    Arc::downgrade(&png_thumb),
+                    jpeg_thumb.id,
+                    this.view.user_message_thumbnail_cache.revision(),
+                )
+            });
+
+        // Verify the compact thumbnail texture is uploaded in the window's atlas,
+        // and re-rendering the row does not churn thumbnail cache revision.
+        cx.update(|window, cx| {
+            assert!(window.has_image_frame_atlas_entry(jpeg_thumb_id, 0));
+            window.draw(cx).clear(cx);
+        });
+        workbench.read_with(cx, |this, _| {
+            assert_eq!(
+                this.view.user_message_thumbnail_cache.revision(),
+                rev_after_ready,
+                "steady-state re-renders must hit thumbnail cache without invalidation churn"
+            );
+        });
+
+        // Clicking the thumbnail still opens the full-resolution 3840x2160 preview,
+        // and closing it removes the full-res asset from GPUI's cache.
+        workbench.update_in(cx, |this, window, cx| {
+            let locator = this.user_message_row_attachment_locator(&row);
+            this.open_user_message_attachment_for_row(
+                Some(&locator),
+                UserMessageAttachmentAction::PreviewImage(
+                    UserMessageImagePreviewTarget::AttachmentIndex(0),
+                ),
+                window,
+                cx,
+            );
+            let preview = this
+                .attachment_image_preview
+                .as_ref()
+                .expect("clicking thumbnail must open full-res preview");
+            assert_eq!(preview.intrinsic_size, Some((3840, 2160)));
+            assert_eq!(preview.image_source.as_ref(), jpeg_path.as_path());
+            this.close_attachment_preview(cx);
+            assert!(this.attachment_image_preview.is_none());
+            assert!(!file_resource.is_asset_cached(cx));
+        });
+
+        // Switching away from the image-heavy session to a regular session releases
+        // Session A's cached thumbnails and drops their GPU sprite-atlas tiles.
+        workbench.update(cx, |this, cx| {
+            this.selected_session_id = Some(session_b.clone());
+            let _ = this.borrow_session_view(&session_b);
+            this.release_inactive_session_view_image_resources(cx);
+            let parked_a = this
+                .session_views
+                .get(session_a.as_str())
+                .expect("session A parked");
+            assert!(parked_a.user_message_thumbnail_cache.is_empty());
+            assert!(parked_a.timeline_turn_views.is_empty());
+            cx.notify();
+        });
+        probe.update(cx, |probe, cx| {
+            probe.row = None;
+            cx.notify();
+        });
+
+        // Draw one clean frame for Session B so GPUI's `finish_frame` evicts
+        // the inactive sprite-atlas tiles dropped by `cx.drop_image`.
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                !window.has_image_frame_atlas_entry(jpeg_thumb_id, 0),
+                "GPU atlas tile must be released after switching away from image-heavy session"
+            );
+        });
+        workbench.read_with(cx, |this, _| {
+            assert!(this.preview_texture_graveyard.is_empty());
+        });
+        assert_eq!(
+            jpeg_thumb_weak.strong_count(),
+            0,
+            "retired JPEG thumbnail RenderImage must be deallocated"
+        );
+        assert_eq!(
+            png_thumb_weak.strong_count(),
+            0,
+            "retired PNG thumbnail RenderImage must be deallocated"
+        );
+
+        // LRU eviction in the active session also retires evicted RenderImages to the graveyard
+        // and drops them on the next frame.
+        let first_weak = workbench.update(cx, |this, _| {
+            let mut first_weak = None;
+            for idx in 0..=USER_MESSAGE_THUMBNAIL_CACHE_LIMIT {
+                let image = Arc::new(RenderImage::new(vec![image::Frame::new(
+                    image::RgbaImage::new(16, 16),
+                )]));
+                if idx == 0 {
+                    first_weak = Some(Arc::downgrade(&image));
+                }
+                let retired = this
+                    .view
+                    .user_message_thumbnail_cache
+                    .insert_ready_for_test(
+                        user_message_thumbnails::UserMessageThumbnailKey::DataUri(idx as u64 + 100),
+                        image,
+                    );
+                this.retire_render_images(retired);
+            }
+            assert_eq!(this.preview_texture_graveyard.len(), 1);
+            let first_weak = first_weak.expect("first weak");
+            assert_eq!(first_weak.strong_count(), 1);
+            first_weak
+        });
+        probe.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        workbench.read_with(cx, |this, _| {
+            assert!(this.preview_texture_graveyard.is_empty());
+        });
+        assert_eq!(
+            first_weak.strong_count(),
+            0,
+            "LRU-evicted thumbnail RenderImage must be deallocated after draw"
+        );
+    }
+
+    #[test]
     fn timeline_body_height_estimate_expands_for_long_markdown() {
         assert_eq!(estimated_wrapped_lines("", 72), 1);
         assert_eq!(estimated_wrapped_lines("short", 72), 1);
@@ -189949,7 +191380,7 @@ mod route_picker_tests {
             &parked_summary
         ));
 
-        workbench.update(cx, |this, _cx| {
+        let hydrated_attachment = workbench.update(cx, |this, cx| {
             this.selected_session_id = Some(active_session.clone());
             this.view_session_id = Some(active_session.clone());
             this.timeline.session_id = Some(active_session.clone());
@@ -189989,10 +191420,10 @@ mod route_picker_tests {
             );
             assert!(
                 matches!(
-                    this.user_message_attachment_thumbnail(&hydrated_attachment),
-                    Some(UserMessageThumbnailSource::Decoded(_))
+                    this.user_message_attachment_thumbnail(&hydrated_attachment, cx),
+                    Some(UserMessageThumbnailSource::Loading)
                 ),
-                "hydrated remote image must decode into a thumbnail"
+                "hydrated remote image must schedule off-UI-thread thumbnail decode"
             );
 
             // Parked group-pane view also receives hydrated detail while active_session stays selected.
@@ -190020,6 +191451,17 @@ mod route_picker_tests {
                     .is_some_and(|uri| uri.starts_with("data:image/png;base64,"))
             );
             assert_eq!(this.view_session_id.as_ref(), Some(&active_session));
+            hydrated_attachment
+        });
+        cx.run_until_parked();
+        workbench.update(cx, |this, cx| {
+            assert!(
+                matches!(
+                    this.user_message_attachment_thumbnail(&hydrated_attachment, cx),
+                    Some(UserMessageThumbnailSource::Ready(_))
+                ),
+                "hydrated remote image thumbnail must finish decoding off the UI thread"
+            );
         });
     }
 

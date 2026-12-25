@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc};
 
 use vibex_core::{
     AgentSessionState, TimelineItem, TimelineLiveEvent, TimelineTurnStart, VibexError, VibexResult,
@@ -9,8 +9,8 @@ use vibex_desktop_model::{
 };
 
 use super::{
-    ConversationTurnsSummary, VibexWorkbench, reset_pending_user_requests,
-    timeline_turn_anchor_span,
+    ConversationTurnsSummary, VibexWorkbench, materialize_timeline_items_images,
+    reset_pending_user_requests, timeline_turn_anchor_span,
 };
 
 /// Why an otherwise-valid prepared window was not installed.
@@ -142,6 +142,7 @@ impl PreparedTimeline {
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn prepare_with_older(
         session_id: VibexSessionId,
@@ -154,7 +155,38 @@ impl PreparedTimeline {
         pending: bool,
         reasoning: ReasoningDisplayMode,
     ) -> VibexResult<Self> {
+        Self::prepare_with_older_in(
+            session_id,
+            items,
+            timeline_has_older,
+            timeline_starts_mid_turn,
+            leading_turn_start,
+            timeline_omitted,
+            state,
+            pending,
+            reasoning,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_with_older_in(
+        session_id: VibexSessionId,
+        mut items: Vec<TimelineItem>,
+        timeline_has_older: bool,
+        timeline_starts_mid_turn: bool,
+        leading_turn_start: Option<TimelineTurnStart>,
+        timeline_omitted: Option<vibex_core::TimelineSequenceGap>,
+        state: Option<AgentSessionState>,
+        pending: bool,
+        reasoning: ReasoningDisplayMode,
+        clipboard_bucket: Option<PathBuf>,
+    ) -> VibexResult<Self> {
         tokio::task::spawn_blocking(move || {
+            if let Some(bucket) = clipboard_bucket.as_deref() {
+                materialize_timeline_items_images(&mut items, Some(bucket));
+            }
             let mut timeline = TimelineModel::default();
             timeline.replace_authoritative_with_leading_turn_start(
                 session_id,
@@ -560,5 +592,133 @@ mod tests {
         assert!(updates.borrow().invalidated);
         drop(updates);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn prepare_with_older_in_materializes_local_data_image_attachments_with_fallback() {
+        use base64::Engine as _;
+
+        let session = VibexSessionId::new();
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            2,
+            image::Rgb([200, 40, 20]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg_bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .expect("encode test jpeg");
+        let data_uri = format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes)
+        );
+        let make_items = || {
+            vec![TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: session.clone(),
+                sequence: 1,
+                timestamp_ms: 10,
+                source: TimelineSource::User,
+                kind: vibex_core::TimelineItemKind::UserMessage,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                payload: TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "look at these screenshots".into(),
+                    attachments: vec![
+                        vibex_core::MessageAttachment {
+                            label: "shot-a.jpg".into(),
+                            mime_type: Some("image/jpeg".into()),
+                            uri: Some(data_uri.clone()),
+                            inline_text_offset: Some(0),
+                        },
+                        vibex_core::MessageAttachment {
+                            label: "shot-dup.jpg".into(),
+                            mime_type: Some("image/jpeg".into()),
+                            uri: Some(data_uri.clone()),
+                            inline_text_offset: None,
+                        },
+                        vibex_core::MessageAttachment {
+                            label: "notes.md".into(),
+                            mime_type: Some("text/markdown".into()),
+                            uri: Some("/work/notes.md".into()),
+                            inline_text_offset: None,
+                        },
+                    ],
+                    ..Default::default()
+                }),
+            }]
+        };
+
+        // Fallback when no clipboard cache bucket is configured keeps the inline data URI.
+        let fallback = PreparedTimeline::prepare_with_older_in(
+            session.clone(),
+            make_items(),
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+            ReasoningDisplayMode::LatestAtBottom,
+            None,
+        )
+        .await
+        .expect("fallback preparation");
+        let TimelinePayload::UserMessage(fallback_msg) = &fallback.timeline.items[0].payload else {
+            panic!("expected UserMessage");
+        };
+        assert_eq!(
+            fallback_msg.attachments[0].uri.as_deref(),
+            Some(data_uri.as_str())
+        );
+
+        // With a clipboard bucket configured, local timeline loads materialize
+        // inline data:image/... attachments off the UI thread into content-addressed files.
+        let home = tempfile::tempdir().expect("temp home");
+        let bucket = home.path().join("clipboard-attachments");
+        let materialized = PreparedTimeline::prepare_with_older_in(
+            session.clone(),
+            make_items(),
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+            ReasoningDisplayMode::LatestAtBottom,
+            Some(bucket.clone()),
+        )
+        .await
+        .expect("materialized preparation");
+        let TimelinePayload::UserMessage(msg) = &materialized.timeline.items[0].payload else {
+            panic!("expected UserMessage");
+        };
+        let uri_a = msg.attachments[0].uri.as_deref().expect("rewritten uri a");
+        let uri_dup = msg.attachments[1]
+            .uri
+            .as_deref()
+            .expect("rewritten uri dup");
+        assert!(
+            uri_a.starts_with("file://"),
+            "expected file:// URI: {uri_a}"
+        );
+        assert_eq!(
+            uri_a, uri_dup,
+            "identical image payloads must deduplicate to one content-addressed file"
+        );
+        let parsed = url::Url::parse(uri_a).expect("valid file url");
+        let disk_path = parsed.to_file_path().expect("file path");
+        assert!(disk_path.starts_with(&bucket));
+        assert_eq!(
+            std::fs::read(&disk_path).expect("read cached jpeg"),
+            jpeg_bytes
+        );
+        // Non-image attachments remain untouched.
+        assert_eq!(msg.attachments[2].uri.as_deref(), Some("/work/notes.md"));
     }
 }
