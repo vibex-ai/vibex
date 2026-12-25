@@ -598,6 +598,67 @@ impl ManagementCenter {
         cx.notify();
     }
 
+    /// Re-syncs Config Center's Plugins view (and Layer-1 MCP/Skills/Prompts
+    /// snapshot when already loaded) in response to a runtime or remote
+    /// `PluginsChanged` event.
+    pub(crate) fn refresh_plugins_from_runtime_event(
+        &mut self,
+        refresh_catalog: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugins.initialized
+            || !self.plugins.installed.is_empty()
+            || self.plugins.selected_detail_id.is_some()
+        {
+            self.refresh_plugins_installed(cx);
+            if let Some(selected_id) = self.plugins.selected_detail_id.clone()
+                && self.plugins.installed_detail.is_some()
+            {
+                self.refresh_selected_plugin_detail_silently(&selected_id, cx);
+            }
+        }
+        if refresh_catalog && self.details_ready {
+            self.refresh(cx);
+        }
+    }
+
+    fn refresh_selected_plugin_detail_silently(
+        &mut self,
+        plugin_id_str: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(plugin_id) = PluginId::parse(plugin_id_str.to_owned()) else {
+            return;
+        };
+        let target_id = plugin_id_str.to_owned();
+        self.plugins.detail_task = Some(cx.spawn(async move |this, cx| {
+            let detail = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .get_plugin_detail(PluginDetailRequest { plugin_id })
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.plugins.selected_detail_id.as_deref() != Some(target_id.as_str()) {
+                    return;
+                }
+                match detail {
+                    Ok(resp) => {
+                        this.plugins.installed_detail = Some(resp);
+                    }
+                    Err(_) => {
+                        this.plugins.installed_detail = None;
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     pub(crate) fn refresh_plugins_installed(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;

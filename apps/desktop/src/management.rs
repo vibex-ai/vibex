@@ -1537,6 +1537,7 @@ impl ManagementCenter {
         self.clear_agent_auth_terminal(cx);
         self.nsh.stop(cx);
         self.nsh.market_icon_data_uris.clear();
+        self.plugins.reset();
         self.runtime = None;
         self.backend = None;
         self.generation = self.generation.saturating_add(1);

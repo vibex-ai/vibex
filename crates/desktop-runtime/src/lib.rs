@@ -3798,6 +3798,21 @@ impl DesktopRuntime {
             Arc::new(std::sync::OnceLock::<std::sync::Weak<AgentUpdateMonitor>>::new());
         let bot_live_remote_cell =
             Arc::new(std::sync::OnceLock::<Arc<BotLiveCoPilotRuntime>>::new());
+        let plugin_change_cell = Arc::new(std::sync::OnceLock::<(
+            broadcast::Sender<DesktopEvent>,
+            RemoteGateway,
+        )>::new());
+        struct DesktopRemotePluginChangeObserver {
+            sink: Arc<std::sync::OnceLock<(broadcast::Sender<DesktopEvent>, RemoteGateway)>>,
+        }
+        impl vibex_remote::RemotePluginChangeObserver for DesktopRemotePluginChangeObserver {
+            fn on_plugin_changed(&self, event: vibex_core::RemotePluginChangedEvent) {
+                if let Some((events, gateway)) = self.sink.get() {
+                    let _ = events.send(DesktopEvent::PluginsChanged(event.clone()));
+                    let _ = gateway.publish_plugin_invalidation(&event);
+                }
+            }
+        }
         let remote_dispatcher = remote_dispatcher
             // The same service the desktop writes through, listeners and all.
             // Without this a paired client's Provider write lands in the
@@ -3878,6 +3893,10 @@ impl DesktopRuntime {
                 bot_live: Arc::clone(&bot_live_remote_cell),
             }))
             .with_forge_service(Arc::new(forge.clone()))
+            .with_plugin_home_dir(config.home_dir.clone())
+            .with_plugin_change_observer(Arc::new(DesktopRemotePluginChangeObserver {
+                sink: Arc::clone(&plugin_change_cell),
+            }))
             .with_timeline_display_settings_source(timeline_display_settings.clone())
             .with_composer_draft_source(composer_drafts.clone());
         // The broker is started here, after the service it forwards to. A
@@ -3957,6 +3976,7 @@ impl DesktopRuntime {
         });
         let (events, _) = broadcast::channel(config.event_capacity);
         let (plugin_governance_events, _) = broadcast::channel(16);
+        let _ = plugin_change_cell.set((events.clone(), remote.gateway.clone()));
         // The gateway's event sink outlives this scope, so it gets its own
         // handle rather than borrowing the one moved into the runtime.
         let gateway_events = events.clone();
@@ -4707,6 +4727,8 @@ impl DesktopRuntime {
                             || !outcome.applied_updates.is_empty()
                             || !outcome.pending_candidates.is_empty()
                         {
+                            let mutated_catalog = !outcome.newly_quarantined.is_empty()
+                                || !outcome.applied_updates.is_empty();
                             let _ =
                                 runtime
                                     .plugin_governance_events
@@ -4715,6 +4737,11 @@ impl DesktopRuntime {
                                         applied_updates: outcome.applied_updates,
                                         pending_candidates: outcome.pending_candidates,
                                     });
+                            if mutated_catalog {
+                                runtime.publish_remote_plugin_changed(
+                                    &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+                                );
+                            }
                         }
                     }
                     Ok(Err(error)) => {
@@ -6255,6 +6282,18 @@ impl DesktopRuntime {
 
     pub fn config(&self) -> &DesktopRuntimeConfig {
         &self.config
+    }
+
+    /// Broadcasts an authoritative plugin change event to connected Remote v2
+    /// clients without duplicating local Desktop UI refresh work.
+    pub fn publish_remote_plugin_changed(&self, event: &vibex_core::RemotePluginChangedEvent) {
+        if let Err(error) = self.remote.gateway.publish_plugin_invalidation(event) {
+            tracing::warn!(
+                target: "vibex_plugins",
+                error_code = %error.code,
+                "Remote plugin change invalidation broadcast failed"
+            );
+        }
     }
 
     /// The Desktop shell claims this to answer compact-client sidebar requests

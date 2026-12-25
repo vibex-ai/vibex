@@ -177,11 +177,20 @@ struct RemoteRouterState {
     team_service: Option<Arc<dyn RemoteTeamService>>,
     bot_service: Option<Arc<dyn RemoteBotService>>,
     forge_service: Option<Arc<dyn RemoteForgeService>>,
+    plugin_home_dir: Option<PathBuf>,
+    plugin_change_observer: Option<Arc<dyn RemotePluginChangeObserver>>,
     workbench: Option<RemoteWorkbenchRuntime>,
     provider: Option<RemoteProviderRuntime>,
     /// Revision log of the root-session catalogue. Shared by every clone of the
     /// dispatcher, and with the gateway that publishes its `sidebar` events.
     catalog: Arc<RemoteCatalogLog>,
+}
+
+/// Callback notified whenever a paired remote client commits a mutating plugin
+/// RPC so the host runtime can refresh local slots/themes and broadcast the
+/// invalidation to all connected remote clients.
+pub trait RemotePluginChangeObserver: Send + Sync {
+    fn on_plugin_changed(&self, event: vibex_core::RemotePluginChangedEvent);
 }
 
 #[async_trait]
@@ -1070,6 +1079,8 @@ impl RemoteRouterState {
             team_service: None,
             bot_service: None,
             forge_service: None,
+            plugin_home_dir: None,
+            plugin_change_observer: None,
             workbench: None,
             provider: None,
             catalog: Arc::default(),
@@ -1103,6 +1114,8 @@ impl RemoteRouterState {
             team_service: None,
             bot_service: None,
             forge_service: None,
+            plugin_home_dir: None,
+            plugin_change_observer: None,
             workbench: None,
             provider: None,
             catalog: Arc::default(),
@@ -1141,6 +1154,8 @@ impl RemoteRouterState {
             team_service: None,
             bot_service: None,
             forge_service: None,
+            plugin_home_dir: None,
+            plugin_change_observer: None,
             workbench: Some(workbench),
             provider: Some(provider),
             catalog: Arc::default(),
@@ -1181,6 +1196,8 @@ impl RemoteRouterState {
             team_service: None,
             bot_service: None,
             forge_service: None,
+            plugin_home_dir: None,
+            plugin_change_observer: None,
             workbench: Some(workbench),
             provider: Some(provider),
             catalog: Arc::default(),
@@ -1359,6 +1376,24 @@ impl RemoteDispatcher {
 
     pub fn with_forge_service(mut self, service: Arc<dyn RemoteForgeService>) -> Self {
         self.state.forge_service = Some(service);
+        self
+    }
+
+    /// Sets the explicit runtime home directory used by remote plugin RPCs
+    /// instead of inferring it from the database parent path.
+    pub fn with_plugin_home_dir(mut self, home_dir: PathBuf) -> Self {
+        self.state.plugin_home_dir = Some(home_dir);
+        self
+    }
+
+    /// Registers an observer invoked after every successful mutating remote
+    /// plugin RPC so the host runtime can sync local slots/themes and push
+    /// invalidations to connected remote clients.
+    pub fn with_plugin_change_observer(
+        mut self,
+        observer: Arc<dyn RemotePluginChangeObserver>,
+    ) -> Self {
+        self.state.plugin_change_observer = Some(observer);
         self
     }
 
@@ -6496,9 +6531,9 @@ async fn dispatch_agent_request_part_1(
         RemoteAgentRequest::PluginRpc(request) => {
             let is_mutation = request.request.is_mutation();
             let action_class = if is_mutation {
-                RemoteActionClass::MutateAgentSession
+                RemoteActionClass::MutateProviderSettings
             } else {
-                RemoteActionClass::ReadAgentSession
+                RemoteActionClass::ReadProviderSettings
             };
             let auth = authorize_agent_action(
                 &manager,
@@ -6507,19 +6542,31 @@ async fn dispatch_agent_request_part_1(
                 Some(request_id.clone()),
                 correlation_id.clone(),
             )?;
+            let change_hint = plugin::PluginChangeHint::for_action(&request.request);
             let db_path = manager.database_path().to_path_buf();
-            let result = plugin::execute_plugin_action(db_path, request.request).await;
+            let result = plugin::execute_plugin_action(
+                state.plugin_home_dir.clone(),
+                db_path,
+                request.request,
+            )
+            .await;
             if is_mutation {
                 audit_agent_mutation(
                     &manager,
                     Some(auth.device_id),
-                    RemoteAuditTargetKind::AgentSession,
+                    RemoteAuditTargetKind::ProviderSettings,
                     "plugin",
                     "Plugin request from a paired device",
                     result.is_ok(),
                     Some(request_id),
                     correlation_id,
                 )?;
+            }
+            if let Ok(ref value) = result
+                && let Some(event) = change_hint.into_event(value)
+                && let Some(observer) = state.plugin_change_observer.as_ref()
+            {
+                observer.on_plugin_changed(event);
             }
             result
         }
@@ -14542,6 +14589,8 @@ mod tests {
                 team_service: None,
                 bot_service: None,
                 forge_service: None,
+                plugin_home_dir: None,
+                plugin_change_observer: None,
                 workbench: None,
                 provider: None,
                 catalog: Arc::default(),
@@ -17494,5 +17543,259 @@ mod tests {
             remote_file_read_bytes(Some(u64::MAX)),
             REMOTE_FILE_READ_MAX_BYTES
         );
+    }
+
+    #[tokio::test]
+    async fn plugin_rpc_enforces_provider_settings_auth_forbids_local_paths_and_notifies_observer()
+    {
+        struct ObserverSpy {
+            events: Arc<std::sync::Mutex<Vec<vibex_core::RemotePluginChangedEvent>>>,
+        }
+
+        impl RemotePluginChangeObserver for ObserverSpy {
+            fn on_plugin_changed(&self, event: vibex_core::RemotePluginChangedEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        let (db_path, manager) = test_agent_manager("remote-plugin-auth");
+        let home_dir = db_path
+            .parent()
+            .expect("db parent")
+            .join("plugin-auth-home");
+        std::fs::create_dir_all(&home_dir).expect("home_dir");
+
+        // Install a local plugin on the authority so we can test remote mutations + observer.
+        let svc = vibex_config_switch::PluginConfigService::new(&home_dir, &db_path);
+        let scaffold = svc
+            .scaffold_plugin(vibex_config_switch::PluginScaffoldRequest {
+                template: vibex_config_switch::PluginStarterTemplate::NativeUi,
+                slug: "auth-check-plugin".to_owned(),
+                name: "Auth Check Plugin".to_owned(),
+                publisher: Some("local".to_owned()),
+                description: None,
+                target_parent_dir: Some(home_dir.to_string_lossy().into_owned()),
+            })
+            .expect("scaffold");
+        let attached = svc
+            .attach_local_plugin(vibex_core::PluginLocalAttachRequest {
+                directory: scaffold.directory.clone(),
+                created_by_session_id: None,
+                approved_permissions: vec!["storage".to_owned()],
+            })
+            .expect("attach locally");
+        let plugin_id = attached.plugin_id.clone();
+
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dispatcher = RemoteDispatcher::with_agent_manager(
+            RemoteServiceConfig::loopback_disabled(),
+            manager.clone(),
+        )
+        .with_plugin_home_dir(home_dir.clone())
+        .with_plugin_change_observer(Arc::new(ObserverSpy {
+            events: observed.clone(),
+        }));
+        let router = build_router_with_dispatcher(dispatcher);
+
+        // 1. PeerInstance (even with FullControl) MUST be denied both reads and writes.
+        let peer_auth = {
+            let conn = open_migrated_database(&db_path).unwrap();
+            let code = RemoteTrustService::create_peer_instance_pairing_code(
+                &conn,
+                RemoteDevicePermissionLevel::FullControl,
+                Some(60_000),
+            )
+            .unwrap();
+            let claimed = RemoteTrustService::claim_peer_instance_pairing_code(
+                &conn,
+                RemoteClaimPairingCodeRequest {
+                    pairing_code: code.pairing_code,
+                    display_name: "peer-plugin-test".to_string(),
+                    public_key: Some("peer-key-plugin".to_string()),
+                },
+            )
+            .unwrap();
+            RemoteAuthProof {
+                device_id: claimed.device.device_id,
+                auth_token: claimed.auth_token,
+            }
+        };
+        let peer_list = post_agent(
+            router.clone(),
+            RemoteAgentRequest::PluginRpc(vibex_core::RemotePluginRpcRequest {
+                auth: peer_auth.clone(),
+                request: vibex_core::RemotePluginAction::ListInstalled,
+            }),
+        )
+        .await;
+        assert_eq!(peer_list.status, RemoteEnvelopeStatus::Error);
+        assert_eq!(
+            peer_list.error.as_ref().map(|e| e.code.as_str()),
+            Some("remote_permission_denied"),
+            "PeerInstance must not read host plugins"
+        );
+        let peer_mutate = post_agent(
+            router.clone(),
+            RemoteAgentRequest::PluginRpc(vibex_core::RemotePluginRpcRequest {
+                auth: peer_auth,
+                request: vibex_core::RemotePluginAction::SetEnabled {
+                    request: vibex_core::PluginSetEnabledRequest {
+                        plugin_id: plugin_id.clone(),
+                        enabled: false,
+                    },
+                    idempotency_key: None,
+                },
+            }),
+        )
+        .await;
+        assert_eq!(peer_mutate.status, RemoteEnvelopeStatus::Error);
+        assert_eq!(
+            peer_mutate.error.as_ref().map(|e| e.code.as_str()),
+            Some("remote_permission_denied"),
+            "PeerInstance must not mutate host plugins"
+        );
+
+        // 2. ReadOnly & ApproveOnly Clients may read plugins, but are denied mutations
+        //    including CheckLocal and CheckUpdates.
+        for level in [
+            RemoteDevicePermissionLevel::ReadOnly,
+            RemoteDevicePermissionLevel::ApproveOnly,
+        ] {
+            let client_auth = pair_device(&db_path, level, "LimitedClient");
+            let list_resp = post_agent(
+                router.clone(),
+                RemoteAgentRequest::PluginRpc(vibex_core::RemotePluginRpcRequest {
+                    auth: client_auth.clone(),
+                    request: vibex_core::RemotePluginAction::ListInstalled,
+                }),
+            )
+            .await;
+            assert_eq!(list_resp.status, RemoteEnvelopeStatus::Ok);
+
+            for denied_action in [
+                vibex_core::RemotePluginAction::CheckLocal {
+                    request: vibex_core::PluginLocalCheckRequest {
+                        directory: scaffold.directory.clone(),
+                    },
+                },
+                vibex_core::RemotePluginAction::CheckUpdates,
+                vibex_core::RemotePluginAction::SetEnabled {
+                    request: vibex_core::PluginSetEnabledRequest {
+                        plugin_id: plugin_id.clone(),
+                        enabled: false,
+                    },
+                    idempotency_key: None,
+                },
+            ] {
+                let resp = post_agent(
+                    router.clone(),
+                    RemoteAgentRequest::PluginRpc(vibex_core::RemotePluginRpcRequest {
+                        auth: client_auth.clone(),
+                        request: denied_action,
+                    }),
+                )
+                .await;
+                assert_eq!(resp.status, RemoteEnvelopeStatus::Error);
+                assert_eq!(
+                    resp.error.as_ref().map(|e| e.code.as_str()),
+                    Some("remote_permission_denied")
+                );
+            }
+        }
+
+        // 3. FullControl Client is STILL forbidden from probing/attaching host local paths,
+        //    while legitimate mutations succeed and notify the change observer.
+        let full_auth = pair_device(
+            &db_path,
+            RemoteDevicePermissionLevel::FullControl,
+            "OwnerClient",
+        );
+        for local_action in [
+            vibex_core::RemotePluginAction::CheckLocal {
+                request: vibex_core::PluginLocalCheckRequest {
+                    directory: scaffold.directory.clone(),
+                },
+            },
+            vibex_core::RemotePluginAction::AttachLocal {
+                request: vibex_core::PluginLocalAttachRequest {
+                    directory: scaffold.directory.clone(),
+                    created_by_session_id: None,
+                    approved_permissions: Vec::new(),
+                },
+                idempotency_key: None,
+            },
+            vibex_core::RemotePluginAction::Install {
+                request: vibex_core::PluginInstallRequest {
+                    plugin_id: None,
+                    version: None,
+                    source_uri: Some(scaffold.directory.clone()),
+                    approved_permissions: Vec::new(),
+                },
+                idempotency_key: None,
+            },
+        ] {
+            let resp = post_agent(
+                router.clone(),
+                RemoteAgentRequest::PluginRpc(vibex_core::RemotePluginRpcRequest {
+                    auth: full_auth.clone(),
+                    request: local_action,
+                }),
+            )
+            .await;
+            assert_eq!(resp.status, RemoteEnvelopeStatus::Error);
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code.as_str()),
+                Some("remote_plugin_local_path_forbidden")
+            );
+        }
+
+        // Legitimate mutation -> notifies observer with CatalogChanged.
+        let disable_resp = post_agent(
+            router.clone(),
+            RemoteAgentRequest::PluginRpc(vibex_core::RemotePluginRpcRequest {
+                auth: full_auth.clone(),
+                request: vibex_core::RemotePluginAction::SetEnabled {
+                    request: vibex_core::PluginSetEnabledRequest {
+                        plugin_id: plugin_id.clone(),
+                        enabled: false,
+                    },
+                    idempotency_key: None,
+                },
+            }),
+        )
+        .await;
+        assert_eq!(disable_resp.status, RemoteEnvelopeStatus::Ok);
+
+        // Legitimate settings mutation -> notifies observer with SettingsChanged { plugin_id }.
+        let settings_resp = post_agent(
+            router.clone(),
+            RemoteAgentRequest::PluginRpc(vibex_core::RemotePluginRpcRequest {
+                auth: full_auth,
+                request: vibex_core::RemotePluginAction::SetSettings {
+                    request: vibex_core::PluginSettingsUpdateRequest {
+                        plugin_id: plugin_id.clone(),
+                        values: std::collections::BTreeMap::from([(
+                            "refreshSec".to_owned(),
+                            serde_json::json!(15),
+                        )]),
+                    },
+                    idempotency_key: None,
+                },
+            }),
+        )
+        .await;
+        assert_eq!(settings_resp.status, RemoteEnvelopeStatus::Ok);
+
+        let recorded = observed.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                vibex_core::RemotePluginChangedEvent::CatalogChanged,
+                vibex_core::RemotePluginChangedEvent::SettingsChanged { plugin_id },
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&home_dir);
+        cleanup_db(db_path);
     }
 }

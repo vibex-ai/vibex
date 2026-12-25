@@ -9,17 +9,135 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 use vibex_config_switch::PluginConfigService;
-use vibex_core::{RemotePluginAction, VibexError, VibexResult};
+use vibex_core::{
+    RemotePluginAction, RemotePluginChangedEvent, VibexError, VibexResult,
+    is_valid_plugin_public_https_url,
+};
 
 const REMOTE_PLUGIN_SEARCH_MAX_LIMIT: usize = 50;
 
+/// Rejects host-local filesystem operations over Remote v2 RPCs.
+///
+/// Paired remote devices may install, inspect, configure, and manage plugins
+/// from the marketplace or public HTTPS URLs, but must never probe, attach,
+/// read, or publish arbitrary directories/files on the host filesystem.
+pub(crate) fn validate_remote_plugin_action(action: &RemotePluginAction) -> VibexResult<()> {
+    match action {
+        RemotePluginAction::CheckLocal { .. } => Err(VibexError::permission(
+            "remote_plugin_local_path_forbidden",
+            "checking local plugin directories on the host is only allowed locally",
+        )),
+        RemotePluginAction::AttachLocal { .. } => Err(VibexError::permission(
+            "remote_plugin_local_path_forbidden",
+            "attaching local plugin directories on the host is only allowed locally",
+        )),
+        RemotePluginAction::Publish { .. } => Err(VibexError::permission(
+            "remote_plugin_local_path_forbidden",
+            "publishing a plugin from a host filesystem directory is only allowed locally",
+        )),
+        RemotePluginAction::InspectInstall { request } => {
+            validate_remote_source_uri(request.source_uri.as_deref())
+        }
+        RemotePluginAction::Install { request, .. } => {
+            validate_remote_source_uri(request.source_uri.as_deref())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_remote_source_uri(source_uri: Option<&str>) -> VibexResult<()> {
+    let Some(uri) = source_uri.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if !is_valid_plugin_public_https_url(uri) {
+        return Err(VibexError::permission(
+            "remote_plugin_local_path_forbidden",
+            "remote plugin install/inspect source_uri must be a public https:// URL",
+        ));
+    }
+    Ok(())
+}
+
+/// Lightweight pre-dispatch hint capturing what kind of change event should be
+/// broadcast after a mutating plugin RPC succeeds, without cloning the full
+/// action payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PluginChangeHint {
+    None,
+    Catalog,
+    Settings(vibex_core::PluginId),
+    CheckUpdates,
+}
+
+impl PluginChangeHint {
+    pub(crate) fn for_action(action: &RemotePluginAction) -> Self {
+        match action {
+            RemotePluginAction::SetSettings { request, .. } => {
+                Self::Settings(request.plugin_id.clone())
+            }
+            RemotePluginAction::SetSecret { request, .. } => {
+                Self::Settings(request.plugin_id.clone())
+            }
+            RemotePluginAction::SetEnabled { .. }
+            | RemotePluginAction::SetPermissions { .. }
+            | RemotePluginAction::SetAutoUpdate { .. }
+            | RemotePluginAction::SetToolsExposed { .. }
+            | RemotePluginAction::MarkKept { .. }
+            | RemotePluginAction::BatchDisable { .. }
+            | RemotePluginAction::BatchUninstall { .. }
+            | RemotePluginAction::Install { .. }
+            | RemotePluginAction::Update { .. }
+            | RemotePluginAction::SwitchVersion { .. }
+            | RemotePluginAction::PinVersion { .. }
+            | RemotePluginAction::Uninstall { .. }
+            | RemotePluginAction::AttachLocal { .. } => Self::Catalog,
+            RemotePluginAction::CheckUpdates => Self::CheckUpdates,
+            RemotePluginAction::ListInstalled
+            | RemotePluginAction::GetDetail { .. }
+            | RemotePluginAction::SearchMarket { .. }
+            | RemotePluginAction::GetMarketDetail { .. }
+            | RemotePluginAction::GetMarketIcon { .. }
+            | RemotePluginAction::InspectInstall { .. }
+            | RemotePluginAction::CheckLocal { .. }
+            | RemotePluginAction::PreviewTheme { .. }
+            | RemotePluginAction::GetPublisherAccount
+            | RemotePluginAction::StartPublisherDeviceAuth
+            | RemotePluginAction::PollPublisherDeviceAuth { .. }
+            | RemotePluginAction::SignOutPublisher { .. }
+            | RemotePluginAction::ListMyPublished
+            | RemotePluginAction::Publish { .. }
+            | RemotePluginAction::SetPublishedVisibility { .. }
+            | RemotePluginAction::WithdrawPublishedVersion { .. }
+            | RemotePluginAction::FetchUiBundle { .. } => Self::None,
+        }
+    }
+
+    pub(crate) fn into_event(self, result: &Value) -> Option<RemotePluginChangedEvent> {
+        match self {
+            Self::None => None,
+            Self::Catalog => Some(RemotePluginChangedEvent::CatalogChanged),
+            Self::Settings(plugin_id) => {
+                Some(RemotePluginChangedEvent::SettingsChanged { plugin_id })
+            }
+            Self::CheckUpdates => {
+                let quarantined = result
+                    .get("blockedByAdvisory")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty());
+                quarantined.then_some(RemotePluginChangedEvent::CatalogChanged)
+            }
+        }
+    }
+}
+
 pub async fn execute_plugin_action(
+    home_dir: Option<PathBuf>,
     db_path: PathBuf,
     action: RemotePluginAction,
 ) -> VibexResult<Value> {
-    let home_dir = db_path
-        .parent()
-        .map(PathBuf::from)
+    validate_remote_plugin_action(&action)?;
+    let home_dir = home_dir
+        .or_else(|| db_path.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
 
     tokio::task::spawn_blocking(move || {
@@ -160,8 +278,9 @@ mod tests {
     use std::fs;
     use vibex_config_switch::{PluginScaffoldRequest, PluginStarterTemplate};
     use vibex_core::{
-        PluginDetailRequest, PluginInstalledListResponse, PluginLocalAttachRequest,
-        PluginUiBundleBytes, PluginUiBundleRequest,
+        PluginDetailRequest, PluginInstallInspectRequest, PluginInstallRequest,
+        PluginInstalledListResponse, PluginLocalAttachRequest, PluginLocalCheckRequest,
+        PluginPublishRequest, PluginUiBundleBytes, PluginUiBundleRequest, PluginVisibility,
     };
 
     #[tokio::test]
@@ -178,7 +297,7 @@ mod tests {
         fs::create_dir_all(&home).expect("home");
         let db_path = home.join("vibex.db");
 
-        // Scaffold and attach a Native UI plugin on the authority
+        // Scaffold and attach a Native UI plugin locally on the authority
         let svc = PluginConfigService::new(&home, &db_path);
         let scaffold = svc
             .scaffold_plugin(PluginScaffoldRequest {
@@ -190,25 +309,23 @@ mod tests {
                 target_parent_dir: Some(dir.path().to_string_lossy().into_owned()),
             })
             .expect("scaffold");
-        let attach_val = execute_plugin_action(
-            db_path.clone(),
-            RemotePluginAction::AttachLocal {
-                request: PluginLocalAttachRequest {
-                    directory: scaffold.directory,
-                    created_by_session_id: None,
-                    approved_permissions: vec!["storage".to_owned()],
-                },
-                idempotency_key: None,
-            },
-        )
-        .await
-        .expect("attach remote");
-        assert_eq!(attach_val["slug"], "mobile-panel");
+        let attached = svc
+            .attach_local_plugin(PluginLocalAttachRequest {
+                directory: scaffold.directory,
+                created_by_session_id: None,
+                approved_permissions: vec!["storage".to_owned()],
+            })
+            .expect("attach locally on authority");
+        assert_eq!(attached.slug, "mobile-panel");
 
         // List installed over Remote v2
-        let list_val = execute_plugin_action(db_path.clone(), RemotePluginAction::ListInstalled)
-            .await
-            .expect("list");
+        let list_val = execute_plugin_action(
+            Some(home.clone()),
+            db_path.clone(),
+            RemotePluginAction::ListInstalled,
+        )
+        .await
+        .expect("list");
         let list: PluginInstalledListResponse =
             serde_json::from_value(list_val).expect("decode list");
         assert_eq!(list.plugins.len(), 1);
@@ -216,6 +333,7 @@ mod tests {
 
         // Detail over Remote v2
         let detail_val = execute_plugin_action(
+            Some(home.clone()),
             db_path.clone(),
             RemotePluginAction::GetDetail {
                 request: PluginDetailRequest {
@@ -229,6 +347,7 @@ mod tests {
 
         // Hydrate SHA-256 verified UI bundle for remote Desktop / Mobile nsh client
         let bundle_val = execute_plugin_action(
+            Some(home.clone()),
             db_path.clone(),
             RemotePluginAction::FetchUiBundle {
                 request: PluginUiBundleRequest {
@@ -247,6 +366,93 @@ mod tests {
             String::from_utf8(bundle.bytes)
                 .unwrap()
                 .contains("vibex.workspace.activeWorkspace")
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_v2_plugin_rpc_forbids_host_local_filesystem_actions() {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-remote-plugin-deny-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let db_path = home.join("vibex.db");
+
+        let forbidden_actions = vec![
+            RemotePluginAction::CheckLocal {
+                request: PluginLocalCheckRequest {
+                    directory: "/etc".to_owned(),
+                },
+            },
+            RemotePluginAction::AttachLocal {
+                request: PluginLocalAttachRequest {
+                    directory: "/etc".to_owned(),
+                    created_by_session_id: None,
+                    approved_permissions: Vec::new(),
+                },
+                idempotency_key: None,
+            },
+            RemotePluginAction::Publish {
+                request: PluginPublishRequest {
+                    source_dir: "/etc".to_owned(),
+                    visibility: PluginVisibility::Private,
+                    release_notes: String::new(),
+                    submit_registry_pr: false,
+                },
+                idempotency_key: None,
+            },
+            RemotePluginAction::InspectInstall {
+                request: PluginInstallInspectRequest {
+                    plugin_id: None,
+                    version: None,
+                    source_uri: Some("file:///etc/passwd".to_owned()),
+                },
+            },
+            RemotePluginAction::Install {
+                request: PluginInstallRequest {
+                    plugin_id: None,
+                    version: None,
+                    source_uri: Some("/etc/passwd".to_owned()),
+                    approved_permissions: Vec::new(),
+                },
+                idempotency_key: None,
+            },
+            RemotePluginAction::Install {
+                request: PluginInstallRequest {
+                    plugin_id: None,
+                    version: None,
+                    source_uri: Some("https://127.0.0.1/evil.vbx".to_owned()),
+                    approved_permissions: Vec::new(),
+                },
+                idempotency_key: None,
+            },
+        ];
+
+        for action in forbidden_actions {
+            let err = execute_plugin_action(Some(home.clone()), db_path.clone(), action)
+                .await
+                .expect_err("host-local path action must be rejected remotely");
+            assert_eq!(err.code, "remote_plugin_local_path_forbidden");
+        }
+
+        // Public HTTPS source_uri passes validation.
+        assert!(
+            validate_remote_plugin_action(&RemotePluginAction::InspectInstall {
+                request: PluginInstallInspectRequest {
+                    plugin_id: None,
+                    version: None,
+                    source_uri: Some(
+                        "https://github.com/vibex-ai/example/releases/download/v1.0.0/plugin.vbx"
+                            .to_owned()
+                    ),
+                },
+            })
+            .is_ok()
         );
     }
 }

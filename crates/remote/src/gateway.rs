@@ -879,6 +879,28 @@ impl RemoteGateway {
         )
     }
 
+    /// Broadcasts an authoritative plugin change notification over the
+    /// `provider` domain channel so every paired Desktop, Mobile, and TUI
+    /// client immediately syncs plugin slots, permission revocations, themes,
+    /// or live settings.
+    pub fn publish_plugin_invalidation(
+        &self,
+        event: &vibex_core::RemotePluginChangedEvent,
+    ) -> VibexResult<()> {
+        let payload = serde_json::to_value(event).map_err(|error| {
+            VibexError::process(
+                "remote_plugin_event_encode_failed",
+                format!("failed to encode plugin change event: {error}"),
+            )
+        })?;
+        self.inner.domain_events.publish_with_payload(
+            "provider",
+            self.inner.session_epoch.load(Ordering::Acquire),
+            None,
+            Some(payload),
+        )
+    }
+
     /// Tells connected clients a session's runtime selection changed outside
     /// a request they made, such as an Agent switching its own mode, so they
     /// refetch the runtime and its selection.

@@ -88,6 +88,9 @@ pub enum BackendEvent {
     /// matches acts on it.
     DeviceRenamed(vibex_core::RemoteDeviceRenamed),
     ProjectionInvalidated(BackendProjection),
+    /// Authoritative plugin state changed (catalog, lifecycle, permissions, or
+    /// settings/secrets) on the connected runtime.
+    PluginsChanged(vibex_core::RemotePluginChangedEvent),
     /// One gateway request began, produced its first token, or ended.
     ///
     /// This carries in-progress state, unlike every other event here: the

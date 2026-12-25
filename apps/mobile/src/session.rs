@@ -4432,6 +4432,10 @@ impl SessionService {
                 self.note_online();
                 self.present_quota_limit_notice(&notice);
             }
+            BackendEvent::PluginsChanged(_) => {
+                self.note_online();
+                self.apply_projection_invalidation(BackendProjection::Management);
+            }
             BackendEvent::SessionInterrupted(session_id) => {
                 self.note_online();
                 self.pause_next_auto_continue(session_id.as_str());

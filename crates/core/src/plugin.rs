@@ -1990,8 +1990,6 @@ impl RemotePluginAction {
                 | Self::GetMarketDetail { .. }
                 | Self::GetMarketIcon { .. }
                 | Self::InspectInstall { .. }
-                | Self::CheckUpdates
-                | Self::CheckLocal { .. }
                 | Self::PreviewTheme { .. }
                 | Self::GetPublisherAccount
                 | Self::ListMyPublished
@@ -2002,6 +2000,22 @@ impl RemotePluginAction {
     pub const fn is_mutation(&self) -> bool {
         !self.is_read_only()
     }
+}
+
+/// Wire-safe invalidation payload broadcast on the `provider` domain channel
+/// (and emitted on `DesktopEvent`) whenever authoritative plugin state changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemotePluginChangedEvent {
+    /// Installed catalog, lifecycle state, permissions, advisories, or active
+    /// version changed; shells should re-sync plugin slots and management state.
+    CatalogChanged,
+    /// Settings or keychain secret values changed for `plugin_id`; live mounted
+    /// views should receive a `settings.changed` host event.
+    SettingsChanged {
+        #[serde(rename = "pluginId")]
+        plugin_id: PluginId,
+    },
 }
 
 /// Authenticated Remote v2 plugin RPC payload.
@@ -2135,5 +2149,66 @@ mod tests {
         assert!(delta.has_escalated_permissions);
         assert_eq!(delta.added_permissions, vec!["workspace.write"]);
         assert_eq!(delta.added_agent_tools, vec!["run_request"]);
+    }
+
+    #[test]
+    fn remote_plugin_action_classifies_check_local_and_check_updates_as_mutations() {
+        assert!(RemotePluginAction::ListInstalled.is_read_only());
+        assert!(!RemotePluginAction::ListInstalled.is_mutation());
+        assert!(
+            RemotePluginAction::FetchUiBundle {
+                request: PluginUiBundleRequest {
+                    plugin_id: PluginId::parse("acme.demo").unwrap(),
+                    version: "1.0.0".to_owned(),
+                    entry: "ui/bundle.js".to_owned(),
+                },
+            }
+            .is_read_only()
+        );
+
+        // `CheckLocal` probes host filesystem paths and `CheckUpdates` writes
+        // advisories and quarantines plugins; neither is read-only.
+        let check_local = RemotePluginAction::CheckLocal {
+            request: PluginLocalCheckRequest {
+                directory: "/tmp/example".to_owned(),
+            },
+        };
+        assert!(!check_local.is_read_only());
+        assert!(check_local.is_mutation());
+        assert!(!RemotePluginAction::CheckUpdates.is_read_only());
+        assert!(RemotePluginAction::CheckUpdates.is_mutation());
+        assert!(
+            RemotePluginAction::AttachLocal {
+                request: PluginLocalAttachRequest {
+                    directory: "/tmp/example".to_owned(),
+                    created_by_session_id: None,
+                    approved_permissions: Vec::new(),
+                },
+                idempotency_key: None,
+            }
+            .is_mutation()
+        );
+    }
+
+    #[test]
+    fn remote_plugin_changed_event_json_roundtrips() {
+        let catalog = RemotePluginChangedEvent::CatalogChanged;
+        let val = serde_json::to_value(&catalog).expect("serialize catalog");
+        assert_eq!(val["kind"], "catalog_changed");
+        assert_eq!(
+            serde_json::from_value::<RemotePluginChangedEvent>(val).unwrap(),
+            catalog
+        );
+
+        let settings = RemotePluginChangedEvent::SettingsChanged {
+            plugin_id: PluginId::parse("acme.demo").unwrap(),
+        };
+        let val = serde_json::to_value(&settings).expect("serialize settings");
+        assert_eq!(val["kind"], "settings_changed");
+        assert_eq!(val["pluginId"], "acme.demo");
+        assert_eq!(
+            serde_json::from_value::<RemotePluginChangedEvent>(val).unwrap(),
+            settings
+        );
     }
 }

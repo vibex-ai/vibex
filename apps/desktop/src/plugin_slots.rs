@@ -151,6 +151,7 @@ pub struct PluginSlotManager {
     pub active_settings_page: Option<PluginSlotKey>,
     pub floating_windows: HashMap<PluginSlotKey, AnyWindowHandle>,
     pub status_badges: HashMap<String, String>,
+    pub refresh_generation: u64,
 }
 
 impl PluginSlotManager {
@@ -177,6 +178,7 @@ impl PluginSlotManager {
             active_settings_page: None,
             floating_windows: HashMap::new(),
             status_badges: HashMap::new(),
+            refresh_generation: 0,
         };
         (manager, ui_rx, watch_rx)
     }
@@ -545,6 +547,33 @@ impl PluginSlotManager {
             self.dispose_slot_mount(&key, cx);
         }
         self.status_badges.remove(plugin_id.as_str());
+    }
+
+    /// Tears down all mounted plugin views, floating windows, cached grants,
+    /// status badges, and local dev watchers before switching between local
+    /// and remote authorities so plugins never bleed across authorities.
+    pub fn clear_all_for_authority_switch(&mut self, cx: &mut App) {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        let keys: Vec<PluginSlotKey> = self.mounts.keys().cloned().collect();
+        for key in keys {
+            self.dispose_slot_mount(&key, cx);
+        }
+        for (_, handle) in self.floating_windows.drain() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+        self.active_right_rail = None;
+        self.open_workbench_tabs.clear();
+        self.active_workbench_tab = None;
+        self.active_bot_stage = None;
+        self.active_bot_inspector = None;
+        self.active_settings_page = None;
+        self.installed.clear();
+        self.grants_by_plugin.clear();
+        self.status_badges.clear();
+        self.host.set_home_dir(None);
+        self.host.sync_dev_watchers(&[]);
     }
 
     /// Creates or retrieves the mounted [`PluginViewMount`] for `key` and
@@ -1086,6 +1115,43 @@ fn hydrate_mount_bundle_on_app(
     .detach();
 }
 
+fn verify_plugin_ui_bundle_integrity(
+    bundle: &vibex_core::PluginUiBundleBytes,
+) -> Result<(), (String, String)> {
+    use sha2::{Digest, Sha256};
+
+    let expected = bundle.sha256.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err((
+            "plugin_integrity_failed".to_owned(),
+            format!(
+                "plugin UI bundle `{}` v{} has an invalid SHA-256 digest",
+                bundle.plugin_id.as_str(),
+                bundle.version
+            ),
+        ));
+    }
+    let digest = Sha256::digest(&bundle.bytes);
+    let mut actual = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut actual, "{byte:02x}");
+    }
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err((
+            "plugin_integrity_failed".to_owned(),
+            format!(
+                "plugin UI bundle `{}` v{} failed SHA-256 verification (expected {}, got {})",
+                bundle.plugin_id.as_str(),
+                bundle.version,
+                expected,
+                actual
+            ),
+        ));
+    }
+    Ok(())
+}
+
 async fn fetch_bundle_bytes_async(
     backend: Option<Arc<BackendFacade>>,
     tokio_handle: Option<tokio::runtime::Handle>,
@@ -1105,9 +1171,9 @@ async fn fetch_bundle_bytes_async(
             .spawn(async move { backend.plugin().fetch_plugin_ui_bundle(req).await })
             .await
             .map_err(|err| ("plugin_bundle_task_failed".to_owned(), err.to_string()))?;
-        return joined
-            .map(|b| b.bytes)
-            .map_err(|err| (err.code, err.message));
+        let bundle = joined.map_err(|err| (err.code, err.message))?;
+        verify_plugin_ui_bundle_integrity(&bundle)?;
+        return Ok(bundle.bytes);
     }
     if is_local && let Some(dir) = source_dir {
         let path =
@@ -1156,6 +1222,8 @@ impl VibexWorkbench {
         };
         let home_dir = self.plugin_runtime().map(|rt| rt.config().home_dir.clone());
         self.plugin_slots.set_home_dir(home_dir);
+        self.plugin_slots.refresh_generation = self.plugin_slots.refresh_generation.wrapping_add(1);
+        let generation = self.plugin_slots.refresh_generation;
         let Some(handle) = self.plugin_tokio_handle(cx) else {
             return;
         };
@@ -1187,6 +1255,9 @@ impl VibexWorkbench {
 
             if let Ok(Ok((plugins, grants))) = fetched {
                 let _ = this.update(cx, |this, cx| {
+                    if this.plugin_slots.refresh_generation != generation {
+                        return;
+                    }
                     let changed_plugins = this.plugin_slots.sync_installed(plugins, grants, cx);
                     if !changed_plugins.is_empty() {
                         let keys_to_reload: Vec<PluginSlotKey> = this
@@ -1836,5 +1907,51 @@ impl VibexWorkbench {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    #[test]
+    fn verify_plugin_ui_bundle_integrity_accepts_matching_and_rejects_tampered() {
+        let bytes = b"export default function render() { return null; }".to_vec();
+        let digest = sha256_hex(&bytes);
+        let valid = vibex_core::PluginUiBundleBytes {
+            plugin_id: PluginId::parse("acme.demo").unwrap(),
+            version: "1.0.0".to_owned(),
+            sha256: digest.clone(),
+            bytes: bytes.clone(),
+        };
+        assert!(verify_plugin_ui_bundle_integrity(&valid).is_ok());
+
+        // Case-insensitive valid hex also succeeds.
+        let mut upper = valid.clone();
+        upper.sha256 = digest.to_uppercase();
+        assert!(verify_plugin_ui_bundle_integrity(&upper).is_ok());
+
+        // A single modified byte must fail with `plugin_integrity_failed`.
+        let mut tampered = valid.clone();
+        tampered.bytes[0] ^= 0xFF;
+        let err = verify_plugin_ui_bundle_integrity(&tampered).unwrap_err();
+        assert_eq!(err.0, "plugin_integrity_failed");
+
+        // Malformed or truncated hash must also fail closed.
+        let mut malformed = valid;
+        malformed.sha256 = "not-a-valid-sha256".to_owned();
+        let err = verify_plugin_ui_bundle_integrity(&malformed).unwrap_err();
+        assert_eq!(err.0, "plugin_integrity_failed");
     }
 }

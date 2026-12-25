@@ -8233,6 +8233,7 @@ fn map_backend_event(event: BackendEvent) -> Option<DesktopEvent> {
                 },
             ))
         }
+        BackendEvent::PluginsChanged(event) => Some(DesktopEvent::PluginsChanged(event)),
         BackendEvent::ProjectionInvalidated(BackendProjection::Usage) => {
             Some(DesktopEvent::UsageInvalidated)
         }
@@ -19901,6 +19902,9 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn plugin_runtime(&self) -> Option<&Arc<DesktopRuntime>> {
+        if self.remote_client.is_some() || self.local_attached.is_some() {
+            return None;
+        }
         self.runtime.as_ref()
     }
 
@@ -30656,6 +30660,7 @@ impl VibexWorkbench {
         );
         self.ensure_pooled_sidebar_pump(runtime_id.clone(), client.clone(), cx);
         self.disconnect_remote_client(cx);
+        self.plugin_slots.clear_all_for_authority_switch(cx);
         // The Relay pays for every frame against the room's byte budget, so
         // background passes run further apart while it carries the link. The
         // route is read when each pass is scheduled, not here: a pairing with
@@ -30721,6 +30726,7 @@ impl VibexWorkbench {
         self.backend = Some(facade);
         self.sync_bots_from_backend(cx);
         self.attach_remote_event_stream(backend, cx);
+        self.refresh_plugin_slots(cx);
         self.load_agent_overview(cx);
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = Some(
@@ -32196,6 +32202,7 @@ impl VibexWorkbench {
         self.bump_boot_generation();
         self.boot_task = None;
         self.disconnect_local_attached(cx);
+        self.plugin_slots.clear_all_for_authority_switch(cx);
         self.timeline_inline_attachment_detail_failed.clear();
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = None;
@@ -32270,6 +32277,7 @@ impl VibexWorkbench {
         self.sync_bots_from_backend(cx);
         self.attach_update_status(runtime.clone(), cx);
         self.attach_event_stream(runtime.clone(), cx);
+        self.refresh_plugin_slots(cx);
         self.load_local_runtime_name(runtime.clone(), cx);
         self.load_agent_overview(cx);
         self.finish_startup_loading(cx);
@@ -33012,6 +33020,7 @@ impl VibexWorkbench {
         self.boot_task = None;
         self.disconnect_remote_client(cx);
         self.disconnect_local_attached(cx);
+        self.plugin_slots.clear_all_for_authority_switch(cx);
         self.timeline_inline_attachment_detail_failed.clear();
         let backend = attached.backend.clone();
         let facade = attached.facade.clone();
@@ -33062,6 +33071,7 @@ impl VibexWorkbench {
         self.backend = Some(facade);
         self.sync_bots_from_backend(cx);
         self.attach_remote_event_stream(backend, cx);
+        self.refresh_plugin_slots(cx);
         self.load_agent_overview(cx);
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = Some(format!(
@@ -33393,6 +33403,7 @@ impl VibexWorkbench {
         self.computer_panel_embedded = None;
         self.computer_panel_active = false;
         self.drop_embedded_phone_panel(true);
+        self.plugin_slots.clear_all_for_authority_switch(cx);
         self.sessions.clear();
         self.delegated_sessions.clear();
         self.side_chat_sessions_by_id.clear();
@@ -55249,6 +55260,30 @@ impl VibexWorkbench {
                     }
                     ProviderConfigChangePhase::RuntimeOptionsChanged => {
                         self.load_agent_runtime_catalog(cx)
+                    }
+                }
+                false
+            }
+            DesktopEvent::PluginsChanged(event) => {
+                match event {
+                    vibex_core::RemotePluginChangedEvent::CatalogChanged => {
+                        self.refresh_plugin_slots(cx);
+                        if let Some(runtime) = self.plugin_runtime() {
+                            let home_dir = runtime.config().home_dir.clone();
+                            theme::reapply_installed_themes(&home_dir, None, cx);
+                            self.reload_settings_theme_palette_cards(cx);
+                            self.sync_workbench_window_backdrop_from_handle(cx);
+                        }
+                        self.management_view.update(cx, |management, cx| {
+                            management.refresh_plugins_from_runtime_event(true, cx);
+                        });
+                    }
+                    vibex_core::RemotePluginChangedEvent::SettingsChanged { plugin_id } => {
+                        self.plugin_slots
+                            .notify_plugin_settings_changed(plugin_id.as_str(), cx);
+                        self.management_view.update(cx, |management, cx| {
+                            management.refresh_plugins_from_runtime_event(false, cx);
+                        });
                     }
                 }
                 false

@@ -112,7 +112,16 @@ impl PluginHost {
     /// Synchronizes local development directory watchers for all enabled
     /// `LocalDirectory` and `AiAuthored` plugins, unwatching any disabled or
     /// uninstalled plugins immediately.
+    ///
+    /// When `home_dir` is `None` (driving a remote/attached authority), all
+    /// local watchers are stopped so remote `source_uri` paths can never watch
+    /// directories on the client machine.
     pub fn sync_dev_watchers(&mut self, installed: &[InstalledPlugin]) {
+        if self.home_dir.is_none() {
+            self.dev_watcher
+                .retain_plugins(&std::collections::HashSet::new());
+            return;
+        }
         let mut active_watch_ids = std::collections::HashSet::new();
         for plugin in installed {
             let watchable = matches!(
@@ -138,8 +147,9 @@ impl PluginHost {
     }
 
     /// Resolves the on-disk asset directory for an installed plugin when running
-    /// against a local runtime.
+    /// against a local runtime. Returns `None` while driving a remote authority.
     pub fn resolve_asset_dir(&self, plugin: &InstalledPlugin) -> Option<PathBuf> {
+        let home = self.home_dir.as_deref()?;
         if matches!(
             plugin.source_kind,
             PluginSourceKind::LocalDirectory | PluginSourceKind::AiAuthored
@@ -150,7 +160,6 @@ impl PluginHost {
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir());
         }
-        let home = self.home_dir.as_deref()?;
         let store_dir = home
             .join("plugins")
             .join("store")

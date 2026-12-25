@@ -1331,6 +1331,12 @@ fn map_remote_event(event: RemoteInboundEvent) -> BackendEvent {
         {
             return BackendEvent::AgentQuotaLimitNotice(notice);
         }
+        if channel == "provider"
+            && let Ok(plugin_event) =
+                serde_json::from_value::<vibex_core::RemotePluginChangedEvent>(payload.clone())
+        {
+            return BackendEvent::PluginsChanged(plugin_event);
+        }
     }
     if let Some(projection) = projection_for_domain(channel) {
         return BackendEvent::ProjectionInvalidated(projection);
@@ -12270,6 +12276,59 @@ mod tests {
         });
 
         assert_eq!(mapped, BackendEvent::Notification(notification));
+    }
+
+    #[test]
+    fn provider_channel_maps_plugin_changed_payload_and_preserves_plain_invalidation() {
+        let catalog = vibex_core::RemotePluginChangedEvent::CatalogChanged;
+        let mapped_catalog = map_remote_event(RemoteInboundEvent {
+            event: RemoteEventV2 {
+                event_id: EventId::new(),
+                channel: "provider".to_string(),
+                generation: 1,
+                sequence: 1,
+                correlation_id: None,
+                payload: Some(serde_json::to_value(&catalog).unwrap()),
+                emitted_at_ms: unix_timestamp_ms(),
+            },
+            decision: SyncDecision::Apply,
+        });
+        assert_eq!(mapped_catalog, BackendEvent::PluginsChanged(catalog));
+
+        let settings = vibex_core::RemotePluginChangedEvent::SettingsChanged {
+            plugin_id: vibex_core::PluginId::parse("acme.panel").unwrap(),
+        };
+        let mapped_settings = map_remote_event(RemoteInboundEvent {
+            event: RemoteEventV2 {
+                event_id: EventId::new(),
+                channel: "provider".to_string(),
+                generation: 1,
+                sequence: 2,
+                correlation_id: None,
+                payload: Some(serde_json::to_value(&settings).unwrap()),
+                emitted_at_ms: unix_timestamp_ms(),
+            },
+            decision: SyncDecision::Apply,
+        });
+        assert_eq!(mapped_settings, BackendEvent::PluginsChanged(settings));
+
+        // Payload-less provider invalidation still routes to Management projection.
+        let mapped_plain = map_remote_event(RemoteInboundEvent {
+            event: RemoteEventV2 {
+                event_id: EventId::new(),
+                channel: "provider".to_string(),
+                generation: 1,
+                sequence: 3,
+                correlation_id: None,
+                payload: None,
+                emitted_at_ms: unix_timestamp_ms(),
+            },
+            decision: SyncDecision::Apply,
+        });
+        assert_eq!(
+            mapped_plain,
+            BackendEvent::ProjectionInvalidated(vibex_backend::BackendProjection::Management)
+        );
     }
 
     /// The desktop's Relay writer collapses a backlog of live timeline events

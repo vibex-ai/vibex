@@ -92,6 +92,9 @@ pub enum DesktopEvent {
     Runtime(RuntimeSessionEvent),
     RuntimeSelection(AgentSessionRuntimeSelectionEvent),
     ProviderConfigChanged(ProviderConfigChangedEvent),
+    /// Authoritative plugin state changed (install, uninstall, lifecycle,
+    /// permissions, advisory quarantine, auto-update, or settings/secrets).
+    PluginsChanged(vibex_core::RemotePluginChangedEvent),
     /// One gateway request began, produced its first token, or ended.
     ///
     /// The graph draws a request while it runs, so this is the only event that

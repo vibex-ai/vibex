@@ -222,6 +222,7 @@ fn map_desktop_event(event: DesktopEvent) -> BackendEvent {
         DesktopEvent::ProviderConfigChanged(_) => {
             BackendEvent::ProjectionInvalidated(BackendProjection::Management)
         }
+        DesktopEvent::PluginsChanged(event) => BackendEvent::PluginsChanged(event),
         DesktopEvent::ModelGateway(event) => BackendEvent::ModelGateway(event),
         DesktopEvent::AgentQuotaUpdated(quota) => BackendEvent::AgentQuotaUpdated(quota),
         DesktopEvent::AgentQuotaLimitNotice(notice) => BackendEvent::AgentQuotaLimitNotice(notice),
@@ -8800,15 +8801,20 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginSetEnabledRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.set_plugin_enabled(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 
@@ -8816,15 +8822,21 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginSettingsUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
+            let plugin_id = request.payload.plugin_id.clone();
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.set_plugin_settings(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::SettingsChanged { plugin_id },
+            );
+            Ok(result)
         })
     }
 
@@ -8832,15 +8844,21 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginSecretSetRequest>,
     ) -> BackendFuture<'_, vibex_core::PluginSecretStatus> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
+            let plugin_id = request.payload.plugin_id.clone();
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.set_plugin_secret(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::SettingsChanged { plugin_id },
+            );
+            Ok(result)
         })
     }
 
@@ -8848,15 +8866,20 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginPermissionsUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.set_plugin_permissions(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 
@@ -8864,15 +8887,20 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginAutoUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.set_plugin_auto_update(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 
@@ -8880,15 +8908,20 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginToolsExposedRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.set_plugin_tools_exposed(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 
@@ -8896,15 +8929,20 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
     ) -> BackendFuture<'_, ()> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
             run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.mark_plugins_kept(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(())
         })
     }
 
@@ -8912,15 +8950,20 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
     ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.batch_disable_plugins(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 
@@ -8928,15 +8971,20 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
     ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.batch_uninstall_plugins(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 
@@ -9000,25 +9048,39 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginInstallRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let idempotency_key = request.idempotency_key;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.install_plugin(payload, idempotency_key.as_deref())
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 
     fn check_plugin_updates(&self) -> BackendFuture<'_, vibex_core::PluginUpdateCheckResponse> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
-            run_plugin_service_blocking(home_dir, db_path, |service| service.check_plugin_updates())
-                .await
+            let result = run_plugin_service_blocking(home_dir, db_path, |service| {
+                service.check_plugin_updates()
+            })
+            .await?;
+            if !result.blocked_by_advisory.is_empty() {
+                runtime.publish_remote_plugin_changed(
+                    &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+                );
+            }
+            Ok(result)
         })
     }
 
@@ -9026,16 +9088,21 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let idempotency_key = request.idempotency_key;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.update_plugin(payload, idempotency_key.as_deref())
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 
@@ -9043,16 +9110,21 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginSwitchVersionRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let idempotency_key = request.idempotency_key;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.switch_plugin_version(payload, idempotency_key.as_deref())
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 
@@ -9060,15 +9132,20 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginPinVersionRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.pin_plugin_version(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 
@@ -9076,15 +9153,20 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginUninstallRequest>,
     ) -> BackendFuture<'_, ()> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
             run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.uninstall_plugin(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(())
         })
     }
 
@@ -9106,15 +9188,20 @@ impl crate::PluginBackend for NativeBackend {
         &self,
         request: MutationRequest<vibex_core::PluginLocalAttachRequest>,
     ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
-        let home_dir = self.runtime.config().home_dir.clone();
-        let db_path = self.runtime.config().database_path.clone();
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
         Box::pin(async move {
             request.validate()?;
             let payload = request.payload;
-            run_plugin_service_blocking(home_dir, db_path, move |service| {
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
                 service.attach_local_plugin(payload)
             })
-            .await
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
         })
     }
 

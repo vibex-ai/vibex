@@ -2094,7 +2094,9 @@ impl AgentWorkflowController {
                 // it; a controller that still receives one ignores it.
                 AgentEventDecision::IgnoredStale
             }
-            BackendEvent::ProjectionInvalidated(_) => AgentEventDecision::IgnoredStale,
+            BackendEvent::ProjectionInvalidated(_) | BackendEvent::PluginsChanged(_) => {
+                AgentEventDecision::IgnoredStale
+            }
             // A gateway request belongs to the Config Center's route graph. The
             // Agent projection draws a timeline, not routing, so it has nothing
             // to apply and must not repaint for each of a request's events.
