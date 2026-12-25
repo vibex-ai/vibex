@@ -10632,8 +10632,13 @@ pub fn render_direct_chat_stage(
                         }
 
                         // Primary reply actions (left) + honest lifecycle controls (right).
-                        let mut primary_group =
-                            view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                        let mut primary_group = view()
+                            .max_w_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0));
                         let quote_title = entry.title.clone();
                         let quote_excerpt = make_quote_excerpt(&entry.detail);
                         let quote_bot_id = memo.bot_id.clone();
@@ -11231,6 +11236,7 @@ pub fn render_direct_chat_stage(
                         } else if !entry.options.is_empty()
                             && let Some(ref iid) = item_id
                         {
+                            primary_group = primary_group.w_full();
                             for (opt_idx, opt) in entry.options.iter().take(4).enumerate() {
                                 let b_opt = bridge.clone();
                                 let bid_opt = memo.bot_id.clone();
@@ -11309,8 +11315,13 @@ pub fn render_direct_chat_stage(
                             ));
                         }
 
-                        let mut secondary_group =
-                            view().flex_row().flex_wrap().items_center().gap(px(5.0));
+                        let mut secondary_group = view()
+                            .max_w_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0));
                         if let Some(pr_url) =
                             validated_needs_you_pr_url(entry.linked_pr_url.as_deref())
                         {
@@ -11418,6 +11429,7 @@ pub fn render_direct_chat_stage(
                         item_box = item_box.child(
                             view()
                                 .w_full()
+                                .min_w(px(0.0))
                                 .pt(px(2.0))
                                 .flex_row()
                                 .flex_wrap()
@@ -30747,6 +30759,280 @@ mod tests {
             } if *item_id == item_pr && reply_text == "Ship it"
         ));
         assert_eq!(*observed_draft.lock().unwrap(), "unsent composer draft");
+    }
+
+    #[test]
+    fn needs_you_tray_long_options_wrap_within_card_bounds() {
+        use std::cell::RefCell;
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, MountItem, NodeId, TextEngine, TextLayout,
+            element::{JsEvent, Root},
+            geometry::{Bounds, Points, Size},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotExecutionPolicy,
+            BotExpressionState, BotId, BotItemId, BotLookAroundConfig, BotMemoryConfig,
+            BotNeedsYouEntry, BotRecord, BotReplyStyle, BotStatusSnapshot, SessionToolSettings,
+            VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceLocale, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 10.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 18.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(18.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::new();
+        let sid_main = VibexSessionId::parse("session_ny_wrap_main").unwrap();
+        let item_id = BotItemId::new();
+        let opt1 = "现在清理两个 #139 临时 worktree 并完结 #2".to_string();
+        let opt2 = "我自己清理，直接把工作项 #2 标为完成".to_string();
+        let opt3 = "清理 worktree 并去 GitHub #139 留一条修复就绪说明然后关闭".to_string();
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "fang".into(),
+                name: "Fang".into(),
+                description: "Engineer".into(),
+                template_id: None,
+                avatar: BotAvatar {
+                    tile_color: BotAvatarColor::Sky,
+                    ..BotAvatar::default()
+                },
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: vec![BotNeedsYouEntry {
+                id: format!("item:{}", item_id.as_str()),
+                bot_id: bot_id.clone(),
+                bot_name: "Fang".into(),
+                item_id: Some(item_id),
+                item_number: Some(2),
+                session_id: sid_main.clone(),
+                worker_session_id: None,
+                title: "#2 修复 Issue #139".into(),
+                detail: "确认清理两个临时 worktree 吗？".into(),
+                question_detail: None,
+                linked_pr_url: None,
+                options: vec![opt1.clone(), opt2.clone(), opt3.clone()],
+                approval_request_id: None,
+                source_instance_id: None,
+                source_instance_label: None,
+                peer_collaboration_id: None,
+                peer_action_kind: None,
+                peer_recipient_label: None,
+                peer_reply_draft: None,
+                peer_redaction_warning: None,
+                unread: false,
+                created_at_ms: 2_000,
+            }],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main);
+
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+        type WrapSetup = (BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static WRAP_SETUP: RefCell<Option<WrapSetup>> = const { RefCell::new(None) };
+        }
+        WRAP_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_id.clone(), snap, bridge)));
+
+        #[component]
+        fn NeedsYouWrapStage() -> impl IntoElement {
+            let (bot_id, snap, bridge) = WRAP_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("wrap setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            super::render_direct_chat_stage(
+                bot_id,
+                snapshot,
+                theme_memo,
+                bridge,
+                signal(String::new()),
+                signal(None),
+                signal(None),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                BotRuntimePickerSignals::new(),
+                signal(false),
+                signal(0usize),
+                avatar_clock,
+            )
+        }
+
+        let viewport_w = 680.0_f32;
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(viewport_w),
+                height: Points(680.0),
+            },
+        );
+        core.mount_root(&Root::new::<NeedsYouWrapStage>(|| ()));
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        for _ in 0..6 {
+            let mut evs = Vec::new();
+            core.take_events(&mut evs);
+            for ev in evs {
+                if let JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } = ev
+                {
+                    core.component_layout(host, id, &listener, frame);
+                }
+            }
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(id, frame);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(id, text.text.to_string());
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            pressable.insert(id);
+                        } else {
+                            pressable.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let abs_origin = |id: NodeId| -> (f32, f32) {
+            let mut x = 0.0_f32;
+            let mut y = 0.0_f32;
+            let mut cur = Some(id);
+            while let Some(nid) = cur {
+                if let Some(frame) = frames.get(&nid) {
+                    x += frame.origin.x.0;
+                    y += frame.origin.y.0;
+                }
+                cur = parents.get(&nid).copied();
+            }
+            (x, y)
+        };
+
+        let find_btn = |label: &str| -> NodeId {
+            let mut cur = texts
+                .iter()
+                .find(|(_, t)| t.as_str() == label)
+                .map(|(&id, _)| id)
+                .unwrap_or_else(|| panic!("missing option label {label:?}"));
+            for _ in 0..16 {
+                if pressable.contains(&cur) {
+                    return cur;
+                }
+                cur = *parents.get(&cur).expect("pressable ancestor");
+            }
+            panic!("button not found for {label:?}");
+        };
+
+        // The tray sits inside 24px horizontal page padding and 12px card padding.
+        let card_right_limit = viewport_w - 24.0;
+        let mut distinct_rows: Vec<f32> = Vec::new();
+        for label in [&opt1, &opt2, &opt3, &"自定义回复".to_string()] {
+            let btn = find_btn(label);
+            let frame = frames.get(&btn).expect("button frame");
+            let (abs_x, abs_y) = abs_origin(btn);
+            let abs_right = abs_x + frame.size.width.0;
+            assert!(
+                abs_right <= card_right_limit + 0.5,
+                "option pill {label:?} overflowed card bounds: right={abs_right:.1} > limit={card_right_limit:.1}"
+            );
+            if !distinct_rows.iter().any(|&y| (y - abs_y).abs() < 2.0) {
+                distinct_rows.push(abs_y);
+            }
+        }
+        assert!(
+            distinct_rows.len() >= 2,
+            "long option pills must wrap across multiple rows, got y positions: {distinct_rows:?}"
+        );
     }
 
     #[test]

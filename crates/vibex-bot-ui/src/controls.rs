@@ -148,6 +148,9 @@ pub fn pill_button(
     let label_str = label.into();
     let mut btn = button()
         .on_press(on_press)
+        .max_w_full()
+        .min_w(px(0.0))
+        .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_center()
@@ -164,11 +167,12 @@ pub fn pill_button(
         .active(|s| s.scale(0.96));
 
     if let Some(ic) = icon {
-        btn = btn.child(svg(ic).size(px(13.0)).text_color(fg));
+        btn = btn.child(svg(ic).size(px(13.0)).flex_shrink_0().text_color(fg));
     }
 
     btn.child(
         text(label_str)
+            .min_w(px(0.0))
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
