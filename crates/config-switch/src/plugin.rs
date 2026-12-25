@@ -64,10 +64,35 @@ pub const DEFAULT_PLUGIN_CATALOG_ENDPOINTS: &[&str] = &[
 const THEME_FILE_SCHEMA_VERSION: &str = "vibex-theme-file.v1";
 const MAX_README_BYTES: usize = 256 * 1024;
 const PLUGIN_LAST_USED_THROTTLE: Duration = Duration::from_secs(30 * 60);
+const PLUGIN_LAST_USED_CACHE_PRUNE_THRESHOLD: usize = 64;
+const PLUGIN_LAST_USED_CACHE_MAX_ENTRIES: usize = 512;
 
 fn last_used_throttle_cache() -> &'static Mutex<HashMap<(PathBuf, String), Instant>> {
     static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), Instant>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn insert_last_used_throttle_entry(
+    cache: &mut HashMap<(PathBuf, String), Instant>,
+    key: (PathBuf, String),
+    now: Instant,
+) {
+    if cache.len() >= PLUGIN_LAST_USED_CACHE_PRUNE_THRESHOLD {
+        cache.retain(|_, at| now.saturating_duration_since(*at) < PLUGIN_LAST_USED_THROTTLE);
+    }
+    if !cache.contains_key(&key) {
+        while cache.len() >= PLUGIN_LAST_USED_CACHE_MAX_ENTRIES {
+            let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, at)| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(key, now);
 }
 
 /// A compiled-ready theme file contributed by an enabled plugin, together with
@@ -1117,6 +1142,11 @@ impl PluginConfigService {
                 let _ = fs::remove_dir_all(&store_dir);
             }
         }
+        let throttle_key = (self.db_path.clone(), req.plugin_id.as_str().to_owned());
+        last_used_throttle_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&throttle_key);
         Ok(())
     }
 
@@ -1273,7 +1303,7 @@ impl PluginConfigService {
             let mut guard = last_used_throttle_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.insert(key, Instant::now());
+            insert_last_used_throttle_entry(&mut guard, key, Instant::now());
         }
         Ok(updated)
     }
@@ -3242,6 +3272,111 @@ mod ui_bundle_tests {
         assert!(
             !kv_path.exists(),
             "uninstall with purge_settings must remove plugin KV storage file"
+        );
+    }
+
+    #[test]
+    fn last_used_throttle_cache_prunes_expired_and_bounds_oldest_entries() {
+        let mut cache: HashMap<(PathBuf, String), Instant> = HashMap::new();
+        let db_path = PathBuf::from("test-throttle.db");
+        let base = Instant::now();
+
+        // Populate 63 expired entries and 1 fresh entry (>= prune threshold of 64).
+        for idx in 0..63 {
+            cache.insert((db_path.clone(), format!("expired-{idx}")), base);
+        }
+        let fresh_key = (db_path.clone(), "fresh-plugin".to_owned());
+        cache.insert(fresh_key.clone(), base + PLUGIN_LAST_USED_THROTTLE);
+
+        let after_expiry = base + PLUGIN_LAST_USED_THROTTLE + Duration::from_secs(1);
+        let new_key = (db_path.clone(), "new-plugin".to_owned());
+        insert_last_used_throttle_entry(&mut cache, new_key.clone(), after_expiry);
+
+        assert_eq!(
+            cache.len(),
+            2,
+            "expired entries must be pruned once cache reaches 64 entries"
+        );
+        assert!(cache.contains_key(&fresh_key));
+        assert!(cache.contains_key(&new_key));
+
+        // Fill to hard cap (512) with fresh entries having strictly increasing timestamps.
+        cache.clear();
+        for idx in 0..PLUGIN_LAST_USED_CACHE_MAX_ENTRIES {
+            cache.insert(
+                (db_path.clone(), format!("active-{idx}")),
+                base + Duration::from_millis(idx as u64),
+            );
+        }
+        let overflow_key = (db_path.clone(), "overflow-plugin".to_owned());
+        let insert_time = base + Duration::from_secs(10);
+        insert_last_used_throttle_entry(&mut cache, overflow_key.clone(), insert_time);
+
+        assert_eq!(
+            cache.len(),
+            PLUGIN_LAST_USED_CACHE_MAX_ENTRIES,
+            "cache must remain bounded at 512 entries"
+        );
+        assert!(
+            !cache.contains_key(&(db_path.clone(), "active-0".to_owned())),
+            "oldest entry must be evicted when at 512 cap"
+        );
+        assert!(cache.contains_key(&(db_path.clone(), "active-1".to_owned())));
+        assert!(cache.contains_key(&overflow_key));
+
+        // Updating an existing key at cap should refresh it without evicting another entry.
+        insert_last_used_throttle_entry(
+            &mut cache,
+            (db_path.clone(), "active-1".to_owned()),
+            insert_time + Duration::from_secs(1),
+        );
+        assert_eq!(cache.len(), PLUGIN_LAST_USED_CACHE_MAX_ENTRIES);
+        assert!(cache.contains_key(&(db_path.clone(), "active-2".to_owned())));
+    }
+
+    #[test]
+    fn uninstall_plugin_clears_last_used_throttle_cache_for_reinstall() {
+        let (_dir, service, plugin_id, plugin_dir) = make_service_and_plugin();
+
+        assert!(
+            service
+                .touch_plugin_last_used_throttled(&plugin_id)
+                .expect("first throttled touch"),
+            "initial touch must record usage"
+        );
+        assert!(!service.is_last_used_touch_due(&plugin_id));
+        assert!(
+            !service
+                .touch_plugin_last_used_throttled(&plugin_id)
+                .expect("second throttled touch"),
+            "second touch within throttle window should be skipped"
+        );
+
+        service
+            .uninstall_plugin(PluginUninstallRequest {
+                plugin_id: plugin_id.clone(),
+                purge_settings: false,
+            })
+            .expect("uninstall");
+        assert!(
+            service.is_last_used_touch_due(&plugin_id),
+            "uninstall_plugin must evict the plugin from last_used_throttle_cache"
+        );
+
+        // Reinstalling the same plugin ID must immediately allow fresh usage recording.
+        let reinstalled = service
+            .attach_local_plugin(PluginLocalAttachRequest {
+                directory: plugin_dir.to_string_lossy().into_owned(),
+                created_by_session_id: None,
+                approved_permissions: vec!["storage".to_owned()],
+            })
+            .expect("re-attach local plugin");
+        assert_eq!(reinstalled.plugin_id, plugin_id);
+        assert!(
+            service
+                .touch_plugin_last_used_throttled(&plugin_id)
+                .expect("post-reinstall throttled touch"),
+            "reinstalled plugin must immediately record fresh last_used usage"
         );
     }
 }

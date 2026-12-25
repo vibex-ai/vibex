@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 const DEFAULT_REPOSITORY = "vibex-ai/vibex-nightly";
 const DEFAULT_KEEP_DAYS = 30;
 const DEFAULT_KEEP_MIN = 10;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DAY_MS = 86_400_000;
 const NIGHTLY_TAG_PATTERN = /^v\d+\.\d+\.\d+-nightly\.[1-9]\d?\.\d{8}$/u;
 
@@ -79,14 +80,27 @@ function parseArguments(argv) {
   return options;
 }
 
-async function githubRequest(path, { method = "GET", token = "", allowNotFound = false } = {}) {
+export async function githubRequest(
+  path,
+  {
+    method = "GET",
+    token = "",
+    allowNotFound = false,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    fetchImpl = fetch
+  } = {}
+) {
   const headers = {
     Accept: "application/vnd.github+json",
     "User-Agent": "vibex-prune-nightly",
     "X-GitHub-Api-Version": "2022-11-28"
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`https://api.github.com${path}`, { method, headers });
+  const response = await fetchImpl(`https://api.github.com${path}`, {
+    method,
+    headers,
+    signal: AbortSignal.timeout(timeoutMs)
+  });
   if (allowNotFound && (response.status === 404 || response.status === 422)) {
     return null;
   }
@@ -98,12 +112,16 @@ async function githubRequest(path, { method = "GET", token = "", allowNotFound =
   return response.json();
 }
 
-async function listAllReleases(repository, token) {
+export async function listAllReleases(
+  repository,
+  token,
+  { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, fetchImpl = fetch } = {}
+) {
   const all = [];
   for (let page = 1; page <= 10; page += 1) {
     const batch = await githubRequest(
       `/repos/${repository}/releases?per_page=100&page=${page}`,
-      { token, allowNotFound: true }
+      { token, timeoutMs, fetchImpl }
     );
     if (!Array.isArray(batch) || batch.length === 0) break;
     all.push(...batch);
@@ -116,7 +134,7 @@ function assert(condition, message) {
   if (!condition) fail(`self-test failed: ${message}`);
 }
 
-function runSelfTest() {
+async function runSelfTest() {
   const nowMs = Date.parse("2026-12-31T00:00:00Z");
   const makeRelease = (id, daysAgo, tag = `v0.1.15-nightly.${id}.20261201`, draft = false) => ({
     id,
@@ -155,6 +173,46 @@ function runSelfTest() {
     "never prune below keepMin"
   );
 
+  // listAllReleases must not swallow 404 or 422 responses, and must pass AbortSignal.timeout.
+  for (const status of [404, 422]) {
+    let sawSignal = false;
+    let threw = false;
+    try {
+      await listAllReleases("vibex-ai/missing-repo", "test-token", {
+        fetchImpl: async (_url, init) => {
+          sawSignal = init?.signal instanceof AbortSignal;
+          return {
+            ok: false,
+            status,
+            text: async () => `HTTP ${status}`
+          };
+        }
+      });
+    } catch (error) {
+      threw = error instanceof Error && error.message.includes(`(${status})`);
+    }
+    assert(sawSignal, `listAllReleases (${status}) must supply an AbortSignal timeout`);
+    assert(threw, `listAllReleases must throw on HTTP ${status}`);
+  }
+
+  // Idempotent DELETE requests with allowNotFound: true continue to tolerate 404/422.
+  let deleteSawSignal = false;
+  const deleted = await githubRequest("/repos/vibex-ai/vibex-nightly/releases/42", {
+    method: "DELETE",
+    token: "test-token",
+    allowNotFound: true,
+    fetchImpl: async (_url, init) => {
+      deleteSawSignal = init?.signal instanceof AbortSignal;
+      return {
+        ok: false,
+        status: 404,
+        text: async () => "Not Found"
+      };
+    }
+  });
+  assert(deleteSawSignal, "DELETE githubRequest must supply an AbortSignal timeout");
+  assert(deleted === null, "DELETE with allowNotFound: true must tolerate 404");
+
   console.log("prune-nightly-releases self-test passed");
 }
 
@@ -171,7 +229,7 @@ async function main() {
     return;
   }
   if (options.selfTest) {
-    runSelfTest();
+    await runSelfTest();
     return;
   }
 

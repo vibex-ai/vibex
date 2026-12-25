@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync
@@ -14,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REVIEW_PATH = "docs/licenses/pdfium-7881-review.json";
@@ -102,9 +103,30 @@ function manifestFor(review, archive, output) {
   };
 }
 
-function verifyPrepared(output, manifest) {
+function isRegularFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function matchesExpectedFile(path, expectedSha256, expectedBytes = null) {
+  try {
+    const stats = statSync(path);
+    if (!stats.isFile()) return false;
+    if (expectedBytes !== null && stats.size !== expectedBytes) return false;
+    const content = readFileSync(path);
+    if (expectedBytes !== null && content.length !== expectedBytes) return false;
+    return sha256(content) === expectedSha256;
+  } catch {
+    return false;
+  }
+}
+
+export function verifyPrepared(output, manifest) {
   const manifestPath = join(output, "manifest.json");
-  if (!existsSync(manifestPath)) return false;
+  if (!isRegularFile(manifestPath)) return false;
   let actual;
   try {
     actual = JSON.parse(readFileSync(manifestPath, "utf8"));
@@ -112,17 +134,23 @@ function verifyPrepared(output, manifest) {
     return false;
   }
   if (JSON.stringify(actual) !== JSON.stringify(manifest)) return false;
-  verifyFile(
-    join(output, manifest.library.path),
-    manifest.library.bytes,
-    manifest.library.sha256,
-    "prepared PDFium library"
-  );
-  for (const license of manifest.licenses) {
-    const content = readFileSync(join(output, license.path));
-    if (sha256(content) !== license.sha256) return false;
+  if (
+    !manifest?.library ||
+    !matchesExpectedFile(
+      join(output, manifest.library.path),
+      manifest.library.sha256,
+      manifest.library.bytes
+    )
+  ) {
+    return false;
   }
-  return existsSync(join(output, "PDFIUM-NOTICE.md"));
+  if (!Array.isArray(manifest.licenses)) return false;
+  for (const license of manifest.licenses) {
+    if (!matchesExpectedFile(join(output, license.path), license.sha256)) {
+      return false;
+    }
+  }
+  return isRegularFile(join(output, "PDFIUM-NOTICE.md"));
 }
 
 async function download(url, destination, expectedBytes) {
@@ -188,7 +216,9 @@ async function main() {
   }
   if (offline) fail(`prepared PDFium runtime is stale or missing at ${repositoryPath(output)}`);
 
-  const temporary = mkdtempSync(join(tmpdir(), "vibex-pdfium-runtime-"));
+  const tempRoot = process.env.TMPDIR || tmpdir();
+  mkdirSync(tempRoot, { recursive: true });
+  const temporary = mkdtempSync(join(tempRoot, "vibex-pdfium-runtime-"));
   try {
     const archivePath = join(temporary, archive.asset);
     const extracted = join(temporary, "extracted");
@@ -222,7 +252,15 @@ async function main() {
       copyFileSync(join(extracted, license.path), destination);
     }
     writeNotice(output, review);
-    writeFileSync(join(output, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+    const manifestPath = join(output, "manifest.json");
+    const manifestTmp = `${manifestPath}.${process.pid}.tmp`;
+    try {
+      writeFileSync(manifestTmp, `${JSON.stringify(manifest, null, 2)}\n`);
+      renameSync(manifestTmp, manifestPath);
+    } catch (error) {
+      rmSync(manifestTmp, { force: true });
+      throw error;
+    }
     if (!verifyPrepared(output, manifest)) fail("prepared PDFium runtime failed verification");
     console.log(`PDFium runtime prepared at ${repositoryPath(output)}`);
   } finally {
@@ -230,7 +268,9 @@ async function main() {
   }
 }
 
-await main().catch((error) => {
-  console.error(error.message);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  await main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });
+}

@@ -3,6 +3,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync
 } from "node:fs";
@@ -24,6 +25,7 @@ const AR_HEADER_BYTES = 60;
 const AR_NAME_BYTES = 16;
 const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
 const XZ_PRESET = "-9";
+const XZ_TIMEOUT_MS = 600_000;
 
 function isDeb(path) {
   return path.toLowerCase().endsWith(".deb");
@@ -104,13 +106,24 @@ function writeAr(members) {
 function xzCompress(data) {
   const result = spawnSync("xz", ["--compress", "--stdout", XZ_PRESET, "--threads=0"], {
     input: data,
-    maxBuffer: MAX_ARCHIVE_BYTES
+    maxBuffer: MAX_ARCHIVE_BYTES,
+    timeout: XZ_TIMEOUT_MS
   });
   if (result.error) {
+    if (result.error.code === "ETIMEDOUT") {
+      throw new Error(`xz timed out after ${XZ_TIMEOUT_MS}ms while repacking the deb payload`);
+    }
     throw new Error(`xz is required to repack the deb payload: ${result.error.message}`);
   }
+  if (result.signal) {
+    throw new Error(
+      `xz terminated by signal ${result.signal}: ${(result.stderr ?? "").toString().trim()}`
+    );
+  }
   if (result.status !== 0) {
-    throw new Error(`xz exited with status ${result.status}: ${result.stderr.toString().trim()}`);
+    throw new Error(
+      `xz exited with status ${result.status}: ${(result.stderr ?? "").toString().trim()}`
+    );
   }
   return result.stdout;
 }
@@ -218,9 +231,14 @@ export function compressDebPackage(path) {
   }
   if (!changed) return null;
   const compressed = writeAr(members);
-  const temporary = `${path}.tmp`;
-  writeFileSync(temporary, compressed);
-  renameSync(temporary, path);
+  const temporary = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temporary, compressed);
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
   return { before: original.length, after: compressed.length };
 }
 

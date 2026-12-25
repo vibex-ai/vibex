@@ -241,7 +241,11 @@ fn dispatch_sync(service: &PluginConfigService, action: RemotePluginAction) -> V
             to_json(service.attach_local_plugin(request)?)
         }
         RemotePluginAction::PreviewTheme { request } => {
-            to_json(service.preview_plugin_theme(request)?)
+            let mut preview = service.preview_plugin_theme(request)?;
+            // Host-local directories are only valid on the authority host; clear `asset_dir`
+            // so Remote v2 clients never receive or probe host-local filesystem paths.
+            preview.asset_dir = None;
+            to_json(preview)
         }
         RemotePluginAction::GetPublisherAccount => to_json(service.get_publisher_account()?),
         RemotePluginAction::StartPublisherDeviceAuth => {
@@ -280,7 +284,8 @@ mod tests {
     use vibex_core::{
         PluginDetailRequest, PluginInstallInspectRequest, PluginInstallRequest,
         PluginInstalledListResponse, PluginLocalAttachRequest, PluginLocalCheckRequest,
-        PluginPublishRequest, PluginUiBundleBytes, PluginUiBundleRequest, PluginVisibility,
+        PluginPublishRequest, PluginThemePreviewPayload, PluginThemePreviewRequest,
+        PluginUiBundleBytes, PluginUiBundleRequest, PluginVisibility,
     };
 
     #[tokio::test]
@@ -454,5 +459,76 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn remote_v2_preview_theme_redacts_host_local_asset_dir() {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-remote-plugin-theme-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let db_path = home.join("vibex.db");
+
+        // Scaffold and attach a Theme plugin locally on the authority.
+        let svc = PluginConfigService::new(&home, &db_path);
+        let scaffold = svc
+            .scaffold_plugin(PluginScaffoldRequest {
+                template: PluginStarterTemplate::Theme,
+                slug: "harbor-theme".to_owned(),
+                name: "Harbor Theme".to_owned(),
+                publisher: Some("local".to_owned()),
+                description: None,
+                target_parent_dir: Some(dir.path().to_string_lossy().into_owned()),
+            })
+            .expect("scaffold theme");
+        let attached = svc
+            .attach_local_plugin(PluginLocalAttachRequest {
+                directory: scaffold.directory,
+                created_by_session_id: None,
+                approved_permissions: Vec::new(),
+            })
+            .expect("attach theme locally on authority");
+
+        let preview_req = PluginThemePreviewRequest {
+            plugin_id: attached.plugin_id.clone(),
+            version: None,
+            theme_slug: String::new(),
+        };
+
+        // Authority-local preview populates host-local `asset_dir`.
+        let local_preview = svc
+            .preview_plugin_theme(preview_req.clone())
+            .expect("local preview theme");
+        assert!(
+            local_preview.asset_dir.is_some(),
+            "local authority preview should include asset_dir"
+        );
+
+        // Remote v2 PreviewTheme RPC must redact `asset_dir`.
+        let remote_val = execute_plugin_action(
+            Some(home),
+            db_path,
+            RemotePluginAction::PreviewTheme {
+                request: preview_req,
+            },
+        )
+        .await
+        .expect("remote preview theme");
+        assert!(
+            remote_val.get("assetDir").is_none() || remote_val["assetDir"].is_null(),
+            "remote PreviewTheme JSON must omit or null assetDir: {remote_val}"
+        );
+        let remote_preview: PluginThemePreviewPayload =
+            serde_json::from_value(remote_val).expect("decode remote preview");
+        assert_eq!(remote_preview.asset_dir, None);
+        assert_eq!(remote_preview.plugin_id, local_preview.plugin_id);
+        assert_eq!(remote_preview.theme_id, local_preview.theme_id);
+        assert_eq!(remote_preview.theme_json, local_preview.theme_json);
     }
 }

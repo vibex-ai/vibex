@@ -14,7 +14,7 @@
 //   node scripts/sync-model-catalog.mjs            # write the asset
 //   node scripts/sync-model-catalog.mjs --check    # fail if it is stale
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,6 +22,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PRESETS_PATH = join(ROOT, "crates/core/src/provider_presets.rs");
 const ASSET_PATH = join(ROOT, "crates/model-catalog/assets/models-dev-bundled.json");
 const CATALOGUE_URL = "https://models.dev/api.json";
+const FETCH_TIMEOUT_MS = 30_000;
 
 // The fields the editor reads. Everything else in an upstream entry — prices,
 // descriptions, knowledge cutoffs — is deliberately dropped, both to keep the
@@ -108,7 +109,9 @@ async function main() {
     fail("the preset table names no catalogue entry; the asset has no owner");
   }
 
-  const response = await fetch(CATALOGUE_URL);
+  const response = await fetch(CATALOGUE_URL, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   if (!response.ok) {
     fail(`models.dev answered ${response.status}; not rewriting the asset`);
   }
@@ -135,7 +138,14 @@ async function main() {
     return;
   }
 
-  writeFileSync(ASSET_PATH, encoded);
+  const temporary = `${ASSET_PATH}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temporary, encoded);
+    renameSync(temporary, ASSET_PATH);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
   const modelCount = Object.values(trimmed).reduce(
     (total, provider) => total + Object.keys(provider.models).length,
     0,
