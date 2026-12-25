@@ -4,7 +4,7 @@
 //! dynamic HTTP/MCP listener, runtime event bridge, webhook delivery worker,
 //! `operator-endpoint.json` discovery file, and retention pruning lifecycle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -4984,6 +4984,116 @@ fn run_prune_once(service: &OperatorService) {
     }
 }
 
+const OPERATOR_SEEN_DEDUP_CAPACITY: usize = 4_096;
+
+/// Bounded FIFO deduplication ring.
+///
+/// Evicts only the single oldest entry once capacity is reached rather than
+/// clearing the entire set at once, so recent IDs remain deduplicated across
+/// the capacity boundary.
+struct BoundedSeenSet<T> {
+    entries: HashSet<T>,
+    order: VecDeque<T>,
+    capacity: usize,
+}
+
+impl<T: Eq + std::hash::Hash + Clone> BoundedSeenSet<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashSet::with_capacity(capacity.min(OPERATOR_SEEN_DEDUP_CAPACITY)),
+            order: VecDeque::with_capacity(capacity.min(OPERATOR_SEEN_DEDUP_CAPACITY)),
+            capacity,
+        }
+    }
+
+    fn insert(&mut self, value: T) -> bool {
+        if self.capacity == 0 {
+            return true;
+        }
+        if self.entries.contains(&value) {
+            return false;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(value.clone());
+        self.entries.insert(value)
+    }
+
+    #[cfg(test)]
+    fn contains(&self, value: &T) -> bool {
+        self.entries.contains(value)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Bounded FIFO deduplication ring keyed by session/entity ID with an
+/// associated revision value.
+struct BoundedSeenMap<K, V> {
+    entries: HashMap<K, V>,
+    order: VecDeque<K>,
+    capacity: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedSeenMap<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity.min(OPERATOR_SEEN_DEDUP_CAPACITY)),
+            order: VecDeque::with_capacity(capacity.min(OPERATOR_SEEN_DEDUP_CAPACITY)),
+            capacity,
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if self.capacity == 0 {
+            return None;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if let Some(pos) = self.order.iter().position(|queued| queued == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+            return Some(std::mem::replace(existing, value));
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let removed = self.entries.remove(key);
+        if removed.is_some()
+            && let Some(pos) = self.order.iter().position(|existing| existing == key)
+        {
+            self.order.remove(pos);
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 fn spawn_runtime_event_bridge(
     service: Arc<OperatorService>,
     manager: Arc<AgentManager>,
@@ -4998,8 +5108,10 @@ fn spawn_runtime_event_bridge(
 
     tokio::spawn(async move {
         let mut known_states: HashMap<VibexSessionId, AgentSessionState> = HashMap::new();
-        let mut seen_notifications: HashSet<String> = HashSet::new();
-        let mut seen_blocked_goals: HashMap<VibexSessionId, Option<u64>> = HashMap::new();
+        let mut seen_notifications: BoundedSeenSet<String> =
+            BoundedSeenSet::new(OPERATOR_SEEN_DEDUP_CAPACITY);
+        let mut seen_blocked_goals: BoundedSeenMap<VibexSessionId, Option<u64>> =
+            BoundedSeenMap::new(OPERATOR_SEEN_DEDUP_CAPACITY);
 
         if let Ok(existing_sessions) = manager.list_sessions(true).await {
             for session in existing_sessions {
@@ -5056,9 +5168,6 @@ fn spawn_runtime_event_bridge(
                 notif_ev = notif_rx.recv() => {
                     match notif_ev {
                         Ok(intent) => {
-                            if seen_notifications.len() > 4_096 {
-                                seen_notifications.clear();
-                            }
                             if !seen_notifications.insert(intent.notification_id.clone()) {
                                 continue;
                             }
@@ -5226,7 +5335,7 @@ async fn bridge_notification_intent(
 async fn bridge_timeline_goal_event(
     service: &OperatorService,
     manager: &AgentManager,
-    seen_blocked_goals: &mut HashMap<VibexSessionId, Option<u64>>,
+    seen_blocked_goals: &mut BoundedSeenMap<VibexSessionId, Option<u64>>,
     live: TimelineLiveEvent,
 ) {
     let TimelinePayload::Goal(ref goal_payload) = live.item.payload else {
@@ -5592,5 +5701,70 @@ mod tests {
         assert!(is_queued_dispatch_key("queued:req_456"));
         assert!(!is_queued_dispatch_key("op:idem_789"));
         assert!(!is_queued_dispatch_key(""));
+    }
+
+    #[test]
+    fn bounded_seen_set_preserves_recent_ids_across_capacity_boundary() {
+        let mut seen = BoundedSeenSet::new(OPERATOR_SEEN_DEDUP_CAPACITY);
+        for index in 0..OPERATOR_SEEN_DEDUP_CAPACITY {
+            assert!(seen.insert(format!("notif-{index}")));
+        }
+        assert_eq!(seen.len(), OPERATOR_SEEN_DEDUP_CAPACITY);
+
+        // Inserting 100 more IDs must evict only the oldest 100 entries, keeping
+        // the most recent 4,096 IDs deduplicated across the boundary.
+        let overflow = 100;
+        for index in OPERATOR_SEEN_DEDUP_CAPACITY..OPERATOR_SEEN_DEDUP_CAPACITY + overflow {
+            assert!(seen.insert(format!("notif-{index}")));
+        }
+        assert_eq!(seen.len(), OPERATOR_SEEN_DEDUP_CAPACITY);
+
+        for evicted in 0..overflow {
+            assert!(!seen.contains(&format!("notif-{evicted}")));
+        }
+        for retained in overflow..OPERATOR_SEEN_DEDUP_CAPACITY + overflow {
+            assert!(
+                !seen.insert(format!("notif-{retained}")),
+                "recent id notif-{retained} should still be deduplicated"
+            );
+        }
+
+        // Re-inserting an evicted ID succeeds and evicts the next oldest entry.
+        assert!(seen.insert("notif-0".to_string()));
+        assert!(!seen.contains(&format!("notif-{overflow}")));
+        assert!(seen.contains(&format!("notif-{}", overflow + 1)));
+        assert_eq!(seen.len(), OPERATOR_SEEN_DEDUP_CAPACITY);
+    }
+
+    #[test]
+    fn bounded_seen_map_evicts_only_oldest_and_handles_updates_and_removals() {
+        let mut seen = BoundedSeenMap::new(3);
+        let s1 = VibexSessionId::new();
+        let s2 = VibexSessionId::new();
+        let s3 = VibexSessionId::new();
+        let s4 = VibexSessionId::new();
+
+        seen.insert(s1.clone(), Some(1));
+        seen.insert(s2.clone(), Some(1));
+        seen.insert(s3.clone(), Some(1));
+        assert_eq!(seen.len(), 3);
+
+        // Updating s1 refreshes its recency without growing the ring.
+        seen.insert(s1.clone(), Some(2));
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.get(&s1), Some(&Some(2)));
+
+        // Inserting s4 evicts s2 (oldest remaining), keeping s3 and refreshed s1.
+        seen.insert(s4.clone(), Some(1));
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.get(&s2), None);
+        assert_eq!(seen.get(&s3), Some(&Some(1)));
+        assert_eq!(seen.get(&s1), Some(&Some(2)));
+        assert_eq!(seen.get(&s4), Some(&Some(1)));
+
+        // Removing an unblocked session frees its slot cleanly.
+        assert_eq!(seen.remove(&s3), Some(Some(1)));
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.order.len(), 2);
     }
 }

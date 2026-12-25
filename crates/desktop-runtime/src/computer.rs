@@ -23,12 +23,16 @@
 //!    session, voids pending approvals and releases held input.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use command_group::{AsyncCommandGroup as _, AsyncGroupChild};
 use serde_json::Value;
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::Mutex;
 use vibex_computer::{
     ComputerApprovalRequest, ComputerEngine, ComputerMcpEndpoint, ComputerMcpHandler,
@@ -1075,16 +1079,7 @@ impl ComputerRuntime {
         if !is_valid_driver_version(version) {
             return;
         }
-        let path = self.driver_rollback_record_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let record = DriverRollbackRecord {
-            previous_version: version.to_string(),
-        };
-        if let Ok(encoded) = serde_json::to_vec_pretty(&record) {
-            let _ = std::fs::write(path, encoded);
-        }
+        let _ = write_saved_rollback_version_at(&self.driver_rollback_record_path(), version);
     }
 
     /// Resolves the version a one-click rollback should install, mirroring
@@ -1323,7 +1318,199 @@ impl ComputerRuntime {
     }
 }
 
+static ROLLBACK_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_saved_rollback_version_at(path: &Path, version: &str) -> std::io::Result<()> {
+    if !is_valid_driver_version(version) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid driver rollback version",
+        ));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rollback record path must have a parent directory",
+        )
+    })?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let record = DriverRollbackRecord {
+        previous_version: version.to_string(),
+    };
+    let encoded =
+        serde_json::to_vec_pretty(&record).map_err(|err| std::io::Error::other(err.to_string()))?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(std::borrow::Cow::Borrowed("computer-driver-rollback.json"));
+    let seq = ROLLBACK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp_path)?;
+    let write_and_rename = (|| -> std::io::Result<()> {
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if write_and_rename.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    write_and_rename
+}
+
+struct DriverProcessGroupGuard {
+    child: AsyncGroupChild,
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
+    disarmed: bool,
+}
+
+impl DriverProcessGroupGuard {
+    fn new(child: AsyncGroupChild) -> Self {
+        #[cfg(unix)]
+        let pgid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
+        Self {
+            child,
+            #[cfg(unix)]
+            pgid,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    async fn kill_and_reap(&mut self) {
+        self.disarmed = true;
+        let _ = tokio::time::timeout(DRIVER_INSTALL_REAP_TIMEOUT, self.child.kill()).await;
+        let _ = tokio::time::timeout(DRIVER_INSTALL_REAP_TIMEOUT, self.child.wait()).await;
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            let deadline = tokio::time::Instant::now() + DRIVER_INSTALL_REAP_TIMEOUT;
+            while tokio::time::Instant::now() < deadline {
+                // SAFETY: signal 0 only checks whether any process in `-pgid` still exists.
+                let alive = unsafe { libc::kill(-pgid, 0) } == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(DRIVER_INSTALL_REAP_POLL_INTERVAL).await;
+            }
+        }
+    }
+}
+
+impl Drop for DriverProcessGroupGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+struct StreamDrainHandle {
+    task: Option<tokio::task::JoinHandle<()>>,
+    captured: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl StreamDrainHandle {
+    fn spawn<R>(reader: Option<R>, max_bytes: usize) -> Self
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task = reader.map(|reader| {
+            let captured_clone = Arc::clone(&captured);
+            tokio::spawn(drain_stream_bounded(reader, captured_clone, max_bytes))
+        });
+        Self { task, captured }
+    }
+
+    async fn finish_with_grace(&mut self, grace: Duration) -> Vec<u8> {
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(grace, &mut task).await.is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+        self.captured
+            .lock()
+            .map(|mut buf| std::mem::take(&mut *buf))
+            .unwrap_or_default()
+    }
+
+    async fn abort_and_wait(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for StreamDrainHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn drain_stream_bounded<R>(
+    mut reader: R,
+    captured: Arc<std::sync::Mutex<Vec<u8>>>,
+    max_bytes: usize,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => {
+                if let Ok(mut output) = captured.lock() {
+                    let remaining = max_bytes.saturating_sub(output.len());
+                    if remaining > 0 {
+                        output.extend_from_slice(&chunk[..read.min(remaining)]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn format_driver_timeout(timeout: Duration) -> String {
+    if timeout.as_secs() > 0 && timeout.subsec_nanos() == 0 {
+        format!("the installer did not finish within {}s", timeout.as_secs())
+    } else {
+        format!(
+            "the installer did not finish within {}ms",
+            timeout.as_millis()
+        )
+    }
+}
+
 async fn run_driver_command(command: &DriverInstallCommand) -> Result<(), String> {
+    run_driver_command_with_timeout(command, Duration::from_secs(DRIVER_INSTALL_TIMEOUT_SECS)).await
+}
+
+async fn run_driver_command_with_timeout(
+    command: &DriverInstallCommand,
+    timeout: Duration,
+) -> Result<(), String> {
     let mut installer = tokio::process::Command::new(&command.program);
     installer
         .args(&command.args)
@@ -1345,28 +1532,49 @@ async fn run_driver_command(command: &DriverInstallCommand) -> Result<(), String
     // on the reader's desktop.
     vibex_core::process_environment::apply_windows_no_window(installer.as_std_mut());
     let runtime_handle = tokio::runtime::Handle::try_current().ok();
-    let spawned = vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+    let child = vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
         let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
         vibex_core::process_environment::attach_parent_death_signal(installer.as_std_mut());
-        installer.spawn()
-    });
-    let outcome = match spawned {
-        Ok(child) => {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(DRIVER_INSTALL_TIMEOUT_SECS),
-                child.wait_with_output(),
-            )
-            .await
+        let mut process_group = installer.group();
+        #[cfg(windows)]
+        process_group.creation_flags(vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW);
+        process_group.kill_on_drop(true).spawn()
+    })
+    .map_err(|error| error.to_string())?;
+
+    let mut guard = DriverProcessGroupGuard::new(child);
+    let mut stdout_drain = StreamDrainHandle::spawn(
+        guard.child.inner().stdout.take(),
+        DRIVER_INSTALL_MAX_OUTPUT_BYTES,
+    );
+    let mut stderr_drain = StreamDrainHandle::spawn(
+        guard.child.inner().stderr.take(),
+        DRIVER_INSTALL_MAX_OUTPUT_BYTES,
+    );
+
+    match tokio::time::timeout(timeout, guard.child.wait()).await {
+        Ok(Ok(status)) => {
+            guard.disarm();
+            let (stdout, stderr) = tokio::join!(
+                stdout_drain.finish_with_grace(DRIVER_INSTALL_PIPE_DRAIN_GRACE),
+                stderr_drain.finish_with_grace(DRIVER_INSTALL_PIPE_DRAIN_GRACE),
+            );
+            if status.success() {
+                Ok(())
+            } else {
+                Err(bounded_output(&stderr, &stdout))
+            }
         }
-        Err(error) => Ok(Err(error)),
-    };
-    match outcome {
-        Ok(Ok(output)) if output.status.success() => Ok(()),
-        Ok(Ok(output)) => Err(bounded_output(&output.stderr, &output.stdout)),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => Err(format!(
-            "the installer did not finish within {DRIVER_INSTALL_TIMEOUT_SECS}s"
-        )),
+        Ok(Err(error)) => {
+            guard.kill_and_reap().await;
+            tokio::join!(stdout_drain.abort_and_wait(), stderr_drain.abort_and_wait());
+            Err(error.to_string())
+        }
+        Err(_) => {
+            guard.kill_and_reap().await;
+            tokio::join!(stdout_drain.abort_and_wait(), stderr_drain.abort_and_wait());
+            Err(format_driver_timeout(timeout))
+        }
     }
 }
 
@@ -1382,6 +1590,15 @@ pub fn driver_upgrade_command(driver_executable: &std::path::Path) -> DriverInst
 
 /// How long the vendor installer may take.
 const DRIVER_INSTALL_TIMEOUT_SECS: u64 = 600;
+/// Maximum bytes buffered per stream while draining installer stdout/stderr.
+const DRIVER_INSTALL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// Post-exit grace period for stdout/stderr readers in case a grandchild holds a pipe open.
+const DRIVER_INSTALL_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+/// Maximum time spent reaping a killed installer process group.
+const DRIVER_INSTALL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Polling interval when verifying that a killed Unix process group has exited.
+#[cfg(unix)]
+const DRIVER_INSTALL_REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The fixed installer for one platform.
 ///
@@ -2252,5 +2469,135 @@ mod tests {
         assert!(production.contains("spawn_on_parent_death_signal_thread"));
         assert!(production.contains("attach_parent_death_signal"));
         assert!(!production.contains("installer.output()"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_driver_command_kills_and_reaps_grandchildren_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 30 & pid=$!; printf '%s' \"$pid\" > \"{}.tmp\" && mv \"{}.tmp\" \"{}\"; wait",
+            pid_file.display(),
+            pid_file.display(),
+            pid_file.display(),
+        );
+        let command = DriverInstallCommand {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            env: Vec::new(),
+        };
+
+        let error = run_driver_command_with_timeout(&command, Duration::from_millis(350))
+            .await
+            .expect_err("timed-out installer must return an error");
+        assert!(
+            error.contains("did not finish within"),
+            "unexpected timeout error: {error}"
+        );
+
+        let raw_pid = std::fs::read_to_string(&pid_file)
+            .expect("shell should have recorded grandchild pid before timeout");
+        let grandchild_pid: libc::pid_t = raw_pid
+            .trim()
+            .parse()
+            .expect("recorded grandchild pid must be numeric");
+
+        // Wait briefly in case the kernel is finishing teardown of the killed grandchild.
+        let mut alive = true;
+        for _ in 0..50 {
+            // SAFETY: signal 0 only probes whether the grandchild PID still exists.
+            let rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if alive {
+            // Ensure no stray sleep leaks if the assertion fails.
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            !alive,
+            "grandchild process {grandchild_pid} should have been killed with its process group"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_driver_command_caps_large_stdout_and_stderr_cleanly() {
+        let large_chunk = "A".repeat(1024);
+        let script = format!(
+            "i=0; while [ $i -lt 160 ]; do printf '%s' '{large_chunk}'; printf '%s' '{large_chunk}' >&2; i=$((i+1)); done; exit 1"
+        );
+        let command = DriverInstallCommand {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            env: Vec::new(),
+        };
+
+        let error = run_driver_command_with_timeout(&command, Duration::from_secs(10))
+            .await
+            .expect_err("failing command must return an error");
+        assert_eq!(error.chars().count(), 400);
+        assert!(error.chars().all(|ch| ch == 'A'));
+    }
+
+    #[tokio::test]
+    async fn drain_stream_bounded_caps_memory_while_draining_to_eof() {
+        let payload = vec![b'z'; DRIVER_INSTALL_MAX_OUTPUT_BYTES * 3 + 123];
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        drain_stream_bounded(
+            std::io::Cursor::new(payload),
+            Arc::clone(&captured),
+            DRIVER_INSTALL_MAX_OUTPUT_BYTES,
+        )
+        .await;
+        let stored = captured.lock().unwrap();
+        assert_eq!(stored.len(), DRIVER_INSTALL_MAX_OUTPUT_BYTES);
+        assert!(stored.iter().all(|&byte| byte == b'z'));
+    }
+
+    #[test]
+    fn write_saved_rollback_version_writes_atomically_with_0600_and_no_tmp_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("computer-driver-rollback.json");
+
+        write_saved_rollback_version_at(&path, "0.4.1").unwrap();
+        write_saved_rollback_version_at(&path, "0.4.2").unwrap();
+
+        let raw = std::fs::read(&path).unwrap();
+        let record: DriverRollbackRecord = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(record.previous_version, "0.4.2");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["computer-driver-rollback.json".to_string()]);
+
+        // Rename error (target is a directory) must clean up its temporary sibling file.
+        let dir_target = dir.path().join("existing-dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_saved_rollback_version_at(&dir_target, "0.4.3").is_err());
+        let has_tmp = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp,
+            "failed rollback write must remove sibling temp file"
+        );
     }
 }

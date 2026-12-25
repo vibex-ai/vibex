@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -1302,6 +1304,8 @@ impl AutomationHandle {
     }
 }
 
+static DIAGNOSTICS_EXPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 impl DiagnosticsHandle {
     pub fn export(&self, request: DiagnosticBundleRequest) -> VibexResult<DiagnosticBundle> {
         self.service.export_bundle(request)
@@ -1335,19 +1339,51 @@ impl DiagnosticsHandle {
                 "diagnostic destination must have a parent directory",
             )
         })?;
-        fs::create_dir_all(parent).map_err(|_| {
-            VibexError::storage(
-                "diagnostics_export_destination_create_failed",
-                "failed to create diagnostic destination directory",
-            )
-        })?;
-        let temp = destination.with_extension("tmp");
-        fs::write(&temp, format!("{serialized}\n")).map_err(|_| {
+        let file_name = destination
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "diagnostics_export_destination_invalid",
+                    "diagnostic destination must include a file name",
+                )
+            })?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|_| {
+                VibexError::storage(
+                    "diagnostics_export_destination_create_failed",
+                    "failed to create diagnostic destination directory",
+                )
+            })?;
+        }
+        let seq = DIAGNOSTICS_EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp).map_err(|_| {
             VibexError::storage(
                 "diagnostics_export_write_failed",
-                "failed to write diagnostic bundle",
+                "failed to create temporary diagnostic bundle file",
             )
         })?;
+        let write_result = file
+            .write_all(serialized.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.sync_all());
+        drop(file);
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp);
+            return Err(VibexError::storage(
+                "diagnostics_export_write_failed",
+                "failed to write diagnostic bundle",
+            ));
+        }
         fs::rename(&temp, destination).map_err(|_| {
             let _ = fs::remove_file(&temp);
             VibexError::storage(
@@ -1714,5 +1750,72 @@ mod tests {
             vibex_core::CODEX_PROJECTION_DESCRIPTOR_ID
         );
         assert_eq!(preview.overlay_files[0].relative_path, "config.toml");
+    }
+
+    #[test]
+    fn diagnostics_export_to_tmp_destination_sets_0600_and_cleans_up_on_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("vibex.db");
+        let _ = migrated(&db_path).unwrap();
+        let handle = DiagnosticsHandle {
+            service: vibex_diagnostics::DiagnosticBundleService::new(
+                vibex_diagnostics::DiagnosticBundleServiceConfig::new(db_path),
+            ),
+            mutation_guard: ManagementMutationGuard::default(),
+        };
+
+        // Exporting directly to a `.tmp` destination must not collide with its own temp file.
+        let export_dir = directory.path().join("exports");
+        let destination = export_dir.join("bundle.tmp");
+        let exported = handle
+            .export_to_path(
+                DiagnosticBundleRequest {
+                    record_limit: Some(10),
+                    include_smoke_references: Some(false),
+                },
+                &destination,
+            )
+            .expect("export to .tmp destination should succeed");
+
+        let written = fs::read_to_string(&destination).unwrap();
+        let parsed: DiagnosticBundle = serde_json::from_str(&written).unwrap();
+        assert_eq!(parsed.metadata, exported.metadata);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&destination).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries: Vec<String> = fs::read_dir(&export_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["bundle.tmp".to_string()]);
+
+        // Rename error (destination is an existing directory) must clean up the unique sibling temp file.
+        let dir_destination = export_dir.join("existing-dir");
+        fs::create_dir_all(&dir_destination).unwrap();
+        let err = handle
+            .export_to_path(
+                DiagnosticBundleRequest {
+                    record_limit: Some(10),
+                    include_smoke_references: Some(false),
+                },
+                &dir_destination,
+            )
+            .expect_err("export onto existing directory must fail rename");
+        assert_eq!(err.code, "diagnostics_export_atomic_rename_failed");
+
+        let leftover_tmp = fs::read_dir(&export_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !leftover_tmp,
+            "failed diagnostics export must leave zero .tmp. files behind"
+        );
     }
 }

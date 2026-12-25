@@ -6,13 +6,16 @@
 //! approval cards for first-time app launches.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
 use tokio::sync::Mutex;
 use vibex_core::{
     DeviceId, PermissionActionDetail, PermissionRequest, PermissionRequestStatus,
@@ -858,75 +861,22 @@ impl PhoneRuntime {
         width: u32,
         height: u32,
     ) -> Option<String> {
-        if frame.bytes.is_empty() {
-            return None;
-        }
-        let extension = match frame.mime_type.as_str() {
-            "image/png" => "png",
-            _ => "jpg",
-        };
-        let session_dir = self
-            .home_dir
-            .join(PHONE_FRAMES_DIR)
-            .join(sanitize_frame_segment(&session.agent_session_id));
-        if tokio::fs::create_dir_all(&session_dir).await.is_err() {
-            return None;
-        }
-        let stem = format!(
-            "{}-{}-{}x{}",
-            unix_timestamp_ms(),
-            sanitize_frame_segment(snapshot_id),
-            width,
-            height
-        );
-        let path = session_dir.join(format!("{stem}.{extension}"));
-        if tokio::fs::write(&path, &frame.bytes).await.is_err() {
-            return None;
-        }
-        prune_frames(&session_dir).await;
         let _ = device_id;
-        Some(path.display().to_string())
+        record_frame_to_home(
+            &self.home_dir,
+            &session.agent_session_id,
+            snapshot_id,
+            frame,
+            width,
+            height,
+        )
+        .await
     }
 
     /// The newest frame this runtime recorded for a session, as
     /// `(reference, width, height)`, so an action row can show what it touched.
     pub async fn last_frame(&self, agent_session_id: &str) -> Option<(String, u32, u32)> {
-        let session_dir = self
-            .home_dir
-            .join(PHONE_FRAMES_DIR)
-            .join(sanitize_frame_segment(agent_session_id));
-        let mut entries = tokio::fs::read_dir(&session_dir).await.ok()?;
-        // The newest stem wins; names start with a fixed-width timestamp, so a
-        // plain string comparison orders them the way they were written.
-        let mut newest: Option<(String, String, u32, u32)> = None;
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // `<timestamp>-<snapshot>-<width>x<height>.<ext>`
-            let Some((stem, _)) = name.rsplit_once('.') else {
-                continue;
-            };
-            let Some((_, size)) = stem.rsplit_once('-') else {
-                continue;
-            };
-            let Some((width, height)) = size.split_once('x') else {
-                continue;
-            };
-            let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) else {
-                continue;
-            };
-            if newest
-                .as_ref()
-                .is_none_or(|(previous, _, _, _)| stem > previous.as_str())
-            {
-                newest = Some((
-                    stem.to_string(),
-                    entry.path().display().to_string(),
-                    width,
-                    height,
-                ));
-            }
-        }
-        newest.map(|(_, path, width, height)| (path, width, height))
+        last_frame_in_home(&self.home_dir, agent_session_id).await
     }
 
     /// Releases an active phone lease from Desktop UI (parks or closes display).
@@ -1354,6 +1304,103 @@ const PHONE_FRAMES_DIR: &str = "phone-frames";
 /// How many frames one Agent session keeps on disk.
 const PHONE_FRAME_RETENTION: usize = 40;
 
+static PHONE_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+async fn record_frame_to_home(
+    home_dir: &Path,
+    agent_session_id: &str,
+    snapshot_id: &str,
+    frame: &vibex_phone::PhoneScreenshotFrame,
+    width: u32,
+    height: u32,
+) -> Option<String> {
+    if frame.bytes.is_empty() {
+        return None;
+    }
+    let extension = match frame.mime_type.as_str() {
+        "image/png" => "png",
+        _ => "jpg",
+    };
+    let session_dir = home_dir
+        .join(PHONE_FRAMES_DIR)
+        .join(sanitize_frame_segment(agent_session_id));
+    if tokio::fs::create_dir_all(&session_dir).await.is_err() {
+        return None;
+    }
+    let stem = format!(
+        "{}-{}-{}x{}",
+        unix_timestamp_ms(),
+        sanitize_frame_segment(snapshot_id),
+        width,
+        height
+    );
+    let path = session_dir.join(format!("{stem}.{extension}"));
+    let seq = PHONE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = session_dir.join(format!(".frame-{}-{seq}.tmp", std::process::id()));
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).await.ok()?;
+    let publish_result = async {
+        file.write_all(&frame.bytes).await?;
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&tmp, &path).await
+    }
+    .await;
+    if publish_result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+    prune_frames(&session_dir).await;
+    Some(path.display().to_string())
+}
+
+async fn last_frame_in_home(home_dir: &Path, agent_session_id: &str) -> Option<(String, u32, u32)> {
+    let session_dir = home_dir
+        .join(PHONE_FRAMES_DIR)
+        .join(sanitize_frame_segment(agent_session_id));
+    let mut entries = tokio::fs::read_dir(&session_dir).await.ok()?;
+    // The newest stem wins; names start with a fixed-width timestamp, so a
+    // plain string comparison orders them the way they were written.
+    let mut newest: Option<(String, String, u32, u32)> = None;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        // `<timestamp>-<snapshot>-<width>x<height>.<ext>`
+        let Some((stem, _)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let Some((_, size)) = stem.rsplit_once('-') else {
+            continue;
+        };
+        let Some((width, height)) = size.split_once('x') else {
+            continue;
+        };
+        let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) else {
+            continue;
+        };
+        if newest
+            .as_ref()
+            .is_none_or(|(previous, _, _, _)| stem > previous.as_str())
+        {
+            newest = Some((
+                stem.to_string(),
+                entry.path().display().to_string(),
+                width,
+                height,
+            ));
+        }
+    }
+    newest.map(|(_, path, width, height)| (path, width, height))
+}
+
 /// Keeps a session or snapshot id from escaping its directory.
 fn sanitize_frame_segment(value: &str) -> String {
     value
@@ -1375,6 +1422,9 @@ async fn prune_frames(session_dir: &Path) {
     };
     let mut paths = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
         paths.push(entry.path());
     }
     if paths.len() <= PHONE_FRAME_RETENTION {
@@ -1398,7 +1448,13 @@ fn load_allowlist(home_dir: &Path) -> HashSet<String> {
 
 fn save_allowlist(home_dir: &Path, ids: &[String]) -> VibexResult<()> {
     let path = home_dir.join(PHONE_ALLOWLIST_FILE);
-    if let Some(parent) = path.parent() {
+    let parent = path.parent().ok_or_else(|| {
+        VibexError::storage(
+            "phone_allowlist_dir_failed",
+            "phone allowlist path must have a parent directory",
+        )
+    })?;
+    if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).map_err(|err| {
             VibexError::storage(
                 "phone_allowlist_dir_failed",
@@ -1415,12 +1471,39 @@ fn save_allowlist(home_dir: &Path, ids: &[String]) -> VibexResult<()> {
             format!("failed to serialize phone allowlist: {err}"),
         )
     })?;
-    std::fs::write(&path, encoded).map_err(|err| {
+    let seq = PHONE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{PHONE_ALLOWLIST_FILE}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).map_err(|err| {
         VibexError::storage(
             "phone_allowlist_write_failed",
-            format!("failed to write phone allowlist: {err}"),
+            format!("failed to create temporary phone allowlist file: {err}"),
         )
-    })
+    })?;
+    let write_and_rename = (|| -> std::io::Result<()> {
+        file.write_all(encoded.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_and_rename {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(VibexError::storage(
+            "phone_allowlist_write_failed",
+            format!("failed to write phone allowlist: {err}"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1541,5 +1624,104 @@ mod frame_tests {
         assert!(resolution_is_always_allow(
             &serde_json::to_string(&always).unwrap()
         ));
+    }
+
+    #[test]
+    fn save_allowlist_writes_atomically_with_0600_and_no_tmp_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        save_allowlist(dir.path(), &["dev-1".to_string()]).unwrap();
+        save_allowlist(dir.path(), &["dev-1".to_string(), "dev-2".to_string()]).unwrap();
+
+        let loaded = load_allowlist(dir.path());
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains("dev-1"));
+        assert!(loaded.contains("dev-2"));
+
+        let path = dir.path().join(PHONE_ALLOWLIST_FILE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![PHONE_ALLOWLIST_FILE.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn record_frame_and_last_frame_publish_cleanly_and_ignore_hidden_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = PhoneScreenshotFrame {
+            mime_type: "image/png".to_string(),
+            bytes: b"\x89PNG\r\n\x1a\npayload".to_vec(),
+        };
+        let recorded = record_frame_to_home(dir.path(), "sess-1", "snap-1", &frame, 720, 1600)
+            .await
+            .expect("frame should be written");
+        assert!(recorded.ends_with(".png"));
+        assert_eq!(tokio::fs::read(&recorded).await.unwrap(), frame.bytes);
+
+        let session_dir = dir.path().join(PHONE_FRAMES_DIR).join("sess-1");
+        let mut names = Vec::new();
+        let mut entries = tokio::fs::read_dir(&session_dir).await.unwrap();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(names.len(), 1);
+        assert!(!names[0].starts_with('.'));
+
+        // Hidden in-flight temp files (even ones matching the WxH stem pattern with a higher timestamp)
+        // must be ignored by `last_frame_in_home`.
+        tokio::fs::write(session_dir.join(".frame-999-1.tmp"), b"partial")
+            .await
+            .unwrap();
+        tokio::fs::write(
+            session_dir.join(".9999999999999-snap-1080x2400.tmp"),
+            b"partial",
+        )
+        .await
+        .unwrap();
+
+        let (latest_path, width, height) = last_frame_in_home(dir.path(), "sess-1")
+            .await
+            .expect("real frame should still be returned");
+        assert_eq!(latest_path, recorded);
+        assert_eq!((width, height), (720, 1600));
+    }
+
+    #[tokio::test]
+    async fn prune_frames_ignores_hidden_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("frames");
+        tokio::fs::create_dir_all(&session_dir).await.unwrap();
+        let hidden_tmp = session_dir.join(".frame-12345-1.tmp");
+        tokio::fs::write(&hidden_tmp, b"in-flight").await.unwrap();
+        for index in 0..PHONE_FRAME_RETENTION + 3 {
+            let path = session_dir.join(format!("{index:013}-snap-720x1600.jpg"));
+            tokio::fs::write(&path, b"x").await.unwrap();
+        }
+
+        prune_frames(&session_dir).await;
+
+        assert!(
+            tokio::fs::try_exists(&hidden_tmp).await.unwrap(),
+            "prune_frames must never delete hidden temp files"
+        );
+        let mut visible = Vec::new();
+        let mut entries = tokio::fs::read_dir(&session_dir).await.unwrap();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                visible.push(name);
+            }
+        }
+        visible.sort();
+        assert_eq!(visible.len(), PHONE_FRAME_RETENTION);
+        assert!(visible[0].starts_with("0000000000003"));
     }
 }
