@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -53,6 +54,11 @@ pub const SCOPED_LAYOUT_LIMIT: usize = 64;
 /// How many runtime authorities may keep an ad-hoc split in
 /// [`DesktopUiStateV1::session_split`].
 pub const SESSION_SPLIT_AUTHORITY_LIMIT: usize = 32;
+/// Hard ceiling for reading `desktop-ui-state.json` from disk. Any larger file
+/// is treated as corrupt state so startup/recovery never allocates unbounded memory.
+pub const MAX_UI_STATE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+static UI_STATE_TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum UiStateError {
@@ -3728,9 +3734,8 @@ impl UiStateStore {
     }
 
     fn load_internal(&self, quarantine_at_ms: Option<i64>) -> Result<UiStateLoad, UiStateError> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        let bytes = match read_bounded_ui_state_bytes(&self.path)? {
+            BoundedUiStateRead::Missing => {
                 return Ok(UiStateLoad {
                     state: DesktopUiStateV1::default(),
                     existed_on_disk: false,
@@ -3738,7 +3743,18 @@ impl UiStateStore {
                     corrupt_backup_path: None,
                 });
             }
-            Err(error) => return Err(error.into()),
+            BoundedUiStateRead::Oversized => {
+                let backup = quarantine_at_ms
+                    .map(|now_ms| self.back_up_corrupt_state(now_ms))
+                    .transpose()?;
+                return Ok(UiStateLoad {
+                    state: DesktopUiStateV1::default(),
+                    existed_on_disk: true,
+                    recovered_corrupt_state: true,
+                    corrupt_backup_path: backup,
+                });
+            }
+            BoundedUiStateRead::Bytes(bytes) => bytes,
         };
         match decode_and_migrate(&bytes) {
             Ok(mut state) => {
@@ -3775,24 +3791,13 @@ impl UiStateStore {
     pub fn save(&self, state: &DesktopUiStateV1) -> Result<(), UiStateError> {
         let mut normalized = state.clone();
         normalized.normalize()?;
-        let bytes = serde_json::to_vec_pretty(&normalized)?;
+        let mut bytes = serde_json::to_vec_pretty(&normalized)?;
+        bytes.push(b'\n');
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let temp_path = self.temp_path();
-        let result = (|| {
-            let mut file = private_create(&temp_path)?;
-            file.write_all(&bytes)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            replace_file(&temp_path, &self.path)?;
-            sync_parent(&self.path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp_path);
-        }
-        result
+        write_atomic_private(&self.path, &bytes)?;
+        Ok(())
     }
 
     /// Copy the versioned UI-state file into an explicit backup directory and
@@ -3810,13 +3815,32 @@ impl UiStateStore {
             self.save(&DesktopUiStateV1::default())?;
         }
         let state = self.load_or_default(now_ms)?.state;
+        if !source.exists() {
+            self.save(&state)?;
+        }
+        let bytes = match read_bounded_ui_state_bytes(&source)? {
+            BoundedUiStateRead::Bytes(bytes) => bytes,
+            BoundedUiStateRead::Missing => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "desktop UI state source file missing during backup",
+                )
+                .into());
+            }
+            BoundedUiStateRead::Oversized => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "desktop UI state source file exceeds maximum size",
+                )
+                .into());
+            }
+        };
         let source_name = source
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or("desktop-ui-state.json");
         let backup = backup_dir.join(format!("{source_name}.backup-{now_ms}.json"));
-        fs::copy(&source, &backup)?;
-        let bytes = fs::read(&backup)?;
+        write_atomic_private(&backup, &bytes)?;
         let checksum = sha256_bytes(&bytes);
         Ok(UiStateBackupMetadata {
             schema: "desktop-ui-state-backup.v2".to_string(),
@@ -3830,16 +3854,6 @@ impl UiStateStore {
             checksum,
             source_schema: state.migration.source_schema,
         })
-    }
-
-    fn temp_path(&self) -> PathBuf {
-        let name = self
-            .path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("desktop-ui-state.json");
-        self.path
-            .with_file_name(format!(".{name}.tmp-{}", std::process::id()))
     }
 
     fn back_up_corrupt_state(&self, now_ms: i64) -> Result<PathBuf, UiStateError> {
@@ -4294,15 +4308,100 @@ fn normalize_split_sizes(sizes: Vec<f32>) -> Vec<f32> {
     sizes
 }
 
-fn private_create(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+enum BoundedUiStateRead {
+    Missing,
+    Oversized,
+    Bytes(Vec<u8>),
+}
+
+fn read_bounded_bytes_from_reader<R: Read>(
+    reader: R,
+    max_bytes: u64,
+) -> io::Result<BoundedUiStateRead> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Ok(BoundedUiStateRead::Oversized);
     }
-    options.open(path)
+    Ok(BoundedUiStateRead::Bytes(bytes))
+}
+
+fn read_bounded_ui_state_bytes(path: &Path) -> io::Result<BoundedUiStateRead> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(BoundedUiStateRead::Missing);
+        }
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "desktop UI state path is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_UI_STATE_FILE_BYTES {
+        return Ok(BoundedUiStateRead::Oversized);
+    }
+    read_bounded_bytes_from_reader(file, MAX_UI_STATE_FILE_BYTES)
+}
+
+fn create_unique_private_sibling_temp(target: &Path) -> io::Result<(PathBuf, File)> {
+    let name = target
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("desktop-ui-state.json");
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = UI_STATE_TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp_path = target.with_file_name(format!(".{name}.tmp-{pid}-{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(error);
+                    }
+                }
+                return Ok((temp_path, file));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique private temporary file",
+    ))
+}
+
+fn write_atomic_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (temp_path, mut file) = create_unique_private_sibling_temp(target)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temp_path, target)?;
+        sync_parent(target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -7685,5 +7784,127 @@ mod tests {
         std::fs::write(&path, serde_json::to_string_pretty(&raw_value).unwrap()).unwrap();
         let legacy = store.load_or_default(4_000).unwrap().state;
         assert!(legacy.bot_live_configs.is_empty());
+    }
+
+    #[test]
+    fn concurrent_atomic_save_and_backup_snapshot_use_private_unique_temps_with_zero_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let handles: Vec<_> = (0..6)
+            .map(|worker| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..8 {
+                        let mut state = DesktopUiStateV1::default();
+                        state.workbench.selected_session_id =
+                            Some(format!("session_{worker}_{iter}"));
+                        store.save(&state).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let loaded = store.load_or_default(5_000).unwrap();
+        assert!(loaded.existed_on_disk);
+        assert!(!loaded.recovered_corrupt_state);
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "saved desktop-ui-state.json must be 0600");
+        }
+
+        let backup_dir = dir.path().join("backups");
+        let meta = store.backup_snapshot(&backup_dir, 9_001).unwrap();
+        let backup_path = backup_dir.join(&meta.backup_file);
+        let backup_bytes = fs::read(&backup_path).unwrap();
+        assert_eq!(meta.size_bytes, backup_bytes.len() as u64);
+        assert_eq!(meta.checksum, sha256_bytes(&backup_bytes));
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "backup snapshot must be 0600");
+        }
+
+        for check_dir in [dir.path(), backup_dir.as_path()] {
+            let leftovers: Vec<String> = fs::read_dir(check_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".tmp-"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "found leftover temp files in {}: {leftovers:?}",
+                check_dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_ui_state_recovers_via_quarantine_without_unbounded_read() {
+        struct CountingReader {
+            remaining: usize,
+            bytes_read: usize,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(b' ');
+                self.remaining -= n;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        {
+            let file = File::create(&path).unwrap();
+            file.set_len(MAX_UI_STATE_FILE_BYTES + 1).unwrap();
+        }
+        let store = UiStateStore::new(&path);
+
+        // Read-only load reports corruption without mutating disk or reading > 32 MiB.
+        let read_only = store.load_read_only().unwrap();
+        assert!(read_only.existed_on_disk);
+        assert!(read_only.recovered_corrupt_state);
+        assert!(read_only.corrupt_backup_path.is_none());
+        assert_eq!(read_only.state, DesktopUiStateV1::default());
+        assert!(path.exists());
+
+        // Quarantine load renames the oversized file aside and recovers defaults.
+        let recovered = store.load_or_default(7_777).unwrap();
+        assert!(recovered.existed_on_disk);
+        assert!(recovered.recovered_corrupt_state);
+        assert!(!path.exists());
+        let quarantined = recovered
+            .corrupt_backup_path
+            .expect("oversized state must be quarantined");
+        assert!(quarantined.exists());
+        assert_eq!(
+            fs::metadata(&quarantined).unwrap().len(),
+            MAX_UI_STATE_FILE_BYTES + 1
+        );
+        assert_eq!(recovered.state, DesktopUiStateV1::default());
+
+        // Streaming reader stops at MAX_UI_STATE_FILE_BYTES + 1 even if a file grows mid-read.
+        let mut reader = CountingReader {
+            remaining: MAX_UI_STATE_FILE_BYTES as usize + 65_536,
+            bytes_read: 0,
+        };
+        let outcome = read_bounded_bytes_from_reader(&mut reader, MAX_UI_STATE_FILE_BYTES).unwrap();
+        assert!(matches!(outcome, BoundedUiStateRead::Oversized));
+        assert_eq!(reader.bytes_read, MAX_UI_STATE_FILE_BYTES as usize + 1);
     }
 }

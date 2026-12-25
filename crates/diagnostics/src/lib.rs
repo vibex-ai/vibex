@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -978,38 +978,9 @@ impl PerformanceBaselineResult {
 }
 
 pub fn run_performance_baseline() -> VibexResult<PerformanceBaselineResult> {
-    let root = performance_baseline_root();
-    match fs::remove_dir_all(&root) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(VibexError::storage(
-                "performance_baseline_cleanup_failed",
-                "failed to clean previous performance baseline fixture",
-            )
-            .with_diagnostic("error", err.to_string()));
-        }
-    }
-    fs::create_dir_all(&root).map_err(|err| {
-        VibexError::storage(
-            "performance_baseline_fixture_create_failed",
-            "failed to create performance baseline fixture root",
-        )
-        .with_diagnostic("error", err.to_string())
-    })?;
-
-    let result = run_performance_baseline_in(&root);
-    match fs::remove_dir_all(&root) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(VibexError::storage(
-                "performance_baseline_cleanup_failed",
-                "failed to remove performance baseline fixture root",
-            )
-            .with_diagnostic("error", err.to_string()));
-        }
-    }
+    let root = BaselineRootGuard::create()?;
+    let result = run_performance_baseline_in(root.path());
+    root.remove()?;
     result
 }
 
@@ -1249,7 +1220,16 @@ fn baseline_file_tree_search(root: &Path) -> VibexResult<PerformanceBaselineChec
 }
 
 fn baseline_git_status(root: &Path) -> VibexResult<PerformanceBaselineCheck> {
-    if hidden_git_command().arg("--version").output().is_err() {
+    let mut version_command = hidden_git_command();
+    version_command.arg("--version");
+    if !matches!(
+        run_bounded_command(
+            &mut version_command,
+            BASELINE_GIT_COMMAND_TIMEOUT,
+            BASELINE_GIT_COMMAND_MAX_OUTPUT_BYTES,
+        ),
+        Ok(output) if output.status.success()
+    ) {
         return Ok(PerformanceBaselineCheck {
             name: "git_status_fixture".to_string(),
             status: PerformanceBaselineCheckStatus::FollowUp,
@@ -1297,6 +1277,17 @@ fn baseline_git_status(root: &Path) -> VibexResult<PerformanceBaselineCheck> {
     })
 }
 
+struct BaselineTerminalGuard<'a> {
+    manager: &'a TerminalManager,
+    terminal_id: vibex_core::TerminalId,
+}
+
+impl Drop for BaselineTerminalGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.manager.kill(&self.terminal_id);
+    }
+}
+
 fn baseline_terminal_buffer(root: &Path) -> VibexResult<PerformanceBaselineCheck> {
     let workspace_root = root.join("terminal-workspace");
     fs::create_dir_all(&workspace_root).map_err(storage_io("terminal_fixture_create_failed"))?;
@@ -1315,6 +1306,10 @@ fn baseline_terminal_buffer(root: &Path) -> VibexResult<PerformanceBaselineCheck
             cols: 80,
         },
     )?;
+    let terminal_guard = BaselineTerminalGuard {
+        manager: &manager,
+        terminal_id: session.id.clone(),
+    };
 
     let started = Instant::now();
     manager.write(&TerminalWriteRequest {
@@ -1332,7 +1327,7 @@ fn baseline_terminal_buffer(root: &Path) -> VibexResult<PerformanceBaselineCheck
         thread::sleep(Duration::from_millis(20));
     }
     let elapsed_ms = elapsed_ms(started);
-    let _ = manager.kill(&session.id);
+    drop(terminal_guard);
 
     let appended_chunks = snapshot.next_sequence.saturating_sub(1) as u64;
     let retained_chunks = snapshot.chunks.len() as u64;
@@ -1359,12 +1354,151 @@ fn baseline_terminal_buffer(root: &Path) -> VibexResult<PerformanceBaselineCheck
     })
 }
 
-fn performance_baseline_root() -> PathBuf {
-    PathBuf::from("target").join("stage0").join(format!(
-        "performance-baseline-{}-{}",
-        std::process::id(),
-        unix_timestamp_ms()
-    ))
+static PERFORMANCE_BASELINE_ROOT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn non_empty_absolute_path(raw: Option<&OsStr>) -> Option<PathBuf> {
+    let value = raw?;
+    if value.is_empty() || value.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
+fn is_existing_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+}
+
+fn performance_baseline_temp_base_from(
+    tmpdir: Option<&OsStr>,
+    home: Option<&OsStr>,
+    fallback: PathBuf,
+) -> PathBuf {
+    if let Some(dir) = non_empty_absolute_path(tmpdir)
+        && dir.is_dir()
+    {
+        return dir;
+    }
+    if let Some(home_dir) = non_empty_absolute_path(home)
+        && is_existing_real_dir(&home_dir)
+    {
+        let home_tmp = home_dir.join("tmp");
+        match fs::symlink_metadata(&home_tmp) {
+            Ok(meta) => {
+                if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+                    return home_tmp;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    builder.mode(0o700);
+                }
+                match builder.create(&home_tmp) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            let _ =
+                                fs::set_permissions(&home_tmp, fs::Permissions::from_mode(0o700));
+                        }
+                        return home_tmp;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        if is_existing_real_dir(&home_tmp) {
+                            return home_tmp;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    fallback
+}
+
+fn performance_baseline_temp_base() -> PathBuf {
+    let tmpdir = std::env::var_os("TMPDIR");
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    performance_baseline_temp_base_from(tmpdir.as_deref(), home.as_deref(), std::env::temp_dir())
+}
+
+struct BaselineRootGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl BaselineRootGuard {
+    fn create_in(base: &Path) -> VibexResult<Self> {
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let seq = PERFORMANCE_BASELINE_ROOT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("vibex-perf-baseline-{pid}-{seq}"));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path: candidate,
+                        armed: true,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(VibexError::storage(
+                        "performance_baseline_fixture_create_failed",
+                        "failed to create performance baseline fixture root",
+                    )
+                    .with_diagnostic("error", err.to_string()));
+                }
+            }
+        }
+        Err(VibexError::storage(
+            "performance_baseline_fixture_create_failed",
+            "failed to allocate unique performance baseline fixture root",
+        ))
+    }
+
+    fn create() -> VibexResult<Self> {
+        let base = performance_baseline_temp_base();
+        Self::create_in(&base)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn remove(mut self) -> VibexResult<()> {
+        self.armed = false;
+        match fs::remove_dir_all(&self.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(VibexError::storage(
+                "performance_baseline_cleanup_failed",
+                "failed to remove performance baseline fixture root",
+            )
+            .with_diagnostic("error", err.to_string())),
+        }
+    }
+}
+
+impl Drop for BaselineRootGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 fn fixture_size(items: impl IntoIterator<Item = (&'static str, u64)>) -> BTreeMap<String, u64> {
@@ -1410,15 +1544,30 @@ pub(crate) fn hidden_git_command() -> Command {
 }
 
 fn run_git_command(repo: &Path, args: &[&str]) -> VibexResult<()> {
-    let output = hidden_git_command()
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|err| {
+    let mut command = hidden_git_command();
+    command.arg("-C").arg(repo).args(args);
+    let output = run_bounded_command(
+        &mut command,
+        BASELINE_GIT_COMMAND_TIMEOUT,
+        BASELINE_GIT_COMMAND_MAX_OUTPUT_BYTES,
+    )
+    .map_err(|err| match err {
+        BoundedCommandError::Spawn(err) => {
             VibexError::process("git_spawn_failed", "failed to spawn git")
                 .with_diagnostic("error", err.to_string())
-        })?;
+        }
+        BoundedCommandError::Wait(err) => {
+            VibexError::process("git_wait_failed", "failed waiting for git fixture command")
+                .with_diagnostic("command", args.join(" "))
+                .with_diagnostic("error", err.to_string())
+        }
+        BoundedCommandError::Timeout(timeout) => VibexError::process(
+            "git_fixture_command_timed_out",
+            "git fixture command timed out",
+        )
+        .with_diagnostic("command", args.join(" "))
+        .with_diagnostic("timeout_ms", timeout.as_millis().to_string()),
+    })?;
     if output.status.success() {
         return Ok(());
     }
@@ -1426,6 +1575,106 @@ fn run_git_command(repo: &Path, args: &[&str]) -> VibexResult<()> {
         VibexError::process("git_fixture_command_failed", "git fixture command failed")
             .with_diagnostic("command", args.join(" ")),
     )
+}
+
+const BASELINE_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const BASELINE_GIT_COMMAND_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct BoundedCommandOutput {
+    status: std::process::ExitStatus,
+    #[allow(dead_code)]
+    stdout: Vec<u8>,
+    #[allow(dead_code)]
+    stderr: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum BoundedCommandError {
+    Spawn(io::Error),
+    Wait(io::Error),
+    Timeout(Duration),
+}
+
+fn drain_bounded_pipe<R: io::Read>(mut pipe: R, max_bytes: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                let remaining = max_bytes.saturating_sub(captured.len());
+                if remaining > 0 {
+                    captured.extend_from_slice(&chunk[..read.min(remaining)]);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+fn run_bounded_command(
+    command: &mut Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(BoundedCommandError::Spawn)?;
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|pipe| thread::spawn(move || drain_bounded_pipe(pipe, max_output_bytes)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|pipe| thread::spawn(move || drain_bounded_pipe(pipe, max_output_bytes)));
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                return Ok(BoundedCommandOutput {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = stdout_handle {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
+                return Err(BoundedCommandError::Timeout(timeout));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = stdout_handle {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
+                return Err(BoundedCommandError::Wait(err));
+            }
+        }
+    }
 }
 
 fn baseline_shell() -> String {
@@ -1690,6 +1939,133 @@ mod tests {
             .output()
             .expect("spawn git --version");
         assert!(output.status.success());
+    }
+
+    #[test]
+    fn performance_baseline_temp_base_and_guard_allocate_private_unique_dirs() {
+        let scratch = std::env::temp_dir().join(format!(
+            "vibex-diagnostics-perf-root-test-{}-{}",
+            std::process::id(),
+            unix_timestamp_ms()
+        ));
+        let explicit_tmpdir = scratch.join("explicit-tmpdir");
+        let fake_home = scratch.join("fake-home");
+        let fallback = scratch.join("fallback");
+        fs::create_dir_all(&explicit_tmpdir).unwrap();
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&fallback).unwrap();
+
+        // 1. Prefers non-empty absolute existing TMPDIR.
+        assert_eq!(
+            performance_baseline_temp_base_from(
+                Some(explicit_tmpdir.as_os_str()),
+                Some(fake_home.as_os_str()),
+                fallback.clone(),
+            ),
+            explicit_tmpdir
+        );
+
+        // 2. Blank, relative, or missing TMPDIR falls back to $HOME/tmp and creates it 0700.
+        let resolved_home_tmp = performance_baseline_temp_base_from(
+            Some(OsStr::new("relative/tmp")),
+            Some(fake_home.as_os_str()),
+            fallback.clone(),
+        );
+        assert_eq!(resolved_home_tmp, fake_home.join("tmp"));
+        assert!(resolved_home_tmp.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::symlink_metadata(&resolved_home_tmp)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "$HOME/tmp created on demand must be 0700");
+        }
+
+        // 3. Symlinked $HOME/tmp is skipped and falls through to fallback.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlink_home = scratch.join("symlink-home");
+            let decoy = scratch.join("decoy-dir");
+            fs::create_dir_all(&symlink_home).unwrap();
+            fs::create_dir_all(&decoy).unwrap();
+            symlink(&decoy, symlink_home.join("tmp")).unwrap();
+            assert_eq!(
+                performance_baseline_temp_base_from(
+                    None,
+                    Some(symlink_home.as_os_str()),
+                    fallback.clone(),
+                ),
+                fallback
+            );
+        }
+
+        // 4. BaselineRootGuard creates unique 0700 dirs under base, never ./target/stage0,
+        //    and removes on Drop.
+        let first = BaselineRootGuard::create_in(&explicit_tmpdir).unwrap();
+        let second = BaselineRootGuard::create_in(&explicit_tmpdir).unwrap();
+        assert_ne!(first.path(), second.path());
+        assert!(first.path().starts_with(&explicit_tmpdir));
+        assert!(
+            !first.path().ends_with("stage0")
+                && !first.path().to_string_lossy().contains("target/stage0")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::symlink_metadata(first.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "baseline fixture root must be 0700");
+        }
+        let first_path = first.path().to_path_buf();
+        drop(first);
+        assert!(
+            !first_path.exists(),
+            "BaselineRootGuard must clean up directory on Drop"
+        );
+        second.remove().unwrap();
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_helper_terminates_hung_commands_and_caps_output() {
+        let mut hung = Command::new("/bin/sh");
+        hung.args(["-c", "exec sleep 30"]);
+        let started = Instant::now();
+        let err = run_bounded_command(
+            &mut hung,
+            Duration::from_millis(150),
+            BASELINE_GIT_COMMAND_MAX_OUTPUT_BYTES,
+        )
+        .expect_err("hung command must time out");
+        assert!(matches!(err, BoundedCommandError::Timeout(_)));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "bounded command took too long to terminate hung process: {:?}",
+            started.elapsed()
+        );
+
+        // Commands emitting more than 64 KiB are drained to EOF without deadlocking
+        // while keeping retained bytes bounded.
+        let mut noisy = Command::new("/bin/sh");
+        noisy.args(["-c", "dd if=/dev/zero bs=1024 count=96 2>/dev/null"]);
+        let output = run_bounded_command(
+            &mut noisy,
+            Duration::from_secs(5),
+            BASELINE_GIT_COMMAND_MAX_OUTPUT_BYTES,
+        )
+        .expect("noisy command should exit cleanly after bounded drain");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), BASELINE_GIT_COMMAND_MAX_OUTPUT_BYTES);
     }
 
     fn temp_db_path(name: &str) -> PathBuf {

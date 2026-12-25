@@ -16,6 +16,8 @@
 //! Everything here is deliberately outside `crates/vibex-tui`: the library is a
 //! client and must not know how to start or reach a runtime.
 
+use std::fs::OpenOptions;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -40,6 +42,161 @@ use vibex_remote_client::{
 use vibex_tui::{SeatKind, YieldSignal};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_CREDENTIAL_FILE_BYTES: u64 = 64 * 1024;
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn read_private_credential_file(path: &Path) -> Result<Option<String>, SeatError> {
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(SeatError::Environment {
+                detail: format!("could not inspect {}: {error}", path.display()),
+            });
+        }
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "refusing to read symlink credential file {}",
+                path.display()
+            ),
+        });
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "refusing to read non-regular credential file {}",
+                path.display()
+            ),
+        });
+    }
+    if sym_meta.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "credential file {} exceeds {} bytes",
+                path.display(),
+                MAX_CREDENTIAL_FILE_BYTES
+            ),
+        });
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(SeatError::Environment {
+                detail: format!("could not read {}: {error}", path.display()),
+            });
+        }
+    };
+    let open_meta = file.metadata().map_err(|error| SeatError::Environment {
+        detail: format!("could not inspect {}: {error}", path.display()),
+    })?;
+    if !open_meta.is_file() {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "refusing to read non-regular credential file {}",
+                path.display()
+            ),
+        });
+    }
+    if open_meta.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "credential file {} exceeds {} bytes",
+                path.display(),
+                MAX_CREDENTIAL_FILE_BYTES
+            ),
+        });
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_CREDENTIAL_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| SeatError::Environment {
+            detail: format!("could not read {}: {error}", path.display()),
+        })?;
+    if bytes.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "credential file {} exceeds {} bytes",
+                path.display(),
+                MAX_CREDENTIAL_FILE_BYTES
+            ),
+        });
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| SeatError::Environment {
+            detail: format!("{} is not valid UTF-8: {error}", path.display()),
+        })
+}
 
 /// Errors that describe an actionable situation rather than a stack trace.
 #[derive(Debug)]
@@ -466,14 +623,8 @@ impl Seat {
     /// Use the credential saved by a previous pairing.
     async fn saved_credential(home: &Path) -> Result<Option<Self>, SeatError> {
         let path = credential_path(home);
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(SeatError::Environment {
-                    detail: format!("could not read {}: {error}", path.display()),
-                });
-            }
+        let Some(raw) = read_private_credential_file(&path)? else {
+            return Ok(None);
         };
         let stored: StoredCredential =
             serde_json::from_str(&raw).map_err(|error| SeatError::Environment {
@@ -943,7 +1094,7 @@ fn application_id(flavour: HomeFlavour) -> &'static str {
 }
 
 fn read_saved_url(path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = read_private_credential_file(path).ok().flatten()?;
     let stored: StoredCredential = serde_json::from_str(&raw).ok()?;
     Some(stored.server_url)
 }
@@ -1626,5 +1777,53 @@ mod tests {
         let text = error.to_string();
         assert!(matches!(error, SeatError::Unreachable { .. }), "{text}");
         assert!(text.contains("127.0.0.1:1"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_credential_file_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, r#"{"serverUrl":"https://127.0.0.1:9999"}"#).unwrap();
+        let link = dir.path().join("tui-credential.json");
+        symlink(&target, &link).unwrap();
+
+        let err = read_private_credential_file(&link).expect_err("symlink must be rejected");
+        assert!(
+            matches!(err, SeatError::Environment { .. }),
+            "expected SeatError::Environment, got {err:?}"
+        );
+        assert!(read_saved_url(&link).is_none());
+    }
+
+    #[test]
+    fn private_credential_file_rejects_oversized_and_handles_missing_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("missing.json");
+        assert!(read_private_credential_file(&missing).unwrap().is_none());
+        assert!(read_saved_url(&missing).is_none());
+
+        let oversized = dir.path().join("oversized.json");
+        std::fs::write(
+            &oversized,
+            vec![b' '; MAX_CREDENTIAL_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        let err = read_private_credential_file(&oversized)
+            .expect_err("oversized credential file must be rejected");
+        assert!(
+            matches!(err, SeatError::Environment { .. }),
+            "expected SeatError::Environment, got {err:?}"
+        );
+        assert!(read_saved_url(&oversized).is_none());
+
+        // A directory at the credential path is also rejected as non-regular.
+        let sub_dir = dir.path().join("dir-credential");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let err = read_private_credential_file(&sub_dir)
+            .expect_err("directory at credential path must be rejected");
+        assert!(matches!(err, SeatError::Environment { .. }));
     }
 }

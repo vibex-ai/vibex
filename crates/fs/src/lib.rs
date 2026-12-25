@@ -37,6 +37,77 @@ pub struct MentionFileEntry {
 static ACTIVE_MUTATIONS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
 static TEMP_FILE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn read_bounded_search_content<R: Read>(reader: R, max_bytes: u64) -> Option<String> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes as usize {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 struct FileMutationGuard {
     paths: Vec<PathBuf>,
 }
@@ -1079,19 +1150,44 @@ impl WorkspaceFileService {
         // The file may have disappeared or changed type since the directory
         // entry was read. Search should skip that entry rather than turning a
         // transient per-file race into a user-visible search failure.
-        let Ok(metadata) = fs::symlink_metadata(path) else {
+        let Ok(sym_meta) = fs::symlink_metadata(path) else {
             return Ok(());
         };
-        if !metadata.file_type().is_file() {
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
             return Ok(());
         }
-        if metadata.len() > DEFAULT_MAX_READ_BYTES
+        if sym_meta.len() > DEFAULT_MAX_READ_BYTES
             || preview_kind(path) == FilePreviewKind::Image
             || binary_preview_kind(path)
         {
             return Ok(());
         }
-        let Ok(content) = fs::read_to_string(path) else {
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(unix_o_nofollow_flag());
+        }
+        let Ok(file) = options.open(path) else {
+            return Ok(());
+        };
+        let Ok(open_meta) = file.metadata() else {
+            return Ok(());
+        };
+        if !open_meta.is_file() || open_meta.len() > DEFAULT_MAX_READ_BYTES {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if open_meta.dev() != sym_meta.dev() || open_meta.ino() != sym_meta.ino() {
+                return Ok(());
+            }
+        }
+
+        let Some(content) = read_bounded_search_content(file, DEFAULT_MAX_READ_BYTES) else {
             return Ok(());
         };
         for (index, line) in content.lines().enumerate() {
@@ -3154,6 +3250,107 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path == "node_modules/deep.js" && entry.ignored)
         );
+        cleanup(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_search_skips_symlinks_pointing_outside_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("search-symlink-workspace");
+        let outside = temp_root("search-symlink-outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_secret = outside.join("secret.txt");
+        fs::write(&outside_secret, "shared_needle outside_secret_token\n").unwrap();
+        fs::write(root.join("inside.txt"), "shared_needle inside_ok\n").unwrap();
+        let link_path = root.join("outside-link.txt");
+        symlink(&outside_secret, &link_path).unwrap();
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+        let req = search_req(workspace_id, "shared_needle", true, Some(10));
+        let hits = service.search(&req).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "inside.txt");
+
+        // Directly calling `search_file_content` on a symlink must also skip it
+        // without following the symlink to read outside target contents.
+        let matcher = FileSearchMatcher::new(&req).unwrap();
+        let mut direct_hits = Vec::new();
+        service
+            .search_file_content(&link_path, &matcher, 10, &mut direct_hits)
+            .unwrap();
+        assert!(
+            direct_hits.is_empty(),
+            "search_file_content must skip symlinks instead of reading target contents"
+        );
+
+        cleanup(root);
+        cleanup(outside);
+    }
+
+    #[test]
+    fn content_search_skips_oversized_files_and_bounds_streaming_reads() {
+        struct CountingReader {
+            remaining: usize,
+            bytes_read: usize,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(b'a');
+                self.remaining -= n;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        let root = temp_root("search-oversized-file");
+        fs::create_dir_all(&root).unwrap();
+
+        let needle = b"needle_hit\n";
+        let mut exact_bytes = vec![b'x'; DEFAULT_MAX_READ_BYTES as usize - needle.len()];
+        exact_bytes.extend_from_slice(needle);
+        assert_eq!(exact_bytes.len() as u64, DEFAULT_MAX_READ_BYTES);
+        fs::write(root.join("exact.txt"), &exact_bytes).unwrap();
+
+        let mut oversized_bytes = Vec::with_capacity(DEFAULT_MAX_READ_BYTES as usize + 64);
+        oversized_bytes.extend_from_slice(needle);
+        oversized_bytes.resize(DEFAULT_MAX_READ_BYTES as usize + 64, b'y');
+        fs::write(root.join("oversized.txt"), &oversized_bytes).unwrap();
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+        let hits = service
+            .search(&search_req(workspace_id, "needle_hit", true, Some(10)))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "exact.txt");
+
+        // Even if a file grows past DEFAULT_MAX_READ_BYTES mid-read, the bounded
+        // reader stops at DEFAULT_MAX_READ_BYTES + 1 bytes and returns None.
+        let mut growing = CountingReader {
+            remaining: DEFAULT_MAX_READ_BYTES as usize + 8192,
+            bytes_read: 0,
+        };
+        assert!(read_bounded_search_content(&mut growing, DEFAULT_MAX_READ_BYTES).is_none());
+        assert_eq!(growing.bytes_read, DEFAULT_MAX_READ_BYTES as usize + 1);
+
+        let mut at_limit = CountingReader {
+            remaining: DEFAULT_MAX_READ_BYTES as usize,
+            bytes_read: 0,
+        };
+        let exact = read_bounded_search_content(&mut at_limit, DEFAULT_MAX_READ_BYTES)
+            .expect("content at exact limit should succeed");
+        assert_eq!(exact.len(), DEFAULT_MAX_READ_BYTES as usize);
+        assert_eq!(at_limit.bytes_read, DEFAULT_MAX_READ_BYTES as usize);
+
         cleanup(root);
     }
 

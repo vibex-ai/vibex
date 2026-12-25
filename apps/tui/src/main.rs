@@ -367,16 +367,34 @@ fn remote_restart_args(arguments: &[String]) -> Vec<String> {
     args
 }
 
-/// Restart this client so it resolves its seat again, preferring the home.
-///
-/// `--local` is deliberately not used: the reader answered an offer that was
-/// true when it was drawn, and a runtime that has started again since then must
-/// leave them with a working client rather than a refusal.
-fn restart_as_authority(arguments: &[String]) -> Result<ExitCode, Failure> {
-    let executable = std::env::current_exe()
+fn resolve_restart_executable(
+    appimage_env: Option<std::ffi::OsString>,
+    current_exe: std::path::PathBuf,
+) -> std::path::PathBuf {
+    if let Some(raw) = appimage_env
+        && !raw.is_empty()
+        && raw.to_str().is_none_or(|text| !text.trim().is_empty())
+    {
+        let candidate = std::path::PathBuf::from(raw);
+        if candidate.is_absolute() && candidate.is_file() {
+            return candidate;
+        }
+    }
+    current_exe
+}
+
+fn build_restart_command(executable: &std::path::Path, args: &[String]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(executable);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut cmd);
+    cmd.args(args);
+    cmd
+}
+
+fn restart_with_args(args: Vec<String>) -> Result<ExitCode, Failure> {
+    let current_exe = std::env::current_exe()
         .map_err(|error| Failure::Message(format!("could not find this executable: {error}")))?;
-    let status = std::process::Command::new(executable)
-        .args(authority_restart_args(arguments))
+    let executable = resolve_restart_executable(std::env::var_os("APPIMAGE"), current_exe);
+    let status = build_restart_command(&executable, &args)
         .status()
         .map_err(|error| Failure::Message(format!("could not restart the client: {error}")))?;
     Ok(if status.success() {
@@ -386,20 +404,19 @@ fn restart_as_authority(arguments: &[String]) -> Result<ExitCode, Failure> {
     })
 }
 
+/// Restart this client so it resolves its seat again, preferring the home.
+///
+/// `--local` is deliberately not used: the reader answered an offer that was
+/// true when it was drawn, and a runtime that has started again since then must
+/// leave them with a working client rather than a refusal.
+fn restart_as_authority(arguments: &[String]) -> Result<ExitCode, Failure> {
+    restart_with_args(authority_restart_args(arguments))
+}
+
 /// Restart this client in remote-attach mode after yielding authority of the
 /// home to a successor runtime.
 fn restart_as_remote(arguments: &[String]) -> Result<ExitCode, Failure> {
-    let executable = std::env::current_exe()
-        .map_err(|error| Failure::Message(format!("could not find this executable: {error}")))?;
-    let status = std::process::Command::new(executable)
-        .args(remote_restart_args(arguments))
-        .status()
-        .map_err(|error| Failure::Message(format!("could not restart the client: {error}")))?;
-    Ok(if status.success() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    restart_with_args(remote_restart_args(arguments))
 }
 
 fn usage() -> String {
@@ -632,5 +649,117 @@ mod tests {
             !offer.is_available(),
             "dropped HomeWatchGuard must not continue polling the home lock"
         );
+    }
+
+    #[test]
+    fn resolve_restart_executable_prefers_valid_absolute_appimage_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let appimage = dir.path().join("Vibex.AppImage");
+        std::fs::write(&appimage, b"appimage").unwrap();
+        let dir_candidate = dir.path().join("appimage-dir");
+        std::fs::create_dir_all(&dir_candidate).unwrap();
+        let current_exe = dir.path().join("usr/bin/vibex");
+
+        assert_eq!(
+            resolve_restart_executable(
+                Some(appimage.clone().into_os_string()),
+                current_exe.clone()
+            ),
+            appimage
+        );
+        assert_eq!(
+            resolve_restart_executable(None, current_exe.clone()),
+            current_exe
+        );
+        assert_eq!(
+            resolve_restart_executable(Some(std::ffi::OsString::new()), current_exe.clone()),
+            current_exe
+        );
+        assert_eq!(
+            resolve_restart_executable(Some(std::ffi::OsString::from("   ")), current_exe.clone()),
+            current_exe
+        );
+        assert_eq!(
+            resolve_restart_executable(
+                Some(std::ffi::OsString::from("relative/Vibex.AppImage")),
+                current_exe.clone()
+            ),
+            current_exe
+        );
+        assert_eq!(
+            resolve_restart_executable(
+                Some(dir.path().join("missing.AppImage").into_os_string()),
+                current_exe.clone()
+            ),
+            current_exe
+        );
+        assert_eq!(
+            resolve_restart_executable(Some(dir_candidate.into_os_string()), current_exe.clone()),
+            current_exe
+        );
+    }
+
+    #[test]
+    fn restart_command_sanitizes_inherited_appimage_environment() {
+        let source = include_str!("main.rs");
+        let body = source
+            .split("fn build_restart_command(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn restart_with_args").next())
+            .expect("build_restart_command body");
+        assert!(
+            body.contains(
+                "vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut cmd)"
+            ),
+            "build_restart_command must sanitize inherited AppImage environment"
+        );
+
+        let exe = std::path::Path::new("/opt/vibex/Vibex.AppImage");
+        let args = authority_restart_args(&["tui".to_string(), "--remote".to_string()]);
+        let mut cmd = build_restart_command(exe, &args);
+        assert_eq!(cmd.get_program(), exe.as_os_str());
+        let actual_args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            actual_args,
+            vec![
+                std::ffi::OsStr::new("tui"),
+                std::ffi::OsStr::new("--take-over")
+            ]
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::collections::BTreeMap;
+            use std::ffi::{OsStr, OsString};
+            use std::path::Path;
+
+            let app_dir = Path::new("/tmp/.mount_vibex-tui-test");
+            let inherited = BTreeMap::from([
+                (
+                    "PATH",
+                    OsString::from("/tmp/.mount_vibex-tui-test/usr/bin:/usr/bin"),
+                ),
+                (
+                    "LD_LIBRARY_PATH",
+                    OsString::from("/tmp/.mount_vibex-tui-test/usr/lib:/opt/host/lib"),
+                ),
+            ]);
+            vibex_core::process_environment::sanitize_appimage_environment(
+                &mut cmd,
+                app_dir,
+                |key| inherited.get(key).cloned(),
+            );
+            let envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+            assert_eq!(
+                envs.get(OsStr::new("PATH")),
+                Some(&Some(OsStr::new("/usr/bin")))
+            );
+            assert_eq!(
+                envs.get(OsStr::new("LD_LIBRARY_PATH")),
+                Some(&Some(OsStr::new("/opt/host/lib")))
+            );
+            assert_eq!(envs.get(OsStr::new("APPIMAGE")), Some(&None));
+            assert_eq!(envs.get(OsStr::new("APPDIR")), Some(&None));
+        }
     }
 }

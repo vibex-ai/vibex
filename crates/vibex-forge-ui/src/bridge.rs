@@ -726,27 +726,99 @@ impl ForgeHubBridge {
     pub fn push_snapshot(&self, snapshot: ForgeHubSnapshot) {
         self.reduced_motion
             .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = snapshot.clone();
-        }
-        if let Ok(mut subs) = self.snapshot_subs.lock() {
-            subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
-        }
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
+        let mut subs = self.snapshot_subs.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
     }
 
     pub fn latest_snapshot(&self) -> ForgeHubSnapshot {
-        self.latest.lock().map(|g| g.clone()).unwrap_or_default()
+        self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn subscribe_snapshots(&self) -> UnboundedReceiver<ForgeHubSnapshot> {
         let (tx, rx) = mpsc::unbounded();
-        if let Ok(mut subs) = self.snapshot_subs.lock() {
-            subs.push(tx);
-        }
+        let mut subs = self.snapshot_subs.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|s| !s.is_closed());
+        subs.push(tx);
         rx
     }
 
     pub fn send(&self, cmd: ForgeHubCommand) {
         let _ = self.command_tx.unbounded_send(cmd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forge_hub_bridge_recovers_from_poisoned_mutexes() {
+        let mut initial = ForgeHubSnapshot::default();
+        initial.appearance.reduced_motion = true;
+        let (bridge, _cmd_rx) = ForgeHubBridge::new(initial);
+
+        let poison_latest = Arc::clone(&bridge);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_latest.latest.lock().unwrap();
+            panic!("poison latest mutex");
+        })
+        .join();
+        assert!(bridge.latest.is_poisoned());
+
+        let poison_subs = Arc::clone(&bridge);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_subs.snapshot_subs.lock().unwrap();
+            panic!("poison snapshot_subs mutex");
+        })
+        .join();
+        assert!(bridge.snapshot_subs.is_poisoned());
+
+        // Reading latest_snapshot recovers the stored snapshot instead of falling back to default.
+        assert!(bridge.latest_snapshot().appearance.reduced_motion);
+
+        // Subscribing and pushing continue to work across poisoned mutexes.
+        let mut rx = bridge.subscribe_snapshots();
+        let mut updated = ForgeHubSnapshot::default();
+        updated.revision = 42;
+        updated.appearance.reduced_motion = false;
+        updated.notice_message = Some("recovered".to_string());
+        bridge.push_snapshot(updated);
+
+        let latest = bridge.latest_snapshot();
+        assert_eq!(latest.revision, 42);
+        assert!(!latest.appearance.reduced_motion);
+        assert_eq!(latest.notice_message.as_deref(), Some("recovered"));
+
+        let delivered = rx
+            .try_recv()
+            .expect("subscriber should receive snapshot after poison recovery");
+        assert_eq!(delivered.revision, 42);
+        assert_eq!(delivered.notice_message.as_deref(), Some("recovered"));
+    }
+
+    #[test]
+    fn subscribe_snapshots_prunes_closed_subscribers() {
+        let (bridge, _cmd_rx) = ForgeHubBridge::new(ForgeHubSnapshot::default());
+
+        for _ in 0..5 {
+            let rx = bridge.subscribe_snapshots();
+            drop(rx);
+        }
+
+        let live_rx = bridge.subscribe_snapshots();
+        let subs_len = bridge
+            .snapshot_subs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert_eq!(
+            subs_len, 1,
+            "subscribe_snapshots must prune closed subscribers before adding a new one"
+        );
+        drop(live_rx);
     }
 }
