@@ -255,15 +255,15 @@ const GENERIC_AGENT_CLONE_SPECS: &[GenericAgentCloneSpec] = &[
     },
     GenericAgentCloneSpec {
         agent_id: "qoder",
-        env_key: "QODER_HOME",
+        env_key: "QODER_CONFIG_DIR",
         default_relative: &[".qoder"],
-        sessions_subdir: "sessions",
+        sessions_subdir: "projects",
     },
     GenericAgentCloneSpec {
         agent_id: "qoder-cn",
-        env_key: "QODER_CN_HOME",
-        default_relative: &[".qodercn"],
-        sessions_subdir: "sessions",
+        env_key: "QODERCN_CONFIG_DIR",
+        default_relative: &[".qoder-cn"],
+        sessions_subdir: "projects",
     },
     GenericAgentCloneSpec {
         agent_id: "codewhale",
@@ -3768,6 +3768,58 @@ fn find_generic_session_entry(
     None
 }
 
+fn generic_agent_export_dirs(
+    spec: &GenericAgentCloneSpec,
+    db_path: &Path,
+    workspace_root: &Path,
+    profile: Option<&ProviderProfile>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+
+    let primary_homes = private_home_candidates(
+        db_path,
+        workspace_root,
+        profile,
+        spec.env_key,
+        spec.default_relative,
+        true,
+    );
+    for home in &primary_homes {
+        push_unique(home.join(spec.sessions_subdir));
+    }
+
+    // Legacy fallback for `qoder` and `qoder-cn` sessions created under older
+    // `QODER_HOME` / `QODER_CN_HOME`, `~/.qodercn`, or `sessions/` paths.
+    let legacy: Option<(&str, &[&str])> = match spec.agent_id {
+        "qoder" => Some(("QODER_HOME", &[".qoder"])),
+        "qoder-cn" => Some(("QODER_CN_HOME", &[".qodercn"])),
+        _ => None,
+    };
+    if let Some((legacy_env_key, legacy_default_relative)) = legacy {
+        for home in &primary_homes {
+            push_unique(home.join("sessions"));
+        }
+        for home in private_home_candidates(
+            db_path,
+            workspace_root,
+            profile,
+            legacy_env_key,
+            legacy_default_relative,
+            true,
+        ) {
+            push_unique(home.join("projects"));
+            push_unique(home.join("sessions"));
+        }
+    }
+
+    dirs
+}
+
 fn export_generic_agent(
     spec: &GenericAgentCloneSpec,
     db_path: &Path,
@@ -3775,15 +3827,7 @@ fn export_generic_agent(
     workspace_root: &Path,
     profile: Option<&ProviderProfile>,
 ) -> ExportOutcome {
-    for home in private_home_candidates(
-        db_path,
-        workspace_root,
-        profile,
-        spec.env_key,
-        spec.default_relative,
-        true,
-    ) {
-        let sessions_dir = home.join(spec.sessions_subdir);
+    for sessions_dir in generic_agent_export_dirs(spec, db_path, workspace_root, profile) {
         let Some((entry_path, is_directory)) =
             find_generic_session_entry(&sessions_dir, native_session_id)
         else {
@@ -4005,7 +4049,13 @@ fn import_generic_agent(
         } else {
             "jsonl"
         };
-        let target_file = sessions_dir.join(format!("{new_session_id}.{safe_ext}"));
+        let target_file = if spec.sessions_subdir == "projects" {
+            sessions_dir
+                .join(path_alnum_dash_slug(target_workspace_root))
+                .join(format!("{new_session_id}.{safe_ext}"))
+        } else {
+            sessions_dir.join(format!("{new_session_id}.{safe_ext}"))
+        };
         write_file_atomic(&target_file, &rewritten)?;
     }
 
@@ -4146,6 +4196,134 @@ mod tests {
         .unwrap();
         assert_eq!(restored_json["sessionId"], new_trae_id);
         assert_eq!(restored_json["cwd"], dst_ws.to_str().unwrap());
+    }
+
+    #[test]
+    fn qoder_and_qoder_cn_roundtrip_claude_compatible_projects_layout() {
+        let qoder_spec = generic_agent_clone_spec("qoder").expect("qoder spec");
+        assert_eq!(qoder_spec.env_key, "QODER_CONFIG_DIR");
+        assert_eq!(qoder_spec.default_relative, &[".qoder"]);
+        assert_eq!(qoder_spec.sessions_subdir, "projects");
+
+        let qoder_cn_spec = generic_agent_clone_spec("qoder-cn").expect("qoder-cn spec");
+        assert_eq!(qoder_cn_spec.env_key, "QODERCN_CONFIG_DIR");
+        assert_eq!(qoder_cn_spec.default_relative, &[".qoder-cn"]);
+        assert_eq!(qoder_cn_spec.sessions_subdir, "projects");
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let src_ws = dir.path().join("src-ws");
+        let dst_ws = dir.path().join("dst-ws");
+        let src_slug = path_alnum_dash_slug(src_ws.to_str().unwrap());
+        let dst_slug = path_alnum_dash_slug(dst_ws.to_str().unwrap());
+
+        for (agent_id, env_key, legacy_env_key) in [
+            ("qoder", "QODER_CONFIG_DIR", "QODER_HOME"),
+            ("qoder-cn", "QODERCN_CONFIG_DIR", "QODER_CN_HOME"),
+        ] {
+            let src_home = dir.path().join(format!("src-{agent_id}"));
+            let dst_home = dir.path().join(format!("dst-{agent_id}"));
+            let sid = Uuid::new_v4().to_string();
+            let src_file = src_home
+                .join("projects")
+                .join(&src_slug)
+                .join(format!("{sid}.jsonl"));
+            let jsonl = format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "user",
+                    "sessionId": sid,
+                    "cwd": src_ws.to_str().unwrap(),
+                    "message": { "role": "user", "content": format!("hello {agent_id}") }
+                }),
+                json!({
+                    "type": "assistant",
+                    "sessionId": sid,
+                    "cwd": src_ws.to_str().unwrap(),
+                    "message": { "role": "assistant", "content": "hi" }
+                }),
+            );
+            write_file_atomic(&src_file, jsonl.as_bytes()).unwrap();
+
+            let new_id = roundtrip_expect_payload(
+                &db_path,
+                agent_id,
+                &sid,
+                &src_ws,
+                &dst_ws,
+                &profile_with_env(agent_id, env_key, &src_home),
+                &profile_with_env(agent_id, env_key, &dst_home),
+            );
+            assert_ne!(new_id, sid);
+
+            let dst_file = dst_home
+                .join("projects")
+                .join(&dst_slug)
+                .join(format!("{new_id}.jsonl"));
+            assert!(
+                dst_file.is_file(),
+                "expected {agent_id} import at {}",
+                dst_file.display()
+            );
+            let restored = fs::read_to_string(&dst_file).unwrap();
+            let lines: Vec<Value> = restored
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(lines.len(), 2);
+            for line in lines {
+                assert_eq!(line["sessionId"], new_id);
+                assert_eq!(line["cwd"], dst_ws.to_str().unwrap());
+            }
+
+            // Legacy fallback: sessions saved under old `QODER_HOME`/`QODER_CN_HOME`
+            // `sessions/<sid>.jsonl` still export and import into `projects/<dst-slug>/`.
+            let legacy_src_home = dir.path().join(format!("legacy-src-{agent_id}"));
+            let legacy_dst_home = dir.path().join(format!("legacy-dst-{agent_id}"));
+            let legacy_sid = Uuid::new_v4().to_string();
+            let legacy_file = legacy_src_home
+                .join("sessions")
+                .join(format!("{legacy_sid}.jsonl"));
+            let legacy_jsonl = format!(
+                "{}\n",
+                json!({
+                    "type": "user",
+                    "sessionId": legacy_sid,
+                    "cwd": src_ws.to_str().unwrap(),
+                    "message": { "role": "user", "content": "legacy session" }
+                })
+            );
+            write_file_atomic(&legacy_file, legacy_jsonl.as_bytes()).unwrap();
+
+            let migrated_id = roundtrip_expect_payload(
+                &db_path,
+                agent_id,
+                &legacy_sid,
+                &src_ws,
+                &dst_ws,
+                &profile_with_env(agent_id, legacy_env_key, &legacy_src_home),
+                &profile_with_env(agent_id, env_key, &legacy_dst_home),
+            );
+            let migrated_file = legacy_dst_home
+                .join("projects")
+                .join(&dst_slug)
+                .join(format!("{migrated_id}.jsonl"));
+            assert!(
+                migrated_file.is_file(),
+                "expected legacy {agent_id} import at {}",
+                migrated_file.display()
+            );
+            let migrated_line: Value = serde_json::from_str(
+                fs::read_to_string(&migrated_file)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(migrated_line["sessionId"], migrated_id);
+            assert_eq!(migrated_line["cwd"], dst_ws.to_str().unwrap());
+        }
     }
 
     fn roundtrip_expect_payload(

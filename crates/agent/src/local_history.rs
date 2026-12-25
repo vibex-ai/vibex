@@ -30,6 +30,9 @@ const MAX_DIAGNOSTICS: usize = 64;
 const MAX_TITLE_CHARS: usize = 240;
 const MAX_TEXT_CHARS: usize = 100_000;
 const MAX_TOOL_SUMMARY_CHARS: usize = 4_000;
+const MAX_SUMMARY_CACHE_ENTRIES: usize = 16_384;
+const MAX_LOCATOR_CACHE_ENTRIES: usize = 32_768;
+const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct LocalHistorySourceRoot {
@@ -118,14 +121,118 @@ struct ScanBatch {
     diagnostics: Vec<LocalHistoryScanDiagnostic>,
 }
 
-fn summary_cache() -> &'static Mutex<HashMap<SummaryCacheKey, CachedSummary>> {
-    static CACHE: OnceLock<Mutex<HashMap<SummaryCacheKey, CachedSummary>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
-fn locator_cache() -> &'static Mutex<HashMap<LocatorKey, LocalHistoryLocator>> {
-    static CACHE: OnceLock<Mutex<HashMap<LocatorKey, LocalHistoryLocator>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Fixed-capacity LRU cache with O(1) lookup, refresh, and incremental tail eviction.
+struct BoundedLruCache<K, V> {
+    max_entries: usize,
+    nodes: Vec<LruNode<K, V>>,
+    index: HashMap<K, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedLruCache<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            nodes: Vec::new(),
+            index: HashMap::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &K) -> bool {
+        self.index.contains_key(key)
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if let Some(prev_idx) = prev {
+            self.nodes[prev_idx].next = next;
+        }
+        if let Some(next_idx) = next {
+            self.nodes[next_idx].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = self.head;
+        if let Some(old_head) = self.head {
+            self.nodes[old_head].prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let &idx = self.index.get(key)?;
+        self.move_to_front(idx);
+        Some(&self.nodes[idx].value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(&idx) = self.index.get(&key) {
+            self.nodes[idx].value = value;
+            self.move_to_front(idx);
+            return;
+        }
+        if self.nodes.len() < self.max_entries {
+            let idx = self.nodes.len();
+            let old_head = self.head;
+            self.nodes.push(LruNode {
+                key: key.clone(),
+                value,
+                prev: None,
+                next: old_head,
+            });
+            if let Some(head_idx) = old_head {
+                self.nodes[head_idx].prev = Some(idx);
+            } else {
+                self.tail = Some(idx);
+            }
+            self.head = Some(idx);
+            self.index.insert(key, idx);
+        } else if let Some(evict_idx) = self.tail {
+            let old_key = std::mem::replace(&mut self.nodes[evict_idx].key, key.clone());
+            self.nodes[evict_idx].value = value;
+            self.index.remove(&old_key);
+            self.index.insert(key, evict_idx);
+            self.move_to_front(evict_idx);
+        }
+    }
+}
+
+fn summary_cache() -> &'static Mutex<BoundedLruCache<SummaryCacheKey, CachedSummary>> {
+    static CACHE: OnceLock<Mutex<BoundedLruCache<SummaryCacheKey, CachedSummary>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedLruCache::new(MAX_SUMMARY_CACHE_ENTRIES)))
+}
+
+fn locator_cache() -> &'static Mutex<BoundedLruCache<LocatorKey, LocalHistoryLocator>> {
+    static CACHE: OnceLock<Mutex<BoundedLruCache<LocatorKey, LocalHistoryLocator>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedLruCache::new(MAX_LOCATOR_CACHE_ENTRIES)))
 }
 
 fn fingerprint(path: &Path) -> Option<Fingerprint> {
@@ -167,7 +274,7 @@ fn cached_file_summary(
     };
     let before = fingerprint(path);
     if let Some(before) = before
-        && let Ok(cache) = summary_cache().lock()
+        && let Ok(mut cache) = summary_cache().lock()
         && let Some(cached) = cache
             .get(&key)
             .filter(|cached| cached.fingerprint == before)
@@ -569,14 +676,90 @@ fn is_jsonl(path: &Path) -> bool {
     path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
 }
 
-fn for_each_jsonl(path: &Path, mut visit: impl FnMut(Value)) -> Result<(), String> {
+fn for_each_jsonl(path: &Path, visit: impl FnMut(Value)) -> Result<(), String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|error| error.to_string())?;
-        if let Ok(value) = serde_json::from_str::<Value>(&line) {
-            visit(value);
+    for_each_jsonl_bounded(BufReader::new(file), MAX_JSONL_LINE_BYTES, visit)
+}
+
+fn for_each_jsonl_bounded<R: BufRead>(
+    mut reader: R,
+    max_line_bytes: usize,
+    mut visit: impl FnMut(Value),
+) -> Result<(), String> {
+    const RETAINED_BUF_CAP: usize = 64 * 1024;
+    let mut line_buf = Vec::new();
+    let mut discarding = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if available.is_empty() {
+            if !discarding && !line_buf.is_empty() {
+                if line_buf.last() == Some(&b'\r') {
+                    line_buf.pop();
+                }
+                if let Ok(value) = serde_json::from_slice::<Value>(&line_buf) {
+                    visit(value);
+                }
+            }
+            break;
         }
+
+        let mut offset = 0;
+        while offset < available.len() {
+            let remaining = &available[offset..];
+            let (chunk, found_newline) = match remaining.iter().position(|&byte| byte == b'\n') {
+                Some(pos) => (&remaining[..pos], true),
+                None => (remaining, false),
+            };
+            let advance = if found_newline {
+                chunk.len() + 1
+            } else {
+                chunk.len()
+            };
+
+            if !discarding {
+                let content = if found_newline && chunk.ends_with(b"\r") {
+                    &chunk[..chunk.len() - 1]
+                } else {
+                    chunk
+                };
+                if line_buf.len().saturating_add(content.len()) > max_line_bytes {
+                    discarding = true;
+                    line_buf.clear();
+                    if line_buf.capacity() > RETAINED_BUF_CAP {
+                        line_buf.shrink_to(RETAINED_BUF_CAP);
+                    }
+                } else {
+                    line_buf.extend_from_slice(content);
+                }
+            }
+
+            if found_newline {
+                if !discarding {
+                    if line_buf.last() == Some(&b'\r') {
+                        line_buf.pop();
+                    }
+                    if !line_buf.is_empty()
+                        && let Ok(value) = serde_json::from_slice::<Value>(&line_buf)
+                    {
+                        visit(value);
+                    }
+                }
+                line_buf.clear();
+                discarding = false;
+            }
+
+            offset += advance;
+        }
+
+        let consumed = available.len();
+        reader.consume(consumed);
     }
+
     Ok(())
 }
 
@@ -6034,7 +6217,7 @@ pub fn materialize_local_history_from(
     let locator = locator_cache()
         .lock()
         .ok()
-        .and_then(|cache| cache.get(&key).cloned())
+        .and_then(|mut cache| cache.get(&key).cloned())
         .or_else(|| {
             // This path is used only when a caller did not come from the
             // picker. It still runs the source-specific scanner and never falls
@@ -8567,5 +8750,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bounded_lru_cache_evicts_least_recently_used_and_retains_hot_entries() {
+        let mut cache = BoundedLruCache::new(3);
+        cache.insert("a", 1);
+        cache.insert("b", 2);
+        cache.insert("c", 3);
+        assert_eq!(cache.len(), 3);
+
+        // Touching "a" makes it the most recently used, so "b" is now LRU.
+        assert_eq!(cache.get(&"a"), Some(&1));
+        cache.insert("d", 4);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.contains_key(&"a"));
+        assert!(!cache.contains_key(&"b"));
+        assert!(cache.contains_key(&"c"));
+        assert!(cache.contains_key(&"d"));
+
+        // Re-inserting "c" refreshes its recency and updates its value, making "a" LRU.
+        cache.insert("c", 30);
+        assert_eq!(cache.get(&"c"), Some(&30));
+        cache.insert("e", 5);
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains_key(&"a"));
+        assert!(cache.contains_key(&"c"));
+        assert!(cache.contains_key(&"d"));
+        assert!(cache.contains_key(&"e"));
+
+        // Capacity 1 replaces cleanly without corrupting head/tail links.
+        let mut single = BoundedLruCache::new(1);
+        single.insert("x", 10);
+        single.insert("y", 20);
+        assert_eq!(single.len(), 1);
+        assert!(!single.contains_key(&"x"));
+        assert_eq!(single.get(&"y"), Some(&20));
+    }
+
+    #[test]
+    fn for_each_jsonl_bounded_skips_oversized_lines_and_parses_surrounding_records() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(br#"{"seq":1,"text":"before"}"#);
+        payload.push(b'\n');
+        // Oversized valid JSON line exceeding the 128-byte cap across many BufReader chunks.
+        payload.extend_from_slice(br#"{"seq":99,"blob":""#);
+        payload.extend(std::iter::repeat_n(b'x', 4_096));
+        payload.extend_from_slice(br#""}"#);
+        payload.push(b'\n');
+        // Valid CRLF line immediately after the oversized line.
+        payload.extend_from_slice(br#"{"seq":2,"text":"after-crlf"}"#);
+        payload.extend_from_slice(b"\r\n");
+        // Oversized binary/non-UTF-8 line must also drain safely without erroring.
+        payload.extend(std::iter::repeat_n(0xFFu8, 1_024));
+        payload.push(b'\n');
+        // Final valid line at EOF with no trailing newline.
+        payload.extend_from_slice(br#"{"seq":3,"text":"eof"}"#);
+
+        let reader = BufReader::with_capacity(32, std::io::Cursor::new(payload));
+        let mut seqs = Vec::new();
+        for_each_jsonl_bounded(reader, 128, |value| {
+            if let Some(seq) = value.get("seq").and_then(Value::as_i64) {
+                seqs.push(seq);
+            }
+        })
+        .expect("bounded JSONL reader succeeds");
+        assert_eq!(seqs, vec![1, 2, 3]);
+
+        // An oversized line with no trailing newline at EOF is discarded cleanly.
+        let mut eof_oversized = Vec::new();
+        eof_oversized.extend_from_slice(br#"{"seq":10}"#);
+        eof_oversized.push(b'\n');
+        eof_oversized.extend(std::iter::repeat_n(b'a', 512));
+        let mut eof_seqs = Vec::new();
+        for_each_jsonl_bounded(
+            BufReader::with_capacity(16, std::io::Cursor::new(eof_oversized)),
+            64,
+            |value| {
+                if let Some(seq) = value.get("seq").and_then(Value::as_i64) {
+                    eof_seqs.push(seq);
+                }
+            },
+        )
+        .expect("oversized EOF line does not error");
+        assert_eq!(eof_seqs, vec![10]);
     }
 }

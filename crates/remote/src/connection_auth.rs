@@ -71,6 +71,11 @@ pub(crate) const READ_AUDIT_WINDOW_MS: i64 = 60_000;
 /// were admitted at the boundary are still in it.
 const READ_AUDIT_FLUSH_DELAY_MS: i64 = 1_000;
 
+/// Number of entries in `device_epochs` at which inserting a new device
+/// opportunistically prunes any zero-receiver senders left behind by detached
+/// external `watch::Receiver` clones.
+const DEVICE_EPOCHS_PRUNE_THRESHOLD: usize = 64;
+
 type EpochSender = Arc<watch::Sender<u64>>;
 
 fn device_epochs() -> &'static Mutex<std::collections::HashMap<DeviceId, EpochSender>> {
@@ -79,13 +84,57 @@ fn device_epochs() -> &'static Mutex<std::collections::HashMap<DeviceId, EpochSe
     EPOCHS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn device_epoch(device_id: &DeviceId) -> EpochSender {
-    device_epochs()
+fn subscribe_device_epoch(device_id: &DeviceId) -> watch::Receiver<u64> {
+    let mut map = device_epochs()
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(device_id.clone())
+        .unwrap_or_else(PoisonError::into_inner);
+    if !map.contains_key(device_id) && map.len() >= DEVICE_EPOCHS_PRUNE_THRESHOLD {
+        map.retain(|_, sender| sender.receiver_count() > 0 || Arc::strong_count(sender) > 1);
+    }
+    map.entry(device_id.clone())
         .or_insert_with(|| Arc::new(watch::channel(0).0))
-        .clone()
+        .subscribe()
+}
+
+fn prune_unused_device_epoch(device_id: &DeviceId) {
+    let mut map = device_epochs()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(sender) = map.get(device_id)
+        && sender.receiver_count() == 0
+        && Arc::strong_count(sender) == 1
+    {
+        map.remove(device_id);
+    }
+}
+
+/// Drops a pre-establishment `watch::Receiver` and reclaims its map entry if
+/// `ConnectionAuth::establish` exits before constructing `Inner`.
+struct EpochSubscriptionGuard<'a> {
+    device_id: &'a DeviceId,
+    receiver: Option<watch::Receiver<u64>>,
+}
+
+impl<'a> EpochSubscriptionGuard<'a> {
+    fn subscribe(device_id: &'a DeviceId) -> Self {
+        Self {
+            device_id,
+            receiver: Some(subscribe_device_epoch(device_id)),
+        }
+    }
+
+    fn into_receiver(mut self) -> watch::Receiver<u64> {
+        self.receiver.take().expect("epoch receiver not yet taken")
+    }
+}
+
+impl Drop for EpochSubscriptionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(receiver) = self.receiver.take() {
+            drop(receiver);
+            prune_unused_device_epoch(self.device_id);
+        }
+    }
 }
 
 /// Marks every connection context of `device_id` in this process stale.
@@ -97,7 +146,19 @@ fn device_epoch(device_id: &DeviceId) -> EpochSender {
 /// before that read (and the read saw it) or is followed by a bump the context
 /// is notified of, and its re-validation reads the committed row.
 pub(crate) fn invalidate_device(device_id: &DeviceId) {
-    device_epoch(device_id).send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    let mut map = device_epochs()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let remove = match map.get(device_id) {
+        Some(sender) => {
+            sender.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            sender.receiver_count() == 0 && Arc::strong_count(sender) == 1
+        }
+        None => false,
+    };
+    if remove {
+        map.remove(device_id);
+    }
 }
 
 /// What a connection was authenticated against. Any change to it means the
@@ -218,8 +279,9 @@ struct Inner {
     device_id: DeviceId,
     token_hash: String,
     /// Subscribed before the store was read at establishment, so every bump
-    /// after that read shows as a change on clones of it.
-    epoch_seen: watch::Receiver<u64>,
+    /// after that read shows as a change on clones of it. Always `Some` until
+    /// `Drop::drop` releases it prior to pruning `device_epochs()`.
+    epoch_seen: Option<watch::Receiver<u64>>,
     rejected: watch::Sender<Option<RemoteCloseReason>>,
     state: Mutex<State>,
 }
@@ -250,7 +312,7 @@ impl ConnectionAuth {
         db_path: &Path,
         proof: &RemoteAuthProof,
     ) -> VibexResult<Self> {
-        let epoch_seen = device_epoch(&proof.device_id).subscribe();
+        let epoch_guard = EpochSubscriptionGuard::subscribe(&proof.device_id);
         let record = RemoteDeviceRepository::get(conn, &proof.device_id)?;
         let token_hash = hash_secret(&proof.auth_token);
         if let Err(rejection) = Rejection::check(record.as_ref(), &token_hash) {
@@ -265,12 +327,13 @@ impl ConnectionAuth {
         // that closes without a request writes nothing.
         let last_seen = record.detail.last_seen_at_ms.unwrap_or(i64::MIN);
         let (rejected, _) = watch::channel(None);
+        let epoch_seen = epoch_guard.into_receiver();
         Ok(Self {
             inner: Arc::new(Inner {
                 db_path: db_path.to_path_buf(),
                 device_id: proof.device_id.clone(),
                 token_hash,
-                epoch_seen,
+                epoch_seen: Some(epoch_seen),
                 rejected,
                 state: Mutex::new(State {
                     grant: Grant::of(&record),
@@ -301,7 +364,11 @@ impl ConnectionAuth {
 
     /// Fires whenever a trust-store change in this process touched the device.
     pub(crate) fn epoch_changes(&self) -> watch::Receiver<u64> {
-        self.inner.epoch_seen.clone()
+        self.inner
+            .epoch_seen
+            .as_ref()
+            .expect("epoch_seen is present until Inner drops")
+            .clone()
     }
 
     /// Fires once, with the reason to close, when the context is rejected.
@@ -611,6 +678,10 @@ impl Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         let _ = self.flush_all(false);
+        if let Some(receiver) = self.epoch_seen.take() {
+            drop(receiver);
+            prune_unused_device_epoch(&self.device_id);
+        }
     }
 }
 
@@ -1367,5 +1438,160 @@ mod tests {
             row.action == RemoteAuditAction::PermissionAllowed
                 && row.device_id.as_ref() == Some(&other.device_id)
         }));
+    }
+
+    #[test]
+    fn device_epochs_avoids_offline_allocations_and_reclaims_unused_entries() {
+        let has_epoch = |device_id: &DeviceId| {
+            device_epochs()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(device_id)
+        };
+
+        let store = store();
+
+        // 1. Failed unauthenticated probes with random unknown DeviceIds leave
+        //    zero entries in `device_epochs()`.
+        for _ in 0..8 {
+            let probe = RemoteAuthProof {
+                device_id: DeviceId::new(),
+                auth_token: "invalid-token".to_string(),
+            };
+            let error = ConnectionAuth::establish(&store.conn, &store.db_path, &probe).unwrap_err();
+            assert_eq!(error.code, "remote_device_unknown");
+            assert!(
+                !has_epoch(&probe.device_id),
+                "failed establish for unknown device leaked a device_epochs entry"
+            );
+        }
+
+        // Wrong credential and revoked device failures also reclaim immediately.
+        let paired = pair(
+            &store.conn,
+            RemoteDevicePermissionLevel::FullControl,
+            "key-epoch-1",
+        );
+        let wrong_token = RemoteAuthProof {
+            device_id: paired.device_id.clone(),
+            auth_token: "wrong-secret".to_string(),
+        };
+        assert_eq!(
+            ConnectionAuth::establish(&store.conn, &store.db_path, &wrong_token)
+                .unwrap_err()
+                .code,
+            "remote_auth_invalid"
+        );
+        assert!(!has_epoch(&paired.device_id));
+
+        RemoteTrustService::revoke_device(
+            &store.conn,
+            RemoteRevokeDeviceRequest {
+                device_id: paired.device_id.clone(),
+                reason: None,
+            },
+        )
+        .unwrap();
+        // 2. Invalidating an offline device does not allocate a channel.
+        assert!(!has_epoch(&paired.device_id));
+        let offline_id = DeviceId::new();
+        invalidate_device(&offline_id);
+        assert!(!has_epoch(&offline_id));
+
+        assert_eq!(
+            ConnectionAuth::establish(&store.conn, &store.db_path, &paired)
+                .unwrap_err()
+                .code,
+            "remote_device_revoked"
+        );
+        assert!(!has_epoch(&paired.device_id));
+
+        // 3. Active connection receives invalidations and reclaims on drop only
+        //    when no live receivers remain.
+        let active_proof = pair(
+            &store.conn,
+            RemoteDevicePermissionLevel::FullControl,
+            "key-epoch-2",
+        );
+        let auth = ConnectionAuth::establish(&store.conn, &store.db_path, &active_proof).unwrap();
+        assert!(has_epoch(&active_proof.device_id));
+        let mut epoch = auth.epoch_changes();
+        assert!(!epoch.has_changed().unwrap());
+
+        invalidate_device(&active_proof.device_id);
+        assert!(epoch.has_changed().unwrap());
+        let _ = *epoch.borrow_and_update();
+
+        // Dropping `auth` while a cloned receiver is still alive MUST keep the
+        // sender so subsequent invalidations still deliver.
+        drop(auth);
+        assert!(has_epoch(&active_proof.device_id));
+        invalidate_device(&active_proof.device_id);
+        assert!(epoch.has_changed().unwrap());
+
+        // Dropping the last receiver lets subsequent invalidation reclaim it.
+        drop(epoch);
+        invalidate_device(&active_proof.device_id);
+        assert!(!has_epoch(&active_proof.device_id));
+
+        // Normal drop order (cloned receiver drops before ConnectionAuth)
+        // reclaims immediately on ConnectionAuth drop.
+        let auth2 = ConnectionAuth::establish(&store.conn, &store.db_path, &active_proof).unwrap();
+        let epoch2 = auth2.epoch_changes();
+        assert!(has_epoch(&active_proof.device_id));
+        drop(epoch2);
+        assert!(has_epoch(&active_proof.device_id));
+        drop(auth2);
+        assert!(!has_epoch(&active_proof.device_id));
+
+        // 4. Idle pruning reclaims orphaned zero-receiver entries once the map
+        //    reaches DEVICE_EPOCHS_PRUNE_THRESHOLD without touching live ones.
+        let orphan_proof = pair(
+            &store.conn,
+            RemoteDevicePermissionLevel::FullControl,
+            "key-epoch-3",
+        );
+        let orphan_auth =
+            ConnectionAuth::establish(&store.conn, &store.db_path, &orphan_proof).unwrap();
+        let orphan_rx = orphan_auth.epoch_changes();
+        drop(orphan_auth);
+        drop(orphan_rx);
+        assert!(has_epoch(&orphan_proof.device_id));
+
+        let live_proof = pair(
+            &store.conn,
+            RemoteDevicePermissionLevel::FullControl,
+            "key-epoch-4",
+        );
+        let live_auth =
+            ConnectionAuth::establish(&store.conn, &store.db_path, &live_proof).unwrap();
+
+        let mut fillers = Vec::with_capacity(DEVICE_EPOCHS_PRUNE_THRESHOLD);
+        for _ in 0..DEVICE_EPOCHS_PRUNE_THRESHOLD {
+            let id = DeviceId::new();
+            let rx = subscribe_device_epoch(&id);
+            fillers.push((id, rx));
+        }
+        let trigger_id = DeviceId::new();
+        let trigger_rx = subscribe_device_epoch(&trigger_id);
+
+        assert!(
+            !has_epoch(&orphan_proof.device_id),
+            "idle pruning must reclaim zero-receiver entries"
+        );
+        assert!(
+            has_epoch(&live_proof.device_id),
+            "idle pruning must never drop a sender with live receivers"
+        );
+
+        // Clean up test subscriptions so parallel tests observe a tidy map.
+        drop(trigger_rx);
+        prune_unused_device_epoch(&trigger_id);
+        for (id, rx) in fillers {
+            drop(rx);
+            prune_unused_device_epoch(&id);
+        }
+        drop(live_auth);
+        assert!(!has_epoch(&live_proof.device_id));
     }
 }

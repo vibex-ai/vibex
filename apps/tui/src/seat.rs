@@ -1090,7 +1090,7 @@ fn save_bundle_credential(
 ) -> Result<(), SeatError> {
     let path = credential_path(home);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| SeatError::Environment {
+        ensure_private_parent_dir(parent).map_err(|error| SeatError::Environment {
             detail: format!("could not create {}: {error}", parent.display()),
         })?;
     }
@@ -1113,24 +1113,93 @@ fn save_bundle_credential(
     })
 }
 
-fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+fn ensure_private_parent_dir(parent: &Path) -> std::io::Result<()> {
+    if let Some(grandparent) = parent.parent()
+        && !grandparent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(grandparent)?;
+    }
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents)?;
-        file.flush()
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && parent.is_dir() => {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, contents)
+        std::fs::create_dir_all(parent)
     }
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("credential");
+
+    let (mut file, tmp_path) = {
+        let mut attempts = 0usize;
+        loop {
+            let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
+                Ok(file) => break (file, candidate),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 64 =>
+                {
+                    attempts += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+
+    let write_result = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    #[cfg(windows)]
+    let rename_result = match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp_path, path)
+        }
+        Err(error) => Err(error),
+    };
+    #[cfg(not(windows))]
+    let rename_result = std::fs::rename(&tmp_path, path);
+
+    if let Err(error) = rename_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1260,6 +1329,84 @@ mod tests {
     fn credential_path_lives_under_local_clients() {
         let path = credential_path(Path::new("/data/vibex"));
         assert!(path.ends_with("local-clients/tui-credential.json"));
+    }
+
+    #[test]
+    fn write_private_file_replaces_atomically_with_strict_0600_mode_and_no_temp_files() {
+        let directory = tempfile::tempdir().expect("temp home");
+        let path = credential_path(directory.path());
+        let parent = path.parent().expect("local-clients parent");
+
+        ensure_private_parent_dir(parent).expect("create local-clients dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "local-clients dir must be 0700");
+
+            // Loose permissions on an existing local-clients dir are tightened.
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ensure_private_parent_dir(parent).expect("tighten local-clients dir");
+            let tightened = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o700);
+        }
+
+        // Initial atomic creation writes exact contents with strict 0600 mode.
+        write_private_file(&path, b"{\"version\":1,\"token\":\"first\"}").unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{\"version\":1,\"token\":\"first\"}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "newly created credential must be 0600");
+
+            // Simulate a pre-existing credential with loose 0644 permissions.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+
+        // Replacing the credential atomically updates contents and restores 0600.
+        write_private_file(&path, b"{\"version\":2,\"token\":\"second\"}").unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{\"version\":2,\"token\":\"second\"}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "overwriting a pre-existing 0644 credential must restore 0600"
+            );
+        }
+
+        // No sibling temporary files remain in local-clients.
+        let entries: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("tui-credential.json")]
+        );
+
+        // A failing rename (e.g. target is a directory) cleans up its temp file.
+        let dir_target = parent.join("not-a-file");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert!(write_private_file(&dir_target, b"payload").is_err());
+        let mut names: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["not-a-file", "tui-credential.json"]);
     }
 
     #[test]
