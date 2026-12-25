@@ -414,8 +414,9 @@ impl PartStore {
             .with_diagnostic("sha256", sha256.to_string())
             .with_diagnostic("error", error.to_string())
         };
-        let decoder =
+        let mut decoder =
             zstd::stream::read::Decoder::with_buffer(frame.as_slice()).map_err(corrupt)?;
+        decoder.window_log_max(27).map_err(corrupt)?;
         let mut content = Vec::new();
         decoder
             .take(location.size.saturating_add(1))
@@ -642,5 +643,67 @@ mod tests {
                 "snapshot_part_corrupt"
             );
         }
+    }
+
+    #[test]
+    fn rejects_zstd_frame_exceeding_window_log_max() {
+        let temp = tempfile::tempdir().unwrap();
+        let content = b"window log bound test payload";
+        let sha256 = sha256_hex(content);
+
+        // Build a valid zstd frame whose header declares a 2^28 (256 MiB)
+        // decompression window (> window_log_max(27) = 128 MiB).
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL).unwrap();
+        encoder.long_distance_matching(true).unwrap();
+        encoder.window_log(28).unwrap();
+        encoder.write_all(content).unwrap();
+        let frame = encoder.finish().unwrap();
+
+        // Confirm the frame is valid zstd when decoded with a larger window limit.
+        let mut permissive = zstd::stream::read::Decoder::with_buffer(frame.as_slice()).unwrap();
+        permissive.window_log_max(28).unwrap();
+        let mut decoded = Vec::new();
+        permissive.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, content);
+
+        let part_id = "blob-pack-0001".to_string();
+        let part_path = temp.path().join(&part_id);
+        fs::write(&part_path, &frame).unwrap();
+        let manifest = WorkspaceSnapshotManifest {
+            schema: WORKSPACE_SNAPSHOT_SCHEMA_V1.to_string(),
+            snapshot_id: "00000000-0000-4000-8000-000000000000".to_string(),
+            created_at_ms: 0,
+            source: SnapshotSource {
+                runtime_identity_key: None,
+                project_id: None,
+                path_style: PathStyle::Posix,
+                roots: Vec::new(),
+            },
+            git: None,
+            files: Vec::new(),
+            parts: vec![SnapshotPartRef {
+                part_id,
+                kind: SnapshotPartKind::BlobPack,
+                sha256: sha256_hex(&frame),
+                size: frame.len() as u64,
+                chunk_bytes: 512,
+                chunk_count: chunk_count(frame.len() as u64, 512),
+                blob_index: vec![SnapshotBlobIndexEntry {
+                    sha256: sha256.clone(),
+                    offset: 0,
+                    len: frame.len() as u64,
+                    size: content.len() as u64,
+                }],
+            }],
+            exclusions: SnapshotExclusionSummary::default(),
+            secret_findings: Vec::new(),
+            limits: SnapshotLimits::port(),
+        };
+
+        let store = PartStore::open(temp.path(), &manifest).unwrap();
+        let err = store
+            .read_blob(&sha256)
+            .expect_err("zstd frame requiring window_log > 27 must be rejected");
+        assert_eq!(err.code, "snapshot_part_corrupt");
     }
 }

@@ -277,6 +277,38 @@ pub struct MessageSubmissionCoordinator {
     events: broadcast::Sender<MessageSubmissionLiveEvent>,
 }
 
+struct WatchedSessionGuard {
+    coordinator: Arc<MessageSubmissionCoordinator>,
+    session_id: VibexSessionId,
+    armed: bool,
+}
+
+impl WatchedSessionGuard {
+    fn new(coordinator: Arc<MessageSubmissionCoordinator>, session_id: VibexSessionId) -> Self {
+        Self {
+            coordinator,
+            session_id,
+            armed: true,
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.coordinator.finish_session_worker(&self.session_id);
+        }
+    }
+}
+
+impl Drop for WatchedSessionGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.coordinator.finish_session_worker(&self.session_id);
+        }
+    }
+}
+
 impl MessageSubmissionCoordinator {
     pub fn new(
         db_path: impl Into<PathBuf>,
@@ -359,7 +391,8 @@ impl MessageSubmissionCoordinator {
         if self
             .announced_pending_submissions
             .lock()
-            .is_ok_and(|announced| announced.contains_key(&record.submission_id))
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&record.submission_id)
         {
             return;
         }
@@ -379,7 +412,11 @@ impl MessageSubmissionCoordinator {
             return;
         };
         let announced_at_ms = unix_timestamp_ms().max(record.created_at_ms);
-        if let Ok(mut announced) = self.announced_pending_submissions.lock() {
+        {
+            let mut announced = self
+                .announced_pending_submissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if announced.contains_key(&record.submission_id) {
                 return;
             }
@@ -418,14 +455,14 @@ impl MessageSubmissionCoordinator {
             .iter()
             .map(|record| record.submission_id.clone())
             .collect();
-        let announced_timestamps: HashMap<MessageSubmissionId, i64> = self
-            .announced_pending_submissions
-            .lock()
-            .map(|mut announced| {
-                announced.retain(|submission_id, _| active_ids.contains(submission_id));
-                announced.clone()
-            })
-            .unwrap_or_default();
+        let announced_timestamps: HashMap<MessageSubmissionId, i64> = {
+            let mut announced = self
+                .announced_pending_submissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            announced.retain(|submission_id, _| active_ids.contains(submission_id));
+            announced.clone()
+        };
         let mut seen_sessions = HashSet::new();
         let mut pending = Vec::new();
         for record in records {
@@ -474,12 +511,7 @@ impl MessageSubmissionCoordinator {
     ) -> VibexResult<()> {
         self.runtime_lifecycle
             .lock()
-            .map_err(|_| {
-                VibexError::process(
-                    "message_submission_lock_poisoned",
-                    "message submission lifecycle lock is poisoned",
-                )
-            })?
+            .unwrap_or_else(|e| e.into_inner())
             .replace(lifecycle);
         Ok(())
     }
@@ -495,12 +527,10 @@ impl MessageSubmissionCoordinator {
         session_id: &VibexSessionId,
     ) -> VibexResult<tokio::sync::OwnedMutexGuard<()>> {
         let gate = {
-            let mut gates = self.dispatch_gates.lock().map_err(|_| {
-                VibexError::process(
-                    "message_submission_lock_poisoned",
-                    "dispatch gate is unavailable",
-                )
-            })?;
+            let mut gates = self
+                .dispatch_gates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             gates.retain(|_, gate| gate.strong_count() > 0);
             if let Some(gate) = gates.get(session_id).and_then(Weak::upgrade) {
                 gate
@@ -673,18 +703,18 @@ impl MessageSubmissionCoordinator {
                     None,
                 );
         } else if is_head_pre_dispatch {
-            let should_announce = self
-                .announced_pending_submissions
-                .lock()
-                .map(|mut announced| {
-                    if announced.contains_key(&record.submission_id) {
-                        false
-                    } else {
-                        announced.insert(record.submission_id.clone(), record.created_at_ms);
-                        true
-                    }
-                })
-                .unwrap_or(true);
+            let should_announce = {
+                let mut announced = self
+                    .announced_pending_submissions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if announced.contains_key(&record.submission_id) {
+                    false
+                } else {
+                    announced.insert(record.submission_id.clone(), record.created_at_ms);
+                    true
+                }
+            };
             if should_announce {
                 let _ = self.events.send(MessageSubmissionLiveEvent::Queued(
                     PendingMessageSubmission {
@@ -763,9 +793,10 @@ impl MessageSubmissionCoordinator {
         submission_id: &MessageSubmissionId,
         items: Vec<TimelineItem>,
     ) {
-        if let Ok(mut guard) = self.dispatched_prompts.lock() {
-            guard.insert(submission_id.clone(), items);
-        }
+        self.dispatched_prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(submission_id.clone(), items);
         self.publish_progress();
     }
 
@@ -971,25 +1002,28 @@ impl MessageSubmissionCoordinator {
     }
 
     fn start_session_worker(self: &Arc<Self>, session_id: VibexSessionId) -> VibexResult<()> {
-        {
-            let mut watched = self.watched_sessions.lock().map_err(|_| {
-                VibexError::process(
-                    "message_submission_worker_lock_poisoned",
-                    "message submission worker registry is unavailable",
-                )
-            })?;
+        let guard = {
+            let mut watched = self
+                .watched_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if !watched.insert(session_id.clone()) {
                 return Ok(());
             }
-        }
+            WatchedSessionGuard::new(self.clone(), session_id.clone())
+        };
         let coordinator = self.clone();
         tokio::spawn(async move {
-            coordinator.drain_session(session_id).await;
+            coordinator.drain_session(session_id, guard).await;
         });
         Ok(())
     }
 
-    async fn drain_session(self: Arc<Self>, session_id: VibexSessionId) {
+    async fn drain_session(
+        self: Arc<Self>,
+        session_id: VibexSessionId,
+        mut guard: WatchedSessionGuard,
+    ) {
         // A step can lose a race with any other local writer (the startup
         // bootstrap probes and discovery refreshes write while the first
         // message of the session is being prepared). Those failures are
@@ -1000,7 +1034,7 @@ impl MessageSubmissionCoordinator {
             let record = match self.head_non_terminal(&session_id) {
                 Ok(Some(record)) => record,
                 Ok(None) => {
-                    self.finish_session_worker(&session_id);
+                    guard.finish();
                     // An enqueue can arrive after the empty read but before
                     // the registry entry is removed. Recheck after releasing
                     // ownership so that request cannot lose its wake-up.
@@ -1047,9 +1081,10 @@ impl MessageSubmissionCoordinator {
             if let Ok(updated) = self.required_submission(&record.submission_id)
                 && updated.status.is_terminal()
             {
-                if let Ok(mut announced) = self.announced_pending_submissions.lock() {
-                    announced.remove(&updated.submission_id);
-                }
+                self.announced_pending_submissions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&updated.submission_id);
                 let _ = self.events.send(MessageSubmissionLiveEvent::Settled {
                     submission_id: updated.submission_id,
                     session_id: updated.session_id,
@@ -1587,12 +1622,7 @@ impl MessageSubmissionCoordinator {
         let lifecycle = self
             .runtime_lifecycle
             .lock()
-            .map_err(|_| {
-                VibexError::process(
-                    "message_submission_lock_poisoned",
-                    "message submission lifecycle lock is poisoned",
-                )
-            })?
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         let _runtime_lease: Option<RuntimeLeaseGuard> = match lifecycle {
             Some(lifecycle) => Some(
@@ -1671,9 +1701,10 @@ impl MessageSubmissionCoordinator {
         }
         impl Drop for DispatchedPromptCleanup<'_> {
             fn drop(&mut self) {
-                if let Ok(mut guard) = self.map.lock() {
-                    guard.remove(self.submission_id);
-                }
+                self.map
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(self.submission_id);
             }
         }
         let _dispatched_prompt_cleanup = DispatchedPromptCleanup {
@@ -2015,8 +2046,11 @@ impl MessageSubmissionCoordinator {
                 record.status,
                 MessageSubmissionStatus::AboutToPrompt | MessageSubmissionStatus::Dispatched
             ) {
-                if let Ok(guard) = self.dispatched_prompts.lock()
-                    && let Some(items) = guard.get(submission_id)
+                if let Some(items) = self
+                    .dispatched_prompts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(submission_id)
                 {
                     return Ok(items.clone());
                 }
@@ -2093,13 +2127,11 @@ impl MessageSubmissionCoordinator {
         }
     }
 
-    fn finish_session_worker(self: &Arc<Self>, session_id: &VibexSessionId) {
-        if let Ok(mut watched) = self.watched_sessions.lock() {
-            watched.remove(session_id);
-        }
-        if self.has_non_terminal(session_id).unwrap_or(false) {
-            let _ = self.start_session_worker(session_id.clone());
-        }
+    fn finish_session_worker(&self, session_id: &VibexSessionId) {
+        self.watched_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
     }
 
     fn record_queue_wait(&self, record: &MessageSubmissionRecord, result: RuntimeMetricResult) {
@@ -5336,6 +5368,361 @@ mod tests {
         assert_eq!(state.status, MessageSubmissionStatus::Completed);
         assert_eq!(state.desired_runtime, settled);
         lifecycle.stop().await.unwrap();
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn watched_session_guard_cleans_up_on_task_abort_and_allows_next_worker() {
+        let db_path = temp_db_path("watched-guard-abort");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "watched-guard-abort", initial.clone());
+        let (coordinator, _runtime, dispatcher) =
+            harness(&db_path, &session_id, initial.clone(), true);
+
+        let first_id = coordinator
+            .prepare_submission(request(&session_id, "abort-first", initial.clone()))
+            .unwrap();
+        coordinator
+            .watched_sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.clone());
+        let guard = WatchedSessionGuard::new(coordinator.clone(), session_id.clone());
+        let drain_coordinator = coordinator.clone();
+        let drain_session_id = session_id.clone();
+        let handle = tokio::spawn(async move {
+            drain_coordinator
+                .drain_session(drain_session_id, guard)
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), dispatcher.started.notified())
+            .await
+            .expect("worker should reach dispatcher before abort");
+        assert!(
+            coordinator
+                .watched_sessions
+                .lock()
+                .unwrap()
+                .contains(&session_id)
+        );
+
+        handle.abort();
+        let join_err = handle
+            .await
+            .expect_err("aborted task should return JoinError");
+        assert!(join_err.is_cancelled());
+        assert!(
+            !coordinator
+                .watched_sessions
+                .lock()
+                .unwrap()
+                .contains(&session_id),
+            "aborting drain_session must remove session_id from watched_sessions"
+        );
+
+        // Subsequent submission for the same session must spawn a fresh worker and drain.
+        let second_id = coordinator
+            .prepare_submission(request(&session_id, "abort-second", initial))
+            .unwrap();
+        let items = coordinator
+            .wait_for_submission(&second_id)
+            .await
+            .expect("next worker should drain after aborted worker cleanup");
+        assert!(!items.is_empty());
+        assert_eq!(
+            coordinator.get_submission_by_id(&first_id).unwrap().status,
+            MessageSubmissionStatus::AmbiguousPromptDispatch
+        );
+        assert_eq!(
+            coordinator.get_submission_by_id(&second_id).unwrap().status,
+            MessageSubmissionStatus::Completed
+        );
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn watched_session_guard_cleans_up_on_worker_panic_and_allows_next_worker() {
+        struct PanicOnceDispatcher {
+            db_path: PathBuf,
+            panic_next: AtomicBool,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl MessageDispatchExecutor for PanicOnceDispatcher {
+            async fn dispatch_message(
+                &self,
+                _submission_id: MessageSubmissionId,
+                request: SendAgentMessageRequest,
+            ) -> VibexResult<Vec<TimelineItem>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.panic_next.swap(false, Ordering::SeqCst) {
+                    panic!("simulated dispatcher panic");
+                }
+                let mut conn = open_database(&self.db_path)?;
+                let user = TimelineRepository::append(
+                    &mut conn,
+                    &request.session_id,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(UserMessagePayload {
+                        text: request.text,
+                        attachments: request.attachments,
+                        ..Default::default()
+                    }),
+                    request.correlation_id.as_ref(),
+                    None,
+                    TimelineRedactionState::None,
+                )?;
+                let reply = TimelineRepository::append(
+                    &mut conn,
+                    &request.session_id,
+                    TimelineSource::Agent,
+                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                        text: "recovered".to_string(),
+                        is_final: true,
+                    }),
+                    request.correlation_id.as_ref(),
+                    None,
+                    TimelineRedactionState::None,
+                )?;
+                Ok(vec![user, reply])
+            }
+        }
+
+        let db_path = temp_db_path("watched-guard-panic");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "watched-guard-panic", initial.clone());
+        let runtime = Arc::new(MockRuntimeSelection {
+            db_path: db_path.clone(),
+            states: Mutex::new(HashMap::from([(
+                session_id.clone(),
+                AgentSessionRuntimeSelectionState {
+                    desired: initial.clone(),
+                    effective: initial.clone(),
+                    status: SessionRuntimeSelectionStatus::Ready,
+                    session_revision: 0,
+                    selection_revision: 0,
+                    current_binding_id: None,
+                    activation_generation: 0,
+                    pending_switch_id: None,
+                    actionable_error: None,
+                },
+            )])),
+            scripted_reads: Mutex::new(HashMap::new()),
+            set_calls: AtomicUsize::new(0),
+            fresh_calls: AtomicUsize::new(0),
+            normalized_desired: Mutex::new(None),
+            set_desired_error: Mutex::new(None),
+            keep_failed_on_set: AtomicBool::new(false),
+        });
+        let dispatcher = Arc::new(PanicOnceDispatcher {
+            db_path: db_path.clone(),
+            panic_next: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        });
+        let dispatcher_trait: Arc<dyn MessageDispatchExecutor> = dispatcher.clone();
+        let coordinator = Arc::new(
+            MessageSubmissionCoordinator::new(
+                &db_path,
+                runtime,
+                Arc::downgrade(&dispatcher_trait),
+                MessageSubmissionCoordinatorConfig {
+                    poll_interval: Duration::from_millis(2),
+                    fallback_poll_interval: Duration::from_millis(2),
+                },
+            )
+            .unwrap(),
+        );
+
+        let panicked_id = coordinator
+            .prepare_submission(request(&session_id, "panic-first", initial.clone()))
+            .unwrap();
+        coordinator
+            .start_session_worker(session_id.clone())
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let called = dispatcher.calls.load(Ordering::SeqCst) >= 1;
+            let watched = coordinator
+                .watched_sessions
+                .lock()
+                .unwrap()
+                .contains(&session_id);
+            if called && !watched {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "panicked worker should have released watched_sessions"
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+
+        let next_id = coordinator
+            .prepare_submission(request(&session_id, "panic-second", initial))
+            .unwrap();
+        let items = coordinator
+            .wait_for_submission(&next_id)
+            .await
+            .expect("new worker must start and complete after prior worker panicked");
+        assert!(!items.is_empty());
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            coordinator
+                .get_submission_by_id(&panicked_id)
+                .unwrap()
+                .status,
+            MessageSubmissionStatus::AmbiguousPromptDispatch
+        );
+        assert_eq!(
+            coordinator.get_submission_by_id(&next_id).unwrap().status,
+            MessageSubmissionStatus::Completed
+        );
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn watched_session_guard_finish_preserves_respawned_worker_and_resubmission_drains() {
+        let db_path = temp_db_path("watched-guard-resubmit");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "watched-guard-resubmit", initial.clone());
+        let (coordinator, _runtime, dispatcher) =
+            harness(&db_path, &session_id, initial.clone(), false);
+
+        // Verify the disarmable race invariant directly: calling `finish()` releases the
+        // old registration, and if a concurrent recheck re-inserts `session_id` before
+        // `guard` drops on return, dropping `guard` must NOT remove the new entry.
+        {
+            coordinator
+                .watched_sessions
+                .lock()
+                .unwrap()
+                .insert(session_id.clone());
+            let mut guard = WatchedSessionGuard::new(coordinator.clone(), session_id.clone());
+            guard.finish();
+            assert!(
+                !coordinator
+                    .watched_sessions
+                    .lock()
+                    .unwrap()
+                    .contains(&session_id)
+            );
+            coordinator
+                .watched_sessions
+                .lock()
+                .unwrap()
+                .insert(session_id.clone());
+            drop(guard);
+            assert!(
+                coordinator
+                    .watched_sessions
+                    .lock()
+                    .unwrap()
+                    .contains(&session_id),
+                "dropping a finished guard must never clobber a re-spawned worker entry"
+            );
+            coordinator
+                .watched_sessions
+                .lock()
+                .unwrap()
+                .remove(&session_id);
+        }
+
+        // End-to-end: normal drain exit followed immediately by another submission drains cleanly.
+        let first_items = coordinator
+            .submit(request(&session_id, "resubmit-1", initial.clone()))
+            .await
+            .expect("first submission should complete");
+        assert!(!first_items.is_empty());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while coordinator
+            .watched_sessions
+            .lock()
+            .unwrap()
+            .contains(&session_id)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watched_sessions should release after normal drain exit"
+            );
+            sleep(Duration::from_millis(2)).await;
+        }
+
+        let second_items = coordinator
+            .submit(request(&session_id, "resubmit-2", initial))
+            .await
+            .expect("immediate re-submission after drain exit should complete");
+        assert!(!second_items.is_empty());
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 2);
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn poisoned_coordinator_mutexes_recover_cleanly() {
+        let db_path = temp_db_path("poisoned-mutexes");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "poisoned-mutexes", initial.clone());
+        let (coordinator, _runtime, dispatcher) =
+            harness(&db_path, &session_id, initial.clone(), false);
+
+        // Poison every std::sync::Mutex field owned by MessageSubmissionCoordinator.
+        let poison_target = coordinator.clone();
+        let _ = std::thread::spawn(move || {
+            let _g1 = poison_target.watched_sessions.lock().unwrap();
+            let _g2 = poison_target.dispatch_gates.lock().unwrap();
+            let _g3 = poison_target.runtime_lifecycle.lock().unwrap();
+            let _g4 = poison_target.dispatched_prompts.lock().unwrap();
+            let _g5 = poison_target.announced_pending_submissions.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+
+        assert!(coordinator.watched_sessions.is_poisoned());
+        assert!(coordinator.dispatch_gates.is_poisoned());
+        assert!(coordinator.runtime_lifecycle.is_poisoned());
+        assert!(coordinator.dispatched_prompts.is_poisoned());
+        assert!(coordinator.announced_pending_submissions.is_poisoned());
+
+        // Exercise pause_session_dispatch, list_pending_submissions, notify_prompt_persisted,
+        // start_session_worker, drain_session, dispatch, and finish_session_worker.
+        let pause_guard = coordinator
+            .pause_session_dispatch(&session_id)
+            .await
+            .expect("poisoned dispatch_gates mutex must recover");
+        drop(pause_guard);
+
+        let submission_id = coordinator
+            .prepare_submission(request(&session_id, "after-poison", initial))
+            .expect("poisoned announced_pending_submissions mutex must recover");
+        let pending = coordinator
+            .list_pending_submissions()
+            .expect("list_pending_submissions must recover poisoned mutex");
+        assert_eq!(pending.len(), 1);
+        coordinator.notify_prompt_persisted(&submission_id, Vec::new());
+
+        let items = coordinator
+            .wait_for_submission(&submission_id)
+            .await
+            .expect("submission must drain cleanly even with poisoned coordinator mutexes");
+        assert!(!items.is_empty());
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while coordinator
+            .watched_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&session_id)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "finish_session_worker must recover poisoned watched_sessions mutex"
+            );
+            sleep(Duration::from_millis(2)).await;
+        }
         cleanup_db(db_path);
     }
 }

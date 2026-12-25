@@ -6,12 +6,150 @@
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use vibex_core::workspace_snapshot::SnapshotObjectFormat;
 use vibex_core::{VibexError, VibexResult};
 
 const MAX_STDERR_DIAGNOSTIC_CHARS: usize = 600;
+const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
+const MAX_OPTIONAL_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_GIT_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+const GIT_OPTIONAL_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+pub(crate) fn read_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut captured = Vec::new();
+    let mut exceeded = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let remaining = max_bytes - captured.len();
+                    let take = n.min(remaining);
+                    captured.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        exceeded = true;
+                    }
+                } else {
+                    exceeded = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (captured, exceeded)
+}
+
+pub(crate) fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(PROCESS_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+struct BoundedCommandOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stdout_exceeded: bool,
+    stderr: Vec<u8>,
+}
+
+fn run_command_bounded(
+    mut command: Command,
+    stdin: Option<Vec<u8>>,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    timeout: Duration,
+    error_code: &'static str,
+    step: &'static str,
+) -> VibexResult<BoundedCommandOutput> {
+    command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        VibexError::process("git_spawn_failed", "failed to spawn git")
+            .with_diagnostic("error", error.to_string())
+    })?;
+    // Feed stdin from a thread so a large input never deadlocks against a
+    // full stdout/stderr pipe.
+    let writer = match (stdin, child.stdin.take()) {
+        (Some(bytes), Some(mut pipe)) => Some(std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        })),
+        _ => None,
+    };
+    let stdout_pipe = child.stdout.take();
+    let stdout_reader = std::thread::spawn(move || match stdout_pipe {
+        Some(pipe) => read_bounded_and_drain(pipe, max_stdout_bytes),
+        None => (Vec::new(), false),
+    });
+    let stderr_pipe = child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || match stderr_pipe {
+        Some(pipe) => read_bounded_and_drain(pipe, max_stderr_bytes).0,
+        None => Vec::new(),
+    });
+
+    let status = match wait_child_with_timeout(&mut child, timeout) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            if let Some(writer) = writer {
+                let _ = writer.join();
+            }
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(VibexError::process(error_code, "git command timed out")
+                .with_diagnostic("step", step)
+                .with_diagnostic("timeoutSecs", timeout.as_secs().to_string()));
+        }
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(writer) = writer {
+                let _ = writer.join();
+            }
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(
+                VibexError::process("git_spawn_failed", "failed to wait for git")
+                    .with_diagnostic("error", error.to_string()),
+            );
+        }
+    };
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    let (stdout, stdout_exceeded) = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(BoundedCommandOutput {
+        status,
+        stdout,
+        stdout_exceeded,
+        stderr,
+    })
+}
 
 /// `-c` overrides that make checkout/read-tree byte-for-byte: no line-ending
 /// conversion, long paths on Windows.
@@ -109,14 +247,21 @@ impl Git {
         &self,
         args: &[S],
     ) -> VibexResult<Option<String>> {
-        let output = self
-            .command(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| {
-                VibexError::process("git_spawn_failed", "failed to spawn git")
-                    .with_diagnostic("error", error.to_string())
-            })?;
+        let output = run_command_bounded(
+            self.command(args),
+            None,
+            MAX_OPTIONAL_STDOUT_BYTES,
+            MAX_STDERR_CAPTURE_BYTES,
+            GIT_OPTIONAL_TIMEOUT,
+            self.error_code,
+            "git_optional",
+        )?;
+        if output.stdout_exceeded {
+            return Err(
+                VibexError::process(self.error_code, "git output exceeded safety limit")
+                    .with_diagnostic("step", "git_optional"),
+            );
+        }
         if !output.status.success() {
             return Ok(None);
         }
@@ -131,49 +276,17 @@ impl Git {
         args: &[S],
         stdin: Option<Vec<u8>>,
     ) -> VibexResult<Vec<u8>> {
-        let mut command = self.command(args);
-        command
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", error.to_string())
-        })?;
-        // Feed stdin from a thread so a large input never deadlocks against a
-        // full stdout pipe.
-        let writer = match (stdin, child.stdin.take()) {
-            (Some(bytes), Some(mut pipe)) => Some(std::thread::spawn(move || {
-                let _ = pipe.write_all(&bytes);
-            })),
-            _ => None,
-        };
-        let mut stderr_pipe = child.stderr.take();
-        let stderr_reader = std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            if let Some(pipe) = stderr_pipe.as_mut() {
-                let _ = pipe.read_to_end(&mut buffer);
-            }
-            buffer
-        });
-        let mut stdout = Vec::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            let _ = pipe.read_to_end(&mut stdout);
-        }
-        let status = child.wait().map_err(|error| {
-            VibexError::process("git_spawn_failed", "failed to wait for git")
-                .with_diagnostic("error", error.to_string())
-        })?;
-        if let Some(writer) = writer {
-            let _ = writer.join();
-        }
-        let stderr = stderr_reader.join().unwrap_or_default();
-        if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr);
+        let output = run_command_bounded(
+            self.command(args),
+            stdin,
+            MAX_GIT_STDOUT_BYTES,
+            MAX_STDERR_CAPTURE_BYTES,
+            GIT_COMMAND_TIMEOUT,
+            self.error_code,
+            step,
+        )?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
             let stderr: String = stderr
                 .trim()
                 .chars()
@@ -183,7 +296,13 @@ impl Git {
                 .with_diagnostic("step", step)
                 .with_diagnostic("stderr", stderr));
         }
-        Ok(stdout)
+        if output.stdout_exceeded {
+            return Err(
+                VibexError::process(self.error_code, "git output exceeded safety limit")
+                    .with_diagnostic("step", step),
+            );
+        }
+        Ok(output.stdout)
     }
 }
 
@@ -384,5 +503,91 @@ mod tests {
             OsString::from("APPDIR"),
             Some(OsString::from("/custom/override"))
         )));
+    }
+
+    #[test]
+    fn read_bounded_and_drain_caps_capture_and_drains_oversized_input() {
+        let input = vec![b'x'; MAX_STDERR_CAPTURE_BYTES * 4 + 123];
+        let mut cursor = std::io::Cursor::new(&input);
+        let (captured, exceeded) = read_bounded_and_drain(&mut cursor, MAX_STDERR_CAPTURE_BYTES);
+        assert!(exceeded);
+        assert_eq!(captured.len(), MAX_STDERR_CAPTURE_BYTES);
+        assert_eq!(cursor.position() as usize, input.len());
+
+        let small = b"hello world";
+        let (captured_small, exceeded_small) =
+            read_bounded_and_drain(std::io::Cursor::new(small), MAX_STDERR_CAPTURE_BYTES);
+        assert!(!exceeded_small);
+        assert_eq!(captured_small, small);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_drains_oversized_stderr_and_caps_stdout() {
+        // Produce 256 KiB on stderr (larger than OS pipe buffer and 64 KiB cap)
+        // and verify the child never blocks on a full stderr pipe.
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'E' >&2",
+        ]);
+        let output = run_command_bounded(
+            cmd,
+            None,
+            MAX_OPTIONAL_STDOUT_BYTES,
+            MAX_STDERR_CAPTURE_BYTES,
+            Duration::from_secs(10),
+            "test_error",
+            "stderr_drain",
+        )
+        .expect("oversized stderr must drain without hanging");
+        assert!(output.status.success());
+        assert_eq!(output.stderr.len(), MAX_STDERR_CAPTURE_BYTES);
+        assert!(output.stderr.iter().all(|b| *b == b'E'));
+
+        // Produce stdout above a small cap and verify `stdout_exceeded` is set
+        // while draining the remaining output cleanly to EOF.
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'O'",
+        ]);
+        let output = run_command_bounded(
+            cmd,
+            None,
+            1024,
+            MAX_STDERR_CAPTURE_BYTES,
+            Duration::from_secs(10),
+            "test_error",
+            "stdout_cap",
+        )
+        .expect("oversized stdout must drain cleanly");
+        assert!(output.status.success());
+        assert!(output.stdout_exceeded);
+        assert_eq!(output.stdout.len(), 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_kills_timed_out_child() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let start = Instant::now();
+        let err = run_command_bounded(
+            cmd,
+            None,
+            MAX_OPTIONAL_STDOUT_BYTES,
+            MAX_STDERR_CAPTURE_BYTES,
+            Duration::from_millis(100),
+            "snapshot_git_timeout_test",
+            "sleep_step",
+        )
+        .err()
+        .expect("command exceeding timeout must fail");
+        assert_eq!(err.code, "snapshot_git_timeout_test");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timed-out child must be killed promptly"
+        );
     }
 }

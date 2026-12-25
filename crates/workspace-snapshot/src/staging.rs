@@ -20,6 +20,10 @@ use crate::git::{Git, ObjectFormat};
 pub const STAGING_REPO_PREFIX: &str = "vibex-snapshot-";
 pub const STAGING_REPO_SUFFIX: &str = ".git";
 const STAGING_OWNER_PID_FILE: &str = "vibex-owner.pid";
+#[cfg(any(unix, windows))]
+const PID_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(unix, windows))]
+const MAX_PID_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
 
 pub(crate) struct StagingRepo {
     path: PathBuf,
@@ -213,6 +217,57 @@ fn owner_pid_is_alive(pid: u32) -> bool {
     }
 }
 
+#[cfg(any(unix, windows))]
+fn run_bounded_pid_probe(
+    mut cmd: std::process::Command,
+    capture_stderr: bool,
+    timeout: Duration,
+) -> std::io::Result<Option<(std::process::ExitStatus, Vec<u8>)>> {
+    cmd.stdin(std::process::Stdio::null());
+    if capture_stderr {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+    } else {
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
+    let reader = if capture_stderr {
+        child.stderr.take().map(|pipe| {
+            std::thread::spawn(move || {
+                crate::git::read_bounded_and_drain(pipe, MAX_PID_PROBE_OUTPUT_BYTES).0
+            })
+        })
+    } else {
+        child.stdout.take().map(|pipe| {
+            std::thread::spawn(move || {
+                crate::git::read_bounded_and_drain(pipe, MAX_PID_PROBE_OUTPUT_BYTES).0
+            })
+        })
+    };
+    let status = match crate::git::wait_child_with_timeout(&mut child, timeout) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            if let Some(reader) = reader {
+                let _ = reader.join();
+            }
+            return Ok(None);
+        }
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(reader) = reader {
+                let _ = reader.join();
+            }
+            return Err(err);
+        }
+    };
+    let output = reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(Some((status, output)))
+}
+
 #[cfg(unix)]
 fn unix_kill_zero_is_alive(pid: u32) -> bool {
     if i32::try_from(pid).is_err() {
@@ -220,21 +275,22 @@ fn unix_kill_zero_is_alive(pid: u32) -> bool {
     }
     let pid_arg = pid.to_string();
     let probe = |program: &str| {
-        std::process::Command::new(program)
-            .args(["-0", &pid_arg])
-            .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output()
+        let mut cmd = std::process::Command::new(program);
+        vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut cmd);
+        cmd.args(["-0", &pid_arg]).env("LC_ALL", "C");
+        run_bounded_pid_probe(cmd, true, PID_PROBE_TIMEOUT)
     };
-    let Ok(output) = probe("/bin/kill").or_else(|_| probe("kill")) else {
+    let probe_result = match probe("/bin/kill") {
+        Ok(result) => Ok(result),
+        Err(_) => probe("kill"),
+    };
+    let Ok(Some((status, stderr))) = probe_result else {
         return true;
     };
-    if output.status.success() {
+    if status.success() {
         return true;
     }
-    !String::from_utf8_lossy(&output.stderr)
+    !String::from_utf8_lossy(&stderr)
         .to_ascii_lowercase()
         .contains("no such process")
 }
@@ -245,21 +301,17 @@ fn windows_pid_is_alive(pid: u32) -> bool {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let filter = format!("PID eq {pid}");
-    let Ok(output) = std::process::Command::new("tasklist")
-        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+    let mut cmd = std::process::Command::new("tasklist");
+    cmd.args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let Ok(Some((status, stdout))) = run_bounded_pid_probe(cmd, false, PID_PROBE_TIMEOUT) else {
         return true;
     };
-    if !output.status.success() {
+    if !status.success() {
         return true;
     }
     let needle = format!(",\"{pid}\",");
-    String::from_utf8_lossy(&output.stdout).contains(&needle)
+    String::from_utf8_lossy(&stdout).contains(&needle)
 }
 
 /// Whether a staging repository last modified at `modified` is at least
@@ -385,5 +437,51 @@ mod tests {
             .expect_err("create_new(true) must reject existing symlinks");
         assert_eq!(err.code, "snapshot_staging_failed");
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_pid_probe_sanitizes_env_caps_output_and_times_out() {
+        assert!(unix_kill_zero_is_alive(std::process::id()));
+        assert!(!unix_kill_zero_is_alive(u32::MAX));
+
+        // Spawn a short-lived process and reap it so we probe a valid dead PID.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait().unwrap();
+        assert!(!unix_kill_zero_is_alive(dead_pid));
+
+        // Verify timeout kills hung probe subprocess and returns Ok(None).
+        let mut hang_cmd = std::process::Command::new("sleep");
+        hang_cmd.arg("30");
+        let start = std::time::Instant::now();
+        let timed_out = run_bounded_pid_probe(hang_cmd, true, Duration::from_millis(100))
+            .expect("probe spawn should succeed");
+        assert!(timed_out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        // Verify oversized stderr output is capped at 64 KiB and drained cleanly.
+        let mut noisy_cmd = std::process::Command::new("sh");
+        noisy_cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'P' >&2",
+        ]);
+        let (status, captured) = run_bounded_pid_probe(noisy_cmd, true, Duration::from_secs(10))
+            .expect("noisy probe should succeed")
+            .expect("noisy probe should not time out");
+        assert!(status.success());
+        assert_eq!(captured.len(), MAX_PID_PROBE_OUTPUT_BYTES);
+
+        // Verify unix_kill_zero_is_alive sanitizes AppImage env before exec.
+        let source = include_str!("staging.rs");
+        let body = source
+            .split("fn unix_kill_zero_is_alive(pid: u32) -> bool")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(windows)]").next())
+            .expect("unix_kill_zero_is_alive body");
+        assert!(
+            body.contains("sanitize_inherited_appimage_environment(&mut cmd)"),
+            "unix_kill_zero_is_alive must sanitize inherited AppImage env"
+        );
     }
 }

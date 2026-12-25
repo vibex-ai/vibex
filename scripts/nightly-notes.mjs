@@ -15,7 +15,7 @@ import {
   rmSync,
   writeFileSync
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -224,6 +224,26 @@ function assert(condition, message) {
   if (!condition) fail(`self-test failed: ${message}`);
 }
 
+export function resolveSelfTestTempBaseDir(env = process.env) {
+  const configured = typeof env.TMPDIR === "string" ? env.TMPDIR.trim() : "";
+  if (configured) {
+    mkdirSync(configured, { recursive: true });
+    return configured;
+  }
+  let home = "";
+  try {
+    home = homedir();
+  } catch {
+    home = "";
+  }
+  if (home) {
+    const homeTmp = join(home, "tmp");
+    mkdirSync(homeTmp, { recursive: true, mode: 0o700 });
+    return homeTmp;
+  }
+  return tmpdir();
+}
+
 function runSelfTest() {
   const rendered = renderNightlyNotes({
     version: "0.1.15-nightly.1.20261213",
@@ -254,8 +274,22 @@ function runSelfTest() {
   assert(empty.includes("No new source commits"), "handles empty range in English");
   assert(empty.includes("无新增源码提交"), "handles empty range in Chinese");
 
-  const tempRoot = mkdtempSync(join(tmpdir(), "vibex-nightly-notes-"));
+  const tempBaseDir = resolveSelfTestTempBaseDir();
+  const tempRoot = mkdtempSync(join(tempBaseDir, "vibex-nightly-notes-"));
   try {
+    const customTmp = join(tempRoot, "custom-tmp");
+    assert(
+      resolveSelfTestTempBaseDir({ TMPDIR: customTmp }) === customTmp,
+      "prefers explicit TMPDIR when set"
+    );
+    const home = homedir();
+    if (home) {
+      assert(
+        resolveSelfTestTempBaseDir({ TMPDIR: "" }) === join(home, "tmp"),
+        "prefers ~/tmp when TMPDIR is empty"
+      );
+    }
+
     const nestedDir = join(tempRoot, "nested");
     const targetPath = join(nestedDir, "notes.md");
 

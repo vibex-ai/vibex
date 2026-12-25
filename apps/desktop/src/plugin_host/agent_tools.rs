@@ -48,6 +48,7 @@ const AGENT_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const HEADLESS_BOOT_SETTLE_MS: u64 = 180;
 const MAX_HOOK_FILE_BYTES: u64 = 64 * 1024;
 const MAX_HOOK_RULES_PER_PLUGIN: usize = 32;
+const PENDING_TOOL_CALL_PRUNE_THRESHOLD: usize = 64;
 
 /// Pending response map shared across all live plugin `HostChannel` routers.
 #[derive(Default)]
@@ -58,10 +59,11 @@ pub struct PendingAgentToolCalls {
 impl PendingAgentToolCalls {
     pub fn register(&self, call_id: String) -> oneshot::Receiver<Result<Value, String>> {
         let (tx, rx) = oneshot::channel();
-        self.waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(call_id, tx);
+        let mut guard = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= PENDING_TOOL_CALL_PRUNE_THRESHOLD {
+            guard.retain(|_, sender| !sender.is_closed());
+        }
+        guard.insert(call_id, tx);
         rx
     }
 
@@ -84,6 +86,42 @@ impl PendingAgentToolCalls {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(call_id);
+    }
+}
+
+struct PendingToolCallGuard<'a> {
+    pending: &'a PendingAgentToolCalls,
+    call_id: String,
+    armed: bool,
+}
+
+impl<'a> PendingToolCallGuard<'a> {
+    fn new(pending: &'a PendingAgentToolCalls, call_id: String) -> Self {
+        Self {
+            pending,
+            call_id,
+            armed: true,
+        }
+    }
+
+    fn defuse(&mut self) {
+        self.armed = false;
+    }
+
+    fn remove_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.pending.remove(&self.call_id);
+        }
+    }
+}
+
+impl Drop for PendingToolCallGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.pending.remove(&self.call_id);
+        }
     }
 }
 
@@ -222,6 +260,7 @@ impl PluginAgentToolBridge {
 
         let call_id = format!("ptool_{}", Uuid::new_v4().simple());
         let rx = self.pending.register(call_id.clone());
+        let mut call_guard = PendingToolCallGuard::new(&self.pending, call_id.clone());
         let invoke_payload = json!({
             "callId": call_id,
             "toolName": target.raw_tool_name,
@@ -240,12 +279,16 @@ impl PluginAgentToolBridge {
         if let Some(channel) = live_channel {
             match try_send_live_tool_invoke(&channel, invoke_payload.clone()) {
                 Ok(()) => match tokio::time::timeout(call_timeout, rx).await {
-                    Ok(Ok(Ok(val))) => return Ok(Some(val)),
+                    Ok(Ok(Ok(val))) => {
+                        call_guard.defuse();
+                        return Ok(Some(val));
+                    }
                     Ok(Ok(Err(msg))) => {
+                        call_guard.defuse();
                         return Err(VibexError::process("plugin_agent_tool_failed", msg));
                     }
                     Ok(Err(_)) | Err(_) => {
-                        self.pending.remove(&call_id);
+                        call_guard.remove_now();
                         return Err(VibexError::process(
                             "plugin_agent_tool_timeout",
                             format!(
@@ -273,7 +316,7 @@ impl PluginAgentToolBridge {
 
         // Path 2: Ephemeral bounded headless QuickJS sandbox worker so tools
         // work even before the user opens the plugin's UI panel!
-        self.pending.remove(&call_id);
+        call_guard.remove_now();
         let outcome = self
             .invoke_via_headless_worker(
                 &target.plugin_id,
@@ -395,6 +438,7 @@ impl PluginAgentToolBridge {
 
         let call_id = format!("ptool_{}", Uuid::new_v4().simple());
         let rx = self.pending.register(call_id.clone());
+        let mut call_guard = PendingToolCallGuard::new(&self.pending, call_id.clone());
 
         struct HeadlessNullSink;
         impl MountSink for HeadlessNullSink {
@@ -410,7 +454,6 @@ impl PluginAgentToolBridge {
         };
         let _engine =
             Engine::start(config, || ApproxTextEngine, HeadlessNullSink).map_err(|err| {
-                self.pending.remove(&call_id);
                 VibexError::process(
                     "plugin_headless_worker_failed",
                     format!("failed to start sandboxed plugin worker: {err}"),
@@ -431,10 +474,16 @@ impl PluginAgentToolBridge {
         );
 
         let result = match tokio::time::timeout(AGENT_TOOL_CALL_TIMEOUT, rx).await {
-            Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(msg))) => Err(VibexError::process("plugin_agent_tool_failed", msg)),
+            Ok(Ok(Ok(val))) => {
+                call_guard.defuse();
+                Ok(val)
+            }
+            Ok(Ok(Err(msg))) => {
+                call_guard.defuse();
+                Err(VibexError::process("plugin_agent_tool_failed", msg))
+            }
             Ok(Err(_)) | Err(_) => {
-                self.pending.remove(&call_id);
+                call_guard.remove_now();
                 Err(VibexError::process(
                     "plugin_agent_tool_timeout",
                     format!("plugin tool `{prefixed_name}` did not respond within timeout"),
@@ -874,6 +923,117 @@ mod tests {
                 .unwrap()
                 .contains_key(plugin_id.as_str()),
             "attached live channel should not be evicted on timeout"
+        );
+    }
+
+    #[test]
+    fn pending_agent_tool_calls_register_prunes_closed_waiters_at_threshold() {
+        let pending = PendingAgentToolCalls::default();
+        let _live_rx = pending.register("call-live".to_owned());
+        for idx in 0..63 {
+            let rx = pending.register(format!("call-closed-{idx}"));
+            drop(rx);
+        }
+        assert_eq!(pending.waiters.lock().unwrap().len(), 64);
+
+        let _fresh_rx = pending.register("call-fresh".to_owned());
+        let waiters = pending.waiters.lock().unwrap();
+        assert_eq!(
+            waiters.len(),
+            2,
+            "register must prune closed receivers once waiters.len() >= 64"
+        );
+        assert!(waiters.contains_key("call-live"));
+        assert!(waiters.contains_key("call-fresh"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_tool_invocations_cleans_up_pending_waiters() {
+        let temp = tempfile::tempdir().expect("agent tools cancel tempdir");
+        let home_dir = temp.path().join("home");
+        let plugin_dir = temp.path().join("plugin");
+        fs::create_dir_all(&home_dir).expect("home dir");
+
+        // Never responds to `agent.tool.invoke`, keeping the future suspended in-flight.
+        let js_source = r#"
+            import { host } from "nsh";
+            host.on("agent.tool.invoke", (_req) => {});
+        "#;
+
+        let (plugin_id, manifest) =
+            seed_agent_tool_plugin(&home_dir, &plugin_dir, "acme.cancel-guard", js_source);
+
+        let bridge = PluginAgentToolBridge::new(
+            Some(home_dir.clone()),
+            Arc::new(PluginSharedRuntimeState::default()),
+            PluginKvStoreRegistry::new(),
+            PluginDiagnosticsRegistry::new(),
+            HostPolicyCeiling::default(),
+        );
+        let full_tool_name = bridge
+            .list_exposed_tools()
+            .into_iter()
+            .map(|t| t.name)
+            .next()
+            .expect("exposed plugin tool registered");
+
+        // Path 1 (live channel): drop/cancel while awaiting response removes waiter immediately.
+        let (_live_engine, live_channel) =
+            start_live_plugin_engine(&bridge, &home_dir, &manifest, js_source);
+        bridge.register_live_channel(&plugin_id, live_channel.clone());
+        let attach_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while host_channel_is_detached(&live_channel) && std::time::Instant::now() < attach_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!host_channel_is_detached(&live_channel));
+
+        let live_task = tokio::spawn({
+            let bridge = bridge.clone();
+            let tool = full_tool_name.clone();
+            async move {
+                bridge
+                    .invoke_exposed_tool_with_timeout(tool, json!({}), Duration::from_secs(10))
+                    .await
+            }
+        });
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while bridge.pending.waiters.lock().unwrap().is_empty()
+            && std::time::Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(bridge.pending.waiters.lock().unwrap().len(), 1);
+        live_task.abort();
+        let _ = live_task.await;
+        assert!(
+            bridge.pending.waiters.lock().unwrap().is_empty(),
+            "cancelling live-channel invoke_exposed_tool_with_timeout must remove pending waiter"
+        );
+
+        // Path 2 (headless worker): cancel while in boot settle / waiting for response.
+        bridge.unregister_live_channel(&plugin_id);
+        let headless_task = tokio::spawn({
+            let bridge = bridge.clone();
+            let tool = full_tool_name;
+            async move {
+                bridge
+                    .invoke_exposed_tool_with_timeout(tool, json!({}), Duration::from_secs(10))
+                    .await
+            }
+        });
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while bridge.pending.waiters.lock().unwrap().is_empty()
+            && std::time::Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(bridge.pending.waiters.lock().unwrap().len(), 1);
+        headless_task.abort();
+        let _ = headless_task.await;
+        assert!(
+            bridge.pending.waiters.lock().unwrap().is_empty(),
+            "cancelling headless-worker invocation must remove pending waiter"
         );
     }
 }
