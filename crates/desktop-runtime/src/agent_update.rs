@@ -2,7 +2,8 @@
 //! notification deduplication state.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1459,20 +1460,92 @@ fn read_persisted_state(path: &Path) -> Option<PersistedAgentUpdateState> {
     serde_json::from_slice(&bytes).ok()
 }
 
+static AGENT_UPDATE_STATE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_private_state_temp(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "agent update state path must include a file name",
+            )
+        })?;
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = AGENT_UPDATE_STATE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary agent update state file",
+    ))
+}
+
+fn rename_state_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn write_persisted_state(path: &Path, state: &PersistedAgentUpdateState) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
     let payload = serde_json::to_vec_pretty(state)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, payload)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    let (tmp_path, mut file) = create_unique_private_state_temp(path)?;
+    let write_result = file.write_all(&payload).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(error) = rename_state_file_replacing(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -1670,6 +1743,124 @@ mod tests {
         write_persisted_state(&state_path, &state).expect("write persisted state");
         let loaded = read_persisted_state(&state_path).expect("read persisted state");
         assert_eq!(loaded, state);
+    }
+
+    fn state_tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read state dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_persisted_state_enforces_0600_and_cleans_up_temp_on_rename_failure() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let state_path = temp_dir.path().join(AGENT_UPDATE_STATE_FILE);
+        let state = PersistedAgentUpdateState {
+            last_checked_at_ms: Some(1_700_000_000_123),
+            last_notified_versions: BTreeMap::from([("codex".to_string(), "0.2.0".to_string())]),
+        };
+
+        write_persisted_state(&state_path, &state).expect("write persisted state");
+        assert_eq!(read_persisted_state(&state_path), Some(state.clone()));
+        assert!(
+            state_tmp_entries(temp_dir.path()).is_empty(),
+            "successful write must leave no sibling .tmp. files"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&state_path)
+                .expect("state metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "persisted state file must be 0600");
+        }
+
+        // Rename onto an existing directory fails; sibling .tmp. file must be cleaned up.
+        let blocked_dir = temp_dir.path().join("blocked-state.json");
+        fs::create_dir_all(&blocked_dir).expect("create blocking dir");
+        let err = write_persisted_state(&blocked_dir, &state)
+            .expect_err("rename over directory must fail");
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            state_tmp_entries(temp_dir.path()).is_empty(),
+            "failed rename must clean up sibling .tmp. file"
+        );
+
+        let invalid =
+            write_persisted_state(Path::new(""), &state).expect_err("empty path must be rejected");
+        assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by write_persisted_state_supports_bare_relative_filename"]
+    fn write_persisted_state_bare_relative_helper() {
+        if std::env::var_os("VIBEX_AGENT_UPDATE_BARE_RELATIVE_TEST").is_none() {
+            return;
+        }
+        let path = Path::new(AGENT_UPDATE_STATE_FILE);
+        assert_eq!(path.parent(), Some(Path::new("")));
+        let state = PersistedAgentUpdateState {
+            last_checked_at_ms: Some(1_700_000_000_456),
+            last_notified_versions: BTreeMap::from([("claude".to_string(), "1.2.3".to_string())]),
+        };
+        write_persisted_state(path, &state).expect("bare relative filename write must succeed");
+    }
+
+    #[test]
+    fn write_persisted_state_supports_bare_relative_filename() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(temp_dir.path())
+            .args([
+                "--exact",
+                "agent_update::tests::write_persisted_state_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_AGENT_UPDATE_BARE_RELATIVE_TEST", "1")
+            .output()
+            .expect("run bare relative helper");
+        assert!(
+            output.status.success(),
+            "bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written_path = temp_dir.path().join(AGENT_UPDATE_STATE_FILE);
+        assert_eq!(
+            read_persisted_state(&written_path),
+            Some(PersistedAgentUpdateState {
+                last_checked_at_ms: Some(1_700_000_000_456),
+                last_notified_versions: BTreeMap::from([(
+                    "claude".to_string(),
+                    "1.2.3".to_string(),
+                )]),
+            })
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&written_path)
+                .expect("bare relative state metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "bare relative state file must be 0600");
+        }
+        assert!(
+            state_tmp_entries(temp_dir.path()).is_empty(),
+            "bare relative write must leave no sibling .tmp. files"
+        );
     }
 
     #[test]

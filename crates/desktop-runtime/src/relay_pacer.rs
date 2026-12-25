@@ -250,19 +250,17 @@ pub(crate) fn feedback_hold(retry_after_ms: Option<u64>) -> Duration {
         .clamp(MIN_FEEDBACK_HOLD, MAX_FEEDBACK_HOLD)
 }
 
-/// The bucket shared by every Relay connection in this process that reaches
-/// the same Relay: the Relay's room and address limits both count all of
-/// them, so a second room on the same Relay must not get a second budget.
-pub(crate) fn shared_bucket(
+const MAX_SHARED_RELAY_BUCKETS: usize = 64;
+
+fn shared_bucket_in_map(
+    buckets: &mut HashMap<String, Arc<Mutex<TokenBucket>>>,
     relay_key: &str,
     pacing: &RelayPacing,
     now: Instant,
 ) -> Arc<Mutex<TokenBucket>> {
-    static BUCKETS: OnceLock<Mutex<HashMap<String, Arc<Mutex<TokenBucket>>>>> = OnceLock::new();
-    let buckets = BUCKETS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut buckets = buckets
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !buckets.contains_key(relay_key) && buckets.len() >= MAX_SHARED_RELAY_BUCKETS {
+        buckets.retain(|_, existing| Arc::strong_count(existing) > 1);
+    }
     let bucket = buckets
         .entry(relay_key.to_string())
         .or_insert_with(|| {
@@ -277,6 +275,22 @@ pub(crate) fn shared_bucket(
         locked.reconfigure(pacing.rate_bytes_per_sec, pacing.burst_bytes, now);
     }
     bucket
+}
+
+/// The bucket shared by every Relay connection in this process that reaches
+/// the same Relay: the Relay's room and address limits both count all of
+/// them, so a second room on the same Relay must not get a second budget.
+pub(crate) fn shared_bucket(
+    relay_key: &str,
+    pacing: &RelayPacing,
+    now: Instant,
+) -> Arc<Mutex<TokenBucket>> {
+    static BUCKETS: OnceLock<Mutex<HashMap<String, Arc<Mutex<TokenBucket>>>>> = OnceLock::new();
+    let buckets = BUCKETS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut buckets = buckets
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    shared_bucket_in_map(&mut buckets, relay_key, pacing, now)
 }
 
 /// Where a frame waits, most urgent first.
@@ -2266,5 +2280,63 @@ mod tests {
         assert!(!peer.request_order.contains(&request.request_id));
         // Anything more for it is treated as an unrecorded answer.
         assert_eq!(peer.enqueue(response(&request)), Lane::Interactive);
+    }
+
+    #[test]
+    fn shared_bucket_prunes_unreferenced_entries_at_capacity_while_retaining_active() {
+        let mut buckets: HashMap<String, Arc<Mutex<TokenBucket>>> = HashMap::new();
+        let pacing = RelayPacing::default();
+        let now = Instant::now();
+
+        let active_a = shared_bucket_in_map(&mut buckets, "relay-active-a", &pacing, now);
+        let active_b = shared_bucket_in_map(&mut buckets, "relay-active-b", &pacing, now);
+        for index in 0..(MAX_SHARED_RELAY_BUCKETS - 2) {
+            let _idle =
+                shared_bucket_in_map(&mut buckets, &format!("relay-idle-{index}"), &pacing, now);
+        }
+        assert_eq!(buckets.len(), MAX_SHARED_RELAY_BUCKETS);
+
+        // Inserting a new distinct relay key at capacity prunes all unreferenced
+        // (Arc::strong_count == 1) buckets while preserving active ones.
+        let trigger_1 = shared_bucket_in_map(&mut buckets, "relay-trigger-1", &pacing, now);
+        assert_eq!(buckets.len(), 3);
+        assert!(!buckets.contains_key("relay-idle-0"));
+        assert!(buckets.contains_key("relay-active-a"));
+        assert!(buckets.contains_key("relay-active-b"));
+        assert!(buckets.contains_key("relay-trigger-1"));
+        assert!(Arc::ptr_eq(
+            &active_a,
+            &shared_bucket_in_map(&mut buckets, "relay-active-a", &pacing, now)
+        ));
+        assert!(Arc::ptr_eq(
+            &active_b,
+            &shared_bucket_in_map(&mut buckets, "relay-active-b", &pacing, now)
+        ));
+
+        // Dropping an active bucket allows it to be reclaimed on the next prune cycle.
+        drop(active_a);
+        for index in 0..(MAX_SHARED_RELAY_BUCKETS - 3) {
+            let _idle = shared_bucket_in_map(
+                &mut buckets,
+                &format!("relay-idle-next-{index}"),
+                &pacing,
+                now,
+            );
+        }
+        assert_eq!(buckets.len(), MAX_SHARED_RELAY_BUCKETS);
+
+        let _trigger_2 = shared_bucket_in_map(&mut buckets, "relay-trigger-2", &pacing, now);
+        assert!(!buckets.contains_key("relay-active-a"));
+        assert!(buckets.contains_key("relay-active-b"));
+        assert!(buckets.contains_key("relay-trigger-1"));
+        assert!(buckets.contains_key("relay-trigger-2"));
+        assert!(Arc::ptr_eq(
+            &active_b,
+            &shared_bucket_in_map(&mut buckets, "relay-active-b", &pacing, now)
+        ));
+        assert!(Arc::ptr_eq(
+            &trigger_1,
+            &shared_bucket_in_map(&mut buckets, "relay-trigger-1", &pacing, now)
+        ));
     }
 }

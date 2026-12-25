@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -214,21 +214,10 @@ impl BrowserHandoffRegistry {
             _ => None,
         };
 
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(CALLBACK_FORWARD_TIMEOUT)
-            .build()
-            .map_err(|error| {
-                VibexError::process(
-                    "agent_auth_callback_http_client_failed",
-                    "Failed to initialize loopback callback HTTP client",
-                )
-                .with_diagnostic("error", error.to_string())
-            })?;
+        let client = loopback_callback_http_client()?;
 
         let response = send_loopback_callback(
-            &client,
+            client,
             port,
             &path_and_query,
             &method,
@@ -983,6 +972,28 @@ fn parse_allowed_http_method(raw: &str) -> VibexResult<reqwest::Method> {
     }
 }
 
+static LOOPBACK_CALLBACK_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn loopback_callback_http_client() -> VibexResult<&'static reqwest::Client> {
+    LOOPBACK_CALLBACK_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(CALLBACK_FORWARD_TIMEOUT)
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| {
+            VibexError::process(
+                "agent_auth_callback_http_client_failed",
+                "Failed to initialize loopback callback HTTP client",
+            )
+            .with_diagnostic("error", error.clone())
+        })
+}
+
 async fn send_loopback_callback(
     client: &reqwest::Client,
     port: u16,
@@ -1535,5 +1546,12 @@ mod tests {
         let _ = fs::remove_dir_all(&marked_dir);
 
         server.abort();
+    }
+
+    #[test]
+    fn loopback_callback_http_client_reuses_pooled_instance() {
+        let first = loopback_callback_http_client().expect("first pooled client");
+        let second = loopback_callback_http_client().expect("second pooled client");
+        assert!(std::ptr::eq(first, second));
     }
 }

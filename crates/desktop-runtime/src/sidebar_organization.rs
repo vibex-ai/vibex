@@ -7,8 +7,12 @@
 //! other, so requests are forwarded to the shell instead: it answers from the
 //! same state it renders, and applies changes exactly as a local drag would.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -180,6 +184,7 @@ fn load_headless_sidebar_view(
 }
 
 const MAX_QUEUED_INLINE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+static CLIPBOARD_IMAGE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn extension_for_inline_image_mime(mime: &str) -> Option<&'static str> {
     match mime {
@@ -194,6 +199,98 @@ fn extension_for_inline_image_mime(mime: &str) -> Option<&'static str> {
         "image/avif" => Some("avif"),
         _ => None,
     }
+}
+
+fn create_unique_private_clipboard_temp(
+    bucket: &Path,
+    hex: &str,
+    extension: &str,
+) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = CLIPBOARD_IMAGE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = bucket.join(format!(
+            ".clipboard-image-{hex}.{extension}.tmp.{pid}.{seq}"
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary clipboard image file",
+    ))
+}
+
+fn rename_clipboard_image_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_clipboard_image_atomically(
+    bucket: &Path,
+    destination: &Path,
+    hex: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let (tmp_path, mut file) = create_unique_private_clipboard_temp(bucket, hex, extension)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = rename_clipboard_image_replacing(&tmp_path, destination) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn file_uri_from_local_path(path: &Path) -> Option<String> {
+    let absolute = if path.is_absolute() {
+        Cow::Borrowed(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        Cow::Owned(cwd.join(path))
+    } else {
+        Cow::Owned(fs::canonicalize(path).ok()?)
+    };
+    url::Url::from_file_path(absolute.as_ref())
+        .ok()
+        .map(String::from)
 }
 
 fn persist_inline_data_image(home_dir: &Path, uri: &str) -> Option<(PathBuf, String)> {
@@ -215,7 +312,12 @@ fn persist_inline_data_image(home_dir: &Path, uri: &str) -> Option<(PathBuf, Str
         return None;
     }
     let bucket = home_dir.join("clipboard-attachments");
-    std::fs::create_dir_all(&bucket).ok()?;
+    fs::create_dir_all(&bucket).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&bucket, fs::Permissions::from_mode(0o700)).ok()?;
+    }
     let digest = Sha256::digest(&bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -223,8 +325,11 @@ fn persist_inline_data_image(home_dir: &Path, uri: &str) -> Option<(PathBuf, Str
         let _ = write!(&mut hex, "{byte:02x}");
     }
     let destination = bucket.join(format!("clipboard-image-{hex}.{extension}"));
-    if !destination.exists() {
-        std::fs::write(&destination, &bytes).ok()?;
+    let already_persisted = fs::symlink_metadata(&destination)
+        .ok()
+        .is_some_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64);
+    if !already_persisted {
+        write_clipboard_image_atomically(&bucket, &destination, &hex, extension, &bytes).ok()?;
     }
     Some((destination, mime))
 }
@@ -246,7 +351,10 @@ pub fn materialize_data_image_attachments(home_dir: &Path, attachments: &mut [Me
         let Some((path, mime)) = persist_inline_data_image(home_dir, uri) else {
             continue;
         };
-        attachment.uri = Some(format!("file://{}", path.to_string_lossy()));
+        let Some(file_uri) = file_uri_from_local_path(&path) else {
+            continue;
+        };
+        attachment.uri = Some(file_uri);
         if attachment
             .mime_type
             .as_deref()
@@ -2317,6 +2425,167 @@ mod materialization_tests {
             unreachable!();
         };
         assert_eq!(edit_attachments[0].uri.as_deref(), Some(uri));
+    }
+
+    #[test]
+    fn persist_inline_data_image_enforces_private_permissions_and_repairs_truncated_files() {
+        let home = tempfile::tempdir().expect("temp home dir");
+        let bucket = home.path().join("clipboard-attachments");
+        fs::create_dir_all(&bucket).expect("create bucket");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&bucket, fs::Permissions::from_mode(0o755))
+                .expect("seed loose bucket mode");
+        }
+
+        let png_bytes = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R',
+        ];
+        let digest = Sha256::digest(&png_bytes);
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        let expected_destination = bucket.join(format!("clipboard-image-{hex}.png"));
+        // Pre-seed a 0-byte file to simulate a crashed/interrupted previous write.
+        fs::write(&expected_destination, b"").expect("seed empty file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&expected_destination, fs::Permissions::from_mode(0o644))
+                .expect("seed loose file mode");
+        }
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let data_uri = format!("data:image/png;base64,{encoded}");
+
+        let (persisted_path, mime) =
+            persist_inline_data_image(home.path(), &data_uri).expect("should repair 0-byte file");
+        assert_eq!(persisted_path, expected_destination);
+        assert_eq!(mime, "image/png");
+        assert_eq!(
+            fs::read(&persisted_path).expect("repaired file should be readable"),
+            png_bytes
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let bucket_mode = fs::metadata(&bucket)
+                .expect("bucket meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(bucket_mode, 0o700, "bucket directory must be 0700");
+            let file_mode = fs::metadata(&persisted_path)
+                .expect("image meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "persisted image file must be 0600");
+        }
+
+        // Also verify a partially truncated file is atomically repaired.
+        fs::write(&expected_destination, &png_bytes[..4]).expect("seed truncated file");
+        let (repaired_path, _) = persist_inline_data_image(home.path(), &data_uri)
+            .expect("should repair truncated file");
+        assert_eq!(repaired_path, expected_destination);
+        assert_eq!(
+            fs::read(&repaired_path).expect("repaired truncated file"),
+            png_bytes
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file_mode = fs::metadata(&repaired_path)
+                .expect("repaired meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "repaired image file must be 0600");
+        }
+
+        let leftover_temps: Vec<_> = fs::read_dir(&bucket)
+            .expect("read bucket dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "no leftover .tmp. files should remain in clipboard-attachments"
+        );
+    }
+
+    #[test]
+    fn materialize_data_image_attachments_encodes_rfc8089_file_uri_for_special_paths() {
+        let base = tempfile::tempdir().expect("temp base dir");
+        #[cfg(unix)]
+        let special_segment = "user home #1 100% ?q 截图";
+        #[cfg(not(unix))]
+        let special_segment = "user home #1 100% 截图";
+        let home = base.path().join(special_segment);
+        fs::create_dir_all(&home).expect("create special home dir");
+
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        let digest = Sha256::digest(&png_bytes);
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        let expected_destination = home
+            .join("clipboard-attachments")
+            .join(format!("clipboard-image-{hex}.png"));
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let mut attachments = vec![MessageAttachment {
+            label: "截图.png".into(),
+            mime_type: None,
+            uri: Some(format!("data:image/png;base64,{encoded}")),
+            inline_text_offset: None,
+        }];
+
+        materialize_data_image_attachments(&home, &mut attachments);
+
+        let uri = attachments[0]
+            .uri
+            .as_deref()
+            .expect("materialized URI should be present");
+        assert!(
+            uri.starts_with("file:///"),
+            "expected RFC-8089 file:/// URI, got {uri}"
+        );
+        assert!(uri.contains("%20"), "spaces must be percent-encoded: {uri}");
+        assert!(uri.contains("%23"), "'#' must be percent-encoded: {uri}");
+        assert!(uri.contains("%25"), "'%' must be percent-encoded: {uri}");
+        assert!(
+            !uri.contains('#') && !uri.contains('?') && !uri.contains(' '),
+            "materialized URI must not contain raw '#', '?', or space: {uri}"
+        );
+
+        let decoded = vibex_core::file_uri::local_path_from_file_uri(uri)
+            .expect("RFC-8089 file URI must round-trip via local_path_from_file_uri");
+        assert_eq!(decoded, expected_destination);
+        assert_eq!(
+            fs::read(&decoded).expect("round-tripped destination must be readable"),
+            png_bytes
+        );
+
+        let relative_path = Path::new("relative-home/clipboard #1 %25.png");
+        let relative_uri = file_uri_from_local_path(relative_path)
+            .expect("relative path should resolve into RFC-8089 file URI");
+        assert!(relative_uri.starts_with("file:///"));
+        let decoded_relative = vibex_core::file_uri::local_path_from_file_uri(&relative_uri)
+            .expect("relative file URI should round-trip");
+        assert_eq!(
+            decoded_relative,
+            std::env::current_dir()
+                .expect("current_dir")
+                .join(relative_path)
+        );
     }
 
     #[tokio::test]
