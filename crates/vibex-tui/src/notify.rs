@@ -528,9 +528,13 @@ impl SystemDelivery {
         match self {
             Self::NotifySend => {
                 let mut command = Command::new("notify-send");
+                vibex_core::process_environment::sanitize_inherited_appimage_environment(
+                    &mut command,
+                );
                 command
                     .arg("--app-name=Vibex")
                     .arg("--icon=utilities-terminal")
+                    .arg("--")
                     .arg(title)
                     .arg(body);
                 command
@@ -540,6 +544,9 @@ impl SystemDelivery {
                 // `quote` is what keeps a body from ending the string literal
                 // and running a statement of its own.
                 let mut command = Command::new("osascript");
+                vibex_core::process_environment::sanitize_inherited_appimage_environment(
+                    &mut command,
+                );
                 command.arg("-e").arg(format!(
                     "display notification {} with title {}",
                     quote(body),
@@ -638,16 +645,21 @@ fn is_executable(path: &Path) -> bool {
 ///
 /// AppleScript has no escape for a newline inside a literal, so a multi-line
 /// body is built as one literal per line joined with `linefeed` — the language's
-/// own name for the character — which is how a bubble gets its second line. The
-/// two characters that could end a literal, the quote and the backslash, are
-/// escaped; everything else has already been sanitized by the caller.
+/// own name for the character — which is how a bubble gets its second line.
+/// Both `\r\n` and bare `\r` are normalized into `linefeed` so a carriage return
+/// can never terminate an AppleScript string literal, remaining control
+/// characters are stripped, and quotes and backslashes are escaped.
 fn quote(value: &str) -> String {
-    value
+    let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
         .split('\n')
         .map(|line| {
             let mut quoted = String::with_capacity(line.len() + 2);
             quoted.push('"');
             for character in line.chars() {
+                if character.is_control() {
+                    continue;
+                }
                 if matches!(character, '"' | '\\') {
                     quoted.push('\\');
                 }
@@ -1655,6 +1667,71 @@ mod tests {
             args[1],
             "display notification \"Agent failed\" & linefeed & \"Fix it\" \
              with title \"Vibex · Codex\""
+        );
+    }
+
+    #[test]
+    fn notify_send_places_option_terminator_before_dash_prefixed_title_and_body() {
+        let command = SystemDelivery::NotifySend.command("-u", "--version");
+        assert_eq!(command.get_program(), "notify-send");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--app-name=Vibex".to_string(),
+                "--icon=utilities-terminal".to_string(),
+                "--".to_string(),
+                "-u".to_string(),
+                "--version".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn osascript_quote_normalizes_cr_and_crlf_and_strips_control_chars() {
+        assert_eq!(
+            quote("first\r\nsecond\rthird"),
+            "\"first\" & linefeed & \"second\" & linefeed & \"third\""
+        );
+        assert_eq!(quote("hello\x00\x07\x1b\t\x7fworld"), "\"helloworld\"");
+
+        let command = SystemDelivery::OsaScript.command(
+            "Vibex\r\"injected\"\x07",
+            "line1\r\nline2\rdo shell script \"id\"\x00\x1b",
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "-e");
+        assert_eq!(
+            args[1],
+            "display notification \"line1\" & linefeed & \"line2\" & linefeed & \
+             \"do shell script \\\"id\\\"\" with title \"Vibex\" & linefeed & \"\\\"injected\\\"\""
+        );
+        assert!(!args[1].contains('\r'));
+        assert!(!args[1].contains('\n'));
+        assert!(!args[1].chars().any(char::is_control));
+    }
+
+    #[test]
+    fn system_delivery_commands_sanitize_inherited_appimage_environment() {
+        let source = include_str!("notify.rs");
+        let command_body = source
+            .split("pub fn command(self, title: &str, body: &str) -> Command")
+            .nth(1)
+            .and_then(|rest| rest.split("\n/// One popup").next())
+            .expect("SystemDelivery::command body");
+        assert_eq!(
+            command_body
+                .matches("sanitize_inherited_appimage_environment")
+                .count(),
+            2,
+            "both NotifySend and OsaScript must sanitize inherited AppImage environment"
         );
     }
 

@@ -10,7 +10,9 @@
 //! entries left behind by a crash on the next startup.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -280,29 +282,92 @@ impl PreparedSessionLedger {
     }
 
     fn save_file(&self, file: &PreparedSessionLedgerFile) {
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
+        let Some(file_name) = self.path.file_name().filter(|name| !name.is_empty()) else {
+            return;
+        };
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            && fs::create_dir_all(parent).is_err()
+        {
+            return;
         }
         let Ok(bytes) = serde_json::to_vec_pretty(file) else {
             return;
         };
-        let seq = LEDGER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tmp-{}-{}",
-            self.path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("prepared-sessions.json"),
-            std::process::id(),
-            seq,
-        );
-        let tmp_path = self.path.with_file_name(tmp_name);
-        if fs::write(&tmp_path, &bytes).is_ok() && fs::rename(&tmp_path, &self.path).is_err() {
-            // On Windows, `rename` can fail if the target exists and is
-            // briefly held; fall back to direct overwrite and remove temp.
-            let _ = fs::write(&self.path, &bytes);
+
+        let pid = std::process::id();
+        let mut opened = None;
+        for _ in 0..64 {
+            let seq = LEDGER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_name = OsString::from(".");
+            tmp_name.push(file_name);
+            tmp_name.push(format!(".tmp.{pid}.{seq}"));
+            let tmp_path = self.path.with_file_name(tmp_name);
+
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            match options.open(&tmp_path) {
+                Ok(tmp_file) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        if tmp_file
+                            .set_permissions(fs::Permissions::from_mode(0o600))
+                            .is_err()
+                        {
+                            drop(tmp_file);
+                            let _ = fs::remove_file(&tmp_path);
+                            return;
+                        }
+                    }
+                    opened = Some((tmp_path, tmp_file));
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return,
+            }
+        }
+
+        let Some((tmp_path, mut tmp_file)) = opened else {
+            return;
+        };
+
+        let write_result = tmp_file
+            .write_all(&bytes)
+            .and_then(|()| tmp_file.sync_all());
+        drop(tmp_file);
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return;
+        }
+
+        if rename_replacing(&tmp_path, &self.path).is_err() {
             let _ = fs::remove_file(&tmp_path);
         }
+    }
+}
+
+fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -833,5 +898,226 @@ mod tests {
 
         // 4. Path traversal IDs are refused.
         assert!(!ledger.cleanup_unregistered_transcript("claude", "../escape", Some(&fake_home)));
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn save_file_enforces_0600_and_cleans_up_temp_files_when_rename_fails_onto_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger_path = dir.path().join("prepared-sessions.json");
+        let ledger = PreparedSessionLedger::new(ledger_path.clone());
+
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "sess-perm-1".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: None,
+            created_at_ms: 1_000,
+        });
+        assert_eq!(ledger.entries().len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&ledger_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Replace a pre-existing 0644 file with a 0600 atomic replacement.
+            fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o644)).expect("set 0644");
+            ledger.register(PreparedSessionEntry {
+                native_session_id: "sess-perm-2".to_string(),
+                agent_id: "claude".to_string(),
+                transcript_path: None,
+                created_at_ms: 2_000,
+            });
+            let mode = fs::metadata(&ledger_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(tmp_entries(dir.path()).is_empty());
+
+        // Rename failure over an existing directory must leave zero .tmp. files.
+        let blocked_dir = dir.path().join("blocked");
+        fs::create_dir(&blocked_dir).expect("mkdir blocked");
+        let target_as_dir = blocked_dir.join("prepared-sessions.json");
+        fs::create_dir(&target_as_dir).expect("mkdir target as dir");
+        let blocked_ledger = PreparedSessionLedger::new(target_as_dir.clone());
+        blocked_ledger.register(PreparedSessionEntry {
+            native_session_id: "sess-blocked".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: None,
+            created_at_ms: 3_000,
+        });
+        assert!(target_as_dir.is_dir());
+        assert!(
+            tmp_entries(&blocked_dir).is_empty(),
+            "failed rename onto a directory must leave zero .tmp. files behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_file_refuses_to_traverse_planted_tmp_and_target_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger_path = dir.path().join("prepared-sessions.json");
+        let ledger = PreparedSessionLedger::new(ledger_path.clone());
+
+        // 1. Plant symlinks at upcoming `.tmp.` candidate names and verify
+        // `create_new(true)` skips them without writing through to the victim.
+        let tmp_victim = dir.path().join("tmp-victim.txt");
+        fs::write(&tmp_victim, b"untouched-tmp").expect("seed tmp victim");
+        let pid = std::process::id();
+        let planted: Vec<PathBuf>;
+        {
+            let _guard = lock_ledger_io();
+            let base_seq = LEDGER_TMP_SEQ.load(Ordering::Relaxed);
+            planted = (0..4)
+                .map(|offset| {
+                    let link = dir.path().join(format!(
+                        ".prepared-sessions.json.tmp.{pid}.{}",
+                        base_seq + offset
+                    ));
+                    symlink(&tmp_victim, &link).expect("plant tmp symlink");
+                    link
+                })
+                .collect();
+
+            let mut file = PreparedSessionLedgerFile::default();
+            file.entries.push(PreparedSessionEntry {
+                native_session_id: "sess-symlink-safe".to_string(),
+                agent_id: "claude".to_string(),
+                transcript_path: None,
+                created_at_ms: 1_000,
+            });
+            ledger.save_file(&file);
+        }
+
+        assert_eq!(
+            fs::read(&tmp_victim).expect("read tmp victim"),
+            b"untouched-tmp",
+            "save_file must never write through a planted .tmp symlink"
+        );
+        for link in &planted {
+            assert!(
+                fs::symlink_metadata(link)
+                    .expect("planted symlink metadata")
+                    .file_type()
+                    .is_symlink()
+            );
+            let _ = fs::remove_file(link);
+        }
+        assert_eq!(ledger.entries().len(), 1);
+        assert_eq!(ledger.entries()[0].native_session_id, "sess-symlink-safe");
+        let mode = fs::metadata(&ledger_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(tmp_entries(dir.path()).is_empty());
+
+        // 2. Plant a symlink at the target ledger path and verify atomic rename
+        // replaces the symlink without modifying its target.
+        let target_victim = dir.path().join("target-victim.txt");
+        fs::write(&target_victim, b"untouched-target").expect("seed target victim");
+        let link_ledger_path = dir.path().join("linked-prepared-sessions.json");
+        symlink(&target_victim, &link_ledger_path).expect("plant target symlink");
+
+        let linked_ledger = PreparedSessionLedger::new(link_ledger_path.clone());
+        linked_ledger.register(PreparedSessionEntry {
+            native_session_id: "sess-target-link".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: None,
+            created_at_ms: 2_000,
+        });
+
+        assert_eq!(
+            fs::read(&target_victim).expect("read target victim"),
+            b"untouched-target",
+            "save_file must replace target symlink rather than writing through it"
+        );
+        assert!(
+            !fs::symlink_metadata(&link_ledger_path)
+                .expect("replaced metadata")
+                .file_type()
+                .is_symlink(),
+            "target symlink must be atomically replaced by a regular file"
+        );
+        let mode = fs::metadata(&link_ledger_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(linked_ledger.entries().len(), 1);
+        assert_eq!(
+            linked_ledger.entries()[0].native_session_id,
+            "sess-target-link"
+        );
+        assert!(tmp_entries(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn save_file_handles_bare_relative_filename_with_empty_parent() {
+        if std::env::var_os("VIBEX_ACP_PREPARED_BARE_RELATIVE").is_some() {
+            let path = PathBuf::from("bare-prepared-sessions.json");
+            assert_eq!(path.parent(), Some(Path::new("")));
+            let ledger = PreparedSessionLedger::new(path);
+            ledger.register(PreparedSessionEntry {
+                native_session_id: "sess-bare-rel".to_string(),
+                agent_id: "claude".to_string(),
+                transcript_path: None,
+                created_at_ms: 1_000,
+            });
+            assert_eq!(ledger.entries().len(), 1);
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "prepared_sessions::tests::save_file_handles_bare_relative_filename_with_empty_parent",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_ACP_PREPARED_BARE_RELATIVE", "1")
+            .output()
+            .expect("run bare relative subprocess test");
+        assert!(
+            output.status.success(),
+            "bare relative subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let target = dir.path().join("bare-prepared-sessions.json");
+        assert!(target.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&target)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(tmp_entries(dir.path()).is_empty());
     }
 }

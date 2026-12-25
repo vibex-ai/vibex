@@ -82,7 +82,10 @@ try {
     "info.limits.maxQueueBytesPerConnection"
   );
   for (const path of ["/", "/index.html", "/build.json", "/manifest.webmanifest"]) {
-    const response = await fetch(`${baseUrl}${path}`);
+    const response = await fetch(`${baseUrl}${path}`, {
+      signal: AbortSignal.timeout(10_000)
+    });
+    await response.body?.cancel().catch(() => {});
     assertEqual(response.status, 404, `${path} static hosting`);
   }
 
@@ -165,9 +168,17 @@ async function waitForJson(url, timeout, getChildExit) {
       );
     }
 
+    const remaining = timeout - (Date.now() - startedAt);
+    if (remaining <= 0) {
+      break;
+    }
+
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(Math.min(remaining, Math.min(timeout, 5_000)))
+      });
       if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         throw new Error(`${url} returned HTTP ${response.status}`);
       }
       return await response.json();

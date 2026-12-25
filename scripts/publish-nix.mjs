@@ -14,9 +14,22 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { createReadStream, existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  createReadStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
 import { createServer } from "node:http";
-import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -28,6 +41,7 @@ const ARCHITECTURES = {
 const REPOSITORY = "vibex-ai/vibex";
 const DEFAULT_BRANCH = "main";
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 // The bot identity that authors the bump and also has to be available to a
 // rebase, which runs `git commit` internally without the env the commit below
 // passes.
@@ -51,6 +65,41 @@ function gitIdentityArgs() {
 
 function fail(message) {
   throw new Error(message);
+}
+
+let atomicWriteCounter = 0;
+
+function writeFileAtomically(targetPath, content) {
+  const dir = dirname(targetPath);
+  const base = basename(targetPath);
+  mkdirSync(dir, { recursive: true });
+  const writeOptions =
+    typeof content === "string" ? { encoding: "utf8", flag: "wx" } : { flag: "wx" };
+  let tempPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = atomicWriteCounter++;
+    const candidate = join(dir, `.${base}.tmp.${process.pid}.${Date.now()}.${seq}`);
+    try {
+      writeFileSync(candidate, content, writeOptions);
+      tempPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tempPath) {
+    fail(`could not allocate unique temporary file for ${targetPath}`);
+  }
+  try {
+    renameSync(tempPath, targetPath);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
 }
 
 function parseArguments(argv) {
@@ -177,7 +226,12 @@ export async function sha256Url(
 }
 
 function run(command, args, options = {}) {
-  return execFileSync(command, args, { encoding: "utf8", stdio: "pipe", ...options }).trim();
+  return execFileSync(command, args, {
+    encoding: "utf8",
+    stdio: "pipe",
+    timeout: DEFAULT_COMMAND_TIMEOUT_MS,
+    ...options
+  }).trim();
 }
 
 // The flake keeps the version in one `let` binding whose comment names this
@@ -388,6 +442,47 @@ async function runSelfTest() {
     await new Promise((resolveClose) => server.close(resolveClose));
   }
 
+  // Verify atomic file writes replace symlinks without traversing them and leave no temp files on failure.
+  const tmpBase = process.env.TMPDIR?.trim() || join(homedir(), "tmp");
+  mkdirSync(tmpBase, { recursive: true });
+  const tmpDir = mkdtempSync(join(tmpBase, "vibex-nix-selftest-"));
+  try {
+    const flakeTarget = join(tmpDir, "flake.nix");
+    writeFileAtomically(flakeTarget, 'version = "1.0.0";\n');
+    assert.equal(readFileSync(flakeTarget, "utf8"), 'version = "1.0.0";\n');
+
+    const lockTarget = join(tmpDir, "flake.lock");
+    writeFileAtomically(lockTarget, Buffer.from('{"version":7}\n'));
+    assert.equal(readFileSync(lockTarget, "utf8"), '{"version":7}\n');
+
+    if (process.platform !== "win32") {
+      const victim = join(tmpDir, "victim.txt");
+      writeFileSync(victim, "untouched", "utf8");
+      const linkPath = join(tmpDir, "linked-flake.nix");
+      symlinkSync(victim, linkPath);
+      writeFileAtomically(linkPath, 'version = "2.0.0";\n');
+      assert.equal(readFileSync(victim, "utf8"), "untouched");
+      assert.equal(lstatSync(linkPath).isSymbolicLink(), false);
+      assert.equal(readFileSync(linkPath, "utf8"), 'version = "2.0.0";\n');
+    }
+
+    const dirTarget = join(tmpDir, "blocked-dir");
+    mkdirSync(dirTarget);
+    assert.throws(() => writeFileAtomically(dirTarget, "blocked"));
+    assert.deepEqual(
+      readdirSync(tmpDir).filter((name) => name.includes(".tmp.")),
+      []
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Verify subprocess runner enforces timeouts.
+  assert.throws(
+    () => run(process.execPath, ["-e", "setTimeout(() => {}, 5_000)"], { timeout: 100 }),
+    (error) => error?.code === "ETIMEDOUT"
+  );
+
   console.log("publish-nix self-test passed");
 }
 
@@ -445,7 +540,7 @@ async function main() {
   for (const [system, hash] of Object.entries(hashes)) {
     source = withHash(source, system, hash);
   }
-  writeFileSync(flakePath, source);
+  writeFileAtomically(flakePath, source);
   console.log(`rewrote ${args.flake} for ${version}`);
 
   const filesToStage = [args.flake];
@@ -453,7 +548,7 @@ async function main() {
     const sourceLock = join(dirname(templatePath), "flake.lock");
     const targetLock = join(dirname(flakePath), "flake.lock");
     if (existsSync(sourceLock) && !existsSync(targetLock)) {
-      writeFileSync(targetLock, readFileSync(sourceLock));
+      writeFileAtomically(targetLock, readFileSync(sourceLock));
     }
     if (existsSync(targetLock)) {
       filesToStage.push("flake.lock");

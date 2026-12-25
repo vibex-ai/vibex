@@ -1,7 +1,15 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -40,10 +48,44 @@ function currentCommit() {
     return execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
       cwd: ROOT,
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"]
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 30_000
     }).trim();
   } catch {
     return null;
+  }
+}
+
+let atomicWriteCounter = 0;
+
+function writeFileAtomically(targetPath, content) {
+  const dir = dirname(targetPath);
+  const base = basename(targetPath);
+  mkdirSync(dir, { recursive: true });
+  let tempPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = atomicWriteCounter++;
+    const candidate = join(dir, `.${base}.tmp.${process.pid}.${Date.now()}.${seq}`);
+    try {
+      writeFileSync(candidate, content, { encoding: "utf8", flag: "wx" });
+      tempPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tempPath) {
+    throw new Error(`could not allocate unique temporary file for ${targetPath}`);
+  }
+  try {
+    renameSync(tempPath, targetPath);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
   }
 }
 
@@ -898,7 +940,8 @@ function validateDependencyAndSupplyChain() {
     execFileSync("cargo", ["metadata", "--locked", "--format-version", "1"], {
       cwd: ROOT,
       encoding: "utf8",
-      maxBuffer: 128 * 1024 * 1024
+      maxBuffer: 128 * 1024 * 1024,
+      timeout: 60_000
     })
   );
   assert(metadata.packages.some((pkg) => pkg.name === "vibex-desktop"), "current desktop Cargo package is missing");
@@ -1191,8 +1234,7 @@ if (WRITE) {
   const evidencePath = path("docs/release/release-preflight.json");
   // The evidence directory is not tracked, so a fresh checkout does not have
   // it; create it instead of failing the documented `pnpm release:preflight`.
-  mkdirSync(dirname(evidencePath), { recursive: true });
-  writeFileSync(evidencePath, `${JSON.stringify(report, null, 2)}\n`);
+  writeFileAtomically(evidencePath, `${JSON.stringify(report, null, 2)}\n`);
 }
 console.log(JSON.stringify(report, null, 2));
 if (report.overallStatus !== "pass") process.exitCode = 1;

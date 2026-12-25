@@ -13,10 +13,22 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  createReadStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -30,9 +42,51 @@ const DEFAULT_REPOSITORY = "vibex-ai/vibex";
 const NIGHTLY_REPOSITORY = "vibex-ai/vibex-nightly";
 const LICENSE_REPOSITORY = "vibex-ai/vibex";
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 
 function fail(message) {
   throw new Error(message);
+}
+
+let atomicWriteCounter = 0;
+
+function writeFileAtomically(targetPath, content) {
+  const dir = dirname(targetPath);
+  const base = basename(targetPath);
+  mkdirSync(dir, { recursive: true });
+  const writeOptions =
+    typeof content === "string" ? { encoding: "utf8", flag: "wx" } : { flag: "wx" };
+  let tempPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = atomicWriteCounter++;
+    const candidate = join(dir, `.${base}.tmp.${process.pid}.${Date.now()}.${seq}`);
+    try {
+      writeFileSync(candidate, content, writeOptions);
+      tempPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tempPath) {
+    fail(`could not allocate unique temporary file for ${targetPath}`);
+  }
+  try {
+    renameSync(tempPath, targetPath);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
+
+function stagingTmpBase() {
+  const tmpBase = process.env.TMPDIR?.trim() || join(homedir(), "tmp");
+  mkdirSync(tmpBase, { recursive: true });
+  return tmpBase;
 }
 
 function parseArguments(argv) {
@@ -217,7 +271,12 @@ async function currentAurVersion(
 }
 
 function run(command, args, options = {}) {
-  return execFileSync(command, args, { encoding: "utf8", stdio: "pipe", ...options }).trim();
+  return execFileSync(command, args, {
+    encoding: "utf8",
+    stdio: "pipe",
+    timeout: DEFAULT_COMMAND_TIMEOUT_MS,
+    ...options
+  }).trim();
 }
 
 function packageVersionFromSrcinfo(srcinfo) {
@@ -377,6 +436,45 @@ async function runSelfTest() {
     await new Promise((resolveClose) => server.close(resolveClose));
   }
 
+  // Verify atomic file writes replace symlinks without traversing them and leave no temp files on failure.
+  const tmpDir = mkdtempSync(join(stagingTmpBase(), "vibex-aur-selftest-"));
+  try {
+    const target = join(tmpDir, "PKGBUILD");
+    writeFileAtomically(target, "pkgver=1.0.0\n");
+    assert.equal(readFileSync(target, "utf8"), "pkgver=1.0.0\n");
+
+    const binaryTarget = join(tmpDir, ".SRCINFO");
+    writeFileAtomically(binaryTarget, Buffer.from("pkgver = 1.0.0\n"));
+    assert.equal(readFileSync(binaryTarget, "utf8"), "pkgver = 1.0.0\n");
+
+    if (process.platform !== "win32") {
+      const victim = join(tmpDir, "victim.txt");
+      writeFileSync(victim, "untouched", "utf8");
+      const linkPath = join(tmpDir, "linked-PKGBUILD");
+      symlinkSync(victim, linkPath);
+      writeFileAtomically(linkPath, "pkgver=2.0.0\n");
+      assert.equal(readFileSync(victim, "utf8"), "untouched");
+      assert.equal(lstatSync(linkPath).isSymbolicLink(), false);
+      assert.equal(readFileSync(linkPath, "utf8"), "pkgver=2.0.0\n");
+    }
+
+    const dirTarget = join(tmpDir, "blocked-dir");
+    mkdirSync(dirTarget);
+    assert.throws(() => writeFileAtomically(dirTarget, "blocked"));
+    assert.deepEqual(
+      readdirSync(tmpDir).filter((name) => name.includes(".tmp.")),
+      []
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Verify subprocess runner enforces timeouts.
+  assert.throws(
+    () => run(process.execPath, ["-e", "setTimeout(() => {}, 5_000)"], { timeout: 100 }),
+    (error) => error?.code === "ETIMEDOUT"
+  );
+
   console.log("publish-aur self-test passed");
 }
 
@@ -464,7 +562,7 @@ async function main() {
   for (const arch of ARCHITECTURES) {
     source = replaceArray(source, `sha256sums_${arch}`, [archives[arch].sha256, licenseSha]);
   }
-  writeFileSync(pkgbuildPath, source);
+  writeFileAtomically(pkgbuildPath, source);
   console.log(`rewrote ${args.pkgbuild} for ${pkgver}`);
 
   // .SRCINFO is what the AUR actually parses; a stale one hides the version
@@ -482,7 +580,7 @@ async function main() {
       fail(`.SRCINFO has no ${arch} payload checksum`);
     }
   }
-  writeFileSync(join(dirname(pkgbuildPath), ".SRCINFO"), `${srcinfo}\n`);
+  writeFileAtomically(join(dirname(pkgbuildPath), ".SRCINFO"), `${srcinfo}\n`);
   if (packageVersionFromSrcinfo(srcinfo) !== pkgver) {
     fail(`generated .SRCINFO reports ${packageVersionFromSrcinfo(srcinfo)} instead of ${pkgver}`);
   }
@@ -495,12 +593,13 @@ async function main() {
 
   // Publishing is a clone-copy-commit-push of exactly the two files the AUR
   // tracks. Anything else in the staging tree would be committed by accident.
-  const staging = mkdtempSync(join(tmpdir(), "vibex-aur-"));
+  const tmpBase = stagingTmpBase();
+  const staging = mkdtempSync(join(tmpBase, "vibex-aur-"));
   try {
     const checkout = join(staging, args.packageName);
     run("git", ["clone", `ssh://aur@aur.archlinux.org/${args.packageName}.git`, checkout]);
     for (const file of ["PKGBUILD", ".SRCINFO"]) {
-      writeFileSync(join(checkout, file), readFileSync(join(dirname(pkgbuildPath), file)));
+      writeFileAtomically(join(checkout, file), readFileSync(join(dirname(pkgbuildPath), file)));
     }
     run("git", ["add", "PKGBUILD", ".SRCINFO"], { cwd: checkout });
     run(
