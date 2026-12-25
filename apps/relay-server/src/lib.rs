@@ -1559,6 +1559,7 @@ impl RelayServerState {
                 clock_offset_ms: AtomicI64::new(0),
                 push: Mutex::new(PushState::default()),
                 push_client: reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .expect("Relay push HTTP client configuration is valid"),
@@ -2027,6 +2028,7 @@ impl RelayServerState {
         let Some(limit) = self.config().max_traffic_bytes_per_room_per_day else {
             return Ok(());
         };
+        let max_entries = self.config().max_tracked_client_ips.max(1);
         let now = self.now_ms();
         let current_day = utc_year_month_day(now);
         let exceeded = {
@@ -2036,10 +2038,27 @@ impl RelayServerState {
                 table.bytes_by_room.clear();
             }
             if !table.bytes_by_room.contains_key(room_id)
-                && table.bytes_by_room.len() >= self.config().max_tracked_client_ips
+                && table.bytes_by_room.len() >= max_entries
             {
                 // Keep memory bounded while preferring to retain heavy rooms.
                 table.bytes_by_room.retain(|_, used| *used >= limit / 4);
+                while table.bytes_by_room.len() >= max_entries {
+                    let Some(evict_room) = table
+                        .bytes_by_room
+                        .iter()
+                        .min_by(|(room_a, used_a), (room_b, used_b)| {
+                            (**used_a >= limit, **used_a, room_a.as_str()).cmp(&(
+                                **used_b >= limit,
+                                **used_b,
+                                room_b.as_str(),
+                            ))
+                        })
+                        .map(|(room, _)| room.clone())
+                    else {
+                        break;
+                    };
+                    table.bytes_by_room.remove(&evict_room);
+                }
             }
             let used = table.bytes_by_room.entry(room_id.clone()).or_insert(0);
             if *used >= limit {
@@ -3297,6 +3316,33 @@ async fn register_push(
     .into_response()
 }
 
+struct PendingPushGuard(Option<(std::sync::Arc<RelayServerInner>, PushDedupKey)>);
+
+impl PendingPushGuard {
+    fn new(inner: std::sync::Arc<RelayServerInner>, key: PushDedupKey) -> Self {
+        Self(Some((inner, key)))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingPushGuard {
+    fn drop(&mut self) {
+        let Some((inner, key)) = self.0.take() else {
+            return;
+        };
+        if let Ok(mut push) = inner.push.try_lock() {
+            push.pending.remove(&key);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                inner.push.lock().await.pending.remove(&key);
+            });
+        }
+    }
+}
+
 async fn dispatch_push(
     State(state): State<RelayServerState>,
     extensions: Extensions,
@@ -3386,8 +3432,11 @@ async fn dispatch_push(
         })
         .into_response();
     };
+    let mut pending_guard =
+        PendingPushGuard::new(std::sync::Arc::clone(&state.inner), dedup_key.clone());
     let delivery = dispatch_to_push_adapter(&state, registration, notification).await;
     let mut push = state.inner.push.lock().await;
+    pending_guard.disarm();
     push.pending.remove(&dedup_key);
     match delivery {
         Ok(()) => {
@@ -8144,5 +8193,164 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries2, vec!["traffic.json".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn dispatch_push_cleans_up_pending_on_cancellation_allowing_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let first_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_first = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let attempts_handler = std::sync::Arc::clone(&attempts);
+        let first_started_handler = std::sync::Arc::clone(&first_started);
+        let release_first_handler = std::sync::Arc::clone(&release_first);
+        let adapter_router = Router::new().route(
+            "/push",
+            post(move |Json(_request): Json<RelayPushAdapterRequest>| {
+                let attempts = std::sync::Arc::clone(&attempts_handler);
+                let first_started = std::sync::Arc::clone(&first_started_handler);
+                let release_first = std::sync::Arc::clone(&release_first_handler);
+                async move {
+                    let call = attempts.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        first_started.notify_one();
+                        release_first.notified().await;
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+        let adapter_task = tokio::spawn(async move {
+            axum::serve(listener, adapter_router).await.unwrap();
+        });
+
+        let mut config = test_config();
+        config.push_provider = Some(RelayNotificationProviderKind::Fcm);
+        config.push_auth_token = Some("operator-token-at-least-24-bytes".to_string());
+        config.push_adapter_url = Some(format!("http://{address}/push"));
+        config.push_adapter_auth_token = Some("adapter-token-at-least-24-bytes".to_string());
+        let state = RelayServerState::new(config);
+        let router = build_router_with_state(state.clone());
+
+        let registration = RelayPushRegistration {
+            installation_id: "install-cancel".to_string(),
+            provider: RelayNotificationProviderKind::Fcm,
+            provider_token: "provider-token-cancel".to_string(),
+        };
+        let registered = post_push_registration(
+            router.clone(),
+            Some("operator-token-at-least-24-bytes"),
+            registration,
+        )
+        .await;
+        assert_eq!(registered.status(), StatusCode::OK);
+
+        let notification = RelayOpaqueNotification {
+            notification_id: "notification-cancel".to_string(),
+            installation_id: "install-cancel".to_string(),
+            opaque_locator: "opaque-cancel-ref".to_string(),
+            expires_at_ms: unix_timestamp_ms() + 60_000,
+            ciphertext: None,
+        };
+
+        let in_flight = tokio::spawn(post_push_dispatch(
+            router.clone(),
+            Some("operator-token-at-least-24-bytes"),
+            notification.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("first push dispatch should reach slow adapter");
+        assert_eq!(
+            state.inner.push.lock().await.pending.len(),
+            1,
+            "dedup key should be recorded as pending while adapter call is in flight"
+        );
+
+        in_flight.abort();
+        let _ = in_flight.await;
+        tokio::task::yield_now().await;
+
+        assert!(
+            state.inner.push.lock().await.pending.is_empty(),
+            "dropping cancelled dispatch_push future must clean up push.pending"
+        );
+
+        let retry = post_push_dispatch(
+            router.clone(),
+            Some("operator-token-at-least-24-bytes"),
+            notification,
+        )
+        .await;
+        assert_eq!(retry.status(), StatusCode::OK);
+        let result: RelayPushDispatchResult = json_body(retry).await;
+        assert!(result.accepted);
+        assert!(!result.duplicate);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        release_first.notify_waiters();
+        adapter_task.abort();
+    }
+
+    #[test]
+    fn charge_room_daily_traffic_enforces_hard_entry_bound_and_preserves_exhausted_rooms() {
+        let mut config = test_config();
+        config.max_tracked_client_ips = 3;
+        config.max_traffic_bytes_per_room_per_day = Some(400);
+        let state = RelayServerState::new(config);
+
+        let exhausted_room = RelayRoomId::new();
+        let mid_room = RelayRoomId::new();
+        let light_heavy_room = RelayRoomId::new();
+
+        // Exhaust one room and charge two others above limit / 4 (= 100).
+        let err = state
+            .charge_room_daily_traffic(&exhausted_room, 400)
+            .unwrap_err();
+        assert_eq!(err.code, RelayErrorCode::BandwidthLimit);
+        assert!(state.charge_room_daily_traffic(&mid_room, 250).is_ok());
+        assert!(
+            state
+                .charge_room_daily_traffic(&light_heavy_room, 120)
+                .is_ok()
+        );
+        assert_eq!(state.room_daily_traffic().bytes_by_room.len(), 3);
+
+        // Additional rooms consuming >= limit / 4 must never grow the table past max_tracked_client_ips.
+        for _ in 0..6 {
+            let next_room = RelayRoomId::new();
+            assert!(state.charge_room_daily_traffic(&next_room, 150).is_ok());
+            assert!(
+                state.room_daily_traffic().bytes_by_room.len() <= 3,
+                "room_daily_traffic exceeded hard cap"
+            );
+        }
+
+        assert_eq!(state.room_daily_traffic().bytes_by_room.len(), 3);
+        // The exhausted room must remain enforced ahead of non-exhausted rooms.
+        assert!(
+            state
+                .room_daily_traffic()
+                .bytes_by_room
+                .contains_key(&exhausted_room),
+            "exhausted room should be preserved over non-exhausted rooms"
+        );
+        let retry_err = state
+            .charge_room_daily_traffic(&exhausted_room, 1)
+            .unwrap_err();
+        assert_eq!(retry_err.code, RelayErrorCode::BandwidthLimit);
+
+        // Zero max_tracked_client_ips clamps to 1 and stays strictly bounded.
+        let mut min_config = test_config();
+        min_config.max_tracked_client_ips = 0;
+        min_config.max_traffic_bytes_per_room_per_day = Some(400);
+        let min_state = RelayServerState::new(min_config);
+        for _ in 0..4 {
+            let room = RelayRoomId::new();
+            assert!(min_state.charge_room_daily_traffic(&room, 200).is_ok());
+            assert_eq!(min_state.room_daily_traffic().bytes_by_room.len(), 1);
+        }
     }
 }

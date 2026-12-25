@@ -32,10 +32,7 @@ impl std::fmt::Debug for LanPairingCoordinator {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("LanPairingCoordinator")
-            .field(
-                "has_active_window",
-                &self.window.lock().is_ok_and(|window| window.is_some()),
-            )
+            .field("has_active_window", &self.lock_window().is_some())
             .finish()
     }
 }
@@ -71,6 +68,12 @@ impl Default for LanPairingCoordinator {
 }
 
 impl LanPairingCoordinator {
+    fn lock_window(&self) -> std::sync::MutexGuard<'_, Option<LanPairingWindow>> {
+        self.window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub(crate) fn start_zero_config(
         &self,
         offer: RemotePairingOffer,
@@ -94,7 +97,7 @@ impl LanPairingCoordinator {
             ));
         }
         let display_name = bounded_display_name(display_name)?;
-        let mut window = self.window.lock().map_err(|_| state_error())?;
+        let mut window = self.lock_window();
         if window.as_ref().is_some_and(|current| {
             current.discovery.expires_at_ms > now_ms
                 && !current.offer.summary.canceled
@@ -165,7 +168,7 @@ impl LanPairingCoordinator {
             ));
         }
         let display_name = bounded_display_name(display_name)?;
-        let mut window = self.window.lock().map_err(|_| state_error())?;
+        let mut window = self.lock_window();
         if window.as_ref().is_some_and(|current| {
             current.discovery.expires_at_ms > now_ms
                 && !current.offer.summary.canceled
@@ -209,13 +212,13 @@ impl LanPairingCoordinator {
     }
 
     pub(crate) fn discovery(&self, now_ms: i64) -> VibexResult<RemoteLanPairingDiscoverySummary> {
-        let mut window = self.window.lock().map_err(|_| state_error())?;
+        let mut window = self.lock_window();
         let window = active_window_mut(&mut window, now_ms)?;
         Ok(window.discovery.clone())
     }
 
     pub(crate) fn snapshot(&self, now_ms: i64) -> VibexResult<RemoteLanPairingWindowSnapshot> {
-        let mut window = self.window.lock().map_err(|_| state_error())?;
+        let mut window = self.lock_window();
         let window = active_window_mut(&mut window, now_ms)?;
         Ok(window.snapshot(now_ms))
     }
@@ -227,7 +230,7 @@ impl LanPairingCoordinator {
     ) -> VibexResult<RemoteLanPairingRequestAccepted> {
         validate_request(&request)?;
         let request_secret_hash = self.hash_secret(&request.request_secret)?;
-        let mut window = self.window.lock().map_err(|_| state_error())?;
+        let mut window = self.lock_window();
         let window = active_window_mut(&mut window, now_ms)?;
         if window.discovery.window_id != request.window_id {
             return Err(window_unavailable());
@@ -300,7 +303,7 @@ impl LanPairingCoordinator {
         now_ms: i64,
     ) -> VibexResult<RemoteLanPairingStatusResponse> {
         validate_request_secret(&request.request_secret)?;
-        let mut stored_window = self.window.lock().map_err(|_| state_error())?;
+        let mut stored_window = self.lock_window();
         let window = stored_window.as_mut().ok_or_else(window_unavailable)?;
         let pending = window.pending.get_mut(&request.request_id).ok_or_else(|| {
             remote_error(
@@ -341,7 +344,7 @@ impl LanPairingCoordinator {
         request_id: &RequestId,
         now_ms: i64,
     ) -> VibexResult<RemoteLanPairingWindowSnapshot> {
-        let mut window = self.window.lock().map_err(|_| state_error())?;
+        let mut window = self.lock_window();
         let window = active_window_mut(&mut window, now_ms)?;
         if window
             .pending
@@ -382,7 +385,7 @@ impl LanPairingCoordinator {
         request_id: &RequestId,
         now_ms: i64,
     ) -> VibexResult<RemoteLanPairingWindowSnapshot> {
-        let mut window = self.window.lock().map_err(|_| state_error())?;
+        let mut window = self.lock_window();
         let window = active_window_mut(&mut window, now_ms)?;
         let pending = window.pending.get_mut(request_id).ok_or_else(|| {
             remote_error(
@@ -401,24 +404,20 @@ impl LanPairingCoordinator {
     }
 
     pub(crate) fn active_offer_id(&self) -> Option<RequestId> {
-        self.window.lock().ok().and_then(|window| {
-            window
-                .as_ref()
-                .map(|window| window.offer.summary.offer_id.clone())
-        })
+        self.lock_window()
+            .as_ref()
+            .map(|window| window.offer.summary.offer_id.clone())
     }
 
     pub(crate) fn active_direct_origin(&self, now_ms: i64) -> Option<String> {
-        self.window.lock().ok().and_then(|window| {
-            window
-                .as_ref()
-                .filter(|window| window.discovery.expires_at_ms > now_ms)
-                .map(|window| window.advertisement.direct_origin.clone())
-        })
+        self.lock_window()
+            .as_ref()
+            .filter(|window| window.discovery.expires_at_ms > now_ms)
+            .map(|window| window.advertisement.direct_origin.clone())
     }
 
     pub(crate) fn clear_offer(&self, offer_id: &RequestId) -> VibexResult<bool> {
-        let mut window = self.window.lock().map_err(|_| state_error())?;
+        let mut window = self.lock_window();
         let matches = window
             .as_ref()
             .is_some_and(|window| &window.offer.summary.offer_id == offer_id);
@@ -862,5 +861,60 @@ mod tests {
         };
         let challenge = response.offer.as_ref().unwrap().one_time_challenge.clone();
         assert!(!format!("{response:?}").contains(&challenge));
+    }
+
+    #[test]
+    fn poisoned_window_mutex_recovers_for_all_coordinator_operations() {
+        let coordinator = LanPairingCoordinator::default();
+        let initial_offer = offer(100_000);
+        let offer_id = initial_offer.summary.offer_id.clone();
+        let snapshot = coordinator
+            .start(
+                initial_offer,
+                "https://desktop.example.test",
+                "Desktop",
+                10_000,
+            )
+            .unwrap();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = coordinator.window.lock().unwrap();
+            panic!("poison lan pairing window");
+        }));
+        assert!(coordinator.window.is_poisoned());
+
+        assert!(format!("{coordinator:?}").contains("has_active_window: true"));
+        assert_eq!(coordinator.active_offer_id(), Some(offer_id.clone()));
+        assert_eq!(
+            coordinator.active_direct_origin(10_050).as_deref(),
+            Some("https://desktop.example.test")
+        );
+        assert_eq!(
+            coordinator.discovery(10_050).unwrap().window_id,
+            snapshot.discovery.window_id
+        );
+        assert_eq!(
+            coordinator.snapshot(10_050).unwrap().discovery.window_id,
+            snapshot.discovery.window_id
+        );
+
+        let req = request(snapshot.discovery.window_id.clone());
+        let secret = req.request_secret.clone();
+        let accepted = coordinator.submit(req, 10_100).unwrap();
+        let approved = coordinator.approve(&accepted.request_id, 10_200).unwrap();
+        assert_eq!(approved.pending_requests.len(), 1);
+        let status = coordinator
+            .status(
+                RemoteLanPairingStatusRequest {
+                    request_id: accepted.request_id,
+                    request_secret: secret,
+                },
+                10_800,
+            )
+            .unwrap();
+        assert_eq!(status.state, RemoteLanPairingRequestState::Approved);
+        assert!(status.offer.is_some());
+        assert!(coordinator.clear_offer(&offer_id).unwrap());
+        assert!(coordinator.active_offer_id().is_none());
     }
 }

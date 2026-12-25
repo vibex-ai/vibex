@@ -1922,9 +1922,10 @@ impl BotSpaceBridge {
 
     fn notify_animation_pause_subs(&self) {
         let paused = self.animations_paused() || self.reduced_motion();
-        if let Ok(mut subs) = self.animation_pause_subs.lock() {
-            subs.retain(|tx| tx.unbounded_send(paused).is_ok());
-        }
+        self.animation_pause_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|tx| tx.unbounded_send(paused).is_ok());
     }
 
     /// Signals whether NSH avatar animation timers should pause (e.g. when the
@@ -1956,35 +1957,40 @@ impl BotSpaceBridge {
     /// Bot views can sleep with zero polling timers until resumed.
     pub fn subscribe_animation_pause(&self) -> UnboundedReceiver<bool> {
         let (tx, rx) = mpsc::unbounded();
-        if let Ok(mut subs) = self.animation_pause_subs.lock() {
-            subs.push(tx);
-        }
+        self.animation_pause_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(tx);
         rx
     }
 
     /// Called by the GPUI host whenever Bot Space state changes.
     pub fn push_snapshot(&self, snapshot: BotSpaceSnapshot) {
         self.set_reduced_motion(snapshot.appearance.reduced_motion);
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = snapshot.clone();
-        }
-        if let Ok(mut subs) = self.snapshot_subs.lock() {
-            subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
-        }
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.clone();
+        self.snapshot_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
     }
 
     /// Updates a per-scope composer draft in the latest cached snapshot without
     /// broadcasting a full snapshot push to NSH subscribers (avoiding input
     /// re-renders and cursor jumps while typing).
     pub fn update_latest_composer_draft(&self, scope_key: &str, text: &str) {
-        if let Ok(mut guard) = self.latest.lock() {
-            if text.is_empty() {
-                guard.composer_drafts.remove(scope_key);
-            } else {
-                guard
-                    .composer_drafts
-                    .insert(scope_key.to_string(), text.to_string());
-            }
+        let mut guard = self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if text.is_empty() {
+            guard.composer_drafts.remove(scope_key);
+        } else {
+            guard
+                .composer_drafts
+                .insert(scope_key.to_string(), text.to_string());
         }
     }
 
@@ -1993,17 +1999,19 @@ impl BotSpaceBridge {
     /// currently recorded bubble so clearing another bubble does not erase a
     /// live selection elsewhere.
     pub fn set_active_bubble_selection(&self, bubble_key: &str, text: &str) {
-        if let Ok(mut guard) = self.active_bubble_selection.lock() {
-            if text.is_empty() {
-                if guard
-                    .as_ref()
-                    .is_some_and(|(active_key, _)| active_key == bubble_key)
-                {
-                    *guard = None;
-                }
-            } else {
-                *guard = Some((bubble_key.to_string(), text.to_string()));
+        let mut guard = self
+            .active_bubble_selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if text.is_empty() {
+            if guard
+                .as_ref()
+                .is_some_and(|(active_key, _)| active_key == bubble_key)
+            {
+                *guard = None;
             }
+        } else {
+            *guard = Some((bubble_key.to_string(), text.to_string()));
         }
     }
 
@@ -2011,45 +2019,53 @@ impl BotSpaceBridge {
     pub fn active_bubble_selection(&self) -> Option<String> {
         self.active_bubble_selection
             .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|(_, text)| text.clone()))
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|(_, text)| text.clone())
             .filter(|text| !text.is_empty())
     }
 
     /// Clears any recorded chat bubble selection (e.g. on stage switch).
     pub fn clear_active_bubble_selection(&self) {
-        if let Ok(mut guard) = self.active_bubble_selection.lock() {
-            *guard = None;
-        }
+        *self
+            .active_bubble_selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// Returns the most recent snapshot for immediate first-frame mount.
     pub fn latest_snapshot(&self) -> BotSpaceSnapshot {
-        self.latest.lock().map(|g| g.clone()).unwrap_or_default()
+        self.latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Subscribes an NSH root view to subsequent snapshot updates.
     pub fn subscribe_snapshots(&self) -> UnboundedReceiver<BotSpaceSnapshot> {
         let (tx, rx) = mpsc::unbounded();
-        if let Ok(mut subs) = self.snapshot_subs.lock() {
-            subs.push(tx);
-        }
+        self.snapshot_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(tx);
         rx
     }
 
     /// Notifies sibling NSH root views to close open context menus or popovers.
     pub fn dismiss_overlays(&self, scope: OverlayDismissScope) {
-        if let Ok(mut subs) = self.dismiss_subs.lock() {
-            subs.retain(|tx| tx.unbounded_send(scope).is_ok());
-        }
+        self.dismiss_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|tx| tx.unbounded_send(scope).is_ok());
     }
 
     /// Subscribes an NSH root view to cross-root overlay dismissal notifications.
     pub fn subscribe_dismiss_overlays(&self) -> UnboundedReceiver<OverlayDismissScope> {
         let (tx, rx) = mpsc::unbounded();
-        if let Ok(mut subs) = self.dismiss_subs.lock() {
-            subs.push(tx);
-        }
+        self.dismiss_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(tx);
         rx
     }
 
@@ -2081,9 +2097,10 @@ impl BotSpaceBridge {
     /// Publishes or clears the active Sidebar Hover Summary Card preview across
     /// NSH roots (`BotSidebarRoot` -> `BotMainRoot`) without full snapshot churn.
     pub fn set_sidebar_hover_preview(&self, preview: Option<SidebarHoverPreview>) {
-        if let Ok(mut subs) = self.sidebar_hover_subs.lock() {
-            subs.retain(|tx| tx.unbounded_send(preview.clone()).is_ok());
-        }
+        self.sidebar_hover_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|tx| tx.unbounded_send(preview.clone()).is_ok());
     }
 
     /// Subscribes `BotMainRoot` to lightweight Sidebar Hover Summary Card updates.
@@ -2091,42 +2108,47 @@ impl BotSpaceBridge {
         &self,
     ) -> UnboundedReceiver<Option<SidebarHoverPreview>> {
         let (tx, rx) = mpsc::unbounded();
-        if let Ok(mut subs) = self.sidebar_hover_subs.lock() {
-            subs.push(tx);
-        }
+        self.sidebar_hover_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(tx);
         rx
     }
 
     /// Requests `BotMainRoot` to open the Right Inspector and reveal a target
     /// section/item once `req.bot_id` is selected.
     pub fn reveal_inspector(&self, req: RevealInspectorRequest) {
-        if let Ok(mut subs) = self.reveal_inspector_subs.lock() {
-            subs.retain(|tx| tx.unbounded_send(req.clone()).is_ok());
-        }
+        self.reveal_inspector_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|tx| tx.unbounded_send(req.clone()).is_ok());
     }
 
     /// Subscribes `BotMainRoot` to cross-panel inspector reveal requests.
     pub fn subscribe_reveal_inspector(&self) -> UnboundedReceiver<RevealInspectorRequest> {
         let (tx, rx) = mpsc::unbounded();
-        if let Ok(mut subs) = self.reveal_inspector_subs.lock() {
-            subs.push(tx);
-        }
+        self.reveal_inspector_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(tx);
         rx
     }
 
     /// Requests `BotMainRoot` to prefill the active Direct Chat composer draft.
     pub fn prefill_composer(&self, req: PrefillComposerRequest) {
-        if let Ok(mut subs) = self.prefill_composer_subs.lock() {
-            subs.retain(|tx| tx.unbounded_send(req.clone()).is_ok());
-        }
+        self.prefill_composer_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|tx| tx.unbounded_send(req.clone()).is_ok());
     }
 
     /// Subscribes `BotMainRoot` to composer draft prefill requests.
     pub fn subscribe_prefill_composer(&self) -> UnboundedReceiver<PrefillComposerRequest> {
         let (tx, rx) = mpsc::unbounded();
-        if let Ok(mut subs) = self.prefill_composer_subs.lock() {
-            subs.push(tx);
-        }
+        self.prefill_composer_subs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(tx);
         rx
     }
 
@@ -2497,5 +2519,83 @@ mod tests {
             truncated: false,
         });
         assert_ne!(snap.inspector_projection(), base_proj);
+    }
+
+    #[test]
+    fn bridge_recovers_snapshots_and_subscriptions_after_mutex_poisoning() {
+        fn poison<T>(mutex: &Mutex<T>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = mutex.lock().unwrap();
+                panic!("poison bridge mutex");
+            }));
+            assert!(mutex.is_poisoned());
+        }
+
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        poison(&bridge.latest);
+        poison(&bridge.snapshot_subs);
+        poison(&bridge.dismiss_subs);
+        poison(&bridge.sidebar_hover_subs);
+        poison(&bridge.reveal_inspector_subs);
+        poison(&bridge.prefill_composer_subs);
+        poison(&bridge.animation_pause_subs);
+        poison(&bridge.active_bubble_selection);
+
+        let mut snap_rx = bridge.subscribe_snapshots();
+        let mut dismiss_rx = bridge.subscribe_dismiss_overlays();
+        let mut hover_rx = bridge.subscribe_sidebar_hover_preview();
+        let mut reveal_rx = bridge.subscribe_reveal_inspector();
+        let mut prefill_rx = bridge.subscribe_prefill_composer();
+        let mut pause_rx = bridge.subscribe_animation_pause();
+
+        let next = BotSpaceSnapshot {
+            revision: 42,
+            ..Default::default()
+        };
+        bridge.push_snapshot(next.clone());
+        assert_eq!(bridge.latest_snapshot().revision, 42);
+        assert_eq!(snap_rx.try_recv().ok().map(|s| s.revision), Some(42));
+
+        bridge.update_latest_composer_draft("bot:a", "draft");
+        assert_eq!(
+            bridge.latest_snapshot().composer_draft_for("bot:a"),
+            "draft"
+        );
+
+        bridge.set_active_bubble_selection("b1", "selected");
+        assert_eq!(
+            bridge.active_bubble_selection().as_deref(),
+            Some("selected")
+        );
+        bridge.clear_active_bubble_selection();
+        assert_eq!(bridge.active_bubble_selection(), None);
+
+        bridge.dismiss_overlays(OverlayDismissScope::All);
+        assert_eq!(dismiss_rx.try_recv().ok(), Some(OverlayDismissScope::All));
+
+        let bot_id = BotId::parse("bot_poison").unwrap();
+        let hover = Some(SidebarHoverPreview {
+            target: SidebarHoverTarget::Bot(bot_id.clone()),
+            anchor_y_px: 12.0,
+        });
+        bridge.set_sidebar_hover_preview(hover.clone());
+        assert_eq!(hover_rx.try_recv().ok(), Some(hover));
+
+        let reveal = RevealInspectorRequest {
+            bot_id: bot_id.clone(),
+            target: RevealInspectorTarget::Activity,
+        };
+        bridge.reveal_inspector(reveal.clone());
+        assert_eq!(reveal_rx.try_recv().ok(), Some(reveal));
+
+        let prefill = PrefillComposerRequest {
+            bot_id,
+            draft: "hello".to_string(),
+        };
+        bridge.prefill_composer(prefill.clone());
+        assert_eq!(prefill_rx.try_recv().ok(), Some(prefill));
+
+        bridge.set_animations_paused(true);
+        assert_eq!(pause_rx.try_recv().ok(), Some(true));
     }
 }

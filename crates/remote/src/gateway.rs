@@ -105,6 +105,7 @@ const PENDING_RPCS_PER_SLOT: usize = 2;
 const MAX_IDEMPOTENCY_CACHE_ENTRIES: usize = 1024;
 const MAX_RELAY_ATTACHMENT_TASKS: usize = 32;
 const DOMAIN_EVENT_QUEUE_CAPACITY: usize = 256;
+const MAX_DOMAIN_EVENT_SEQUENCE_KEYS: usize = 1024;
 const SIDEBAR_INVALIDATION_COALESCE_WINDOW: Duration = Duration::from_millis(250);
 const IDEMPOTENCY_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const REMOTE_V2_SUBPROTOCOL: &str = "vibex-v2";
@@ -717,10 +718,36 @@ impl GatewayDomainEvents {
         payload: Option<serde_json::Value>,
     ) -> VibexResult<()> {
         let sequence = {
-            let mut sequences = self.sequences.lock().map_err(|_| gateway_state_error())?;
-            let sequence = sequences
-                .entry((generation, channel.to_string()))
-                .or_insert(0);
+            let mut sequences = self
+                .sequences
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if sequences
+                .keys()
+                .any(|(entry_gen, _)| *entry_gen < generation)
+            {
+                sequences.retain(|(entry_gen, _), _| *entry_gen >= generation);
+            }
+            let key = (generation, channel.to_string());
+            if !sequences.contains_key(&key) {
+                while sequences.len() >= MAX_DOMAIN_EVENT_SEQUENCE_KEYS {
+                    let Some(evict_key) = sequences
+                        .iter()
+                        .min_by(|((gen_a, chan_a), seq_a), ((gen_b, chan_b), seq_b)| {
+                            (*gen_a, *seq_a, chan_a.as_str()).cmp(&(
+                                *gen_b,
+                                *seq_b,
+                                chan_b.as_str(),
+                            ))
+                        })
+                        .map(|(entry_key, _)| entry_key.clone())
+                    else {
+                        break;
+                    };
+                    sequences.remove(&evict_key);
+                }
+            }
+            let sequence = sequences.entry(key).or_insert(0);
             *sequence = sequence.saturating_add(1).max(1);
             *sequence
         };
@@ -746,9 +773,10 @@ impl GatewayDomainEvents {
 fn emit_sidebar_event(inner: &Arc<RemoteGatewayInner>) {
     let now = Instant::now();
     {
-        let Ok(mut state) = inner.sidebar_invalidation.lock() else {
-            return;
-        };
+        let mut state = inner
+            .sidebar_invalidation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(last) = state.last_emitted {
             let elapsed = now.saturating_duration_since(last);
             if elapsed < SIDEBAR_INVALIDATION_COALESCE_WINDOW {
@@ -765,7 +793,11 @@ fn emit_sidebar_event(inner: &Arc<RemoteGatewayInner>) {
                         let Some(inner) = inner.upgrade() else {
                             return;
                         };
-                        if let Ok(mut state) = inner.sidebar_invalidation.lock() {
+                        {
+                            let mut state = inner
+                                .sidebar_invalidation
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
                             state.trailing_scheduled = false;
                             state.last_emitted = Some(Instant::now());
                         }
@@ -1323,14 +1355,17 @@ impl RemoteGateway {
     }
 
     pub fn local_lan_gateway_info(&self) -> Option<LocalLanGatewayInfo> {
-        self.inner.lifecycle.lock().ok().and_then(|lifecycle| {
-            lifecycle
-                .local_lan_task
-                .as_ref()
-                .is_some_and(|task| !task.is_finished())
-                .then(|| lifecycle.local_lan_info.clone())
-                .flatten()
-        })
+        let lifecycle = self
+            .inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifecycle
+            .local_lan_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+            .then(|| lifecycle.local_lan_info.clone())
+            .flatten()
     }
 
     pub async fn stop_local_lan_gateway(&self) {
@@ -17304,5 +17339,138 @@ mod tests {
                 .is_err()
         );
         tasks.abort();
+    }
+
+    #[test]
+    fn gateway_domain_events_prune_stale_generations_cap_keys_and_recover_from_poison() {
+        let events = GatewayDomainEvents::default();
+
+        // Publish across multiple channels in generation 1.
+        events.publish("chan_a", 1, None).unwrap();
+        events.publish("chan_a", 1, None).unwrap();
+        events.publish("chan_b", 1, None).unwrap();
+        assert_eq!(events.sequences.lock().unwrap().len(), 2);
+
+        // Advancing to generation 2 prunes all generation 1 entries.
+        events.publish("chan_c", 2, None).unwrap();
+        {
+            let map = events.sequences.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.get(&(2, "chan_c".to_string())), Some(&1));
+        }
+
+        // Fill up to MAX_DOMAIN_EVENT_SEQUENCE_KEYS in generation 2, making "chan_hot" higher seq.
+        events.publish("chan_hot", 2, None).unwrap();
+        events.publish("chan_hot", 2, None).unwrap();
+        events.publish("chan_hot", 2, None).unwrap();
+        for i in 0..(MAX_DOMAIN_EVENT_SEQUENCE_KEYS + 16) {
+            events.publish(&format!("chan_{i:04}"), 2, None).unwrap();
+            let len = events.sequences.lock().unwrap().len();
+            assert!(
+                len <= MAX_DOMAIN_EVENT_SEQUENCE_KEYS,
+                "domain event sequence map exceeded cap: {len}"
+            );
+        }
+        {
+            let map = events.sequences.lock().unwrap();
+            assert_eq!(map.len(), MAX_DOMAIN_EVENT_SEQUENCE_KEYS);
+            assert_eq!(
+                map.get(&(2, "chan_hot".to_string())),
+                Some(&3),
+                "higher-sequence channel should survive eviction of lower-sequence entries"
+            );
+            assert!(
+                !map.contains_key(&(2, "chan_0000".to_string())),
+                "lowest (gen, seq, chan) entry should be evicted first"
+            );
+        }
+
+        // Subscribe freshly, poison the sequences mutex, and verify publishing recovers.
+        let mut rx = events.subscribe();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = events.sequences.lock().unwrap();
+            panic!("poison domain event sequences");
+        }));
+        assert!(events.sequences.is_poisoned());
+
+        events.publish("chan_hot", 2, None).unwrap();
+        let recovered = rx.try_recv().unwrap();
+        assert_eq!(recovered.channel, "chan_hot");
+        assert_eq!(recovered.generation, 2);
+        assert_eq!(recovered.sequence, 4);
+    }
+
+    #[tokio::test]
+    async fn gateway_sidebar_invalidation_and_local_lan_info_recover_from_poisoned_mutexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = RemoteGateway::new(
+            RemoteGatewayConfig::default(),
+            RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled()),
+            dir.path().join("poison-recovery.db"),
+            dir.path().join("identity.json"),
+        );
+        let mut events = gateway.inner.domain_events.subscribe();
+
+        // Poison sidebar_invalidation mutex and verify both leading and trailing coalesced emits recover.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gateway.inner.sidebar_invalidation.lock().unwrap();
+            panic!("poison sidebar invalidation");
+        }));
+        assert!(gateway.inner.sidebar_invalidation.is_poisoned());
+
+        gateway.publish_sidebar_invalidation().unwrap();
+        gateway.publish_sidebar_invalidation().unwrap();
+        let leading = events.try_recv().unwrap();
+        assert_eq!(leading.channel, "sidebar");
+        assert_eq!(leading.sequence, 1);
+
+        let trailing = tokio::time::timeout(
+            SIDEBAR_INVALIDATION_COALESCE_WINDOW + Duration::from_millis(250),
+            events.recv(),
+        )
+        .await
+        .expect("trailing sidebar event must still fire after mutex poisoning")
+        .unwrap();
+        assert_eq!(trailing.channel, "sidebar");
+        assert_eq!(trailing.sequence, 2);
+
+        // Poison lifecycle mutex while a live local LAN task & info are recorded, and verify lookup recovers.
+        let expected_info = LocalLanGatewayInfo {
+            bound_addr: "127.0.0.1:4443".parse().unwrap(),
+            tls_certificate_base64: "dGVzdC1jZXJ0".to_string(),
+        };
+        let keep_running = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        {
+            let mut lifecycle = gateway.inner.lifecycle.lock().unwrap();
+            lifecycle.local_lan_info = Some(expected_info.clone());
+            lifecycle.local_lan_task = Some(keep_running);
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gateway.inner.lifecycle.lock().unwrap();
+            panic!("poison lifecycle");
+        }));
+        assert!(gateway.inner.lifecycle.is_poisoned());
+
+        let recovered_info = gateway
+            .local_lan_gateway_info()
+            .expect("local_lan_gateway_info must recover from poisoned lifecycle mutex");
+        assert_eq!(recovered_info.bound_addr, expected_info.bound_addr);
+        assert_eq!(
+            recovered_info.tls_certificate_base64,
+            expected_info.tls_certificate_base64
+        );
+
+        let task = gateway
+            .inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .local_lan_task
+            .take();
+        if let Some(task) = task {
+            task.abort();
+        }
     }
 }

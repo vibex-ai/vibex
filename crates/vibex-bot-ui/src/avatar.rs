@@ -392,12 +392,19 @@ fn with_orbit_state_in<R>(
     f(entry)
 }
 
-pub(crate) fn with_orbit_state<R>(key: &str, f: impl FnOnce(&mut AvatarOrbitDrag) -> R) -> R {
-    let Ok(mut map) = orbit_store().lock() else {
-        let mut fallback = AvatarOrbitDrag::default();
-        return f(&mut fallback);
-    };
+fn with_orbit_state_in_mutex<R>(
+    store: &Mutex<HashMap<String, AvatarOrbitDrag>>,
+    key: &str,
+    f: impl FnOnce(&mut AvatarOrbitDrag) -> R,
+) -> R {
+    let mut map = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     with_orbit_state_in(&mut map, key, f)
+}
+
+pub(crate) fn with_orbit_state<R>(key: &str, f: impl FnOnce(&mut AvatarOrbitDrag) -> R) -> R {
+    with_orbit_state_in_mutex(orbit_store(), key, f)
 }
 
 fn apply_blended_transition(
@@ -467,15 +474,24 @@ fn evaluate_blended_transition_in(
     (None, 1.0)
 }
 
+fn evaluate_blended_transition_in_mutex(
+    store: &Mutex<HashMap<String, LiveTransition>>,
+    key: &str,
+    target: AvatarMotionState,
+    now_secs: f32,
+) -> (Option<AvatarMotionState>, f32) {
+    let mut map = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    evaluate_blended_transition_in(&mut map, key, target, now_secs)
+}
+
 fn evaluate_blended_transition(
     key: &str,
     target: AvatarMotionState,
     now_secs: f32,
 ) -> (Option<AvatarMotionState>, f32) {
-    let Ok(mut map) = transition_store().lock() else {
-        return (None, 1.0);
-    };
-    evaluate_blended_transition_in(&mut map, key, target, now_secs)
+    evaluate_blended_transition_in_mutex(transition_store(), key, target, now_secs)
 }
 
 #[inline]
@@ -2288,7 +2304,10 @@ mod tests {
             let key = format!("test:global_orbit_bound:{i}");
             let _ = super::with_orbit_state(&key, |orbit| orbit.is_active());
         }
-        let global_len = super::orbit_store().lock().unwrap().len();
+        let global_len = super::orbit_store()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
         assert!(
             global_len <= super::MAX_ORBIT_ENTRIES,
             "global orbit store exceeded cap: {global_len}"
@@ -2530,5 +2549,49 @@ mod tests {
         let fallback_b = super::resolve_peer_bot_avatar("peer:box:bot_unknown", None);
         assert_eq!(fallback_a, fallback_b);
         assert!(matches!(fallback_a.kind, BotAvatarKind::Silhouette { .. }));
+    }
+
+    #[test]
+    fn orbit_and_transition_stores_recover_from_poisoned_mutexes() {
+        let orbit_mutex = std::sync::Mutex::new(std::collections::HashMap::new());
+        super::with_orbit_state_in_mutex(&orbit_mutex, "bot:poison", |orbit| {
+            orbit.begin_drag(0.0, 0.0, 1.0);
+            orbit.update_drag(32.0, 0.0);
+        });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = orbit_mutex.lock().unwrap();
+            panic!("poison orbit store");
+        }));
+        assert!(orbit_mutex.is_poisoned());
+
+        let (dragging, yaw) =
+            super::with_orbit_state_in_mutex(&orbit_mutex, "bot:poison", |orbit| {
+                (orbit.dragging, orbit.yaw)
+            });
+        assert!(dragging, "persisted drag state must survive mutex poison");
+        assert!(yaw.abs() > 0.0);
+
+        let transition_mutex = std::sync::Mutex::new(std::collections::HashMap::new());
+        let initial = super::evaluate_blended_transition_in_mutex(
+            &transition_mutex,
+            "bot:poison",
+            super::AvatarMotionState::Idle,
+            1.0,
+        );
+        assert_eq!(initial, (None, 1.0));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = transition_mutex.lock().unwrap();
+            panic!("poison transition store");
+        }));
+        assert!(transition_mutex.is_poisoned());
+
+        let (prev, blend) = super::evaluate_blended_transition_in_mutex(
+            &transition_mutex,
+            "bot:poison",
+            super::AvatarMotionState::Thinking,
+            1.5,
+        );
+        assert_eq!(prev, Some(super::AvatarMotionState::Idle));
+        assert!(blend < 1.0);
     }
 }

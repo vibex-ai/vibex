@@ -168,19 +168,27 @@ fn android_remote_http_client(no_proxy: bool) -> BackendResult<reqwest::Client> 
 }
 
 #[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+fn build_default_remote_http_client(no_proxy: bool) -> BackendResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|_| {
+        BackendError::failed(
+            "remote_http_client_build_failed",
+            "remote HTTP client could not be initialized",
+        )
+    })
+}
+
+#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
 pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
     if let Some(client) = REMOTE_HTTP_CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = reqwest::Client::builder()
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .build()
-        .map_err(|_| {
-            BackendError::failed(
-                "remote_http_client_build_failed",
-                "remote HTTP client could not be initialized",
-            )
-        })?;
+    let client = build_default_remote_http_client(false)?;
     Ok(REMOTE_HTTP_CLIENT.get_or_init(|| client).clone())
 }
 
@@ -11119,6 +11127,73 @@ mod tests {
         );
         #[cfg(not(target_os = "android"))]
         assert!(DIRECT_REMOTE_HTTP_CLIENT.get().is_some());
+
+        server.abort();
+    }
+
+    #[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+    #[tokio::test]
+    async fn remote_http_client_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    let _ = stream
+                                        .write_all(
+                                            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                    let _ = stream.shutdown().await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/redirect");
+        let client = build_default_remote_http_client(true).unwrap();
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::FOUND,
+            "default remote HTTP client builder must return 302 directly without following redirects"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("http://127.0.0.1:9/redirected")
+        );
+
+        let has_http_proxy = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+        if !has_http_proxy {
+            let shared_client = remote_http_client().unwrap();
+            let shared_response = shared_client.get(&url).send().await.unwrap();
+            assert_eq!(
+                shared_response.status(),
+                reqwest::StatusCode::FOUND,
+                "remote_http_client must return 302 directly without following redirects"
+            );
+            assert!(REMOTE_HTTP_CLIENT.get().is_some());
+        }
 
         server.abort();
     }

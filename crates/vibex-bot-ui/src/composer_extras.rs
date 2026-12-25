@@ -1799,19 +1799,30 @@ fn read_local_image_dimensions(path: &str) -> Option<(u32, u32)> {
     })
 }
 
+fn cached_local_image_dimensions_in(
+    cache: &Mutex<ImageDimensionCache>,
+    path: &str,
+) -> Option<(u32, u32)> {
+    {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.get(path) {
+            return cached;
+        }
+    }
+    let dims = read_local_image_dimensions(path);
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_string(), dims);
+    dims
+}
+
 fn cached_local_image_dimensions(path: &str) -> Option<(u32, u32)> {
     static CACHE: OnceLock<Mutex<ImageDimensionCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(ImageDimensionCache::new(IMAGE_DIM_CACHE_LIMIT)));
-    if let Ok(mut guard) = cache.lock()
-        && let Some(cached) = guard.get(path)
-    {
-        return cached;
-    }
-    let dims = read_local_image_dimensions(path);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(path.to_string(), dims);
-    }
-    dims
+    cached_local_image_dimensions_in(cache, path)
 }
 
 fn hover_preview_image_box_size(attachment: &MessageAttachment) -> (f32, f32) {
@@ -3675,6 +3686,45 @@ mod tests {
             cached_local_image_dimensions(&hot_str),
             Some((1, 1)),
             "hot cached image dimensions must remain cached after exceeding IMAGE_DIM_CACHE_LIMIT"
+        );
+    }
+
+    #[test]
+    fn image_dimension_cache_recovers_after_mutex_poisoning() {
+        const TINY_PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let cache = Mutex::new(ImageDimensionCache::new(IMAGE_DIM_CACHE_LIMIT));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.lock().unwrap();
+            panic!("poison image dimension cache");
+        }));
+        assert!(cache.is_poisoned());
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "vibex-bot-ui-poison-cache-{}-{unique}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, TINY_PNG_1X1).expect("write tiny png");
+        let path_str = path.to_string_lossy().into_owned();
+
+        assert_eq!(
+            cached_local_image_dimensions_in(&cache, &path_str),
+            Some((1, 1))
+        );
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            cached_local_image_dimensions_in(&cache, &path_str),
+            Some((1, 1)),
+            "poisoned image dimension cache must recover and serve cached entries"
         );
     }
 }

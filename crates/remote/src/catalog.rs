@@ -120,23 +120,28 @@ impl RemoteCatalogLog {
     }
 
     pub(crate) fn revision(&self) -> u64 {
-        self.state.lock().map(|state| state.revision).unwrap_or(0)
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .revision
     }
 
     /// Called after every recorded change, outside the log's lock. The gateway
     /// installs its coalesced `sidebar` emitter here, so a change recorded by
     /// the dispatcher reaches connected clients the same way.
     pub(crate) fn set_listener(&self, listener: Option<ChangeListener>) {
-        if let Ok(mut slot) = self.listener.lock() {
-            *slot = listener;
-        }
+        *self
+            .listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = listener;
     }
 
     pub(crate) fn record(&self, kinds: impl IntoIterator<Item = CatalogChangeKind>) {
         let recorded = {
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut recorded = false;
             for kind in kinds {
                 recorded = true;
@@ -164,7 +169,11 @@ impl RemoteCatalogLog {
             recorded
         };
         if recorded {
-            let listener = self.listener.lock().ok().and_then(|slot| slot.clone());
+            let listener = self
+                .listener
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             if let Some(listener) = listener {
                 listener();
             }
@@ -173,15 +182,10 @@ impl RemoteCatalogLog {
 
     /// Drains what the next `sidebar` event says.
     pub(crate) fn take_event_payload(&self) -> RemoteSidebarEventPayload {
-        let Ok(mut state) = self.state.lock() else {
-            return RemoteSidebarEventPayload {
-                catalog_epoch: self.epoch,
-                revision: 0,
-                changed_session_ids: Vec::new(),
-                removed_session_ids: Vec::new(),
-                overflow: true,
-            };
-        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let pending = std::mem::take(&mut state.pending);
         let overflow = pending.overflow
             || pending.changed.len() > REMOTE_SIDEBAR_EVENT_MAX_IDS
@@ -219,9 +223,10 @@ impl RemoteCatalogLog {
     /// lands while the read runs is answered again by the next delta rather than
     /// lost: rows are replayed, never skipped.
     pub(crate) fn plan(&self, epoch: Option<u64>, since: Option<u64>) -> CatalogDeltaPlan {
-        let Ok(state) = self.state.lock() else {
-            return CatalogDeltaPlan::Full { revision: 0 };
-        };
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let revision = state.revision;
         let full = CatalogDeltaPlan::Full { revision };
         let (Some(epoch), Some(since)) = (epoch, since) else {
@@ -424,5 +429,52 @@ mod tests {
         ]);
         log.record(std::iter::empty());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn poisoned_state_and_listener_mutexes_recover_for_all_operations() {
+        let log = RemoteCatalogLog::default();
+        log.record([CatalogChangeKind::SessionUpserted(id("session_before"))]);
+        assert_eq!(log.revision(), 1);
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = log.state.lock().unwrap();
+            panic!("poison catalog state");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = log.listener.lock().unwrap();
+            panic!("poison catalog listener");
+        }));
+        assert!(log.state.is_poisoned());
+        assert!(log.listener.is_poisoned());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        log.set_listener(Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert_eq!(log.revision(), 1);
+
+        log.record([CatalogChangeKind::SessionUpserted(id("session_after"))]);
+        assert_eq!(log.revision(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            log.plan(Some(log.epoch()), Some(1)),
+            CatalogDeltaPlan::Delta {
+                revision: 2,
+                session_ids: vec![id("session_after")],
+                sidebar_changed: false,
+                workspaces_changed: false,
+            }
+        );
+
+        let payload = log.take_event_payload();
+        assert_eq!(payload.revision, 2);
+        assert!(!payload.overflow);
+        assert_eq!(
+            payload.changed_session_ids,
+            vec![id("session_after"), id("session_before")]
+        );
     }
 }
