@@ -16909,6 +16909,12 @@ pub struct VibexWorkbench {
     /// pane id. The session the draft creates is placed in that pane.
     new_session_pane_target: Option<(PaneHostKey, String)>,
     new_session_open: bool,
+    /// Ephemeral right-rail and editor expansion state while the New Session
+    /// home is on screen. Entering the home always resets both to `false` so
+    /// only the slim right activity bar shows by default without clobbering
+    /// the persisted layout of any existing session.
+    new_session_right_rail_open: bool,
+    new_session_preview_open: bool,
     new_session_draft_initialized: bool,
     new_session_project_menu_open: bool,
     new_session_project_menu_mounted: bool,
@@ -18847,7 +18853,9 @@ impl VibexWorkbench {
                     }
                 }
                 CodeWorkbenchEvent::OpenSideChatRequested { pane_id } => {
-                    this.open_side_chat_for_selected(None, pane_id.clone(), window, cx);
+                    if !this.new_session_open {
+                        this.open_side_chat_for_selected(None, pane_id.clone(), window, cx);
+                    }
                 }
                 CodeWorkbenchEvent::DeleteSideChatRequested { session_id } => {
                     this.confirm_or_delete_side_chat(session_id, window, cx);
@@ -19607,6 +19615,8 @@ impl VibexWorkbench {
             new_session_group_id: None,
             new_session_pane_target: None,
             new_session_open: false,
+            new_session_right_rail_open: false,
+            new_session_preview_open: false,
             new_session_draft_initialized: false,
             new_session_project_menu_open: false,
             new_session_project_menu_mounted: false,
@@ -20148,6 +20158,8 @@ impl VibexWorkbench {
             None
         };
 
+        let on_new_session_home = !self.bot_shell.bot_mode && self.new_session_open;
+
         let active_session = if let Some((active_sid, reg)) = &bot_active_session {
             Some(crate::plugin_host::PluginSessionSnapshot {
                 session_id: active_sid.as_str().to_owned(),
@@ -20155,6 +20167,8 @@ impl VibexWorkbench {
                 title: reg.map(|s| s.title.clone()).unwrap_or_default(),
                 workspace_id: reg.map(|s| s.workspace_id.as_str().to_owned()),
             })
+        } else if on_new_session_home {
+            None
         } else {
             self.selected_session()
                 .map(|s| crate::plugin_host::PluginSessionSnapshot {
@@ -20168,39 +20182,61 @@ impl VibexWorkbench {
         let workspace_source_session = bot_active_session
             .as_ref()
             .and_then(|(_, reg)| *reg)
-            .or_else(|| self.selected_session());
+            .or_else(|| (!on_new_session_home).then(|| self.selected_session()).flatten());
 
-        let active_workspace = workspace_source_session
-            .map(|session| {
+        let active_workspace = if on_new_session_home {
+            self.new_session_target_workspace().map(|ws| {
                 let project_name = self
                     .workspaces
                     .iter()
-                    .find(|(_, ws)| ws.id == session.workspace_id)
+                    .find(|(_, candidate)| candidate.id == ws.id)
                     .map(|(proj, _)| proj.name.clone())
                     .unwrap_or_else(|| {
-                        std::path::Path::new(&session.workspace_root)
+                        std::path::Path::new(&ws.root_path)
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or_default()
                             .to_owned()
                     });
                 crate::plugin_host::PluginWorkspaceSnapshot {
-                    workspace_id: session.workspace_id.clone(),
+                    workspace_id: ws.id,
                     project_name,
-                    root_path: std::path::PathBuf::from(&session.workspace_root),
+                    root_path: std::path::PathBuf::from(ws.root_path),
                 }
             })
-            .or_else(|| {
-                let selected_id = self.ui_state.workbench.selected_workspace_id.as_deref()?;
-                self.workspaces
-                    .iter()
-                    .find(|(_, ws)| ws.id.as_str() == selected_id)
-                    .map(|(proj, ws)| crate::plugin_host::PluginWorkspaceSnapshot {
-                        workspace_id: ws.id.clone(),
-                        project_name: proj.name.clone(),
-                        root_path: std::path::PathBuf::from(&ws.root_path),
-                    })
-            });
+        } else {
+            workspace_source_session
+                .map(|session| {
+                    let project_name = self
+                        .workspaces
+                        .iter()
+                        .find(|(_, ws)| ws.id == session.workspace_id)
+                        .map(|(proj, _)| proj.name.clone())
+                        .unwrap_or_else(|| {
+                            std::path::Path::new(&session.workspace_root)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_owned()
+                        });
+                    crate::plugin_host::PluginWorkspaceSnapshot {
+                        workspace_id: session.workspace_id.clone(),
+                        project_name,
+                        root_path: std::path::PathBuf::from(&session.workspace_root),
+                    }
+                })
+                .or_else(|| {
+                    let selected_id = self.ui_state.workbench.selected_workspace_id.as_deref()?;
+                    self.workspaces
+                        .iter()
+                        .find(|(_, ws)| ws.id.as_str() == selected_id)
+                        .map(|(proj, ws)| crate::plugin_host::PluginWorkspaceSnapshot {
+                            workspace_id: ws.id.clone(),
+                            project_name: proj.name.clone(),
+                            root_path: std::path::PathBuf::from(&ws.root_path),
+                        })
+                })
+        };
 
         let is_dark = cx.theme().is_dark();
         let mode = if is_dark {
@@ -20243,8 +20279,7 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn set_right_rail_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        let changed = self.ui_state.workbench.right_rail_visible != visible;
-        self.ui_state.workbench.right_rail_visible = visible;
+        let changed = self.set_right_rail_visible_flag(visible);
         if visible {
             if !self.right_rail_docks_when_open(cx) {
                 self.right_rail_overlay_open = true;
@@ -41130,6 +41165,7 @@ impl VibexWorkbench {
                                 scoped_open_project_menu =
                                     std::mem::take(&mut this.pending_scoped_new_project_menu);
                                 this.new_session_open = true;
+                                this.reset_new_session_right_panels(cx);
                                 this.new_session_folder_id = None;
                                 this.new_session_group_id = None;
                                 this.ui_state.workbench.active_tab = "agent".to_string();
@@ -41379,6 +41415,7 @@ impl VibexWorkbench {
                                     this.new_session_workspace.origin_workspace_id = None;
                                     this.new_session_workspace.fixed_workspace = None;
                                     this.new_session_workspace.eligibility = None;
+                                    this.sync_code_workbench_for_new_session(cx);
                                 }
                                 if scoped_open_project_menu {
                                     this.pending_new_session_open_project_menu = true;
@@ -41397,6 +41434,7 @@ impl VibexWorkbench {
                                     this.new_session_workspace.origin_workspace_id = None;
                                     this.new_session_workspace.fixed_workspace = None;
                                     this.new_session_workspace.eligibility = None;
+                                    this.sync_code_workbench_for_new_session(cx);
                                 }
                             } else if this.new_session_open
                                 && this.new_session_workspace.project_id.is_some()
@@ -41409,6 +41447,7 @@ impl VibexWorkbench {
                                     this.new_session_workspace.origin_workspace_id = None;
                                     this.new_session_workspace.fixed_workspace = None;
                                     this.new_session_workspace.eligibility = None;
+                                    this.sync_code_workbench_for_new_session(cx);
                                 }
                             }
                             let focal_snapshot = this.snapshot_focal_sidebar_mirror();
@@ -41428,6 +41467,7 @@ impl VibexWorkbench {
                             }
                             if !this.initial_new_session_panel_handled {
                                 this.initial_new_session_panel_handled = true;
+                                let was_new_session = this.new_session_open;
                                 this.new_session_open = resolve_initial_new_session_open(
                                     this.new_session_open,
                                     sessions_empty,
@@ -41435,6 +41475,8 @@ impl VibexWorkbench {
                                 );
                                 if !this.new_session_open {
                                     this.home_arena.update(cx, |arena, cx| arena.close(cx));
+                                } else if !was_new_session {
+                                    this.reset_new_session_right_panels(cx);
                                 }
                                 this.initial_new_session_setup_pending =
                                     this.new_session_open && !this.new_session_draft_initialized;
@@ -53157,8 +53199,24 @@ impl VibexWorkbench {
             self.clear_sidebar_move_selection();
         }
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
+        let was_new_session_open = self.new_session_open;
         self.new_session_open = false;
+        self.new_session_right_rail_open = false;
+        self.new_session_preview_open = false;
         self.new_session_error = None;
+        if was_new_session_open {
+            if self.preview_fullscreen_active {
+                self.code_workbench
+                    .update(cx, |workbench, cx| workbench.exit_fullscreen(cx));
+            }
+            let entering_pending_new_session = self
+                .pending_new_session
+                .as_ref()
+                .is_some_and(|pending| pending.session_id == session_id);
+            if !entering_pending_new_session {
+                self.plugin_slots.deactivate_right_rail(cx);
+            }
+        }
         self.sync_agent_streaming_surface_visibility();
         if self.mark_project_session_read_and_sync(&session_id, cx) {
             self.publish_sidebar_invalidation();
@@ -53184,8 +53242,27 @@ impl VibexWorkbench {
         let state_owner = self
             .registered_session(session_id.as_str())
             .map(|session| self.workspace_state_owner(session));
+        let owner_unchanged = self.workspace_layout_owner == state_owner;
         if let Some(owner) = state_owner.clone() {
             self.switch_workspace_layout_owner(Some(owner), cx);
+        }
+        if was_new_session_open && owner_unchanged {
+            let restored_mode = right_rail_mode_from_activity_id(
+                self.ui_state.right_rail.selected_activity_id.as_deref(),
+            );
+            if self.right_rail_mode != restored_mode {
+                self.right_rail_mode = restored_mode;
+                self.code_workbench.update(cx, |workbench, cx| {
+                    workbench.right_rail_mode = restored_mode;
+                    cx.notify();
+                });
+                self.code_right_rail
+                    .update(cx, |right_rail, cx| right_rail.set_mode(restored_mode, cx));
+            }
+            self.right_rail_overlay_open = !self.last_visibility.right_rail_docked
+                && self.ui_state.workbench.right_rail_visible;
+            self.preview_overlay_open = !self.last_visibility.preview_docked
+                && self.ui_state.workbench.preview_visible;
         }
         if let (Some(backend), Some(session)) = (
             self.backend.clone(),
@@ -65161,7 +65238,9 @@ impl VibexWorkbench {
         else {
             return;
         };
-        if let Some(workspace) = self
+        if self.new_session_open {
+            self.sync_code_workbench_for_new_session(cx);
+        } else if let Some(workspace) = self
             .workspaces
             .iter()
             .find(|(_, workspace)| {
@@ -67781,6 +67860,9 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_on_new_session_home = !self.bot_shell.bot_mode
+            && self.ui_state.workbench.active_tab == "agent"
+            && self.new_session_open;
         if self.bot_shell.bot_mode {
             self.bot_shell.bot_mode = false;
             self.bot_shell.nsh_subview = None;
@@ -67801,6 +67883,9 @@ impl VibexWorkbench {
         }
         let initialize_draft = !self.new_session_draft_initialized;
         self.new_session_open = true;
+        if !was_on_new_session_home {
+            self.reset_new_session_right_panels(cx);
+        }
         self.new_session_agent_tabs_revealed = None;
         // The session Composer is leaving the screen, so its schedule editor
         // goes with it; keeping the flag would reopen the panel on return.
@@ -67911,6 +67996,7 @@ impl VibexWorkbench {
         {
             self.select_new_session_target(target, window, cx);
         }
+        self.sync_code_workbench_for_new_session(cx);
         self.new_session_input
             .update(cx, |input, cx| input.focus(window, cx));
         self.sync_composer_command_entry(ComposerTarget::NewSession, cx);
@@ -68042,7 +68128,28 @@ impl VibexWorkbench {
             self.set_session_turn_pending(&session_id, true);
             self.begin_session_turn_generation(&session_id);
         }
+        let carry_right_rail = self.new_session_open && self.new_session_right_rail_open;
+        let carry_right_rail_mode = self.right_rail_mode;
+        let carry_plugin = self.plugin_slots.active_right_rail.is_some();
+        let carry_preview = self.new_session_open && self.new_session_preview_open;
         self.select_session_with_history(session_id, false, cx);
+        if carry_right_rail && !self.right_rail_panel_open() {
+            if carry_plugin {
+                self.open_right_rail_for_plugin(cx);
+            } else {
+                let mode = if carry_right_rail_mode == RightRailMode::Git
+                    && !self.selected_session_supports_git()
+                {
+                    RightRailMode::Files
+                } else {
+                    carry_right_rail_mode
+                };
+                self.open_right_rail_mode(mode, cx);
+            }
+        }
+        if carry_preview && !self.preview_panel_open() {
+            self.show_code_preview_inline(cx);
+        }
         if let Some(message) = optimistic_message {
             self.install_optimistic_user_message(message);
         }
@@ -68166,6 +68273,8 @@ impl VibexWorkbench {
                 self.queue_agent_ui_state();
             }
             self.new_session_open = true;
+            self.reset_new_session_right_panels(cx);
+            self.sync_code_workbench_for_new_session(cx);
             self.sync_agent_streaming_surface_visibility();
             self.new_session_input
                 .update(cx, |input, cx| input.focus(window, cx));
@@ -68311,6 +68420,7 @@ impl VibexWorkbench {
         self.new_session_eligibility_error = None;
         self.sync_new_session_worktree_inputs(window, cx);
         self.probe_new_session_eligibility(ticket, window, cx);
+        self.sync_code_workbench_for_new_session(cx);
         self.refresh_active_suggestions(ComposerTarget::NewSession, cx);
         cx.notify();
     }
@@ -68338,6 +68448,7 @@ impl VibexWorkbench {
         self.new_session_error = None;
         self.new_session_eligibility_error = None;
         self.sync_new_session_worktree_inputs(window, cx);
+        self.sync_code_workbench_for_new_session(cx);
         self.refresh_active_suggestions(ComposerTarget::NewSession, cx);
         cx.notify();
     }
@@ -68414,6 +68525,7 @@ impl VibexWorkbench {
         });
         if self.new_session_group_id != next {
             self.new_session_group_id = next;
+            self.sync_code_workbench_for_new_session(cx);
             cx.notify();
         }
         // A group is single-Worktree, so joining one is a stronger placement
@@ -73266,6 +73378,10 @@ impl VibexWorkbench {
                 && session_removal_opens_new_session_home(&self.ui_state.workbench.active_tab)
             {
                 self.new_session_open = true;
+                self.new_session_right_rail_open = false;
+                self.new_session_preview_open = false;
+                self.right_rail_overlay_open = false;
+                self.preview_overlay_open = false;
                 self.session_removal_new_session_pending = true;
             }
         }
@@ -76272,7 +76388,7 @@ impl VibexWorkbench {
 
     /// The width the window's right edge takes away from the preview panel.
     fn preview_right_edge_reservation(&self, visibility: WorkbenchVisibility) -> f32 {
-        if visibility.right_rail_docked && self.ui_state.workbench.right_rail_visible {
+        if visibility.right_rail_docked && self.right_rail_visible_flag() {
             self.right_rail_panel_width(visibility)
         } else {
             RIGHT_ACTIVITY_BAR_WIDTH
@@ -76313,23 +76429,22 @@ impl VibexWorkbench {
         visibility: WorkbenchVisibility,
         _cx: &Context<Self>,
     ) -> WorkbenchAutoCollapseState {
-        let new_session_open = self.new_session_open;
-        let preview_fullscreen = !new_session_open && self.preview_fullscreen_active;
-        let agent_workbench_active = self.ui_state.workbench.active_tab == "agent";
+        let preview_fullscreen = self.preview_fullscreen_active;
+        let agent_workbench_active =
+            !(self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode)
+                && self.ui_state.workbench.active_tab == "agent";
         let management_open = self.ui_state.workbench.active_tab == "management";
         let usage_open = self.ui_state.workbench.active_tab == "usage";
         let forge_open = self.ui_state.workbench.active_tab == "forge";
         let preview_side_open = agent_workbench_active
             && visibility.preview_docked
-            && self.ui_state.workbench.preview_visible
-            && !preview_fullscreen
-            && !new_session_open;
+            && self.preview_visible_flag()
+            && !preview_fullscreen;
         // Full screen moves the panel into the workbench column, so the rail
         // keeps its width and the auto-collapse has to count it.
         let right_rail_open = agent_workbench_active
             && visibility.right_rail_docked
-            && self.ui_state.workbench.right_rail_visible
-            && !new_session_open;
+            && self.right_rail_visible_flag();
         let sidebar_open = (agent_workbench_active || management_open || usage_open || forge_open)
             && visibility.sidebar_docked
             && self.ui_state.workbench.sidebar_visible;
@@ -76349,10 +76464,9 @@ impl VibexWorkbench {
             self.last_visibility.layout.viewport_width,
             self.last_visibility.layout.viewport_height,
         );
-        let new_session_open = self.new_session_open;
         visibility.right_rail_docked
+            && !(self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode)
             && self.ui_state.workbench.active_tab == "agent"
-            && !new_session_open
     }
 
     fn sidebar_resize_limits(
@@ -76459,11 +76573,9 @@ impl VibexWorkbench {
         _cx: &Context<Self>,
     ) -> Option<(f32, f32)> {
         let panel_visible = match panel {
-            RightPanelKind::Preview => {
-                visibility.preview_docked && self.ui_state.workbench.preview_visible
-            }
+            RightPanelKind::Preview => visibility.preview_docked && self.preview_visible_flag(),
             RightPanelKind::RightRail => {
-                (visibility.right_rail_docked && self.ui_state.workbench.right_rail_visible)
+                (visibility.right_rail_docked && self.right_rail_visible_flag())
                     || (!visibility.right_rail_docked && self.right_rail_overlay_open)
             }
         };
@@ -76471,7 +76583,7 @@ impl VibexWorkbench {
         // resize handle is gone while the rail beside it keeps working.
         let preview_panel_fullscreen =
             matches!(panel, RightPanelKind::Preview) && self.preview_fullscreen_active;
-        if !panel_visible || self.new_session_open || preview_panel_fullscreen {
+        if !panel_visible || preview_panel_fullscreen {
             return None;
         }
         match panel {
@@ -77300,17 +77412,152 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn right_rail_visible_flag(&self) -> bool {
+        if self.new_session_open {
+            self.new_session_right_rail_open
+        } else {
+            self.ui_state.workbench.right_rail_visible
+        }
+    }
+
+    fn preview_visible_flag(&self) -> bool {
+        if self.new_session_open {
+            self.new_session_preview_open
+        } else {
+            self.ui_state.workbench.preview_visible
+        }
+    }
+
+    fn set_right_rail_visible_flag(&mut self, visible: bool) -> bool {
+        if self.new_session_open {
+            self.new_session_right_rail_open = visible;
+            false
+        } else {
+            let changed = self.ui_state.workbench.right_rail_visible != visible;
+            self.ui_state.workbench.right_rail_visible = visible;
+            changed
+        }
+    }
+
+    fn set_preview_visible_flag(&mut self, visible: bool) -> bool {
+        if self.new_session_open {
+            self.new_session_preview_open = visible;
+            false
+        } else {
+            let changed = self.ui_state.workbench.preview_visible != visible;
+            self.ui_state.workbench.preview_visible = visible;
+            changed
+        }
+    }
+
+    /// Resets the New Session home's right-hand panels to collapsed so entering
+    /// the home shows only the slim right activity bar by default without
+    /// altering any existing session's persisted layout.
+    pub(super) fn reset_new_session_right_panels(&mut self, cx: &mut Context<Self>) {
+        self.new_session_right_rail_open = false;
+        self.new_session_preview_open = false;
+        self.right_rail_overlay_open = false;
+        self.preview_overlay_open = false;
+        self.child_agent_panel_active = false;
+        self.computer_panel_active = false;
+        self.drop_embedded_phone_panel(true);
+        self.plugin_slots.deactivate_right_rail(cx);
+        if self.preview_fullscreen_active {
+            self.code_workbench
+                .update(cx, |workbench, cx| workbench.exit_fullscreen(cx));
+        }
+    }
+
+    fn new_session_target_workspace(&self) -> Option<WorkspaceRecord> {
+        if let Some(workspace) = self.new_session_workspace.selected_workspace() {
+            return Some(workspace.clone());
+        }
+        if let Some(origin_id) = self.new_session_workspace.origin_workspace_id.as_ref()
+            && let Some((_, workspace)) = self
+                .workspaces
+                .iter()
+                .find(|(_, workspace)| &workspace.id == origin_id)
+        {
+            return Some(workspace.clone());
+        }
+        if let Some(project_id) = self.new_session_workspace.project_id.as_ref()
+            && let Some((_, workspace)) = self.current_checkout_for_project(project_id)
+        {
+            return Some(workspace);
+        }
+        None
+    }
+
+    fn new_session_workspace_state_owner(
+        &self,
+        workspace_id: &vibex_core::WorkspaceId,
+    ) -> Option<String> {
+        let scope = self.ui_state.workbench.workspace_state_scope;
+        if scope.is_session() {
+            return None;
+        }
+        if scope.is_group()
+            && let Some(group_id) = self.new_session_group_id.as_ref()
+        {
+            return Some(format!("group:{group_id}"));
+        }
+        Some(workspace_id.as_str().to_string())
+    }
+
+    /// Keeps `CodeWorkbench` and `CodeRightRail` aligned with the project
+    /// selected on the New Session home, or detaches (after parking any
+    /// outgoing scope) when the draft targets a temporary session.
+    pub(super) fn sync_code_workbench_for_new_session(&mut self, cx: &mut Context<Self>) {
+        if !self.new_session_open || self.bot_shell.bot_mode {
+            return;
+        }
+        let Some(workspace) = self.new_session_target_workspace() else {
+            self.code_workbench.update(cx, |workbench, cx| {
+                workbench.park_and_detach_workspace(cx);
+            });
+            if self.right_rail_mode == RightRailMode::Git {
+                self.fall_back_right_rail_to_files(cx);
+            }
+            return;
+        };
+        let workspace_id = workspace.id.clone();
+        if let Some(backend) = self.backend.clone() {
+            let state_owner = self.new_session_workspace_state_owner(&workspace.id);
+            self.code_workbench.update(cx, |workbench, cx| {
+                workbench.sync_workspace(
+                    backend,
+                    workspace.id,
+                    std::path::PathBuf::from(workspace.root_path),
+                    state_owner,
+                    cx,
+                );
+            });
+        }
+        if self.right_rail_mode == RightRailMode::Git
+            && self
+                .workspace_contexts
+                .get(workspace_id.as_str())
+                .is_some_and(|context| !context.git_available)
+        {
+            self.fall_back_right_rail_to_files(cx);
+        }
+    }
+
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
         if self.preview_panel_open() {
             self.collapse_code_preview(cx);
             return;
         }
         if self.last_visibility.preview_docked {
-            self.ui_state.workbench.preview_visible = true;
-            self.queue_ui_state();
+            if self.set_preview_visible_flag(true) {
+                self.queue_ui_state();
+            }
         } else {
             (self.preview_overlay_open, self.right_rail_overlay_open) =
                 toggle_exclusive_overlay(self.preview_overlay_open, self.right_rail_overlay_open);
+            if self.new_session_open {
+                self.new_session_preview_open = self.preview_overlay_open;
+            }
         }
         if self.ui_state.workbench.preview_window_mode.is_window()
             && let Some(window_handle) = self.window_handle
@@ -77336,8 +77583,7 @@ impl VibexWorkbench {
     /// decided where the panel lives, and re-reading the preference there would
     /// undo the move they are in the middle of.
     fn show_code_preview_inline(&mut self, cx: &mut Context<Self>) {
-        let visibility_changed = !self.ui_state.workbench.preview_visible;
-        self.ui_state.workbench.preview_visible = true;
+        let visibility_changed = self.set_preview_visible_flag(true);
         if !self.last_visibility.preview_docked {
             self.preview_overlay_open = true;
             self.right_rail_overlay_open = false;
@@ -77361,10 +77607,14 @@ impl VibexWorkbench {
             return;
         }
         if self.last_visibility.preview_docked {
-            self.ui_state.workbench.preview_visible = false;
-            self.queue_ui_state();
+            if self.set_preview_visible_flag(false) {
+                self.queue_ui_state();
+            }
         } else {
             self.preview_overlay_open = false;
+            if self.new_session_open {
+                self.new_session_preview_open = false;
+            }
         }
         self.code_workbench
             .update(cx, |workbench, cx| workbench.exit_fullscreen(cx));
@@ -77386,18 +77636,23 @@ impl VibexWorkbench {
         if self.right_rail_mode == RightRailMode::Git {
             self.right_rail_mode = RightRailMode::Files;
         }
-        self.ui_state.right_rail.selected_activity_id =
-            Some(right_rail_activity_id(RightRailMode::Files).to_string());
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.right_rail_mode = RightRailMode::Files;
+            cx.notify();
+        });
         self.code_right_rail.update(cx, |right_rail, cx| {
             right_rail.set_mode(RightRailMode::Files, cx)
         });
-        self.queue_ui_state();
+        if !self.new_session_open {
+            self.ui_state.right_rail.selected_activity_id =
+                Some(right_rail_activity_id(RightRailMode::Files).to_string());
+            self.queue_ui_state();
+        }
         cx.notify();
     }
 
     pub(crate) fn close_right_rail(&mut self, cx: &mut Context<Self>) {
-        let visibility_changed = self.ui_state.workbench.right_rail_visible;
-        self.ui_state.workbench.right_rail_visible = false;
+        let visibility_changed = self.set_right_rail_visible_flag(false);
         self.right_rail_overlay_open = false;
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
@@ -77516,16 +77771,17 @@ impl VibexWorkbench {
         });
         self.code_right_rail
             .update(cx, |right_rail, cx| right_rail.set_mode(mode, cx));
-        self.ui_state.right_rail.selected_activity_id = Some(activity_id);
-        let visibility_changed = !self.ui_state.workbench.right_rail_visible;
-        self.ui_state.workbench.right_rail_visible = true;
+        if !self.new_session_open {
+            self.ui_state.right_rail.selected_activity_id = Some(activity_id);
+        }
+        let visibility_changed = self.set_right_rail_visible_flag(true);
         if !self.right_rail_docks_when_open(cx) {
             self.right_rail_overlay_open = true;
             self.preview_overlay_open = false;
         } else {
             self.right_rail_overlay_open = false;
         }
-        if visibility_changed || mode_changed {
+        if visibility_changed || (!self.new_session_open && mode_changed) {
             self.queue_ui_state();
         }
         cx.notify();
@@ -77534,14 +77790,15 @@ impl VibexWorkbench {
     fn toggle_right_rail_mode(&mut self, mode: RightRailMode, cx: &mut Context<Self>) {
         let current_mode = self.right_rail_mode;
         let panel_open = if self.last_visibility.right_rail_docked {
-            self.ui_state.workbench.right_rail_visible
+            self.right_rail_visible_flag()
         } else {
             self.right_rail_overlay_open
         };
         if panel_open
-            && !self.child_agent_panel_active
-            && !self.computer_panel_active
-            && !self.phone_panel_active
+            && (self.new_session_open
+                || (!self.child_agent_panel_active
+                    && !self.computer_panel_active
+                    && !self.phone_panel_active))
             && self.plugin_slots.active_right_rail.is_none()
             && current_mode == mode
         {
@@ -77553,7 +77810,7 @@ impl VibexWorkbench {
 
     fn toggle_right_rail(&mut self, cx: &mut Context<Self>) {
         let panel_open = if self.last_visibility.right_rail_docked {
-            self.ui_state.workbench.right_rail_visible
+            self.right_rail_visible_flag()
         } else {
             self.right_rail_overlay_open
         };
@@ -77561,34 +77818,38 @@ impl VibexWorkbench {
             self.close_right_rail(cx);
             return;
         }
-        if self.child_agent_panel_active {
+        if !self.new_session_open && self.child_agent_panel_active {
             self.open_child_agent_panel(cx);
             return;
         }
-        let mode = self.right_rail_mode;
+        let mode = if self.right_rail_mode == RightRailMode::Git
+            && !self.selected_session_supports_git()
+        {
+            RightRailMode::Files
+        } else {
+            self.right_rail_mode
+        };
         self.open_right_rail_mode(mode, cx);
     }
 
     fn right_rail_panel_open(&self) -> bool {
-        if self.child_agent_panel_active
-            || self.computer_panel_active
-            || self.phone_panel_active
+        let requested_open = if self.last_visibility.right_rail_docked {
+            self.right_rail_visible_flag()
+        } else {
+            self.right_rail_overlay_open
+        };
+        if (!self.new_session_open
+            && (self.child_agent_panel_active
+                || self.computer_panel_active
+                || self.phone_panel_active))
             || self.plugin_slots.active_right_rail.is_some()
         {
-            return if self.last_visibility.right_rail_docked {
-                self.ui_state.workbench.right_rail_visible
-            } else {
-                self.right_rail_overlay_open
-            };
+            return requested_open;
         }
         if self.right_rail_mode == RightRailMode::Git && !self.selected_session_supports_git() {
             return false;
         }
-        if self.last_visibility.right_rail_docked {
-            self.ui_state.workbench.right_rail_visible
-        } else {
-            self.right_rail_overlay_open
-        }
+        requested_open
     }
 
     /// Whether the editor panel is on screen right now.
@@ -77597,15 +77858,25 @@ impl VibexWorkbench {
     /// it shows the same choice as an overlay, exactly like the right rail.
     fn preview_panel_open(&self) -> bool {
         if self.last_visibility.preview_docked {
-            self.ui_state.workbench.preview_visible
+            self.preview_visible_flag()
         } else {
             self.preview_overlay_open
         }
     }
 
-    fn selected_session_supports_git(&self) -> bool {
+    fn active_right_rail_workspace_id(&self) -> Option<vibex_core::WorkspaceId> {
+        if self.new_session_open {
+            return self
+                .new_session_target_workspace()
+                .map(|workspace| workspace.id);
+        }
         self.selected_session()
-            .and_then(|session| self.workspace_contexts.get(session.workspace_id.as_str()))
+            .map(|session| session.workspace_id.clone())
+    }
+
+    fn selected_session_supports_git(&self) -> bool {
+        self.active_right_rail_workspace_id()
+            .and_then(|workspace_id| self.workspace_contexts.get(workspace_id.as_str()))
             .is_some_and(|context| context.git_available)
     }
 
@@ -77618,21 +77889,23 @@ impl VibexWorkbench {
         if let Some(plugin_panel) = self.plugin_slots.render_right_rail_panel(cx) {
             return plugin_panel;
         }
-        if self.phone_panel_active
+        if !self.new_session_open
+            && self.phone_panel_active
             && let Some(surface) = self.phone_panel_embedded.clone()
         {
             return surface
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element();
         }
-        if self.computer_panel_active
+        if !self.new_session_open
+            && self.computer_panel_active
             && let Some(surface) = self.computer_panel_embedded.clone()
         {
             return surface
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element();
         }
-        if self.child_agent_panel_active {
+        if !self.new_session_open && self.child_agent_panel_active {
             // The rail owns its element tree: see [`ChildAgentRailView`]. It is
             // embedded here rather than built inline because everything the rail
             // mounts that animates would otherwise repaint the whole workbench.
@@ -77710,11 +77983,15 @@ impl VibexWorkbench {
         let pending_commit_count = self.git_pending_commit_count;
         let show_git_badge =
             self.ui_state.workbench.show_git_change_count && pending_commit_count > 0;
-        let child_agents_available = has_managed_child_agent_delegations(&self.timeline.items)
-            || !self.child_agent_tabs.is_empty();
-        let side_chat_session_id = self.selected_session_side_chat_id();
-        let computer_available = self.selected_session_has_computer();
-        let phone_available = self.selected_session_phone_device_id().is_some();
+        let child_agents_available = !self.new_session_open
+            && (has_managed_child_agent_delegations(&self.timeline.items)
+                || !self.child_agent_tabs.is_empty());
+        let side_chat_session_id = (!self.new_session_open)
+            .then(|| self.selected_session_side_chat_id())
+            .flatten();
+        let computer_available = !self.new_session_open && self.selected_session_has_computer();
+        let phone_available =
+            !self.new_session_open && self.selected_session_phone_device_id().is_some();
         let side_chat_active = preview_open
             && side_chat_session_id
                 .as_deref()
@@ -80094,7 +80371,11 @@ impl VibexWorkbench {
         if text.trim().is_empty() {
             return;
         }
-        let Some(composer_input) = self.composer_input.clone() else {
+        let Some(composer_input) = (if self.new_session_open {
+            Some(self.new_session_input.clone())
+        } else {
+            self.composer_input.clone()
+        }) else {
             return;
         };
         composer_input.update(cx, |input, cx| {
@@ -80133,7 +80414,8 @@ impl VibexWorkbench {
         if prompt.trim().is_empty() {
             return;
         }
-        let has_active_chat_session = self.view_session_id.is_some()
+        let has_active_chat_session = !self.new_session_open
+            && self.view_session_id.is_some()
             && !self.composer_terminal_mode
             && !self
                 .selected_session()
@@ -98113,6 +98395,7 @@ impl VibexWorkbench {
     fn render_new_session_panel(
         &mut self,
         strings: &'static Strings,
+        column_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -98154,12 +98437,10 @@ impl VibexWorkbench {
             .iter()
             .any(|id| agent_choices.iter().any(|agent| agent.id.as_str() == id));
         let is_dark = cx.theme().is_dark();
-        // The new-session home always draws the full selector set: it is the
-        // page a session is created on, so its width is the window's, not a
-        // pane's.
-        let compact_runtime_controls = composer_runtime_controls_are_compact(
-            self.last_visibility.layout.viewport_width as f32,
-        );
+        // Size the selector row against the remaining workbench column width so
+        // opening the right rail or editor panel beside the New Session home
+        // switches to compact controls instead of crowding the composer.
+        let compact_runtime_controls = composer_runtime_controls_are_compact(column_width);
         let chart_3 = theme::semantic_color("chart-3", is_dark);
         let chart_4 = theme::semantic_color("chart-4", is_dark);
         let reasoning_efforts = projection
@@ -123832,9 +124113,8 @@ impl VibexWorkbench {
         let placement = preview_panel_placement(
             self.preview_window.is_some(),
             agent_open,
-            new_session_open,
             visibility.preview_docked,
-            self.ui_state.workbench.preview_visible,
+            self.preview_visible_flag(),
             self.preview_overlay_open,
             self.preview_fullscreen_active,
         );
@@ -123842,8 +124122,7 @@ impl VibexWorkbench {
         let preview_docked = placement.docked;
         let right_rail_docked = visibility.right_rail_docked
             && self.right_rail_panel_open()
-            && agent_open
-            && !new_session_open;
+            && agent_open;
         let sidebar_width = self.sidebar_panel_width(visibility);
         let preview_width = self.preview_panel_width(visibility);
         let right_rail_width = self.right_rail_panel_width(visibility);
@@ -123855,7 +124134,7 @@ impl VibexWorkbench {
             sidebar_docked.then_some(sidebar_width),
             preview_docked.then_some(preview_width),
             right_rail_docked.then_some(right_rail_content_width),
-            agent_open && !new_session_open,
+            agent_open,
         );
         let group_width_rem = column_width / f32::from(window.rem_size()).max(1.0);
         if (self.session_group_available_width_rem - group_width_rem).abs() > 0.05
@@ -124080,8 +124359,6 @@ impl VibexWorkbench {
                         .into_any_element()
                 })
                 .into_any_element()
-        } else if new_session_open {
-            self.render_new_session_panel(strings, window, cx)
         } else if preview_fullscreen && !preview_docked {
             // A shell that docks no panels has no slot to widen — the compact
             // sheet draws its panel over the column — so the column hosts the
@@ -124103,10 +124380,16 @@ impl VibexWorkbench {
                 ))
                 .into_any_element()
         } else if page_in_panel_slot && preview_travelling {
-            swept_page = Some(self.render_column_page(cx));
+            if new_session_open {
+                swept_page = Some(self.render_new_session_panel(strings, column_width, window, cx));
+            } else {
+                swept_page = Some(self.render_column_page(cx));
+            }
             empty_center_content()
         } else if page_in_panel_slot {
             empty_center_content()
+        } else if new_session_open {
+            self.render_new_session_panel(strings, column_width, window, cx)
         } else {
             self.render_column_page(cx)
         };
@@ -124189,10 +124472,8 @@ impl VibexWorkbench {
         } else {
             Self::render_docked_side_panel("preview", preview_animation, preview_panel)
         });
-        let floating_right_rail_open = agent_open
-            && !new_session_open
-            && !visibility.right_rail_docked
-            && self.right_rail_panel_open();
+        let floating_right_rail_open =
+            agent_open && !visibility.right_rail_docked && self.right_rail_panel_open();
         let right_rail_animation = self.update_docked_panel_animation(
             "right-rail",
             right_rail_docked,
@@ -124246,7 +124527,6 @@ impl VibexWorkbench {
             right_rail_panel,
         ));
         if agent_open
-            && !new_session_open
             && let Some(plugin_wb_pane) = self.plugin_slots.render_workbench_plugin_pane(cx)
         {
             shell = shell.child(
@@ -124263,7 +124543,7 @@ impl VibexWorkbench {
                     )),
             );
         }
-        if agent_open && !new_session_open {
+        if agent_open {
             shell = shell.child(self.render_right_rail_activity_bar(cx));
         }
         let floating_right_rail = floating_right_rail_open.then(|| {
@@ -124376,13 +124656,12 @@ struct PreviewPanelPlacement {
 fn preview_panel_placement(
     detached: bool,
     agent_open: bool,
-    new_session_open: bool,
     preview_docked: bool,
     preview_visible: bool,
     overlay_open: bool,
     fullscreen_active: bool,
 ) -> PreviewPanelPlacement {
-    if detached || !agent_open || new_session_open {
+    if detached || !agent_open {
         return PreviewPanelPlacement::default();
     }
     let fullscreen = fullscreen_active;
@@ -142847,6 +143126,7 @@ impl Render for VibexWorkbench {
                         && this.selected_session_id.is_none()
                         && !this.bot_shell.bot_mode
                     {
+                        this.reset_new_session_right_panels(cx);
                         this.open_new_session(None, window, cx);
                     }
                 });
@@ -142884,11 +143164,12 @@ impl Render for VibexWorkbench {
         );
         let auto_collapse = self.workbench_auto_collapse(visibility, cx);
         visibility.sidebar_docked &= !auto_collapse.sidebar;
-        let right_rail_suppressed =
-            self.ui_state.workbench.active_tab != "agent" || self.new_session_open;
+        let agent_open = !(self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode)
+            && self.ui_state.workbench.active_tab == "agent";
+        let right_rail_suppressed = !agent_open;
         self.right_rail_overlay_open = resolved_right_rail_overlay_open(
             visibility.right_rail_docked,
-            self.ui_state.workbench.right_rail_visible,
+            self.right_rail_visible_flag(),
             right_rail_suppressed,
             self.preview_overlay_open,
         );
@@ -142901,10 +143182,9 @@ impl Render for VibexWorkbench {
             self.close_sidebar_hover_preview();
         }
         self.last_visibility = visibility;
-        let preview_visible = self.ui_state.workbench.active_tab == "agent"
-            && !self.new_session_open
+        let preview_visible = agent_open
             && (self.preview_fullscreen_active
-                || (visibility.preview_docked && self.ui_state.workbench.preview_visible)
+                || (visibility.preview_docked && self.preview_visible_flag())
                 || (!visibility.preview_docked && self.preview_overlay_open));
         self.set_code_preview_visible(preview_visible, cx);
         let right_rail_visible = !right_rail_suppressed && self.right_rail_panel_open();
@@ -157488,7 +157768,7 @@ mod tests {
             "the docked rail must survive preview full screen"
         );
         assert!(
-            shell.contains("if agent_open && !new_session_open {\n            shell = shell.child(self.render_right_rail_activity_bar(cx));"),
+            shell.contains("if agent_open {\n            shell = shell.child(self.render_right_rail_activity_bar(cx));"),
             "the activity bar must survive preview full screen"
         );
 
@@ -157726,7 +158006,7 @@ mod tests {
 
     #[test]
     fn detached_preview_panel_is_drawn_by_its_window_only() {
-        let placement = preview_panel_placement(true, true, false, true, true, true, true);
+        let placement = preview_panel_placement(true, true, true, true, true, true);
 
         assert_eq!(placement, PreviewPanelPlacement::default());
         assert!(!placement.docked && !placement.overlay && !placement.fullscreen);
@@ -157735,7 +158015,7 @@ mod tests {
     #[test]
     fn inline_preview_panel_keeps_its_docked_overlay_and_fullscreen_modes() {
         assert_eq!(
-            preview_panel_placement(false, true, false, true, true, false, false),
+            preview_panel_placement(false, true, true, true, false, false),
             PreviewPanelPlacement {
                 docked: true,
                 overlay: false,
@@ -157743,7 +158023,7 @@ mod tests {
             }
         );
         assert_eq!(
-            preview_panel_placement(false, true, false, false, true, true, false),
+            preview_panel_placement(false, true, false, true, true, false),
             PreviewPanelPlacement {
                 docked: false,
                 overlay: true,
@@ -157753,7 +158033,7 @@ mod tests {
         // Full screen keeps the docked slot as the panel's host, so the panel
         // never changes hands mid-sweep.
         assert_eq!(
-            preview_panel_placement(false, true, false, true, true, false, true),
+            preview_panel_placement(false, true, true, true, false, true),
             PreviewPanelPlacement {
                 docked: true,
                 overlay: false,
@@ -157763,26 +158043,208 @@ mod tests {
         // A compact shell draws no docked slot, so its full screen panel is
         // hosted by the column instead.
         assert_eq!(
-            preview_panel_placement(false, true, false, false, true, true, true),
+            preview_panel_placement(false, true, false, true, true, true),
             PreviewPanelPlacement {
                 docked: false,
                 overlay: false,
                 fullscreen: true,
             }
         );
-        // A panel that is not open, another workbench tab, and the new-session
-        // panel all keep the workbench column clear.
+        // A panel that is not open or another workbench tab keeps the
+        // workbench column clear.
         assert_eq!(
-            preview_panel_placement(false, true, false, true, false, false, false),
+            preview_panel_placement(false, true, true, false, false, false),
             PreviewPanelPlacement::default()
         );
         assert_eq!(
-            preview_panel_placement(false, false, false, true, true, true, true),
+            preview_panel_placement(false, false, true, true, true, true),
             PreviewPanelPlacement::default()
         );
-        assert_eq!(
-            preview_panel_placement(false, true, true, true, true, true, true),
-            PreviewPanelPlacement::default()
+    }
+
+    #[gpui::test]
+    fn new_session_home_starts_with_activity_bar_only_and_expands_on_demand(
+        cx: &mut TestAppContext,
+    ) {
+        struct NewSessionRightRailProbe {
+            workbench: Entity<VibexWorkbench>,
+        }
+
+        impl Render for NewSessionRightRailProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.workbench.clone()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let window = cx.open_window(gpui::size(px(1_440.0), px(900.0)), |window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.workbench.right_rail_visible = true;
+            ui_state.workbench.preview_visible = true;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            NewSessionRightRailProbe { workbench }
+        });
+        cx.run_until_parked();
+        let probe = window.root(cx).expect("probe root");
+        let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
+
+        let git_project_id = ProjectId::parse("project_git_home").unwrap();
+        let git_workspace_id = WorkspaceId::parse("workspace_git_home").unwrap();
+        let plain_project_id = ProjectId::parse("project_plain_home").unwrap();
+        let plain_workspace_id = WorkspaceId::parse("workspace_plain_home").unwrap();
+
+        let _ = window.update(cx, |_, window, cx| {
+            workbench.update(cx, |this, cx| {
+                this.runtime_status = RuntimeStatus::Ready;
+                this.startup_loading = false;
+                this.onboarding.open = false;
+                this.last_visibility = WorkbenchVisibility::resolve(1_440, 900);
+                this.workspaces = vec![
+                    (
+                        ProjectRecord {
+                            id: git_project_id.clone(),
+                            name: "git-repo".to_string(),
+                            root_path: "/workspace/git-repo".to_string(),
+                            created_at_ms: 1,
+                            updated_at_ms: 1,
+                        },
+                        WorkspaceRecord {
+                            id: git_workspace_id.clone(),
+                            project_id: git_project_id.clone(),
+                            root_path: "/workspace/git-repo".to_string(),
+                            mode: WorkspaceMode::CurrentCheckout,
+                            created_at_ms: 1,
+                            updated_at_ms: 1,
+                        },
+                    ),
+                    (
+                        ProjectRecord {
+                            id: plain_project_id.clone(),
+                            name: "plain-dir".to_string(),
+                            root_path: "/workspace/plain-dir".to_string(),
+                            created_at_ms: 2,
+                            updated_at_ms: 2,
+                        },
+                        WorkspaceRecord {
+                            id: plain_workspace_id.clone(),
+                            project_id: plain_project_id.clone(),
+                            root_path: "/workspace/plain-dir".to_string(),
+                            mode: WorkspaceMode::CurrentCheckout,
+                            created_at_ms: 2,
+                            updated_at_ms: 2,
+                        },
+                    ),
+                ];
+                this.workspace_contexts.insert(
+                    git_workspace_id.as_str().to_string(),
+                    WorkspaceContextProjection {
+                        project_id: git_project_id.clone(),
+                        project_name: "git-repo".to_string(),
+                        workspace_id: git_workspace_id.clone(),
+                        workspace_mode: WorkspaceMode::CurrentCheckout,
+                        workspace_root: "/workspace/git-repo".to_string(),
+                        branch: Some("main".to_string()),
+                        managed_worktree_id: None,
+                        git_available: true,
+                        git_dirty: false,
+                        worktree_lifecycle_state: None,
+                    },
+                );
+                this.workspace_contexts.insert(
+                    plain_workspace_id.as_str().to_string(),
+                    WorkspaceContextProjection {
+                        project_id: plain_project_id.clone(),
+                        project_name: "plain-dir".to_string(),
+                        workspace_id: plain_workspace_id.clone(),
+                        workspace_mode: WorkspaceMode::CurrentCheckout,
+                        workspace_root: "/workspace/plain-dir".to_string(),
+                        branch: None,
+                        managed_worktree_id: None,
+                        git_available: false,
+                        git_dirty: false,
+                        worktree_lifecycle_state: None,
+                    },
+                );
+
+                // Entering New Session home collapses both right panels by
+                // default so only the slim activity bar shows, while keeping
+                // the persisted session visibility untouched.
+                this.ui_state.workbench.right_rail_visible = true;
+                this.ui_state.workbench.preview_visible = true;
+                this.open_new_session(
+                    Some(NewSessionOpenTarget::Project(git_project_id.clone())),
+                    window,
+                    cx,
+                );
+                assert!(this.new_session_open);
+                assert!(!this.right_rail_panel_open());
+                assert!(!this.preview_panel_open());
+                assert!(this.ui_state.workbench.right_rail_visible);
+                assert!(this.ui_state.workbench.preview_visible);
+                assert!(this.selected_session_supports_git());
+
+                // Pressing ToggleRightRail expands and collapses the rail on
+                // New Session home without clobbering persisted layout flags.
+                this.toggle_right_rail(cx);
+                assert!(this.right_rail_panel_open());
+                assert!(this.new_session_right_rail_open);
+                this.toggle_right_rail(cx);
+                assert!(!this.right_rail_panel_open());
+                assert!(this.ui_state.workbench.right_rail_visible);
+
+                // Opening Git then switching to a non-Git project falls back
+                // to Files; switching to Temporary Session clears the target.
+                this.open_right_rail_mode(RightRailMode::Git, cx);
+                assert!(this.right_rail_panel_open());
+                assert_eq!(this.right_rail_mode, RightRailMode::Git);
+                this.select_new_session_target(
+                    NewSessionOpenTarget::Project(plain_project_id.clone()),
+                    window,
+                    cx,
+                );
+                assert!(!this.selected_session_supports_git());
+                assert_eq!(this.right_rail_mode, RightRailMode::Files);
+                assert!(this.right_rail_panel_open());
+
+                // Opening and closing preview on New Session home stays
+                // ephemeral and does not mutate persisted `preview_visible`.
+                this.reveal_code_preview(cx);
+                assert!(this.preview_panel_open());
+                assert!(this.new_session_preview_open);
+                this.collapse_code_preview(cx);
+                assert!(!this.preview_panel_open());
+                assert!(this.ui_state.workbench.preview_visible);
+
+                this.choose_temporary_new_session(window, cx);
+                assert!(this.new_session_target_workspace().is_none());
+                assert!(!this.selected_session_supports_git());
+            });
+        });
+    }
+
+    #[test]
+    fn new_session_home_keeps_right_rail_without_session_only_activities() {
+        let source = include_str!("app.rs");
+        let activity_bar = source
+            .split_once("    fn render_right_rail_activity_bar(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn open_management("))
+            .map(|(body, _)| body)
+            .expect("right rail activity renderer should remain inspectable");
+        assert!(activity_bar.contains("let child_agents_available = !self.new_session_open"));
+        assert!(activity_bar.contains("let side_chat_session_id = (!self.new_session_open)"));
+        assert!(activity_bar.contains("let computer_available = !self.new_session_open"));
+        assert!(activity_bar.contains("!self.new_session_open && self.selected_session_phone_device_id().is_some()"));
+
+        let new_session_panel = source
+            .split_once("    fn render_new_session_panel(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn show_turn_preview_rail("))
+            .map(|(body, _)| body)
+            .expect("new session panel renderer should remain inspectable");
+        assert!(
+            new_session_panel.contains("composer_runtime_controls_are_compact(column_width)"),
+            "new session controls should adapt to the remaining column width when right panels expand"
         );
     }
 

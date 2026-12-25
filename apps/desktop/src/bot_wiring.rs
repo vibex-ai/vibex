@@ -5173,6 +5173,8 @@ impl VibexWorkbench {
         self.composer_command_entry = None;
         self.clear_suggestions();
         self.new_session_open = true;
+        self.reset_new_session_right_panels(cx);
+        self.sync_code_workbench_for_new_session(cx);
         self.sync_agent_streaming_surface_visibility();
     }
 

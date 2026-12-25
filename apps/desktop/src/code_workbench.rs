@@ -5324,6 +5324,30 @@ impl CodeWorkbench {
         cx.notify();
     }
 
+    /// Parks the active scope's layout and detaches the current workspace while
+    /// preserving the installed backend and transports (for example when the
+    /// New Session home targets a temporary session with no workspace).
+    pub(crate) fn park_and_detach_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.is_none() {
+            return;
+        }
+        if self.editors.dirty_paths().next().is_some() {
+            self.pending_error = Some(
+                "Workspace switch is waiting because one or more editor buffers are dirty"
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.detach_workspace_inner(true, cx);
+        self.retire_browser_surfaces(cx);
+        self.clear_inline_ui_surface_browsers(cx);
+        self.active_browser_surface_ids.clear();
+        self.browser_restores.clear();
+        self.local_previews.clear();
+        cx.notify();
+    }
+
     /// Detaches the active workspace, pending switch, or parked layout for any
     /// workspace id matching `should_detach`.
     pub(crate) fn detach_workspace_if(
@@ -29586,9 +29610,9 @@ impl CodeRightRail {
         if !self.projection.files.workspace_available {
             return rail_empty(
                 locale::text(
-                    "Select an Agent session to load workspace files",
-                    "选择 Agent 会话以加载工作区文件",
-                    "選擇 Agent 會話以載入工作區檔案",
+                    "Select a project or session to load workspace files",
+                    "选择项目或会话以加载工作区文件",
+                    "選擇專案或會話以載入工作區檔案",
                 ),
                 cx,
             );
@@ -45675,6 +45699,76 @@ mod tests {
             assert!(this.workspace_poll_task.is_none());
             assert!(this.git_status_poll_task.is_none());
             assert!(!this.parked_states.contains_key("session-removed"));
+        });
+    }
+
+    #[gpui::test]
+    fn park_and_detach_workspace_parks_layout_and_protects_dirty_buffers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let (original_workspace_id, initial_generation) = workbench.read_with(cx, |this, _| {
+            let workspace = this.workspace.as_ref().expect("fixture workspace");
+            (workspace.id.clone(), this.workspace_generation)
+        });
+
+        // A dirty editor buffer blocks detaching so unsaved edits are never lost.
+        workbench.update(cx, |this, cx| {
+            this.editors.insert_read(vibex_core::FileReadResponse {
+                workspace_id: original_workspace_id.clone(),
+                path: "src/main.rs".to_string(),
+                name: "main.rs".to_string(),
+                preview_kind: vibex_core::FilePreviewKind::Text,
+                content: Some("fn main() {}\n".to_string()),
+                size_bytes: 13,
+                modified_at_ms: Some(1),
+                language: Some("rust".to_string()),
+                truncated: false,
+                encoding: vibex_core::FileEncoding::Utf8,
+                line_ending: vibex_core::FileLineEnding::Lf,
+                content_revision: "rev-1".to_string(),
+            });
+            this.editors
+                .buffers
+                .get_mut("src/main.rs")
+                .expect("loaded buffer")
+                .update_content("fn main() { /* dirty */ }\n");
+            this.park_and_detach_workspace(cx);
+            assert!(this.workspace.is_some());
+            assert!(this.pending_error.is_some());
+        });
+        workbench.read_with(cx, |this, _| {
+            assert!(this.workspace.is_some());
+        });
+
+        // Once clean, detaching parks the outgoing scope's tabs and clears the workspace.
+        workbench.update(cx, |this, cx| {
+            this.editors
+                .buffers
+                .get_mut("src/main.rs")
+                .expect("loaded buffer")
+                .update_content("fn main() {}\n");
+            this.state_owner = Some(original_workspace_id.as_str().to_string());
+            this.preview.open(
+                PreviewTarget::File {
+                    path: "src/lib.rs".to_string(),
+                },
+                None,
+                1,
+            );
+            this.park_and_detach_workspace(cx);
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert!(this.workspace.is_none());
+            assert!(this.workspace_generation > initial_generation);
+            assert!(this.pending_error.is_none());
+            assert!(this.preview.tabs.is_empty());
+            let parked = this
+                .parked_states
+                .get(original_workspace_id.as_str())
+                .expect("outgoing scope layout should be parked rather than discarded");
+            assert!(parked.preview.tabs.contains_key("file:src/lib.rs"));
         });
     }
 
