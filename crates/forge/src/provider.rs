@@ -24,10 +24,29 @@ use vibex_core::{
 use crate::error::{ForgeError, ForgeResult};
 
 /// Context passed to provider calls for host/account routing and idempotency.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ForgeCallContext {
+    /// Effective actor login for rate-limit bucketing, dedup keys, and
+    /// `gh auth token --user <login>` fallback when `ephemeral_token` is `None`.
     pub account_login: Option<String>,
+    /// Optional pre-minted bearer token (e.g. GitHub App `ghs_...` installation
+    /// token). Never printed in `Debug` or persisted to disk; injected solely
+    /// into the spawned CLI subprocess environment.
+    pub ephemeral_token: Option<String>,
     pub op_marker: Option<String>,
+}
+
+impl std::fmt::Debug for ForgeCallContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForgeCallContext")
+            .field("account_login", &self.account_login)
+            .field(
+                "ephemeral_token",
+                &self.ephemeral_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("op_marker", &self.op_marker)
+            .finish()
+    }
 }
 
 /// Returned by write operations after remote execution succeeds.

@@ -11600,8 +11600,11 @@ name = "vibex-forge"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "regex",
+ "reqwest 0.13.4",
+ "ring",
  "semver",
  "serde",
  "serde_json",

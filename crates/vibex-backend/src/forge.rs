@@ -342,4 +342,20 @@ pub trait ForgeBackend: BackendBound {
         idempotency_key: String,
         input: vibex_core::CreateReleaseDraftInput,
     ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn list_github_app_profiles(&self)
+    -> BackendFuture<'_, Vec<vibex_core::ForgeGitHubAppProfile>>;
+
+    fn save_github_app_profile(
+        &self,
+        input: vibex_core::SaveForgeGitHubAppProfileInput,
+    ) -> BackendFuture<'_, vibex_core::SaveForgeGitHubAppProfileOutcome>;
+
+    fn delete_github_app_profile(&self, profile_id: String) -> BackendFuture<'_, bool>;
+
+    fn resolve_github_app_installation(
+        &self,
+        profile_id: String,
+        repo: ForgeRepoRef,
+    ) -> BackendFuture<'_, vibex_core::ResolveGitHubAppInstallationOutcome>;
 }

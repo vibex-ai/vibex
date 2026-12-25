@@ -5,11 +5,11 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use vibex_core::{
     AutomationRuleMode, BotForgeRepoGrant, BotId, BotItemId, ForgeAutomationPolicyDecision,
-    ForgeAutomationRun, ForgeAutomationRunStatus, ForgeEventCursor, ForgeKind,
-    ForgePrReviewCacheEntry, ForgeRepoAccessLevel, ForgeRepoRef, ForgeStewardWorkflow, ProjectId,
-    RepoActorTrust, RepoAutomationPolicy, RepoEventStreamKind, RepoStewardBinding,
-    ReviewStrictness, StewardRevokeAction, StewardWorkflowStage, VibexError, VibexResult,
-    VibexSessionId, WorkspaceId, unix_timestamp_ms,
+    ForgeAutomationRun, ForgeAutomationRunStatus, ForgeEventCursor, ForgeGitHubAppProfile,
+    ForgeKind, ForgePrReviewCacheEntry, ForgeRepoAccessLevel, ForgeRepoRef, ForgeStewardWorkflow,
+    ProjectId, ProviderSecretBackend, RepoActorTrust, RepoAutomationPolicy, RepoEventStreamKind,
+    RepoStewardBinding, ReviewStrictness, StewardAuthIdentity, StewardRevokeAction,
+    StewardWorkflowStage, VibexError, VibexResult, VibexSessionId, WorkspaceId, unix_timestamp_ms,
 };
 
 use crate::{enum_from_db_sql, enum_to_db, migration_applied, parse_id_sql, storage_err};
@@ -214,6 +214,82 @@ pub(crate) fn apply_forge_steward_workflows_and_review_cache(
     Ok(())
 }
 
+const FORGE_GITHUB_APP_IDENTITY_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS forge_github_app_profiles (
+    id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    app_id INTEGER NOT NULL,
+    app_slug TEXT NOT NULL,
+    bot_login TEXT NOT NULL,
+    bot_user_id INTEGER NULL,
+    private_key_secret_ref TEXT NOT NULL,
+    secret_backend TEXT NOT NULL DEFAULT 'os_keychain',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE (host, app_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_forge_github_app_profiles_host
+    ON forge_github_app_profiles(host, updated_at_ms DESC);
+"#;
+
+pub(crate) fn apply_forge_github_app_identity(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 113;
+    const NAME: &str = "forge_github_app_identity";
+
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start forge github app identity migration transaction",
+    ))?;
+
+    tx.execute_batch(FORGE_GITHUB_APP_IDENTITY_SCHEMA_SQL)
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to create forge github app profiles table",
+        ))?;
+
+    let col_exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('forge_repo_steward_bindings') WHERE name = 'auth_identity_json'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if col_exists == 0 {
+        tx.execute_batch(
+            "ALTER TABLE forge_repo_steward_bindings ADD COLUMN auth_identity_json TEXT NULL;",
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add auth_identity_json column to forge_repo_steward_bindings",
+        ))?;
+    }
+
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record forge github app identity migration",
+    ))?;
+
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit forge github app identity migration",
+    ))?;
+
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
+}
+
 /// Repository for Bot repository grants (L2), primary steward bindings (L3),
 /// incremental event cursors, automation run audit logs, AI PR review cache,
 /// and M5 steward workflow state machines.
@@ -370,6 +446,12 @@ impl ForgeStewardRepository {
         let policy_json = serde_json::to_string(&binding.policy).map_err(|e| {
             VibexError::storage("forge_steward_policy_encode_failed", e.to_string())
         })?;
+        let auth_identity_json = match &binding.auth_identity {
+            StewardAuthIdentity::InheritedCli => None,
+            identity => Some(serde_json::to_string(identity).map_err(|e| {
+                VibexError::storage("forge_steward_auth_identity_encode_failed", e.to_string())
+            })?),
+        };
         let poll_interval = i64::from(binding.poll_interval_secs.max(15));
         let max_workers = i64::from(binding.max_concurrent_workers.max(1));
         let daily_budget = binding.daily_budget_micro_usd.map(|v| v as i64);
@@ -378,15 +460,17 @@ impl ForgeStewardRepository {
             "INSERT INTO forge_repo_steward_bindings (
                 repo_key, forge_kind, host, owner, repo_name, remote_name,
                 primary_project_id, primary_workspace_id, account_login,
+                auth_identity_json,
                 bot_id, enabled, policy_json, poll_interval_secs,
                 daily_budget_micro_usd, max_concurrent_workers,
                 webhook_secret_ref, created_at_ms, updated_at_ms
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9,
-                ?10, ?11, ?12, ?13,
-                ?14, ?15,
-                ?16, ?17, ?18
+                ?10,
+                ?11, ?12, ?13, ?14,
+                ?15, ?16,
+                ?17, ?18, ?19
              )
              ON CONFLICT(repo_key) DO UPDATE SET
                 forge_kind = excluded.forge_kind,
@@ -397,6 +481,7 @@ impl ForgeStewardRepository {
                 primary_project_id = excluded.primary_project_id,
                 primary_workspace_id = excluded.primary_workspace_id,
                 account_login = excluded.account_login,
+                auth_identity_json = excluded.auth_identity_json,
                 bot_id = excluded.bot_id,
                 enabled = excluded.enabled,
                 policy_json = excluded.policy_json,
@@ -415,6 +500,7 @@ impl ForgeStewardRepository {
                 binding.primary_project_id.as_ref().map(|id| id.as_str()),
                 binding.primary_workspace_id.as_ref().map(|id| id.as_str()),
                 binding.account_login,
+                auth_identity_json,
                 binding.bot_id.as_str(),
                 if binding.enabled { 1_i64 } else { 0_i64 },
                 policy_json,
@@ -452,6 +538,7 @@ impl ForgeStewardRepository {
         conn.query_row(
             "SELECT repo_key, forge_kind, host, owner, repo_name, remote_name,
                     primary_project_id, primary_workspace_id, account_login,
+                    auth_identity_json,
                     bot_id, enabled, policy_json, poll_interval_secs,
                     daily_budget_micro_usd, max_concurrent_workers,
                     webhook_secret_ref, created_at_ms, updated_at_ms
@@ -474,6 +561,7 @@ impl ForgeStewardRepository {
         let sql = if enabled_only {
             "SELECT repo_key, forge_kind, host, owner, repo_name, remote_name,
                     primary_project_id, primary_workspace_id, account_login,
+                    auth_identity_json,
                     bot_id, enabled, policy_json, poll_interval_secs,
                     daily_budget_micro_usd, max_concurrent_workers,
                     webhook_secret_ref, created_at_ms, updated_at_ms
@@ -483,6 +571,7 @@ impl ForgeStewardRepository {
         } else {
             "SELECT repo_key, forge_kind, host, owner, repo_name, remote_name,
                     primary_project_id, primary_workspace_id, account_login,
+                    auth_identity_json,
                     bot_id, enabled, policy_json, poll_interval_secs,
                     daily_budget_micro_usd, max_concurrent_workers,
                     webhook_secret_ref, created_at_ms, updated_at_ms
@@ -517,6 +606,7 @@ impl ForgeStewardRepository {
             .prepare(
                 "SELECT repo_key, forge_kind, host, owner, repo_name, remote_name,
                         primary_project_id, primary_workspace_id, account_login,
+                        auth_identity_json,
                         bot_id, enabled, policy_json, poll_interval_secs,
                         daily_budget_micro_usd, max_concurrent_workers,
                         webhook_secret_ref, created_at_ms, updated_at_ms
@@ -542,6 +632,173 @@ impl ForgeStewardRepository {
             ))?);
         }
         Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // GitHub App Identity Profiles (metadata only; PEM stored in secret store)
+    // -----------------------------------------------------------------------
+
+    pub fn upsert_github_app_profile(
+        conn: &Connection,
+        profile: &ForgeGitHubAppProfile,
+    ) -> VibexResult<ForgeGitHubAppProfile> {
+        let now = unix_timestamp_ms();
+        let host = profile.host.trim().to_ascii_lowercase();
+        let backend_str = enum_to_db(&profile.secret_backend)?;
+        let app_id_i = i64::try_from(profile.app_id).map_err(|_| {
+            VibexError::validation("forge_github_app_id_invalid", "GitHub App ID out of range")
+        })?;
+        let bot_user_id_i = profile.bot_user_id.and_then(|id| i64::try_from(id).ok());
+
+        conn.execute(
+            "INSERT INTO forge_github_app_profiles (
+                id, host, app_id, app_slug, bot_login, bot_user_id,
+                private_key_secret_ref, secret_backend, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(host, app_id) DO UPDATE SET
+                app_slug = excluded.app_slug,
+                bot_login = excluded.bot_login,
+                bot_user_id = COALESCE(excluded.bot_user_id, forge_github_app_profiles.bot_user_id),
+                private_key_secret_ref = excluded.private_key_secret_ref,
+                secret_backend = excluded.secret_backend,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                profile.id,
+                host,
+                app_id_i,
+                profile.app_slug.trim(),
+                profile.bot_login.trim(),
+                bot_user_id_i,
+                profile.private_key_secret_ref.trim(),
+                backend_str,
+                if profile.created_at_ms > 0 {
+                    profile.created_at_ms
+                } else {
+                    now
+                },
+                now,
+            ],
+        )
+        .map_err(storage_err(
+            "forge_github_app_profile_upsert_failed",
+            "failed to upsert GitHub App profile",
+        ))?;
+
+        Self::get_github_app_profile_by_app_id(conn, &host, profile.app_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "forge_github_app_profile_missing",
+                "GitHub App profile missing after upsert",
+            )
+        })
+    }
+
+    pub fn get_github_app_profile(
+        conn: &Connection,
+        profile_id: &str,
+    ) -> VibexResult<Option<ForgeGitHubAppProfile>> {
+        conn.query_row(
+            "SELECT id, host, app_id, app_slug, bot_login, bot_user_id,
+                    private_key_secret_ref, secret_backend, created_at_ms, updated_at_ms
+             FROM forge_github_app_profiles
+             WHERE id = ?1",
+            params![profile_id.trim()],
+            map_github_app_profile_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "forge_github_app_profile_get_failed",
+            "failed to load GitHub App profile",
+        ))
+    }
+
+    pub fn get_github_app_profile_by_app_id(
+        conn: &Connection,
+        host: &str,
+        app_id: u64,
+    ) -> VibexResult<Option<ForgeGitHubAppProfile>> {
+        let host = host.trim().to_ascii_lowercase();
+        let Ok(app_id_i) = i64::try_from(app_id) else {
+            return Ok(None);
+        };
+        conn.query_row(
+            "SELECT id, host, app_id, app_slug, bot_login, bot_user_id,
+                    private_key_secret_ref, secret_backend, created_at_ms, updated_at_ms
+             FROM forge_github_app_profiles
+             WHERE host = ?1 AND app_id = ?2",
+            params![host, app_id_i],
+            map_github_app_profile_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "forge_github_app_profile_get_failed",
+            "failed to load GitHub App profile by host and app_id",
+        ))
+    }
+
+    pub fn list_github_app_profiles(conn: &Connection) -> VibexResult<Vec<ForgeGitHubAppProfile>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, host, app_id, app_slug, bot_login, bot_user_id,
+                        private_key_secret_ref, secret_backend, created_at_ms, updated_at_ms
+                 FROM forge_github_app_profiles
+                 ORDER BY updated_at_ms DESC, app_slug ASC",
+            )
+            .map_err(storage_err(
+                "forge_github_app_profile_list_failed",
+                "failed to prepare GitHub App profile list query",
+            ))?;
+        let rows = stmt
+            .query_map([], map_github_app_profile_row)
+            .map_err(storage_err(
+                "forge_github_app_profile_list_failed",
+                "failed to query GitHub App profiles",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "forge_github_app_profile_list_failed",
+                "failed to decode GitHub App profile row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a GitHub App profile and safely reverts any Repo Steward bindings
+    /// referencing it back to `StewardAuthIdentity::InheritedCli`.
+    pub fn delete_github_app_profile(
+        conn: &Connection,
+        profile_id: &str,
+    ) -> VibexResult<Option<ForgeGitHubAppProfile>> {
+        let trimmed = profile_id.trim();
+        let existing = Self::get_github_app_profile(conn, trimmed)?;
+        let Some(profile) = existing else {
+            return Ok(None);
+        };
+        let now = unix_timestamp_ms();
+        let bindings = Self::list_steward_bindings(conn, false)?;
+        for binding in bindings {
+            if binding.auth_identity.app_profile_id() == Some(trimmed) {
+                conn.execute(
+                    "UPDATE forge_repo_steward_bindings
+                     SET auth_identity_json = NULL, updated_at_ms = ?2
+                     WHERE repo_key = ?1",
+                    params![binding.repo_key, now],
+                )
+                .map_err(storage_err(
+                    "forge_steward_reset_identity_failed",
+                    "failed to revert steward binding after GitHub App deletion",
+                ))?;
+            }
+        }
+        conn.execute(
+            "DELETE FROM forge_github_app_profiles WHERE id = ?1",
+            params![trimmed],
+        )
+        .map_err(storage_err(
+            "forge_github_app_profile_delete_failed",
+            "failed to delete GitHub App profile",
+        ))?;
+        Ok(Some(profile))
     }
 
     pub fn set_steward_enabled(
@@ -1321,10 +1578,36 @@ fn map_bot_repo_grant_row(row: &Row<'_>) -> rusqlite::Result<BotForgeRepoGrant> 
     })
 }
 
+fn map_github_app_profile_row(row: &Row<'_>) -> rusqlite::Result<ForgeGitHubAppProfile> {
+    let app_id_i: i64 = row.get("app_id")?;
+    let bot_user_id_i: Option<i64> = row.get("bot_user_id")?;
+    let secret_backend_raw: String = row.get("secret_backend")?;
+    let secret_backend: ProviderSecretBackend =
+        enum_from_db_sql(secret_backend_raw).unwrap_or(ProviderSecretBackend::OsKeychain);
+    Ok(ForgeGitHubAppProfile {
+        id: row.get("id")?,
+        host: row.get("host")?,
+        app_id: u64::try_from(app_id_i).unwrap_or(0),
+        app_slug: row.get("app_slug")?,
+        bot_login: row.get("bot_login")?,
+        bot_user_id: bot_user_id_i.and_then(|v| u64::try_from(v).ok()),
+        private_key_secret_ref: row.get("private_key_secret_ref")?,
+        secret_backend,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+    })
+}
+
 fn map_steward_binding_row(row: &Row<'_>) -> rusqlite::Result<RepoStewardBinding> {
     let kind: ForgeKind = enum_from_db_sql(row.get("forge_kind")?)?;
     let primary_project_id: Option<String> = row.get("primary_project_id")?;
     let primary_workspace_id: Option<String> = row.get("primary_workspace_id")?;
+    let auth_identity_raw: Option<String> = row.get("auth_identity_json")?;
+    let auth_identity: StewardAuthIdentity = auth_identity_raw
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
     let policy_raw: String = row.get("policy_json")?;
     let policy: RepoAutomationPolicy = serde_json::from_str(&policy_raw).unwrap_or_default();
     let enabled_i: i64 = row.get("enabled")?;
@@ -1348,6 +1631,7 @@ fn map_steward_binding_row(row: &Row<'_>) -> rusqlite::Result<RepoStewardBinding
             .map(|raw| parse_id_sql(raw, WorkspaceId::parse))
             .transpose()?,
         account_login: row.get("account_login")?,
+        auth_identity,
         bot_id: parse_id_sql(row.get("bot_id")?, BotId::parse)?,
         enabled: enabled_i != 0,
         policy,
@@ -1446,6 +1730,7 @@ mod tests {
             primary_project_id: Some(project_id.clone()),
             primary_workspace_id: Some(ws_id.clone()),
             account_login: Some("peatboy".to_string()),
+            auth_identity: StewardAuthIdentity::InheritedCli,
             bot_id: bot_a.clone(),
             enabled: true,
             policy: RepoAutomationPolicy::default(),
@@ -1663,5 +1948,77 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn github_app_profile_and_steward_identity_round_trip_and_revert_on_delete() {
+        let conn = open_in_memory();
+        let repo = sample_repo();
+        let bot_id = BotId::new();
+
+        let profile = ForgeGitHubAppProfile {
+            id: "ghapp_vibex_ai".to_string(),
+            host: "github.com".to_string(),
+            app_id: 123456,
+            app_slug: "vibex-ai".to_string(),
+            bot_login: "vibex-ai[bot]".to_string(),
+            bot_user_id: Some(98765432),
+            private_key_secret_ref: "forge_ghapp:ghapp_vibex_ai:pem".to_string(),
+            secret_backend: ProviderSecretBackend::OsKeychain,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let saved_profile =
+            ForgeStewardRepository::upsert_github_app_profile(&conn, &profile).unwrap();
+        assert_eq!(saved_profile.app_slug, "vibex-ai");
+        assert_eq!(saved_profile.bot_login, "vibex-ai[bot]");
+        assert_eq!(saved_profile.bot_user_id, Some(98765432));
+        assert_eq!(
+            ForgeStewardRepository::list_github_app_profiles(&conn)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let binding = RepoStewardBinding {
+            repo_key: repo.repo_key(),
+            repo: repo.clone(),
+            primary_project_id: None,
+            primary_workspace_id: None,
+            account_login: Some("PeatBoy".to_string()),
+            auth_identity: StewardAuthIdentity::GitHubApp {
+                app_profile_id: saved_profile.id.clone(),
+                installation_id: 778899,
+                bot_login: "vibex-ai[bot]".to_string(),
+                bot_user_id: Some(98765432),
+            },
+            bot_id,
+            enabled: true,
+            policy: RepoAutomationPolicy::default(),
+            poll_interval_secs: 120,
+            daily_budget_micro_usd: None,
+            max_concurrent_workers: 2,
+            webhook_secret_ref: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let (saved_binding, _) =
+            ForgeStewardRepository::upsert_steward_binding(&conn, &binding).unwrap();
+        assert_eq!(saved_binding.human_owner_login(), Some("PeatBoy"));
+        assert_eq!(
+            saved_binding.effective_bot_actor_login(),
+            Some("vibex-ai[bot]")
+        );
+        assert!(saved_binding.auth_identity.is_github_app());
+
+        // Deleting the App profile reverts referencing steward bindings back to InheritedCli.
+        let deleted =
+            ForgeStewardRepository::delete_github_app_profile(&conn, &saved_profile.id).unwrap();
+        assert!(deleted.is_some());
+        let reloaded = ForgeStewardRepository::get_steward_binding(&conn, &repo.repo_key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.auth_identity, StewardAuthIdentity::InheritedCli);
+        assert_eq!(reloaded.effective_bot_actor_login(), Some("PeatBoy"));
     }
 }

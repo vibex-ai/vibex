@@ -6,9 +6,9 @@ use std::sync::Arc;
 use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{
-    AutomationRuleMode, BotExpressionState, BotId, ForgeAutomationRun, ForgeStewardWorkflow,
-    RepoAutomationPolicy, RepoStewardBinding, ReviewStrictness, StewardWatchScope,
-    StewardWorkflowStage,
+    AutomationRuleMode, BotExpressionState, BotId, ForgeAutomationRun, ForgeKind,
+    ForgeStewardWorkflow, RepoAutomationPolicy, RepoStewardBinding, ReviewStrictness,
+    StewardAuthIdentity, StewardWatchScope, StewardWorkflowStage,
 };
 use vibex_ui::{
     ForgeStatusTone, StewardActivityFilter, StewardHealthSummary, StewardPendingOffer,
@@ -25,8 +25,8 @@ use crate::{
     bot_avatar::bot_avatar_3d,
     bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot, ForgeStewardBotOption},
     controls::{
-        danger_btn, empty_state, forge_tone_color, format_relative_time, ghost_btn, muted_chip,
-        primary_btn, secondary_btn, spinning_icon_btn, status_pill, toggle_switch,
+        danger_btn, empty_state, forge_tone_color, format_relative_time, ghost_btn, icon_btn,
+        muted_chip, primary_btn, secondary_btn, spinning_icon_btn, status_pill, toggle_switch,
     },
     icons,
     theme::{ForgeTheme, with_alpha},
@@ -320,7 +320,7 @@ fn render_config_column(
         draft,
     ));
 
-    // 4. Policy Presets & Rule Matrix Card
+    // 3.5. GitHub Execution Identity Card (Personal gh CLI vs GitHub App [bot])
     let resolved_login = binding
         .and_then(|b| b.account_login.as_deref())
         .or_else(|| {
@@ -330,6 +330,22 @@ fn render_config_column(
         })
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if snap
+        .repo
+        .as_ref()
+        .is_some_and(|r| r.kind == ForgeKind::GitHub)
+    {
+        content = content.child(render_github_identity_card(
+            snap,
+            binding,
+            resolved_login,
+            saving || snap.github_app_saving,
+            theme,
+            bridge.clone(),
+        ));
+    }
+
+    // 4. Policy Presets & Rule Matrix Card
     content = content.child(render_policy_card(
         &draft_policy,
         active_preset,
@@ -450,7 +466,12 @@ fn render_health_card(
     let tone_color = forge_tone_color(health.effective_tone, theme);
 
     let subtitle_text = match (binding, bound_bot) {
-        (Some(_), Some(bot)) => format!("{} · {repo_name}", bot.name),
+        (Some(active_binding), Some(bot)) => match active_binding.human_owner_login() {
+            Some(owner) if active_binding.auth_identity.is_github_app() => {
+                format!("{} · {repo_name} · Owner @{owner}", bot.name)
+            }
+            _ => format!("{} · {repo_name}", bot.name),
+        },
         _ => repo_name.to_string(),
     };
 
@@ -492,6 +513,14 @@ fn render_health_card(
                         tone_color,
                         theme.dark,
                     ))
+                    .child(
+                        if let Some(bot_login) = binding.and_then(|b| b.auth_identity.bot_login()) {
+                            status_pill(bot_login.to_string(), theme.info, theme.dark)
+                                .into_element()
+                        } else {
+                            view().into_element()
+                        },
+                    )
                     .child(
                         if binding.is_some_and(|b| {
                             b.policy.watch_scope == StewardWatchScope::AuthoredByMe
@@ -1219,6 +1248,292 @@ fn render_bot_selector_card(
                     .set(!draft.also_grant_project.get_untracked());
             })),
     );
+
+    card
+}
+
+fn render_github_identity_card(
+    snap: &ForgeHubSnapshot,
+    binding: Option<&RepoStewardBinding>,
+    human_login: Option<&str>,
+    busy: bool,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let repo_host = snap
+        .repo
+        .as_ref()
+        .map(|r| r.host.as_str())
+        .unwrap_or("github.com");
+    let active_identity = snap
+        .pending_steward_auth_identity
+        .as_ref()
+        .or_else(|| binding.map(|b| &b.auth_identity));
+    let active_profile_id = active_identity.and_then(StewardAuthIdentity::app_profile_id);
+    let is_inherited = active_profile_id.is_none();
+
+    let matching_profiles: Vec<_> = snap
+        .github_app_profiles
+        .iter()
+        .filter(|p| p.host.eq_ignore_ascii_case(repo_host))
+        .collect();
+
+    let b_add = bridge.clone();
+    let b_cli = bridge.clone();
+
+    let mut card = view()
+        .w_full()
+        .p(px(16.0))
+        .rounded(px(12.0))
+        .bg(theme.surface_card)
+        .border(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text(locale.tr(
+                                "GitHub Execution Identity",
+                                "GitHub 执行身份",
+                                "GitHub 執行身份",
+                            ))
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Automated Steward comments, PRs, and CI reruns run under this identity. Manual Repo Hub actions stay on your personal gh account.",
+                                "仓库管家自动执行的评论、开 PR 与重跑 CI 将使用此身份；你在仓库中心手动操作仍保持个人 gh 账号。",
+                                "倉庫管家自動執行的評論、開 PR 與重跑 CI 將使用此身份；你在倉庫中心手動操作仍保持個人 gh 帳號。",
+                            ))
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(secondary_btn(
+                    locale.tr("Add GitHub App", "添加 GitHub App", "新增 GitHub App"),
+                    Some(icons::plus()),
+                    busy,
+                    theme,
+                    move || b_add.send(ForgeHubCommand::OpenGitHubAppModal),
+                )),
+        );
+
+    let cli_label = match human_login {
+        Some(login) => format!(
+            "{} (@{login})",
+            locale.tr("Personal gh CLI", "个人 gh CLI", "個人 gh CLI")
+        ),
+        None => locale
+            .tr("Personal gh CLI", "个人 gh CLI", "個人 gh CLI")
+            .to_string(),
+    };
+
+    let cli_hover = if is_inherited {
+        theme.surface_active
+    } else {
+        theme.surface_hover
+    };
+    let mut row = view().w_full().flex_row().flex_wrap().gap(px(8.0)).child(
+        button()
+            .disabled(busy)
+            .on_press(move || b_cli.send(ForgeHubCommand::SelectStewardInheritedCli))
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .h(px(34.0))
+            .px(px(11.0))
+            .rounded(px(9.0))
+            .bg(if is_inherited {
+                theme.surface_active
+            } else {
+                theme.surface_subtle
+            })
+            .border(px(1.0))
+            .border_color(if is_inherited {
+                theme.primary
+            } else {
+                theme.border_subtle
+            })
+            .hover(move |s| s.bg(cli_hover))
+            .child(
+                svg(icons::terminal())
+                    .size(px(13.5))
+                    .text_color(if is_inherited {
+                        theme.primary
+                    } else {
+                        theme.fg_muted
+                    }),
+            )
+            .child(
+                text(cli_label)
+                    .text_size(px(12.5))
+                    .font_weight(if is_inherited {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(theme.fg),
+            )
+            .child(if is_inherited {
+                svg(icons::check())
+                    .size(px(13.0))
+                    .text_color(theme.primary)
+                    .into_element()
+            } else {
+                view().into_element()
+            }),
+    );
+
+    for profile in &matching_profiles {
+        let is_selected = active_profile_id == Some(profile.id.as_str());
+        let profile_id_select = profile.id.clone();
+        let profile_id_delete = profile.id.clone();
+        let b_select = bridge.clone();
+        let b_delete = bridge.clone();
+        let hover = if is_selected {
+            theme.surface_active
+        } else {
+            theme.surface_hover
+        };
+
+        let chip = view()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(34.0))
+            .pl(px(10.0))
+            .pr(px(5.0))
+            .rounded(px(9.0))
+            .bg(if is_selected {
+                theme.surface_active
+            } else {
+                theme.surface_subtle
+            })
+            .border(px(1.0))
+            .border_color(if is_selected {
+                theme.primary
+            } else {
+                theme.border_subtle
+            })
+            .child(
+                button()
+                    .disabled(busy)
+                    .on_press(move || {
+                        b_select.send(ForgeHubCommand::SelectStewardGitHubApp {
+                            profile_id: profile_id_select.clone(),
+                        });
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.5))
+                    .h_full()
+                    .pr(px(4.0))
+                    .hover(move |s| s.bg(hover))
+                    .child(svg(icons::bot()).size(px(13.5)).text_color(if is_selected {
+                        theme.primary
+                    } else {
+                        theme.info
+                    }))
+                    .child(
+                        text(profile.bot_login.clone())
+                            .text_size(px(12.5))
+                            .font_weight(if is_selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(theme.fg),
+                    )
+                    .child(muted_chip(format!("#{}", profile.app_id), theme))
+                    .child(if is_selected {
+                        svg(icons::check())
+                            .size(px(13.0))
+                            .text_color(theme.primary)
+                            .into_element()
+                    } else {
+                        view().into_element()
+                    }),
+            )
+            .child(icon_btn(
+                icons::trash(),
+                22.0,
+                12.0,
+                theme.fg_muted,
+                Some(theme.danger),
+                busy,
+                theme,
+                move || {
+                    b_delete.send(ForgeHubCommand::DeleteGitHubAppProfile {
+                        profile_id: profile_id_delete.clone(),
+                    });
+                },
+            ));
+
+        row = row.child(chip);
+    }
+
+    card = card.child(row);
+
+    if let Some(StewardAuthIdentity::GitHubApp {
+        bot_login,
+        installation_id,
+        ..
+    }) = active_identity
+    {
+        let owner_hint = human_login.unwrap_or("owner");
+        card = card.child(
+            view()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(with_alpha(
+                    theme.info,
+                    if theme.dark { 0.14 } else { 0.08 },
+                ))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    svg(icons::shield_check())
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(theme.info),
+                )
+                .child(
+                    text(locale.tr_fmt(
+                        "Bot acts as {bot} (installation #{inst}); @{owner} retains Owner review authority.",
+                        "Bot 将以 {bot} 身份执行（安装 #{inst}）；@{owner} 仍保留 Owner 评审权限。",
+                        "Bot 將以 {bot} 身份執行（安裝 #{inst}）；@{owner} 仍保留 Owner 評審權限。",
+                        &[
+                            ("bot", bot_login.clone()),
+                            ("inst", installation_id.to_string()),
+                            ("owner", owner_hint.to_string()),
+                        ],
+                    ))
+                    .text_size(px(11.5))
+                    .line_height(px(16.5))
+                    .text_color(theme.fg_secondary)
+                    .flex_1(),
+                ),
+        );
+    }
 
     card
 }

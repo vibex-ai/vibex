@@ -2945,6 +2945,31 @@ impl crate::ForgeBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn list_github_app_profiles(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeGitHubAppProfile>> {
+        disconnected_future!()
+    }
+
+    fn save_github_app_profile(
+        &self,
+        _input: vibex_core::SaveForgeGitHubAppProfileInput,
+    ) -> BackendFuture<'_, vibex_core::SaveForgeGitHubAppProfileOutcome> {
+        disconnected_future!()
+    }
+
+    fn delete_github_app_profile(&self, _profile_id: String) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
+    fn resolve_github_app_installation(
+        &self,
+        _profile_id: String,
+        _repo: vibex_core::ForgeRepoRef,
+    ) -> BackendFuture<'_, vibex_core::ResolveGitHubAppInstallationOutcome> {
+        disconnected_future!()
+    }
+
     fn list_workflows(
         &self,
         _workspace_id: Option<WorkspaceId>,

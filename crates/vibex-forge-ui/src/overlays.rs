@@ -1609,6 +1609,405 @@ pub fn render_create_release_draft_modal(
     })
 }
 
+/// Modal dialog for verifying and storing a GitHub App identity (`<slug>[bot]`)
+/// for Repo Steward automation. Private keys are stored exclusively in the host
+/// secret store (OS Keychain / host secret file) and never persisted in SQLite.
+#[allow(clippy::too_many_arguments)]
+pub fn render_github_app_modal(
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+    host_draft: Signal<String>,
+    app_id_draft: Signal<String>,
+    pem_path_draft: Signal<String>,
+    pem_draft: Signal<String>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let b_close = bridge.clone();
+    let b_cancel = bridge.clone();
+    let b_submit = bridge.clone();
+    let b_bg = bridge;
+
+    let host_val = host_draft.get();
+    let app_id_val = app_id_draft.get();
+    let pem_path_val = pem_path_draft.get();
+    let pem_val = pem_draft.get();
+    let parsed_app_id = app_id_val.trim().parse::<u64>().ok().filter(|id| *id > 0);
+    let has_key_material = !pem_path_val.trim().is_empty() || !pem_val.trim().is_empty();
+    let saving = snap.github_app_saving;
+    let can_submit = !saving && parsed_app_id.is_some() && has_key_material;
+
+    let repo_label = snap
+        .repo
+        .as_ref()
+        .map(|r| format!("{}/{}", r.owner, r.name))
+        .unwrap_or_default();
+
+    let mut body = view()
+        .w_full()
+        .p(px(20.0))
+        .flex_col()
+        .gap(px(14.0))
+        // Host + App ID row
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_start()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text(locale.tr("GitHub Host", "GitHub 主机", "GitHub 主機"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(theme.input_bg)
+                                .border(px(1.0))
+                                .border_color(theme.border)
+                                .child(
+                                    input()
+                                        .w_full()
+                                        .value(host_val)
+                                        .placeholder("github.com")
+                                        .placeholder_color(theme.fg_muted)
+                                        .caret_color(theme.fg)
+                                        .text_size(px(13.0))
+                                        .text_color(theme.fg)
+                                        .on_change(move |v: &str| host_draft.set(v.to_string())),
+                                ),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text(locale.tr("App ID", "App ID", "App ID"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(theme.input_bg)
+                                .border(px(1.0))
+                                .border_color(theme.border)
+                                .child(
+                                    input()
+                                        .w_full()
+                                        .value(app_id_val)
+                                        .placeholder("1234567")
+                                        .placeholder_color(theme.fg_muted)
+                                        .caret_color(theme.fg)
+                                        .text_size(px(13.0))
+                                        .text_color(theme.fg)
+                                        .on_change(move |v: &str| {
+                                            app_id_draft.set(v.to_string())
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+        // PEM file path
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    text(locale.tr(
+                        "Private Key File Path (.pem)",
+                        "私钥文件路径 (.pem)",
+                        "私鑰檔案路徑 (.pem)",
+                    ))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_secondary),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(theme.input_bg)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            input()
+                                .w_full()
+                                .value(pem_path_val)
+                                .placeholder("~/Downloads/vibex-ai.private-key.pem")
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(13.0))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| pem_path_draft.set(v.to_string())),
+                        ),
+                ),
+        )
+        // Or paste raw PEM
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    text(locale.tr(
+                        "Or Paste Private Key PEM",
+                        "或直接粘贴私钥 PEM 内容",
+                        "或直接貼上私鑰 PEM 內容",
+                    ))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_secondary),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(theme.input_bg)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            input()
+                                .w_full()
+                                .multiline(true)
+                                .min_h(px(108.0))
+                                .value(pem_val)
+                                .placeholder("-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----")
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(12.0))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| pem_draft.set(v.to_string())),
+                        ),
+                ),
+        )
+        // Security notice
+        .child(
+            view()
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(9.0))
+                .bg(with_alpha(
+                    theme.info,
+                    if theme.dark { 0.14 } else { 0.08 },
+                ))
+                .border(px(1.0))
+                .border_color(with_alpha(
+                    theme.info,
+                    if theme.dark { 0.30 } else { 0.22 },
+                ))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    svg(icons::shield_check())
+                        .size(px(14.5))
+                        .flex_shrink_0()
+                        .text_color(theme.info),
+                )
+                .child(
+                    text(locale.tr(
+                        "Stored exclusively in your OS Keychain / host secret store (never in SQLite). Installation ID and bot login are auto-discovered via GitHub API.",
+                        "私钥仅存入系统钥匙串 / 宿主机密钥库（绝不写入 SQLite）；验证时自动识别 Bot 账号与当前仓库的安装 ID。",
+                        "私鑰僅存入系統鑰匙圈 / 宿主題金鑰庫（絕不寫入 SQLite）；驗證時自動識別 Bot 帳號與目前倉庫的安裝 ID。",
+                    ))
+                    .text_size(px(12.0))
+                    .line_height(px(17.5))
+                    .text_color(theme.fg_secondary)
+                    .flex_1(),
+                ),
+        );
+
+    if let Some(err) = snap
+        .github_app_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body = body.child(
+            view()
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(9.0))
+                .bg(with_alpha(
+                    theme.danger,
+                    if theme.dark { 0.16 } else { 0.09 },
+                ))
+                .border(px(1.0))
+                .border_color(with_alpha(
+                    theme.danger,
+                    if theme.dark { 0.38 } else { 0.26 },
+                ))
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    svg(icons::shield_alert())
+                        .size(px(14.5))
+                        .flex_shrink_0()
+                        .text_color(theme.danger),
+                )
+                .child(
+                    text(err.to_string())
+                        .text_size(px(12.0))
+                        .line_height(px(17.0))
+                        .text_color(theme.fg)
+                        .flex_1(),
+                ),
+        );
+    }
+
+    let modal = view()
+        .w(px(560.0))
+        .max_w(px(620.0))
+        .rounded(px(16.0))
+        .bg(theme.surface_elevated)
+        .border(px(1.0))
+        .border_color(theme.border)
+        .shadow_lg()
+        .flex_col()
+        .overflow_hidden()
+        .on_press(|_ev: &PressEvent| {})
+        .child(
+            view()
+                .w_full()
+                .px(px(20.0))
+                .py(px(15.0))
+                .border_b(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            svg(icons::bot())
+                                .size(px(16.0))
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Connect GitHub App",
+                                "连接 GitHub App",
+                                "連接 GitHub App",
+                            ))
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                        )
+                        .child(if !repo_label.is_empty() {
+                            text(repo_label)
+                                .text_size(px(12.0))
+                                .text_color(theme.fg_muted)
+                                .into_element()
+                        } else {
+                            view().into_element()
+                        }),
+                )
+                .child(icon_btn(
+                    icons::x_mark(),
+                    26.0,
+                    14.0,
+                    theme.fg_muted,
+                    None,
+                    saving,
+                    theme,
+                    move || b_close.send(ForgeHubCommand::CloseGitHubAppModal),
+                )),
+        )
+        .child(body)
+        .child(
+            view()
+                .w_full()
+                .px(px(20.0))
+                .py(px(14.0))
+                .border_t(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    saving,
+                    theme,
+                    move || b_cancel.send(ForgeHubCommand::CloseGitHubAppModal),
+                ))
+                .child(primary_btn(
+                    if saving {
+                        locale.tr("Verifying", "正在验证", "正在驗證")
+                    } else {
+                        locale.tr("Verify & Connect", "验证并连接", "驗證並連接")
+                    },
+                    Some(icons::shield_check()),
+                    !can_submit,
+                    theme,
+                    move || {
+                        let Some(app_id) = app_id_draft
+                            .get_untracked()
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|id| *id > 0)
+                        else {
+                            return;
+                        };
+                        let host = host_draft.get_untracked().trim().to_string();
+                        let path_raw = pem_path_draft.get_untracked();
+                        let pem_raw = pem_draft.get_untracked();
+                        let private_key_path =
+                            (!path_raw.trim().is_empty()).then(|| path_raw.trim().to_string());
+                        let private_key_pem =
+                            (!pem_raw.trim().is_empty()).then(|| pem_raw.trim().to_string());
+                        if private_key_path.is_none() && private_key_pem.is_none() {
+                            return;
+                        }
+                        b_submit.send(ForgeHubCommand::SaveGitHubAppProfile {
+                            host,
+                            app_id,
+                            private_key_path,
+                            private_key_pem,
+                        });
+                    },
+                )),
+        );
+
+    modal_scrim(theme, modal, move || {
+        if !saving {
+            b_bg.send(ForgeHubCommand::CloseGitHubAppModal);
+        }
+    })
+}
+
 fn modal_scrim(theme: ForgeTheme, modal: View, on_dismiss: impl Fn() + 'static) -> View {
     use nsh_core::animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec};
 

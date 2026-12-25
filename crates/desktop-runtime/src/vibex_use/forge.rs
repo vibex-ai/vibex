@@ -97,13 +97,16 @@ impl VibexUseService {
         }
     }
 
-    fn require_forge(&self) -> VibexResult<&crate::ForgeHandle> {
-        self.forge.get().ok_or_else(|| {
-            VibexError::capability(
-                "forge_unavailable",
-                "Forge service is not attached to this runtime",
-            )
-        })
+    fn require_forge(&self) -> VibexResult<crate::ForgeHandle> {
+        self.forge
+            .get()
+            .map(crate::ForgeHandle::for_steward)
+            .ok_or_else(|| {
+                VibexError::capability(
+                    "forge_unavailable",
+                    "Forge service is not attached to this runtime",
+                )
+            })
     }
 
     fn resolve_forge_access(
@@ -112,7 +115,7 @@ impl VibexUseService {
         raw_repo: &str,
         require_write: bool,
     ) -> VibexResult<(
-        &crate::ForgeHandle,
+        crate::ForgeHandle,
         ForgeRepoRef,
         EffectiveBotRepoAccess,
         vibex_core::BotRecord,

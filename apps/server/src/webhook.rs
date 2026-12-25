@@ -335,6 +335,7 @@ mod tests {
             primary_project_id: None,
             primary_workspace_id: None,
             account_login: Some("vibex-bot".to_string()),
+            auth_identity: vibex_core::StewardAuthIdentity::InheritedCli,
             bot_id: bot_id.clone(),
             enabled: true,
             policy: RepoAutomationPolicy::default(),

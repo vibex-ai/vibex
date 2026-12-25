@@ -1069,6 +1069,7 @@ mod tests {
             primary_project_id: None,
             primary_workspace_id: None,
             account_login: Some("owner-dev".to_string()),
+            auth_identity: vibex_core::StewardAuthIdentity::InheritedCli,
             bot_id: BotId::parse("bot_steward_1").unwrap(),
             enabled: true,
             policy,

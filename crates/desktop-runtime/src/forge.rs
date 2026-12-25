@@ -20,16 +20,18 @@ use vibex_core::{
     DispatchWorkflowInput, DispatchedBotItemSummary, DraftChangeRequestInput,
     DraftChangeRequestOutcome, EffectiveBotRepoAccess, ForgeActionReceipt, ForgeActionState,
     ForgeAutomationRun, ForgeCapabilities, ForgeCheckAnnotation, ForgeDiffFile, ForgeEntityKind,
-    ForgeIssueDetail, ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength,
-    ForgeProjectBoard, ForgeReactionTargetKind, ForgeReadiness, ForgeReleaseDetail,
-    ForgeReleaseSummary, ForgeRepoAccessLevel, ForgeRepoConventions, ForgeRepoLabel, ForgeRepoRef,
-    ForgeReviewDraft, ForgeStewardWorkflow, ForgeWorkflowDefinition, ForgeWorkspaceBinding,
-    GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery, IssuePage,
-    LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer,
-    MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome, RedactedLogTail,
-    ReplyReviewThreadInput, RepoStewardBinding, RequestId, RerunCiInput, ReviewStrictness,
-    RunAiPrReviewInput, SessionForgeLink, SetBotRepoGrantInput, SetIssueStateInput,
-    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput, TriageCiRunInput,
+    ForgeGitHubAppProfile, ForgeIssueDetail, ForgeKind, ForgeLedgerReconcileSummary,
+    ForgeLinkSource, ForgeLinkStrength, ForgeProjectBoard, ForgeReactionTargetKind, ForgeReadiness,
+    ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoAccessLevel, ForgeRepoConventions,
+    ForgeRepoLabel, ForgeRepoRef, ForgeReviewDraft, ForgeStewardWorkflow, ForgeWorkflowDefinition,
+    ForgeWorkspaceBinding, GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery,
+    IssuePage, LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput,
+    MergeCleanupOffer, MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
+    ProviderSecretSetupState, RedactedLogTail, ReplyReviewThreadInput, RepoStewardBinding,
+    RequestId, RerunCiInput, ResolveGitHubAppInstallationOutcome, ReviewStrictness,
+    RunAiPrReviewInput, SaveForgeGitHubAppProfileInput, SaveForgeGitHubAppProfileOutcome,
+    SessionForgeLink, SetBotRepoGrantInput, SetIssueStateInput, SetReviewThreadResolvedInput,
+    StewardAuthIdentity, SubmitReviewInput, TeardownPrPreviewInput, TriageCiRunInput,
     UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError, VibexResult, VibexSessionId,
     WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
 };
@@ -38,10 +40,11 @@ use vibex_db::{
     ForgeStewardRepository, WorkspaceRepository, open_database,
 };
 use vibex_forge::{
-    CliRequest, CliRunner, ForgeCallContext, ForgeError, ForgeRegistry, RateLimitBreaker,
-    RemoteWriteOutcome, TokioCliRunner, build_default_registry, build_op_marker,
-    discover_repo_conventions, extract_op_marker, infer_forge_kind, normalize_forge_host,
-    parse_git_remote_v, read_default_ssh_config, select_preferred_remote,
+    CliRequest, CliRunner, ForgeCallContext, ForgeError, ForgeRegistry, GitHubAppClient,
+    GitHubAppTokenCache, RateLimitBreaker, RemoteWriteOutcome, TokioCliRunner,
+    build_default_registry, build_op_marker, decode_pem_rsa_key_pair, discover_repo_conventions,
+    extract_op_marker, infer_forge_kind, normalize_forge_host, parse_git_remote_v,
+    read_default_ssh_config, select_preferred_remote,
 };
 
 use crate::forge_review::ForgeAiCompleter;
@@ -71,6 +74,10 @@ struct CachedReadiness {
 #[derive(Clone)]
 pub struct ForgeHandle {
     inner: Arc<ForgeService>,
+    /// When `true`, Forge calls resolve the repository Steward's configured
+    /// automated identity (e.g. GitHub App `vibex-ai[bot]`) instead of the
+    /// human user's personal `gh` CLI login.
+    use_steward_identity: bool,
 }
 
 struct ForgeService {
@@ -79,6 +86,8 @@ struct ForgeService {
     breaker: Arc<RateLimitBreaker>,
     registry: ForgeRegistry,
     readiness_cache: Mutex<HashMap<ReadinessCacheKey, CachedReadiness>>,
+    github_app_client: GitHubAppClient,
+    github_app_cache: Arc<GitHubAppTokenCache>,
     ai_completer: OnceLock<Arc<dyn ForgeAiCompleter>>,
 }
 
@@ -102,8 +111,22 @@ impl ForgeHandle {
                 breaker,
                 registry,
                 readiness_cache: Mutex::new(HashMap::new()),
+                github_app_client: GitHubAppClient::new(),
+                github_app_cache: Arc::new(GitHubAppTokenCache::new()),
                 ai_completer: OnceLock::new(),
             }),
+            use_steward_identity: false,
+        }
+    }
+
+    /// Returns a lightweight handle scoped to automated Repo Steward / Bot
+    /// execution so calls authenticate via the repository's configured
+    /// `StewardAuthIdentity` (e.g. GitHub App installation token) while manual
+    /// human Repo Hub actions continue using the personal `gh` CLI account.
+    pub fn for_steward(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            use_steward_identity: true,
         }
     }
 
@@ -1024,7 +1047,11 @@ impl ForgeHandle {
         let repo = input.repo.clone();
         let ws_id = input.workspace_id.clone();
         let session_id = input.session_id.clone();
-        let ctx_base = self.call_context_for_workspace(&ws_id).await;
+        let ctx_base = if let Some(steward_ctx) = self.resolve_steward_call_context(&repo).await? {
+            steward_ctx
+        } else {
+            self.call_context_for_workspace(&ws_id).await
+        };
         let provider = self
             .inner
             .registry
@@ -1104,7 +1131,7 @@ impl ForgeHandle {
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
 
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
         let receipt = self
             .execute_ledger_write(
                 idempotency_key,
@@ -1152,7 +1179,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1185,7 +1212,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1218,7 +1245,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1256,7 +1283,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1290,7 +1317,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "Comments not supported"))?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1323,7 +1350,7 @@ impl ForgeHandle {
         let issue_provider = provider
             .issues()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "Issues not supported"))?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         let receipt = self
             .execute_ledger_write(
@@ -1372,7 +1399,7 @@ impl ForgeHandle {
         let ci = provider
             .ci_runs()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "CI rerun not supported"))?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1475,7 +1502,7 @@ impl ForgeHandle {
         let ci = provider.ci_runs().ok_or_else(|| {
             VibexError::capability("forge_unsupported", "workflow dispatch not supported")
         })?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1508,7 +1535,7 @@ impl ForgeHandle {
         let ci = provider.ci_runs().ok_or_else(|| {
             VibexError::capability("forge_unsupported", "CI cancel not supported")
         })?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1546,7 +1573,7 @@ impl ForgeHandle {
         let rel = provider.releases().ok_or_else(|| {
             VibexError::capability("forge_unsupported", "release drafts not supported")
         })?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1577,7 +1604,7 @@ impl ForgeHandle {
             .registry
             .get(repo.kind)
             .map_err(ForgeError::into_vibex_error)?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         match entity_kind {
             ForgeEntityKind::Pr => {
@@ -1644,7 +1671,7 @@ impl ForgeHandle {
         let issues = provider.issues().ok_or_else(|| {
             VibexError::capability("forge_unsupported", "Issue state update not supported")
         })?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1676,7 +1703,7 @@ impl ForgeHandle {
         let projects = provider.project_boards().ok_or_else(|| {
             VibexError::capability("forge_unsupported", "Project boards not supported")
         })?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1708,7 +1735,7 @@ impl ForgeHandle {
         let projects = provider.project_boards().ok_or_else(|| {
             VibexError::capability("forge_unsupported", "Project boards not supported")
         })?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1785,7 +1812,7 @@ impl ForgeHandle {
         let issues = provider.issues().ok_or_else(|| {
             VibexError::capability("forge_unsupported", "Reactions not supported")
         })?;
-        let call_ctx = self.call_context_for_repo(&repo);
+        let call_ctx = self.call_context_for_repo(&repo).await?;
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1931,12 +1958,33 @@ impl ForgeHandle {
                 .flatten()
             });
 
+        let auth_identity = match input.auth_identity {
+            Some(StewardAuthIdentity::GitHubApp {
+                ref app_profile_id, ..
+            }) => {
+                if ForgeStewardRepository::get_github_app_profile(&conn, app_profile_id)?.is_none()
+                {
+                    return Err(VibexError::validation(
+                        "forge_github_app_profile_not_found",
+                        format!("GitHub App profile '{app_profile_id}' was not found"),
+                    ));
+                }
+                input.auth_identity.unwrap()
+            }
+            Some(identity) => identity,
+            None => existing_binding
+                .as_ref()
+                .map(|b| b.auth_identity.clone())
+                .unwrap_or_default(),
+        };
+
         let binding = RepoStewardBinding {
             repo_key: repo_key.clone(),
             repo,
             primary_project_id,
             primary_workspace_id,
             account_login,
+            auth_identity,
             bot_id: input.bot_id.clone(),
             enabled: true,
             policy,
@@ -1968,6 +2016,235 @@ impl ForgeHandle {
     pub fn unbind_repo_steward(&self, repo_key: &str) -> VibexResult<bool> {
         let conn = open_database(&self.inner.db_path)?;
         ForgeStewardRepository::unbind_steward(&conn, repo_key)
+    }
+
+    // -----------------------------------------------------------------------
+    // GitHub App Identity Profiles (PEM stored exclusively in host secret store)
+    // -----------------------------------------------------------------------
+
+    pub fn list_github_app_profiles(&self) -> VibexResult<Vec<ForgeGitHubAppProfile>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::list_github_app_profiles(&conn)
+    }
+
+    pub async fn save_github_app_profile(
+        &self,
+        input: SaveForgeGitHubAppProfileInput,
+    ) -> VibexResult<SaveForgeGitHubAppProfileOutcome> {
+        const MAX_PEM_FILE_BYTES: u64 = 64 * 1024;
+        if input.app_id == 0 {
+            return Err(VibexError::validation(
+                "forge_github_app_id_invalid",
+                "GitHub App ID must be a positive integer",
+            ));
+        }
+        let host = {
+            let trimmed = input.host.trim();
+            if trimmed.is_empty() {
+                "github.com".to_string()
+            } else {
+                normalize_forge_host(trimmed)
+            }
+        };
+
+        let existing = {
+            let conn = open_database(&self.inner.db_path)?;
+            ForgeStewardRepository::get_github_app_profile_by_app_id(&conn, &host, input.app_id)?
+        };
+
+        let supplied_pem = if let Some(raw) = input
+            .private_key_pem
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw.to_string())
+        } else if let Some(path_raw) = input
+            .private_key_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expanded = expand_tilde_path(path_raw);
+            let meta = std::fs::metadata(&expanded).map_err(|err| {
+                VibexError::validation(
+                    "forge_github_app_pem_unreadable",
+                    format!(
+                        "cannot access private key file '{}': {err}",
+                        expanded.display()
+                    ),
+                )
+            })?;
+            if !meta.is_file() {
+                return Err(VibexError::validation(
+                    "forge_github_app_pem_not_file",
+                    format!(
+                        "private key path '{}' is not a regular file",
+                        expanded.display()
+                    ),
+                ));
+            }
+            if meta.len() > MAX_PEM_FILE_BYTES {
+                return Err(VibexError::validation(
+                    "forge_github_app_pem_too_large",
+                    "private key file exceeds 64 KiB limit",
+                ));
+            }
+            let content = std::fs::read_to_string(&expanded).map_err(|err| {
+                VibexError::validation(
+                    "forge_github_app_pem_read_failed",
+                    format!(
+                        "failed to read private key file '{}': {err}",
+                        expanded.display()
+                    ),
+                )
+            })?;
+            Some(content)
+        } else {
+            None
+        };
+
+        let (pem, pem_updated) = match supplied_pem {
+            Some(pem) => {
+                decode_pem_rsa_key_pair(&pem).map_err(ForgeError::into_vibex_error)?;
+                (pem, true)
+            }
+            None => {
+                let Some(ref prev) = existing else {
+                    return Err(VibexError::validation(
+                        "forge_github_app_pem_required",
+                        "provide either a GitHub App private key (.pem) file path or PEM contents",
+                    ));
+                };
+                let loaded = load_github_app_pem_secret(prev)?;
+                (loaded, false)
+            }
+        };
+
+        let meta = self
+            .inner
+            .github_app_client
+            .fetch_app_info(&host, input.app_id, &pem)
+            .await
+            .map_err(ForgeError::into_vibex_error)?;
+        let bot_user_id = self
+            .inner
+            .github_app_client
+            .fetch_bot_user_id(&host, &meta.bot_login)
+            .await
+            .or_else(|| existing.as_ref().and_then(|p| p.bot_user_id));
+
+        let (installation_id, installed_on_repo, permissions) =
+            if let Some(ref repo) = input.verify_repo {
+                match self
+                    .inner
+                    .github_app_client
+                    .find_repo_installation(&host, meta.app_id, &pem, &repo.owner, &repo.name)
+                    .await
+                {
+                    Ok(info) => (Some(info.installation_id), true, info.permissions),
+                    Err(ForgeError::CommandFailed {
+                        exit_code: Some(404),
+                        ..
+                    }) => (None, false, std::collections::BTreeMap::new()),
+                    Err(err) => return Err(err.into_vibex_error()),
+                }
+            } else {
+                (None, false, std::collections::BTreeMap::new())
+            };
+
+        let profile_id = existing
+            .as_ref()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| format!("ghapp_{}", RequestId::new().as_str()));
+        let secret_ref = existing
+            .as_ref()
+            .map(|p| p.private_key_secret_ref.clone())
+            .unwrap_or_else(|| format!("forge_ghapp:{profile_id}:pem"));
+        let secret_backend = if pem_updated {
+            vibex_config_switch::secrets::store_provider_secret(&secret_ref, &pem)?;
+            vibex_config_switch::secrets::provider_secret_write_backend()
+        } else {
+            existing
+                .as_ref()
+                .map(|p| p.secret_backend)
+                .unwrap_or_else(vibex_config_switch::secrets::provider_secret_write_backend)
+        };
+
+        let now = unix_timestamp_ms();
+        let profile = ForgeGitHubAppProfile {
+            id: profile_id,
+            host,
+            app_id: meta.app_id,
+            app_slug: meta.slug,
+            bot_login: meta.bot_login,
+            bot_user_id,
+            private_key_secret_ref: secret_ref,
+            secret_backend,
+            created_at_ms: existing.as_ref().map(|p| p.created_at_ms).unwrap_or(now),
+            updated_at_ms: now,
+        };
+        let saved = {
+            let conn = open_database(&self.inner.db_path)?;
+            ForgeStewardRepository::upsert_github_app_profile(&conn, &profile)?
+        };
+        self.inner
+            .github_app_cache
+            .invalidate_profile(&saved.id)
+            .await;
+
+        Ok(SaveForgeGitHubAppProfileOutcome {
+            profile: saved,
+            installation_id,
+            installed_on_repo,
+            permissions,
+        })
+    }
+
+    pub async fn delete_github_app_profile(&self, profile_id: &str) -> VibexResult<bool> {
+        let deleted = {
+            let conn = open_database(&self.inner.db_path)?;
+            ForgeStewardRepository::delete_github_app_profile(&conn, profile_id)?
+        };
+        let Some(profile) = deleted else {
+            return Ok(false);
+        };
+        let _ =
+            vibex_config_switch::secrets::delete_provider_secret(&profile.private_key_secret_ref);
+        self.inner
+            .github_app_cache
+            .invalidate_profile(&profile.id)
+            .await;
+        Ok(true)
+    }
+
+    pub async fn resolve_github_app_installation(
+        &self,
+        profile_id: &str,
+        repo: &ForgeRepoRef,
+    ) -> VibexResult<ResolveGitHubAppInstallationOutcome> {
+        let profile = {
+            let conn = open_database(&self.inner.db_path)?;
+            ForgeStewardRepository::get_github_app_profile(&conn, profile_id)?
+        }
+        .ok_or_else(|| {
+            VibexError::validation(
+                "forge_github_app_profile_not_found",
+                format!("GitHub App profile '{profile_id}' was not found"),
+            )
+        })?;
+        let pem = load_github_app_pem_secret(&profile)?;
+        let info = self
+            .inner
+            .github_app_client
+            .find_repo_installation(&profile.host, profile.app_id, &pem, &repo.owner, &repo.name)
+            .await
+            .map_err(ForgeError::into_vibex_error)?;
+        Ok(ResolveGitHubAppInstallationOutcome {
+            profile,
+            installation_id: info.installation_id,
+            permissions: info.permissions,
+        })
     }
 
     pub fn set_repo_steward_enabled(
@@ -2453,7 +2730,7 @@ impl ForgeHandle {
             } else {
                 ForgeEntityKind::Pr
             };
-            let call_ctx = self.call_context_for_repo(&repo);
+            let call_ctx = self.call_context_for_repo(&repo).await?;
             match self
                 .try_reconcile_ledger_entry(&entry, &repo, entity_kind, &call_ctx)
                 .await
@@ -3267,8 +3544,12 @@ impl ForgeHandle {
         if let Some(ws_id) = workspace_id {
             let binding = self.resolve_workspace_binding(ws_id).await?;
             let repo = explicit_repo.unwrap_or(binding.repo);
+            if let Some(steward_ctx) = self.resolve_steward_call_context(&repo).await? {
+                return Ok((repo, steward_ctx));
+            }
             let ctx = ForgeCallContext {
                 account_login: binding.account_login,
+                ephemeral_token: None,
                 op_marker: None,
             };
             return Ok((repo, ctx));
@@ -3279,6 +3560,9 @@ impl ForgeHandle {
                 "either workspace_id or explicit repo reference must be provided",
             )
         })?;
+        if let Some(steward_ctx) = self.resolve_steward_call_context(&repo).await? {
+            return Ok((repo, steward_ctx));
+        }
         Ok((repo, ForgeCallContext::default()))
     }
 
@@ -3288,6 +3572,7 @@ impl ForgeHandle {
         {
             return ForgeCallContext {
                 account_login: binding.account_login,
+                ephemeral_token: None,
                 op_marker: None,
             };
         }
@@ -3301,11 +3586,99 @@ impl ForgeHandle {
             .flatten()
     }
 
-    fn call_context_for_repo(&self, repo: &ForgeRepoRef) -> ForgeCallContext {
-        ForgeCallContext {
-            account_login: self.bound_account_login_for_repo(repo),
-            op_marker: None,
+    /// Returns the effective actor login used by automated Steward actions on
+    /// `repo` (`<slug>[bot]` when configured with a GitHub App, otherwise the
+    /// steward/workspace `account_login`).
+    pub fn effective_steward_actor_login_for_repo(&self, repo: &ForgeRepoRef) -> Option<String> {
+        if let Ok(conn) = open_database(&self.inner.db_path)
+            && let Ok(Some(steward)) =
+                ForgeStewardRepository::get_steward_binding(&conn, &repo.repo_key())
+            && let Some(actor) = steward.effective_bot_actor_login()
+        {
+            return Some(actor.to_string());
         }
+        self.bound_account_login_for_repo(repo)
+    }
+
+    async fn resolve_steward_call_context(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> VibexResult<Option<ForgeCallContext>> {
+        if !self.use_steward_identity || repo.kind != ForgeKind::GitHub {
+            return Ok(None);
+        }
+        let binding = {
+            let conn = open_database(&self.inner.db_path)?;
+            ForgeStewardRepository::get_steward_binding(&conn, &repo.repo_key())?
+        };
+        let Some(StewardAuthIdentity::GitHubApp {
+            app_profile_id,
+            installation_id,
+            bot_login,
+            ..
+        }) = binding.map(|b| b.auth_identity)
+        else {
+            return Ok(None);
+        };
+
+        let now_ms = unix_timestamp_ms();
+        let token = if let Some(cached) = self
+            .inner
+            .github_app_cache
+            .get_valid(&app_profile_id, installation_id, Some(&repo.name), now_ms)
+            .await
+        {
+            cached.token
+        } else {
+            let profile = {
+                let conn = open_database(&self.inner.db_path)?;
+                ForgeStewardRepository::get_github_app_profile(&conn, &app_profile_id)?
+            }
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "forge_github_app_profile_missing",
+                    format!(
+                        "Repo Steward GitHub App profile '{app_profile_id}' is missing; reconfigure Steward identity in Repo Hub"
+                    ),
+                )
+            })?;
+            let pem = load_github_app_pem_secret(&profile)?;
+            let minted = self
+                .inner
+                .github_app_client
+                .mint_installation_token(
+                    &profile.host,
+                    profile.app_id,
+                    &pem,
+                    installation_id,
+                    Some(&repo.name),
+                )
+                .await
+                .map_err(ForgeError::into_vibex_error)?;
+            let tok = minted.token.clone();
+            self.inner
+                .github_app_cache
+                .put(&app_profile_id, installation_id, Some(&repo.name), minted)
+                .await;
+            tok
+        };
+
+        Ok(Some(ForgeCallContext {
+            account_login: Some(bot_login),
+            ephemeral_token: Some(token),
+            op_marker: None,
+        }))
+    }
+
+    async fn call_context_for_repo(&self, repo: &ForgeRepoRef) -> VibexResult<ForgeCallContext> {
+        if let Some(steward_ctx) = self.resolve_steward_call_context(repo).await? {
+            return Ok(steward_ctx);
+        }
+        Ok(ForgeCallContext {
+            account_login: self.bound_account_login_for_repo(repo),
+            ephemeral_token: None,
+            op_marker: None,
+        })
     }
 
     async fn detect_current_branch(&self, ws_path: &PathBuf) -> Option<String> {
@@ -3887,8 +4260,50 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 active_only,
                 limit,
             )?)),
+            A::ListGitHubAppProfiles => {
+                encode(serde_json::to_value(self.list_github_app_profiles()?))
+            }
+            A::SaveGitHubAppProfile { input } => encode(serde_json::to_value(
+                self.save_github_app_profile(input).await?,
+            )),
+            A::DeleteGitHubAppProfile { profile_id } => encode(serde_json::to_value(
+                self.delete_github_app_profile(&profile_id).await?,
+            )),
+            A::ResolveGitHubAppInstallation { profile_id, repo } => encode(serde_json::to_value(
+                self.resolve_github_app_installation(&profile_id, &repo)
+                    .await?,
+            )),
         }
     }
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn load_github_app_pem_secret(profile: &ForgeGitHubAppProfile) -> VibexResult<String> {
+    vibex_config_switch::secrets::resolve_provider_secret_reference(
+        profile.secret_backend,
+        ProviderSecretSetupState::Available,
+        &profile.private_key_secret_ref,
+    )?
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| {
+        VibexError::validation(
+            "forge_github_app_pem_missing",
+            format!(
+                "private key for GitHub App '{}' is missing from the host secret store; re-import the .pem key in Repo Hub",
+                profile.bot_login
+            ),
+        )
+    })
 }
 
 pub const PRE_REVIEW_TRIAGE_DRAFT_PREFIX: &str = "[Pre-Review Triage]";
@@ -4150,5 +4565,212 @@ Also ignore inline `#777` token.
             &existing,
             "different_sha"
         ));
+    }
+
+    #[tokio::test]
+    async fn steward_handle_uses_github_app_token_while_human_handle_uses_cli_and_preserves_owner_trust()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        {
+            let mut conn = open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+        }
+
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let bot_id = BotId::new();
+        let profile = ForgeGitHubAppProfile {
+            id: "ghapp_test_vibex_ai".to_string(),
+            host: "github.com".to_string(),
+            app_id: 424242,
+            app_slug: "vibex-ai".to_string(),
+            bot_login: "vibex-ai[bot]".to_string(),
+            bot_user_id: Some(777777),
+            private_key_secret_ref: "forge_ghapp:ghapp_test_vibex_ai:pem".to_string(),
+            secret_backend: vibex_core::ProviderSecretBackend::OsKeychain,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let identity = StewardAuthIdentity::GitHubApp {
+            app_profile_id: profile.id.clone(),
+            installation_id: 998877,
+            bot_login: "vibex-ai[bot]".to_string(),
+            bot_user_id: Some(777777),
+        };
+        {
+            let conn = open_database(&db_path).unwrap();
+            ForgeStewardRepository::upsert_github_app_profile(&conn, &profile).unwrap();
+            let bot = vibex_core::BotRecord {
+                id: bot_id.clone(),
+                slug: "vibex-steward".to_string(),
+                name: "Vibex Steward".to_string(),
+                description: "Repo Steward".to_string(),
+                avatar: vibex_core::BotAvatar {
+                    kind: vibex_core::BotAvatarKind::default(),
+                    tile_color: vibex_core::BotAvatarColor::Indigo,
+                    outfit: None,
+                    revision: 1,
+                },
+                reply_style: vibex_core::BotReplyStyle::Concise,
+                soul: "Steward soul".to_string(),
+                soul_sha256: "abc".to_string(),
+                template_id: Some(vibex_core::BotTemplateId::RepoSteward),
+                default_runtime: None,
+                autonomy_preset: Default::default(),
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: vibex_core::SessionToolSettings::default(),
+                execution_policy: vibex_core::BotExecutionPolicy::DelegateCodeWork,
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                first_look_completed: true,
+                paused: false,
+                accepted_offers: Vec::new(),
+                memory_config: vibex_core::BotMemoryConfig::default(),
+                look_around: vibex_core::BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            BotRepository::insert(&conn, &bot).unwrap();
+        }
+
+        let mock = Arc::new(vibex_forge::MockCliRunner::new());
+        mock.push_ok_json(
+            "comment",
+            "https://github.com/vibex-ai/vibex/issues/1#issuecomment-1\n",
+        );
+        mock.push_ok_json(
+            "comment",
+            "https://github.com/vibex-ai/vibex/issues/1#issuecomment-2\n",
+        );
+        let forge = ForgeHandle::with_runner(
+            db_path.clone(),
+            mock.clone(),
+            Arc::new(RateLimitBreaker::new()),
+        );
+        let outcome = forge
+            .bind_repo_steward(BindRepoStewardInput {
+                repo: repo.clone(),
+                bot_id,
+                primary_project_id: None,
+                primary_workspace_id: None,
+                account_login: Some("PeatBoy".to_string()),
+                auth_identity: Some(identity),
+                also_grant_project: false,
+                policy: None,
+                poll_interval_secs: Some(60),
+                daily_budget_micro_usd: None,
+                max_concurrent_workers: Some(2),
+            })
+            .unwrap();
+
+        // Owner trust stays with PeatBoy while self-loop filter matches vibex-ai[bot].
+        assert_eq!(outcome.binding.human_owner_login(), Some("PeatBoy"));
+        assert_eq!(
+            outcome.binding.effective_bot_actor_login(),
+            Some("vibex-ai[bot]")
+        );
+        assert!(crate::forge_watcher::is_self_authored_or_vibex_comment(
+            "automated triage",
+            None,
+            "vibex-ai[bot]",
+            outcome.binding.effective_bot_actor_login(),
+        ));
+        assert!(!crate::forge_watcher::is_self_authored_or_vibex_comment(
+            "please update this test",
+            None,
+            "PeatBoy",
+            outcome.binding.effective_bot_actor_login(),
+        ));
+        assert_eq!(
+            vibex_core::classify_review_comment_author(
+                "PeatBoy",
+                Some("vibex-ai"),
+                outcome.binding.human_owner_login(),
+                &[],
+                &[],
+            ),
+            vibex_core::ReviewCommentAuthorKind::Owner
+        );
+        assert_eq!(
+            vibex_core::classify_review_comment_author(
+                "vibex-ai[bot]",
+                Some("vibex-ai"),
+                outcome.binding.human_owner_login(),
+                &[],
+                &[],
+            ),
+            vibex_core::ReviewCommentAuthorKind::GenericBot
+        );
+
+        // Pre-seed cached installation token so no network call is required.
+        forge
+            .inner
+            .github_app_cache
+            .put(
+                &profile.id,
+                998877,
+                Some("vibex"),
+                vibex_forge::MintedInstallationToken {
+                    token: "ghs_test_steward_token_1234567890".to_string(),
+                    expires_at_ms: unix_timestamp_ms() + 30 * 60 * 1_000,
+                },
+            )
+            .await;
+
+        // 1. Steward handle injects the GitHub App installation token.
+        forge
+            .for_steward()
+            .post_comment(
+                "steward-comment-1",
+                PostCommentInput {
+                    repo: repo.clone(),
+                    entity_kind: ForgeEntityKind::Issue,
+                    entity_number: 1,
+                    body: "Posted by steward bot".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // 2. Human handle does NOT inject the GitHub App token.
+        forge
+            .post_comment(
+                "human-comment-1",
+                PostCommentInput {
+                    repo,
+                    entity_kind: ForgeEntityKind::Issue,
+                    entity_number: 1,
+                    body: "Posted by human".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let requests = mock.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0]
+                .extra_env
+                .iter()
+                .any(|(k, v)| k == "GH_TOKEN" && v == "ghs_test_steward_token_1234567890"),
+            "steward call must authenticate with cached GitHub App installation token"
+        );
+        assert!(
+            !requests[1]
+                .extra_env
+                .iter()
+                .any(|(k, v)| k == "GH_TOKEN" && v == "ghs_test_steward_token_1234567890"),
+            "human Repo Hub call must stay on personal gh CLI session"
+        );
     }
 }

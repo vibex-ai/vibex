@@ -131,10 +131,18 @@ impl GhForgeProvider {
         if !host.eq_ignore_ascii_case("github.com") {
             req = req.with_env("GH_HOST", host.to_string());
         }
-        if let Some(token) = self
-            .resolve_transient_token(host, ctx.account_login.as_deref())
-            .await?
+        let token_override = if let Some(ephemeral) = ctx
+            .ephemeral_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
+            Some(ephemeral.to_string())
+        } else {
+            self.resolve_transient_token(host, ctx.account_login.as_deref())
+                .await?
+        };
+        if let Some(token) = token_override {
             let env_var = if host.eq_ignore_ascii_case("github.com") {
                 "GH_TOKEN"
             } else {
@@ -565,7 +573,7 @@ impl ChangeRequestProvider for GhForgeProvider {
             search_parts.push(state_clause.to_string());
         }
         if let Some(author) = query.author.as_deref().filter(|s| !s.trim().is_empty()) {
-            search_parts.push(format!("author:{}", author.trim()));
+            search_parts.push(format_gh_search_author(author));
         }
         if query.review_requested {
             search_parts.push("review-requested:@me".to_string());
@@ -596,7 +604,7 @@ query($q: String!, $first: Int!, $after: String) {
         additions
         deletions
         changedFiles
-        author { login }
+        author { __typename login }
         comments { totalCount }
         reviewThreads(first: 50) { nodes { isResolved } }
         commits(last: 1) {
@@ -687,7 +695,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       additions
       deletions
       changedFiles
-      author { login }
+      author { __typename login }
       labels(first: 20) { nodes { name } }
       assignees(first: 20) { nodes { login } }
       reviewRequests(first: 20) {
@@ -737,7 +745,7 @@ query($owner: String!, $name: String!, $number: Int!) {
           body
           url
           submittedAt
-          author { login }
+          author { __typename login }
         }
       }
       comments(last: 50) {
@@ -748,7 +756,7 @@ query($owner: String!, $name: String!, $number: Int!) {
           url
           createdAt
           updatedAt
-          author { login }
+          author { __typename login }
         }
       }
       reviewThreads(first: 50) {
@@ -766,7 +774,7 @@ query($owner: String!, $name: String!, $number: Int!) {
               url
               createdAt
               updatedAt
-              author { login }
+              author { __typename login }
             }
           }
         }
@@ -862,7 +870,7 @@ query($owner: String!, $name: String!, $headRefName: String!) {
         additions
         deletions
         changedFiles
-        author { login }
+        author { __typename login }
         comments { totalCount }
         reviewThreads(first: 50) { nodes { isResolved } }
         commits(last: 1) {
@@ -1432,7 +1440,7 @@ impl IssueProvider for GhForgeProvider {
             _ => search_parts.push("is:open".to_string()),
         }
         if let Some(author) = query.author.as_deref().filter(|s| !s.trim().is_empty()) {
-            search_parts.push(format!("author:{}", author.trim()));
+            search_parts.push(format_gh_search_author(author));
         }
         if let Some(assignee) = query.assignee.as_deref().filter(|s| !s.trim().is_empty()) {
             search_parts.push(format!("assignee:{}", assignee.trim()));
@@ -1456,7 +1464,7 @@ query($q: String!, $first: Int!, $after: String) {
         state
         url
         updatedAt
-        author { login }
+        author { __typename login }
         labels(first: 10) { nodes { name } }
         assignees(first: 10) { nodes { login } }
         comments { totalCount }
@@ -1521,7 +1529,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       state
       url
       updatedAt
-      author { login }
+      author { __typename login }
       labels(first: 20) { nodes { name } }
       assignees(first: 20) { nodes { login } }
       comments(last: 50) {
@@ -1532,7 +1540,7 @@ query($owner: String!, $name: String!, $number: Int!) {
           url
           createdAt
           updatedAt
-          author { login }
+          author { __typename login }
         }
       }
     }
@@ -2696,6 +2704,46 @@ fn parse_iso_ms(raw: Option<&str>) -> i64 {
         .unwrap_or(0)
 }
 
+/// Normalizes a GitHub GraphQL `Actor` node into the canonical REST/Webhook
+/// login format.
+///
+/// GitHub GraphQL returns `{"__typename": "Bot", "login": "vibex-ai"}` without
+/// the `[bot]` suffix, which would collide with an organization of the same
+/// name (`repo.owner = "vibex-ai"`) and fail `[bot]`-based allowlist matching.
+/// Normalizing `Bot` actors to `<login>[bot]` keeps GraphQL, REST, and Webhook
+/// identities 100% consistent.
+fn parse_actor_login(author: &Value) -> String {
+    let Some(login) = author["login"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return "ghost".to_string();
+    };
+    if author["__typename"].as_str() == Some("Bot")
+        && !login.to_ascii_lowercase().ends_with("[bot]")
+    {
+        format!("{login}[bot]")
+    } else {
+        login.to_string()
+    }
+}
+
+/// Formats an author login for GitHub Search queries (`author:app/<slug>` for
+/// GitHub App `[bot]` accounts, `author:<login>` for user accounts).
+fn format_gh_search_author(author: &str) -> String {
+    let trimmed = author.trim().trim_start_matches('@');
+    if let Some(slug) = trimmed
+        .strip_suffix("[bot]")
+        .or_else(|| trimmed.strip_suffix("[BOT]"))
+        .filter(|s| !s.is_empty())
+    {
+        format!("author:app/{slug}")
+    } else {
+        format!("author:{trimmed}")
+    }
+}
+
 fn parse_pr_summary(repo: &ForgeRepoRef, node: &Value) -> Option<ChangeRequestSummary> {
     let number = node["number"].as_u64()?;
     let title = node["title"].as_str().unwrap_or_default().to_string();
@@ -2706,10 +2754,7 @@ fn parse_pr_summary(repo: &ForgeRepoRef, node: &Value) -> Option<ChangeRequestSu
         _ if is_draft => ChangeRequestState::Draft,
         _ => ChangeRequestState::Open,
     };
-    let author_login = node["author"]["login"]
-        .as_str()
-        .unwrap_or("ghost")
-        .to_string();
+    let author_login = parse_actor_login(&node["author"]);
     let unresolved_thread_count = node["reviewThreads"]["nodes"]
         .as_array()
         .map(|threads| {
@@ -2795,10 +2840,7 @@ fn parse_issue_summary(repo: &ForgeRepoRef, node: &Value) -> Option<ForgeIssueSu
             .as_str()
             .unwrap_or("OPEN")
             .to_ascii_lowercase(),
-        author_login: node["author"]["login"]
-            .as_str()
-            .unwrap_or("ghost")
-            .to_string(),
+        author_login: parse_actor_login(&node["author"]),
         labels: extract_string_nodes(&node["labels"]["nodes"], "name"),
         assignees: extract_string_nodes(&node["assignees"]["nodes"], "login"),
         comment_count: node["comments"]["totalCount"].as_u64().unwrap_or(0) as u32,
@@ -2922,7 +2964,7 @@ fn parse_reviews(val: &Value) -> Vec<ForgeReview> {
                     }
                     Some(ForgeReview {
                         id: r["id"].as_str().unwrap_or_default().to_string(),
-                        author_login: r["author"]["login"].as_str().unwrap_or("ghost").to_string(),
+                        author_login: parse_actor_login(&r["author"]),
                         state,
                         body,
                         html_url: r["url"].as_str().unwrap_or_default().to_string(),
@@ -2943,7 +2985,7 @@ fn parse_comments(val: &Value) -> Vec<ForgeComment> {
                     let op_marker = extract_op_marker(&body);
                     ForgeComment {
                         id: c["id"].as_str().unwrap_or_default().to_string(),
-                        author_login: c["author"]["login"].as_str().unwrap_or("ghost").to_string(),
+                        author_login: parse_actor_login(&c["author"]),
                         body,
                         html_url: c["url"].as_str().unwrap_or_default().to_string(),
                         created_at_ms: parse_iso_ms(c["createdAt"].as_str()),
@@ -3355,6 +3397,7 @@ mod tests {
                 },
                 &ForgeCallContext {
                     account_login: None,
+                    ephemeral_token: None,
                     op_marker: Some("<!-- vibex-op:deadbeef -->".to_string()),
                 },
             )
@@ -4005,5 +4048,85 @@ mod tests {
         assert_eq!(calls[2].args[1], "cancel");
         assert!(calls[5].args.contains(&"--draft".to_string()));
         assert!(calls[5].args.contains(&"--notes-file".to_string()));
+    }
+
+    #[test]
+    fn graphql_bot_actor_normalization_disambiguates_org_name_and_matches_trusted_bots() {
+        let vibex_bot = serde_json::json!({"__typename": "Bot", "login": "vibex-ai"});
+        assert_eq!(parse_actor_login(&vibex_bot), "vibex-ai[bot]");
+
+        let coderabbit = serde_json::json!({"__typename": "Bot", "login": "coderabbitai"});
+        let normalized_cr = parse_actor_login(&coderabbit);
+        assert_eq!(normalized_cr, "coderabbitai[bot]");
+        assert!(vibex_core::is_known_review_bot_login(&normalized_cr, &[]));
+
+        let already_suffixed = serde_json::json!({"__typename": "Bot", "login": "vibex-ai[bot]"});
+        assert_eq!(parse_actor_login(&already_suffixed), "vibex-ai[bot]");
+
+        let human = serde_json::json!({"__typename": "User", "login": "PeatBoy"});
+        assert_eq!(parse_actor_login(&human), "PeatBoy");
+
+        assert_eq!(
+            format_gh_search_author("vibex-ai[bot]"),
+            "author:app/vibex-ai"
+        );
+        assert_eq!(format_gh_search_author("@PeatBoy"), "author:PeatBoy");
+    }
+
+    #[tokio::test]
+    async fn ephemeral_token_injects_gh_token_without_invoking_gh_auth_token() {
+        let mock = Arc::new(MockCliRunner::new());
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"search":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"number":7,"title":"Bot PR","state":"OPEN","isDraft":false,"url":"https://github.com/vibex-ai/vibex/pull/7","updatedAt":"2026-12-25T08:00:00Z","headRefName":"bot/fix","headRefOid":"abc1234","baseRefName":"main","isCrossRepository":false,"reviewDecision":null,"mergeable":"MERGEABLE","additions":3,"deletions":1,"changedFiles":1,"author":{"__typename":"Bot","login":"vibex-ai"},"comments":{"totalCount":0},"reviewThreads":{"nodes":[]},"commits":{"nodes":[]}}]}}}"#,
+        );
+        let provider = GhForgeProvider::new(mock.clone(), Arc::new(RateLimitBreaker::new()));
+        let ctx = ForgeCallContext {
+            account_login: Some("vibex-ai[bot]".to_string()),
+            ephemeral_token: Some("ghs_ephemeral_app_token_1234567890".to_string()),
+            op_marker: None,
+        };
+        assert!(!format!("{ctx:?}").contains("ghs_ephemeral_app_token"));
+
+        let page = provider
+            .list_change_requests(
+                &sample_repo(),
+                &ChangeRequestListQuery {
+                    workspace_id: None,
+                    repo: Some(sample_repo()),
+                    state: Some("open".to_string()),
+                    author: Some("vibex-ai[bot]".to_string()),
+                    review_requested: false,
+                    search: None,
+                    cursor: None,
+                    limit: 10,
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].author_login, "vibex-ai[bot]");
+
+        let recorded = mock.recorded_requests();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "must not call `gh auth token` when ephemeral_token is set"
+        );
+        assert!(
+            recorded[0]
+                .args
+                .iter()
+                .any(|arg| arg.contains("author:app/vibex-ai")),
+            "bot author search filter must translate to author:app/<slug>"
+        );
+        assert!(
+            recorded[0]
+                .extra_env
+                .iter()
+                .any(|(k, v)| k == "GH_TOKEN" && v == "ghs_ephemeral_app_token_1234567890")
+        );
     }
 }

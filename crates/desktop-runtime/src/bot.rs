@@ -4082,6 +4082,7 @@ pub(crate) async fn execute_forge_write_approval(
     idempotency_key: &str,
     payload: &serde_json::Value,
 ) -> VibexResult<Option<vibex_core::ForgeActionReceipt>> {
+    let forge = forge.for_steward();
     let Some(action_kind) = payload
         .get("actionKind")
         .and_then(serde_json::Value::as_str)
@@ -8649,6 +8650,7 @@ impl BotService {
             && let Some(forge) = self.forge_handle()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
+            let forge = forge.for_steward();
             let idempotency_key = format!("bot-offer:{offer_id}");
             let bot_service = Arc::clone(self);
             let accepted_bot_id = bot.id.clone();
@@ -11860,7 +11862,8 @@ impl BotService {
         now_ms: i64,
         forge_timeout: Duration,
     ) {
-        let active_bot_login = forge.bound_account_login_for_repo(&repo);
+        let forge = forge.for_steward();
+        let active_bot_login = forge.effective_steward_actor_login_for_repo(&repo);
         let detail_res = match tokio::time::timeout(
             forge_timeout,
             forge.get_change_request_detail(None, Some(repo.clone()), trigger.pr_number),

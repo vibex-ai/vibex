@@ -8628,6 +8628,50 @@ impl crate::ForgeBackend for NativeBackend {
         })
     }
 
+    fn list_github_app_profiles(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeGitHubAppProfile>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.list_github_app_profiles().map_err(Into::into) })
+    }
+
+    fn save_github_app_profile(
+        &self,
+        input: vibex_core::SaveForgeGitHubAppProfileInput,
+    ) -> BackendFuture<'_, vibex_core::SaveForgeGitHubAppProfileOutcome> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .save_github_app_profile(input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn delete_github_app_profile(&self, profile_id: String) -> BackendFuture<'_, bool> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .delete_github_app_profile(&profile_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn resolve_github_app_installation(
+        &self,
+        profile_id: String,
+        repo: vibex_core::ForgeRepoRef,
+    ) -> BackendFuture<'_, vibex_core::ResolveGitHubAppInstallationOutcome> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .resolve_github_app_installation(&profile_id, &repo)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn list_automation_runs(
         &self,
         repo_key: Option<String>,

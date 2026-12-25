@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BotId, BotItemId, BotItemStatus, ProjectId, VibexSessionId, WorkspaceId};
+use crate::{
+    BotId, BotItemId, BotItemStatus, ProjectId, ProviderSecretBackend, VibexSessionId, WorkspaceId,
+};
 
 /// Supported Git hosting platforms.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -1362,6 +1364,134 @@ fn default_implement_label() -> Option<String> {
     Some("bot:implement".to_string())
 }
 
+/// Reusable GitHub App identity profile stored without raw private keys.
+///
+/// The RSA private key PEM is kept exclusively in the host secret store
+/// (OS Keychain on desktop, host-owned secret file on headless server) and
+/// referenced via `private_key_secret_ref`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeGitHubAppProfile {
+    pub id: String,
+    pub host: String,
+    pub app_id: u64,
+    pub app_slug: String,
+    pub bot_login: String,
+    #[serde(default)]
+    pub bot_user_id: Option<u64>,
+    pub private_key_secret_ref: String,
+    #[serde(default = "default_github_app_secret_backend")]
+    pub secret_backend: ProviderSecretBackend,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+const fn default_github_app_secret_backend() -> ProviderSecretBackend {
+    ProviderSecretBackend::OsKeychain
+}
+
+/// Input to verify and save a GitHub App identity profile.
+///
+/// Exactly one of `private_key_pem` or `private_key_path` must be provided
+/// when creating a new profile. When updating an existing profile (`host` +
+/// `app_id`), both may be omitted to re-verify using the stored private key.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveForgeGitHubAppProfileInput {
+    pub host: String,
+    pub app_id: u64,
+    #[serde(default)]
+    pub private_key_pem: Option<String>,
+    #[serde(default)]
+    pub private_key_path: Option<String>,
+    /// Optional repository to auto-discover the App's installation ID on.
+    #[serde(default)]
+    pub verify_repo: Option<ForgeRepoRef>,
+}
+
+impl std::fmt::Debug for SaveForgeGitHubAppProfileInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveForgeGitHubAppProfileInput")
+            .field("host", &self.host)
+            .field("app_id", &self.app_id)
+            .field(
+                "private_key_pem",
+                &self.private_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("private_key_path", &self.private_key_path)
+            .field("verify_repo", &self.verify_repo)
+            .finish()
+    }
+}
+
+/// Result of verifying and saving a GitHub App identity profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveForgeGitHubAppProfileOutcome {
+    pub profile: ForgeGitHubAppProfile,
+    #[serde(default)]
+    pub installation_id: Option<u64>,
+    #[serde(default)]
+    pub installed_on_repo: bool,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, String>,
+}
+
+/// Result of resolving a saved GitHub App profile's installation on a repository.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveGitHubAppInstallationOutcome {
+    pub profile: ForgeGitHubAppProfile,
+    pub installation_id: u64,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, String>,
+}
+
+/// Authentication identity used by a Repo Steward when executing automated
+/// Forge operations (distinct from the human owner's personal CLI account).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StewardAuthIdentity {
+    /// Inherit the local `gh` / `glab` / `tea` CLI user session.
+    #[default]
+    InheritedCli,
+    /// Authenticate automated Steward actions as a GitHub App installation (`<slug>[bot]`).
+    GitHubApp {
+        app_profile_id: String,
+        installation_id: u64,
+        bot_login: String,
+        #[serde(default)]
+        bot_user_id: Option<u64>,
+    },
+}
+
+impl StewardAuthIdentity {
+    pub const fn is_github_app(&self) -> bool {
+        matches!(self, Self::GitHubApp { .. })
+    }
+
+    pub fn bot_login(&self) -> Option<&str> {
+        match self {
+            Self::InheritedCli => None,
+            Self::GitHubApp { bot_login, .. } => {
+                let trimmed = bot_login.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+        }
+    }
+
+    pub fn app_profile_id(&self) -> Option<&str> {
+        match self {
+            Self::InheritedCli => None,
+            Self::GitHubApp { app_profile_id, .. } => Some(app_profile_id.as_str()),
+        }
+    }
+}
+
 /// L3 binding assigning exactly one primary steward Bot to a canonical repo.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1374,6 +1504,8 @@ pub struct RepoStewardBinding {
     pub primary_workspace_id: Option<WorkspaceId>,
     #[serde(default)]
     pub account_login: Option<String>,
+    #[serde(default)]
+    pub auth_identity: StewardAuthIdentity,
     pub bot_id: BotId,
     pub enabled: bool,
     pub policy: RepoAutomationPolicy,
@@ -1385,6 +1517,26 @@ pub struct RepoStewardBinding {
     pub webhook_secret_ref: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+impl RepoStewardBinding {
+    /// Human repository owner / maintainer login (used for Owner trust checks
+    /// and `AuthoredByMe` scope even when automated execution runs as a GitHub App).
+    pub fn human_owner_login(&self) -> Option<&str> {
+        self.account_login
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Effective GitHub actor login used by automated Steward writes (used for
+    /// self-comment loop suppression). Returns `<slug>[bot]` when bound to a
+    /// GitHub App, otherwise falls back to the human CLI `account_login`.
+    pub fn effective_bot_actor_login(&self) -> Option<&str> {
+        self.auth_identity
+            .bot_login()
+            .or_else(|| self.human_owner_login())
+    }
 }
 
 /// Stream tracked by `RepoEventWatcher` per repository.
@@ -1635,6 +1787,8 @@ pub struct BindRepoStewardInput {
     pub primary_workspace_id: Option<WorkspaceId>,
     #[serde(default)]
     pub account_login: Option<String>,
+    #[serde(default)]
+    pub auth_identity: Option<StewardAuthIdentity>,
     #[serde(default = "default_true")]
     pub also_grant_project: bool,
     #[serde(default)]
@@ -2403,6 +2557,17 @@ pub enum RemoteForgeAction {
         active_only: bool,
         limit: u32,
     },
+    ListGitHubAppProfiles,
+    SaveGitHubAppProfile {
+        input: SaveForgeGitHubAppProfileInput,
+    },
+    DeleteGitHubAppProfile {
+        profile_id: String,
+    },
+    ResolveGitHubAppInstallation {
+        profile_id: String,
+        repo: ForgeRepoRef,
+    },
 }
 
 impl RemoteForgeAction {
@@ -2434,6 +2599,8 @@ impl RemoteForgeAction {
                 | Self::ListAutomationRuns { .. }
                 | Self::DraftChangeRequestDescription { .. }
                 | Self::ListStewardWorkflows { .. }
+                | Self::ListGitHubAppProfiles
+                | Self::ResolveGitHubAppInstallation { .. }
         )
     }
 

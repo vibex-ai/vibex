@@ -4,6 +4,7 @@ pub mod cli_runner;
 pub mod error;
 pub mod forgejo;
 pub mod github;
+pub mod github_app;
 pub mod gitlab;
 pub mod provider;
 pub mod rate_limit;
@@ -18,6 +19,10 @@ pub use cli_runner::{CliOutput, CliRequest, CliRunner, MockCliRunner, TokioCliRu
 pub use error::{ForgeError, ForgeResult};
 pub use forgejo::ForgejoForgeProvider;
 pub use github::{GhForgeProvider, MIN_GH_VERSION};
+pub use github_app::{
+    GitHubAppClient, GitHubAppInstallationInfo, GitHubAppMetadata, GitHubAppTokenCache,
+    MintedInstallationToken, decode_pem_rsa_key_pair, github_api_base_url, sign_github_app_jwt,
+};
 pub use gitlab::GlabForgeProvider;
 pub use provider::{
     ChangeRequestProvider, CiRunProvider, ForgeCallContext, ForgeProvider, ForgeRegistry,

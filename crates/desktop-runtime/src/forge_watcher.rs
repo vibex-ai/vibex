@@ -124,6 +124,7 @@ fn make_runtime_steward_dispatcher(
     bots: BotHandle,
     default_source_tag: &'static str,
 ) -> impl FnMut(StewardDispatchPayload) -> StewardDispatchFuture<'static> {
+    let forge = forge.for_steward();
     move |payload| {
         let bots = bots.clone();
         let forge = forge.clone();
@@ -617,6 +618,8 @@ async fn poll_steward_repos_inner<F>(
 where
     F: FnMut(StewardDispatchPayload) -> StewardDispatchFuture<'static>,
 {
+    let steward_forge = forge.for_steward();
+    let forge = &steward_forge;
     let mut report = RepoWatcherTickReport::default();
     let bindings = {
         let conn = open_database(forge.db_path())?;
@@ -626,7 +629,7 @@ where
     for raw_binding in bindings {
         let binding = resolve_effective_steward_binding(forge, &raw_binding);
 
-        if forge.is_rate_limited(&binding.repo.host, binding.account_login.as_deref()) {
+        if forge.is_rate_limited(&binding.repo.host, binding.effective_bot_actor_login()) {
             report.rate_limited = true;
             break;
         }
@@ -975,7 +978,7 @@ async fn poll_issues_stream(
                     &comment.body,
                     comment.op_marker.as_deref(),
                     &comment.author_login,
-                    binding.account_login.as_deref(),
+                    binding.effective_bot_actor_login(),
                 ) {
                     continue;
                 }
@@ -1213,7 +1216,7 @@ async fn poll_prs_stream(
                             &comment.body,
                             comment.op_marker.as_deref(),
                             &comment.author_login,
-                            binding.account_login.as_deref(),
+                            binding.effective_bot_actor_login(),
                         ) {
                             continue;
                         }
@@ -1986,6 +1989,7 @@ mod tests {
                 primary_project_id: None,
                 primary_workspace_id: None,
                 account_login: Some("steward-bot-acct".to_string()),
+                auth_identity: None,
                 also_grant_project: false,
                 policy: None,
                 poll_interval_secs: Some(15),
@@ -2247,6 +2251,7 @@ mod tests {
                 primary_project_id: None,
                 primary_workspace_id: None,
                 account_login: Some("peatboy".to_string()),
+                auth_identity: None,
                 also_grant_project: false,
                 policy: Some(policy),
                 poll_interval_secs: Some(30),
@@ -2479,6 +2484,7 @@ mod tests {
             primary_project_id: None,
             primary_workspace_id: None,
             account_login: None,
+            auth_identity: vibex_core::StewardAuthIdentity::InheritedCli,
             bot_id: BotId::new(),
             enabled: true,
             policy,

@@ -29,8 +29,8 @@ use vibex_core::{
     CiRunListQuery, CiTriageOutcome, CloseChangeRequestInput, CreateBotRequest,
     CreateChangeRequestInput, CreateIssueInput, CreateReleaseDraftInput, DispatchIssueToBotInput,
     DispatchWorkflowInput, DraftChangeRequestInput, ForgeAutomationRun, ForgeCapabilities,
-    ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary,
-    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeGitHubAppProfile, ForgeIssueDetail,
+    ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
     ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeStewardWorkflow,
     ForgeWorkflowDefinition, ForgeWorkflowRun, GitBranchCheckoutRequest, GitBranchCreateRequest,
     GitBranchDeleteRequest, GitBranchRenameRequest, GitBranchSummary, GitCommitDetail,
@@ -38,8 +38,9 @@ use vibex_core::{
     GitRemoteActionRequest, GitRemoteSummary, IssueListQuery, MergeChangeRequestInput,
     MergeCleanupStatus, MergeMethod, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
     RedactedLogTail, ReplyReviewThreadInput, RepoAutomationPolicy, RepoStewardBinding,
-    RerunCiInput, ReviewEvent, ReviewStrictness, RunAiPrReviewInput, SetIssueStateInput,
-    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput, TriageCiRunInput,
+    RerunCiInput, ReviewEvent, ReviewStrictness, RunAiPrReviewInput,
+    SaveForgeGitHubAppProfileInput, SetIssueStateInput, SetReviewThreadResolvedInput,
+    StewardAuthIdentity, SubmitReviewInput, TeardownPrPreviewInput, TriageCiRunInput,
     UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexSessionId, WorkspaceId,
     WorkspaceMode, unix_timestamp_ms,
 };
@@ -260,6 +261,11 @@ pub(crate) struct ForgeHubView {
     steward_active_worker_count: usize,
     steward_quota_resume_at_ms: Option<i64>,
     steward_bots: Vec<ForgeStewardBotOption>,
+    github_app_profiles: Vec<ForgeGitHubAppProfile>,
+    pending_steward_auth_identity: Option<StewardAuthIdentity>,
+    github_app_modal_open: bool,
+    github_app_saving: bool,
+    github_app_error: Option<String>,
     steward_loading: bool,
     steward_saving: bool,
     steward_repo_key: Option<String>,
@@ -397,6 +403,11 @@ impl ForgeHubView {
             steward_active_worker_count: 0,
             steward_quota_resume_at_ms: None,
             steward_bots: Vec::new(),
+            github_app_profiles: Vec::new(),
+            pending_steward_auth_identity: None,
+            github_app_modal_open: false,
+            github_app_saving: false,
+            github_app_error: None,
             steward_loading: false,
             steward_saving: false,
             steward_repo_key: None,
@@ -603,6 +614,10 @@ impl ForgeHubView {
         self.pending_fork_preview = None;
         self.dispatch_workflow_open = false;
         self.create_release_draft_open = false;
+        self.github_app_modal_open = false;
+        self.github_app_saving = false;
+        self.github_app_error = None;
+        self.pending_steward_auth_identity = None;
         self.active_preview = None;
         self.loading = false;
         self.refreshing = false;
@@ -678,6 +693,9 @@ impl ForgeHubView {
         self.selected_release_tag = None;
         self.selected_release_detail = None;
         self.create_release_draft_open = false;
+        self.github_app_modal_open = false;
+        self.github_app_error = None;
+        self.pending_steward_auth_identity = None;
         self.project_boards.clear();
         self.selected_board_id = None;
         self.is_git_repo = false;
@@ -1947,6 +1965,11 @@ impl ForgeHubView {
             steward_active_worker_count: self.steward_active_worker_count,
             steward_quota_resume_at_ms: self.steward_quota_resume_at_ms,
             steward_bots: self.steward_bots.clone(),
+            github_app_profiles: self.github_app_profiles.clone(),
+            pending_steward_auth_identity: self.pending_steward_auth_identity.clone(),
+            github_app_modal_open: self.github_app_modal_open,
+            github_app_saving: self.github_app_saving,
+            github_app_error: self.github_app_error.clone(),
             steward_loading: self.steward_loading,
             steward_saving: self.steward_saving,
             create_mode: self.create_mode,
@@ -2300,6 +2323,33 @@ impl ForgeHubView {
                 self.set_repo_steward_enabled(enabled, cx);
             }
             ForgeHubCommand::RefreshSteward => self.load_steward_state(true, cx),
+            ForgeHubCommand::OpenGitHubAppModal => {
+                self.github_app_modal_open = true;
+                self.github_app_error = None;
+                cx.notify();
+            }
+            ForgeHubCommand::CloseGitHubAppModal => {
+                if !self.github_app_saving {
+                    self.github_app_modal_open = false;
+                    self.github_app_error = None;
+                    cx.notify();
+                }
+            }
+            ForgeHubCommand::SaveGitHubAppProfile {
+                host,
+                app_id,
+                private_key_path,
+                private_key_pem,
+            } => self.save_github_app_profile(host, app_id, private_key_path, private_key_pem, cx),
+            ForgeHubCommand::DeleteGitHubAppProfile { profile_id } => {
+                self.delete_github_app_profile(profile_id, cx);
+            }
+            ForgeHubCommand::SelectStewardGitHubApp { profile_id } => {
+                self.select_steward_github_app(profile_id, cx);
+            }
+            ForgeHubCommand::SelectStewardInheritedCli => {
+                self.select_steward_inherited_cli(cx);
+            }
             ForgeHubCommand::AcceptStewardOffer { bot_id, offer_id } => {
                 self.accept_steward_offer(bot_id, offer_id, cx);
             }
@@ -2379,23 +2429,26 @@ impl ForgeHubView {
         cx.notify();
 
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let (stewards_res, runs_res, workflows_res, bots_res) = future::join4(
-                backend.forge().list_repo_stewards(),
-                backend
-                    .forge()
-                    .list_automation_runs(Some(repo_key.clone()), 50),
-                backend
-                    .forge()
-                    .list_steward_workflows(Some(repo_key.clone()), false, 30),
-                backend.bot().list_bots(false),
-            )
-            .await;
+            let (stewards_res, runs_res, workflows_res, bots_res, app_profiles_res) =
+                future::join5(
+                    backend.forge().list_repo_stewards(),
+                    backend
+                        .forge()
+                        .list_automation_runs(Some(repo_key.clone()), 50),
+                    backend
+                        .forge()
+                        .list_steward_workflows(Some(repo_key.clone()), false, 30),
+                    backend.bot().list_bots(false),
+                    backend.forge().list_github_app_profiles(),
+                )
+                .await;
 
             let binding = stewards_res
                 .ok()
                 .and_then(|list| list.into_iter().find(|b| b.repo_key == repo_key));
             let runs = runs_res.unwrap_or_default();
             let workflows = workflows_res.unwrap_or_default();
+            let app_profiles = app_profiles_res.unwrap_or_default();
 
             let (pending_offers, active_worker_count, quota_resume_at_ms) =
                 if let Some(ref bound) = binding {
@@ -2441,6 +2494,7 @@ impl ForgeHubView {
                 active_worker_count,
                 quota_resume_at_ms,
                 bots,
+                app_profiles,
             )
         });
 
@@ -2460,6 +2514,7 @@ impl ForgeHubView {
                     active_worker_count,
                     quota_resume_at_ms,
                     bots,
+                    app_profiles,
                 )) = outcome
                 {
                     view.steward_binding = binding;
@@ -2469,6 +2524,7 @@ impl ForgeHubView {
                     view.steward_active_worker_count = active_worker_count;
                     view.steward_quota_resume_at_ms = quota_resume_at_ms;
                     view.steward_bots = bots;
+                    view.github_app_profiles = app_profiles;
                 }
                 cx.notify();
             });
@@ -2533,6 +2589,7 @@ impl ForgeHubView {
         };
         let ws_id = self.workspace_id.clone();
         let account_login = self.readiness.as_ref().and_then(|r| r.active_login.clone());
+        let auth_identity = self.pending_steward_auth_identity.clone();
         let backend = self.backend.clone();
         self.steward_saving = true;
         self.error_message = None;
@@ -2566,6 +2623,7 @@ impl ForgeHubView {
                     primary_project_id,
                     primary_workspace_id: if also_grant_project { ws_id } else { None },
                     account_login,
+                    auth_identity,
                     also_grant_project,
                     policy: Some(policy),
                     poll_interval_secs: Some(poll_interval_secs),
@@ -2583,6 +2641,7 @@ impl ForgeHubView {
                 match outcome {
                     Ok(Ok(res)) => {
                         view.steward_binding = Some(res.binding);
+                        view.pending_steward_auth_identity = None;
                         let msg = if res.remote_only_mode {
                             locale::text(
                                 "Repo Steward saved (remote-only mode).",
@@ -2627,6 +2686,7 @@ impl ForgeHubView {
         };
         let ws_id = self.workspace_id.clone();
         let account_login = self.readiness.as_ref().and_then(|r| r.active_login.clone());
+        let auth_identity = self.pending_steward_auth_identity.clone();
         let backend = self.backend.clone();
         self.steward_saving = true;
         self.error_message = None;
@@ -2684,6 +2744,7 @@ impl ForgeHubView {
                     primary_project_id,
                     primary_workspace_id: if also_grant_project { ws_id } else { None },
                     account_login,
+                    auth_identity,
                     also_grant_project,
                     policy: Some(policy),
                     poll_interval_secs: Some(poll_interval_secs),
@@ -2702,6 +2763,7 @@ impl ForgeHubView {
                 match outcome {
                     Ok(Ok((bot_name, res))) => {
                         view.steward_binding = Some(res.binding);
+                        view.pending_steward_auth_identity = None;
                         let msg = crate::locale::text_filled(
                             "Created and assigned {name} as Repo Steward.",
                             "已创建并指派「{name}」为仓库管家。",
@@ -2748,10 +2810,332 @@ impl ForgeHubView {
                 match outcome {
                     Ok(Ok(_)) => {
                         view.steward_binding = None;
+                        view.pending_steward_auth_identity = None;
                         let msg = locale::text(
                             "Repo Steward unbound from this repository.",
                             "已解除当前仓库的管家绑定。",
                             "已解除目前儲存庫的管家綁定。",
+                        )
+                        .to_string();
+                        view.notice_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
+                            is_error: false,
+                        });
+                        view.load_steward_state(true, cx);
+                    }
+                    Ok(Err(message)) => view.error_message = Some(message),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn save_github_app_profile(
+        &mut self,
+        host: String,
+        app_id: u64,
+        private_key_path: Option<String>,
+        private_key_pem: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let verify_repo = self.repo.clone();
+        let existing_binding = self.steward_binding.clone();
+        let backend = self.backend.clone();
+        self.github_app_saving = true;
+        self.github_app_error = None;
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let saved = backend
+                .forge()
+                .save_github_app_profile(SaveForgeGitHubAppProfileInput {
+                    host,
+                    app_id,
+                    private_key_pem,
+                    private_key_path,
+                    verify_repo: verify_repo.clone(),
+                })
+                .await
+                .map_err(|err| err.message)?;
+
+            let mut updated_binding = None;
+            let pending_identity = if saved.installed_on_repo
+                && let Some(installation_id) = saved.installation_id
+            {
+                let identity = StewardAuthIdentity::GitHubApp {
+                    app_profile_id: saved.profile.id.clone(),
+                    installation_id,
+                    bot_login: saved.profile.bot_login.clone(),
+                    bot_user_id: saved.profile.bot_user_id,
+                };
+                if let Some(binding) = existing_binding {
+                    let res = backend
+                        .forge()
+                        .bind_repo_steward(BindRepoStewardInput {
+                            repo: binding.repo,
+                            bot_id: binding.bot_id,
+                            primary_project_id: binding.primary_project_id.clone(),
+                            primary_workspace_id: binding.primary_workspace_id,
+                            account_login: binding.account_login,
+                            auth_identity: Some(identity.clone()),
+                            also_grant_project: binding.primary_project_id.is_some(),
+                            policy: Some(binding.policy),
+                            poll_interval_secs: Some(binding.poll_interval_secs),
+                            daily_budget_micro_usd: binding.daily_budget_micro_usd,
+                            max_concurrent_workers: Some(binding.max_concurrent_workers),
+                        })
+                        .await
+                        .map_err(|err| err.message)?;
+                    updated_binding = Some(res.binding);
+                    None
+                } else {
+                    Some(identity)
+                }
+            } else {
+                None
+            };
+
+            let profiles = backend
+                .forge()
+                .list_github_app_profiles()
+                .await
+                .unwrap_or_default();
+            Ok::<_, String>((saved, profiles, updated_binding, pending_identity))
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.github_app_saving = false;
+                match outcome {
+                    Ok(Ok((saved, profiles, updated_binding, pending_identity))) => {
+                        view.github_app_profiles = profiles;
+                        view.github_app_modal_open = false;
+                        view.github_app_error = None;
+                        if let Some(binding) = updated_binding {
+                            view.steward_binding = Some(binding);
+                            view.pending_steward_auth_identity = None;
+                        } else if let Some(identity) = pending_identity {
+                            view.pending_steward_auth_identity = Some(identity);
+                        }
+                        let msg = if saved.installed_on_repo {
+                            locale::text_filled(
+                                "Connected GitHub App {bot} for Repo Steward.",
+                                "已连接 GitHub App {bot} 作为仓库管家执行身份。",
+                                "已連接 GitHub App {bot} 作為倉庫管家執行身份。",
+                                &[("bot", saved.profile.bot_login)],
+                            )
+                        } else {
+                            let repo_name = view
+                                .repo
+                                .as_ref()
+                                .map(|r| r.full_name())
+                                .unwrap_or_default();
+                            locale::text_filled(
+                                "Saved {bot}, but it is not installed on {repo} yet. Install the App on GitHub then click it to activate.",
+                                "已保存 {bot}，但尚未安装到 {repo}。请先在 GitHub 安装该 App 后再点击切换。",
+                                "已儲存 {bot}，但尚未安裝至 {repo}。請先於 GitHub 安裝該 App 後再點擊切換。",
+                                &[("bot", saved.profile.bot_login), ("repo", repo_name)],
+                            )
+                        };
+                        view.notice_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
+                            is_error: false,
+                        });
+                        view.load_steward_state(true, cx);
+                    }
+                    Ok(Err(message)) => {
+                        view.github_app_error = Some(message);
+                    }
+                    Err(err) => {
+                        view.github_app_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn select_steward_github_app(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let existing_binding = self.steward_binding.clone();
+        let backend = self.backend.clone();
+        self.steward_saving = true;
+        self.error_message = None;
+        self.notice_message = None;
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let resolved = backend
+                .forge()
+                .resolve_github_app_installation(profile_id, repo)
+                .await
+                .map_err(|err| err.message)?;
+            let identity = StewardAuthIdentity::GitHubApp {
+                app_profile_id: resolved.profile.id.clone(),
+                installation_id: resolved.installation_id,
+                bot_login: resolved.profile.bot_login.clone(),
+                bot_user_id: resolved.profile.bot_user_id,
+            };
+            let updated_binding = if let Some(binding) = existing_binding {
+                let res = backend
+                    .forge()
+                    .bind_repo_steward(BindRepoStewardInput {
+                        repo: binding.repo,
+                        bot_id: binding.bot_id,
+                        primary_project_id: binding.primary_project_id.clone(),
+                        primary_workspace_id: binding.primary_workspace_id,
+                        account_login: binding.account_login,
+                        auth_identity: Some(identity.clone()),
+                        also_grant_project: binding.primary_project_id.is_some(),
+                        policy: Some(binding.policy),
+                        poll_interval_secs: Some(binding.poll_interval_secs),
+                        daily_budget_micro_usd: binding.daily_budget_micro_usd,
+                        max_concurrent_workers: Some(binding.max_concurrent_workers),
+                    })
+                    .await
+                    .map_err(|err| err.message)?;
+                Some(res.binding)
+            } else {
+                None
+            };
+            Ok::<_, String>((resolved.profile.bot_login, identity, updated_binding))
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.steward_saving = false;
+                match outcome {
+                    Ok(Ok((bot_login, identity, updated_binding))) => {
+                        if let Some(binding) = updated_binding {
+                            view.steward_binding = Some(binding);
+                            view.pending_steward_auth_identity = None;
+                        } else {
+                            view.pending_steward_auth_identity = Some(identity);
+                        }
+                        let msg = locale::text_filled(
+                            "Repo Steward execution identity switched to {bot}.",
+                            "仓库管家执行身份已切换为 {bot}。",
+                            "倉庫管家執行身份已切換為 {bot}。",
+                            &[("bot", bot_login)],
+                        );
+                        view.notice_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
+                            is_error: false,
+                        });
+                    }
+                    Ok(Err(message)) => view.error_message = Some(message),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn select_steward_inherited_cli(&mut self, cx: &mut Context<Self>) {
+        self.pending_steward_auth_identity = None;
+        let Some(binding) = self.steward_binding.clone() else {
+            cx.notify();
+            return;
+        };
+        if !binding.auth_identity.is_github_app() {
+            cx.notify();
+            return;
+        }
+        let backend = self.backend.clone();
+        self.steward_saving = true;
+        self.error_message = None;
+        self.notice_message = None;
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .forge()
+                .bind_repo_steward(BindRepoStewardInput {
+                    repo: binding.repo,
+                    bot_id: binding.bot_id,
+                    primary_project_id: binding.primary_project_id.clone(),
+                    primary_workspace_id: binding.primary_workspace_id,
+                    account_login: binding.account_login,
+                    auth_identity: Some(StewardAuthIdentity::InheritedCli),
+                    also_grant_project: binding.primary_project_id.is_some(),
+                    policy: Some(binding.policy),
+                    poll_interval_secs: Some(binding.poll_interval_secs),
+                    daily_budget_micro_usd: binding.daily_budget_micro_usd,
+                    max_concurrent_workers: Some(binding.max_concurrent_workers),
+                })
+                .await
+                .map_err(|err| err.message)
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.steward_saving = false;
+                match outcome {
+                    Ok(Ok(res)) => {
+                        view.steward_binding = Some(res.binding);
+                        let msg = locale::text(
+                            "Repo Steward switched back to personal gh CLI.",
+                            "仓库管家已切回个人 gh CLI 身份。",
+                            "倉庫管家已切回個人 gh CLI 身份。",
+                        )
+                        .to_string();
+                        view.notice_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
+                            is_error: false,
+                        });
+                    }
+                    Ok(Err(message)) => view.error_message = Some(message),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn delete_github_app_profile(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        self.steward_saving = true;
+        self.error_message = None;
+        self.notice_message = None;
+        cx.notify();
+
+        let target_id = profile_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .forge()
+                .delete_github_app_profile(profile_id)
+                .await
+                .map_err(|err| err.message)
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.steward_saving = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        if view
+                            .pending_steward_auth_identity
+                            .as_ref()
+                            .and_then(StewardAuthIdentity::app_profile_id)
+                            == Some(target_id.as_str())
+                        {
+                            view.pending_steward_auth_identity = None;
+                        }
+                        let msg = locale::text(
+                            "Removed GitHub App profile.",
+                            "已移除 GitHub App 配置。",
+                            "已移除 GitHub App 設定。",
                         )
                         .to_string();
                         view.notice_message = Some(msg.clone());
@@ -5907,7 +6291,15 @@ impl Render for ForgeHubView {
                     if event.keystroke.key != "escape" {
                         return;
                     }
-                    let dismissed = if this.create_release_draft_open {
+                    let dismissed = if this.github_app_modal_open {
+                        if !this.github_app_saving {
+                            this.github_app_modal_open = false;
+                            this.github_app_error = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if this.create_release_draft_open {
                         this.create_release_draft_open = false;
                         true
                     } else if this.dispatch_workflow_open {

@@ -11609,6 +11609,33 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
         self.forge_rpc(vibex_core::RemoteForgeAction::DraftChangeRequestDescription { input })
     }
 
+    fn list_github_app_profiles(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeGitHubAppProfile>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListGitHubAppProfiles)
+    }
+
+    fn save_github_app_profile(
+        &self,
+        input: vibex_core::SaveForgeGitHubAppProfileInput,
+    ) -> BackendFuture<'_, vibex_core::SaveForgeGitHubAppProfileOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::SaveGitHubAppProfile { input })
+    }
+
+    fn delete_github_app_profile(&self, profile_id: String) -> BackendFuture<'_, bool> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DeleteGitHubAppProfile { profile_id })
+    }
+
+    fn resolve_github_app_installation(
+        &self,
+        profile_id: String,
+        repo: vibex_core::ForgeRepoRef,
+    ) -> BackendFuture<'_, vibex_core::ResolveGitHubAppInstallationOutcome> {
+        self.forge_rpc(
+            vibex_core::RemoteForgeAction::ResolveGitHubAppInstallation { profile_id, repo },
+        )
+    }
+
     fn list_steward_workflows(
         &self,
         repo_key: Option<String>,

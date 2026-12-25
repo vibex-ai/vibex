@@ -928,7 +928,7 @@ pub fn translate_github_webhook(
                 body,
                 None,
                 author,
-                binding.account_login.as_deref(),
+                binding.effective_bot_actor_login(),
             ) {
                 return out;
             }
@@ -1078,7 +1078,7 @@ pub fn translate_github_webhook(
                 body,
                 None,
                 author,
-                binding.account_login.as_deref(),
+                binding.effective_bot_actor_login(),
             ) || !review_comment_allowed_by_policy(binding, author)
             {
                 return out;
@@ -1126,7 +1126,7 @@ pub fn translate_github_webhook(
                 body,
                 None,
                 author,
-                binding.account_login.as_deref(),
+                binding.effective_bot_actor_login(),
             ) || !review_comment_allowed_by_policy(binding, author)
             {
                 return out;
@@ -1423,7 +1423,7 @@ pub fn translate_gitlab_webhook(
                 body,
                 None,
                 author,
-                binding.account_login.as_deref(),
+                binding.effective_bot_actor_login(),
             ) {
                 return out;
             }
@@ -1581,6 +1581,7 @@ mod tests {
             primary_project_id: None,
             primary_workspace_id: None,
             account_login: Some("vibex-bot".to_string()),
+            auth_identity: vibex_core::StewardAuthIdentity::InheritedCli,
             bot_id: BotId::new(),
             enabled: true,
             policy: RepoAutomationPolicy::default(),

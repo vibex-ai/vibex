@@ -157,6 +157,7 @@ impl ImAgentPort for AgentManagerImPort {
         input: MergeChangeRequestInput,
     ) -> VibexResult<ForgeActionReceipt> {
         self.forge
+            .for_steward()
             .merge_change_request(idempotency_key, input)
             .await
     }
@@ -166,7 +167,10 @@ impl ImAgentPort for AgentManagerImPort {
         idempotency_key: &str,
         input: PostCommentInput,
     ) -> VibexResult<ForgeActionReceipt> {
-        self.forge.post_comment(idempotency_key, input).await
+        self.forge
+            .for_steward()
+            .post_comment(idempotency_key, input)
+            .await
     }
 
     async fn execute_forge_cleanup_decision(

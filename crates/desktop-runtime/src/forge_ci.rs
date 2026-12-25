@@ -807,6 +807,7 @@ mod tests {
                 primary_project_id: None,
                 primary_workspace_id: None,
                 account_login: Some("peatboy".to_string()),
+                auth_identity: None,
                 also_grant_project: false,
                 policy: Some(policy),
                 poll_interval_secs: Some(60),
@@ -1082,6 +1083,7 @@ mod tests {
                 primary_project_id: Some(project.id),
                 primary_workspace_id: Some(workspace.id),
                 account_login: Some("peatboy".to_string()),
+                auth_identity: None,
                 also_grant_project: false,
                 policy: Some(RepoAutomationPolicy {
                     ci_triage_and_rerun_flake: AutomationRuleMode::Auto,

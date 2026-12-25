@@ -224,6 +224,10 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let release_title_draft = signal(String::new());
     let release_notes_draft = signal(String::new());
     let release_prerelease_draft = signal(false);
+    let github_app_host_draft = signal("github.com".to_string());
+    let github_app_id_draft = signal(String::new());
+    let github_app_pem_path_draft = signal(String::new());
+    let github_app_pem_draft = signal(String::new());
 
     let last_workspace_id = stored(Option::<vibex_core::WorkspaceId>::None);
     let last_pr = stored(Option::<u64>::None);
@@ -234,6 +238,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let last_create_mode = stored(CreateComposerMode::None);
     let last_dispatch_open = stored(false);
     let last_release_draft_open = stored(false);
+    let last_github_app_modal_open = stored(false);
     let last_drafted_pr_rev = stored(0_u64);
     let last_steward_sync = stored((
         Option::<String>::None,
@@ -356,6 +361,21 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             release_title_draft.set(String::new());
             release_notes_draft.set(String::new());
             release_prerelease_draft.set(false);
+        }
+        let github_app_open = snap_ref.github_app_modal_open;
+        let prev_github_app_open =
+            last_github_app_modal_open.with(|slot| std::mem::replace(slot, github_app_open));
+        if github_app_open && !prev_github_app_open {
+            let default_host = snap_ref
+                .repo
+                .as_ref()
+                .map(|r| r.host.clone())
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| "github.com".to_string());
+            github_app_host_draft.set(default_host);
+            github_app_id_draft.set(String::new());
+            github_app_pem_path_draft.set(String::new());
+            github_app_pem_draft.set(String::new());
         }
     });
 
@@ -710,6 +730,17 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                 release_title_draft,
                 release_notes_draft,
                 release_prerelease_draft,
+            ));
+        }
+        if snap.github_app_modal_open {
+            stack = stack.child(overlays::render_github_app_modal(
+                &snap,
+                theme,
+                b_overlays.clone(),
+                github_app_host_draft,
+                github_app_id_draft,
+                github_app_pem_path_draft,
+                github_app_pem_draft,
             ));
         }
         stack.into_element()
