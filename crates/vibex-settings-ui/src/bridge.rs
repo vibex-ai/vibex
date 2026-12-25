@@ -13,15 +13,16 @@ use vibex_core::{
     IntelligentUiMode,
 };
 use vibex_desktop_model::{
-    AppearanceUiState, BackgroundImageFit, BrowserSearchEngine, BrowserStartPage, BrowserUiState,
-    CloseBehavior, ComposerQueueSendMode, ComputerPanelMode, ComputerUiState,
-    DesktopBehaviorUiState, DeveloperUiState, EditorAutosaveMode, HelperAiSource, HelperAiUiState,
-    LocaleMode, MessageSendKey, NetworkProxyMode, NetworkProxyUiState, NewSessionLocation,
-    PhoneLivePreviewRoute, PhoneUiState, PreviewWindowMode, ReasoningDisplayMode,
-    ReasoningExpansionMode, RepoHubDefaultTab, SessionContentWidthMode, SessionUiState,
-    SidebarHierarchyMode, SidebarModeTabOrder, SpeechAcceleration, SpeechSttSource, SpeechUiState,
-    StartupDestination, TerminalOpenMode, TerminalPreferencesUiState, TerminalWorkingDirectory,
-    ThemeMode, UpdateChannelPreference, WorkbenchUiState, WorkspaceStateScope,
+    AppearanceUiState, BackgroundImageFit, BrowserLinkOpenMode, BrowserSearchEngine,
+    BrowserStartPage, BrowserUiState, CloseBehavior, ComposerQueueSendMode, ComputerPanelMode,
+    ComputerUiState, DesktopBehaviorUiState, DeveloperUiState, EditorAutosaveMode, HelperAiSource,
+    HelperAiUiState, LocaleMode, MessageSendKey, NetworkProxyMode, NetworkProxyUiState,
+    NewSessionLocation, PhoneLivePreviewRoute, PhoneUiState, PreviewWindowMode,
+    ReasoningDisplayMode, ReasoningExpansionMode, RepoHubDefaultTab, SessionContentWidthMode,
+    SessionUiState, SidebarHierarchyMode, SidebarModeTabOrder, SpeechAcceleration, SpeechSttSource,
+    SpeechUiState, StartupDestination, TerminalOpenMode, TerminalPreferencesUiState,
+    TerminalWorkingDirectory, ThemeMode, UpdateChannelPreference, WorkbenchUiState,
+    WorkspaceStateScope,
 };
 
 use crate::theme::{SettingsThemePalette, ThemeRgba};
@@ -1398,6 +1399,7 @@ pub enum SettingsCommand {
     SetTerminalWorkingDirectory(TerminalWorkingDirectory),
 
     // Browser
+    SetBrowserLinkOpenMode(BrowserLinkOpenMode),
     SetBrowserStartPage(BrowserStartPage),
     SetBrowserStartPageUrl(String),
     SetBrowserSearchEngine(BrowserSearchEngine),

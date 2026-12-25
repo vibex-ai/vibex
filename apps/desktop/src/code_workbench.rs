@@ -9083,6 +9083,7 @@ impl CodeWorkbench {
             self.pending_error = Some("Terminal session is no longer available".into());
             return false;
         };
+        let workbench = cx.entity().downgrade();
         self.terminal_surfaces.insert(
             terminal_id.as_str().to_string(),
             cx.new(|cx| {
@@ -9093,6 +9094,13 @@ impl CodeWorkbench {
                     window,
                     cx,
                 )
+                .with_open_url_handler(move |url, window, cx| {
+                    workbench
+                        .update(cx, |workbench, cx| {
+                            workbench.open_web_link(url.to_string(), window, cx)
+                        })
+                        .unwrap_or(false)
+                })
             }),
         );
         self.sync_terminal_surface_activity(cx);
@@ -9937,7 +9945,9 @@ impl CodeWorkbench {
             .on_click(move |_, window, cx| {
                 let origin = opened.clone();
                 let _ = workbench.update(cx, |workbench, cx| {
-                    workbench.open_browser(Some(origin), window, cx);
+                    if !workbench.open_web_link(origin.clone(), window, cx) {
+                        workbench.open_web_external(origin, cx);
+                    }
                 });
             }),
             cx,
@@ -10699,18 +10709,25 @@ impl CodeWorkbench {
         cx.notify();
     }
 
-    /// Opens an `http`/`https` address in the embedded browser.
+    /// Opens an `http`/`https` address in the embedded browser when browser
+    /// preferences allow it.
     ///
-    /// Returns `false` when this workbench cannot host a page — no transport, or
-    /// no workspace — so the caller can fall back to the system browser instead
-    /// of losing the click.
+    /// Returns `false` when the user chose the local default app, or when this
+    /// workbench cannot host a page (no transport or no workspace), so the
+    /// caller can open the link in the local default app instead.
     pub(crate) fn open_web_link(
         &mut self,
         url: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.browser_transport.is_none() || self.workspace.is_none() {
+        if !self
+            .browser_preferences
+            .link_open_mode
+            .uses_embedded_browser()
+            || self.browser_transport.is_none()
+            || self.workspace.is_none()
+        {
             return false;
         }
         self.open_browser(Some(url), window, cx);
@@ -42046,6 +42063,61 @@ mod tests {
                 "a web page is not a project file"
             );
         });
+    }
+
+    #[gpui::test]
+    fn a_web_link_skips_the_embedded_browser_when_configured_for_system_default(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let transport = std::sync::Arc::new(IdleBrowserTransport::default());
+        let urls = transport.created_urls.clone();
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_preview_visible(true, cx);
+            workbench.set_browser_transport(Some(transport), cx);
+            workbench.set_browser_preferences(
+                BrowserUiState {
+                    link_open_mode: vibex_desktop_model::BrowserLinkOpenMode::SystemDefault,
+                    ..BrowserUiState::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let opened_in_embedded = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_web_link("https://example.com/docs".to_string(), window, cx)
+        });
+        cx.run_until_parked();
+
+        assert!(
+            !opened_in_embedded,
+            "system-default mode must decline embedded-browser handling"
+        );
+        assert!(
+            urls.lock().unwrap().is_empty(),
+            "no embedded browser tab should be created when system-default mode is active"
+        );
+
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_browser_preferences(
+                BrowserUiState {
+                    link_open_mode: vibex_desktop_model::BrowserLinkOpenMode::EmbeddedBrowser,
+                    ..BrowserUiState::default()
+                },
+                cx,
+            );
+        });
+        let opened_after_switch = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_web_link("https://example.com/docs".to_string(), window, cx)
+        });
+        cx.run_until_parked();
+
+        assert!(opened_after_switch);
+        assert_eq!(
+            urls.lock().unwrap().clone(),
+            vec![Some("https://example.com/docs".to_string())]
+        );
     }
 
     // The address bar searches with the engine the settings chose, and a change

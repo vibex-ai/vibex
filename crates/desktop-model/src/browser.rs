@@ -111,10 +111,39 @@ impl BrowserSearchEngine {
     }
 }
 
+/// Where web links (`http://` / `https://`) clicked in Vibex open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserLinkOpenMode {
+    /// Open web links in Vibex's embedded browser panel, falling back to the
+    /// local default application when the panel cannot host a page.
+    #[default]
+    EmbeddedBrowser,
+    /// Open web links directly in the local operating system's default
+    /// application.
+    SystemDefault,
+}
+
+impl BrowserLinkOpenMode {
+    /// Whether web links prefer the embedded browser over the local default
+    /// application.
+    pub const fn uses_embedded_browser(self) -> bool {
+        matches!(self, Self::EmbeddedBrowser)
+    }
+
+    /// Whether web links open directly in the local default application.
+    pub const fn uses_system_default(self) -> bool {
+        matches!(self, Self::SystemDefault)
+    }
+}
+
 /// Persisted browser panel preferences.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserUiState {
+    /// Where web links (`http://` / `https://`) clicked in Vibex open.
+    #[serde(default)]
+    pub link_open_mode: BrowserLinkOpenMode,
     #[serde(default)]
     pub start_page: BrowserStartPage,
     /// Used when `start_page` is [`BrowserStartPage::Custom`].
@@ -244,6 +273,9 @@ mod tests {
     #[test]
     fn a_fresh_state_opens_google_and_searches_with_google() {
         let state = BrowserUiState::default();
+        assert_eq!(state.link_open_mode, BrowserLinkOpenMode::EmbeddedBrowser);
+        assert!(state.link_open_mode.uses_embedded_browser());
+        assert!(!state.link_open_mode.uses_system_default());
         assert_eq!(state.resolved_start_page(), "https://www.google.com/");
         assert_eq!(
             state.resolved_search_url(),
@@ -397,6 +429,7 @@ mod tests {
     #[test]
     fn browser_preferences_round_trip_through_json() {
         let state = BrowserUiState {
+            link_open_mode: BrowserLinkOpenMode::SystemDefault,
             start_page: BrowserStartPage::Baidu,
             start_page_url: "https://example.com/".to_string(),
             search_engine: BrowserSearchEngine::DuckDuckGo,
@@ -406,10 +439,13 @@ mod tests {
             capture_quality: BrowserCaptureQuality::High,
             downloads_enabled: true,
         };
+        assert!(!state.link_open_mode.uses_embedded_browser());
+        assert!(state.link_open_mode.uses_system_default());
         let encoded = serde_json::to_value(&state).expect("the preferences serialize");
         assert_eq!(
             encoded,
             serde_json::json!({
+                "linkOpenMode": "system_default",
                 "startPage": "baidu",
                 "startPageUrl": "https://example.com/",
                 "searchEngine": "duck_duck_go",

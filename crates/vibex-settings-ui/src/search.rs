@@ -628,6 +628,32 @@ pub fn settings_search_candidates_with_visibility(
         // Browser
         SettingsSearchCandidate {
             section: SettingsSection::Browser,
+            title: t("Open web links in", "网页链接打开方式", "網頁連結開啟方式"),
+            description: t(
+                "Open web links in the embedded browser or local default app",
+                "切换使用内置浏览器或本地默认应用打开网页地址",
+                "切換使用內建瀏覽器或本機預設應用開啟網頁網址",
+            ),
+            keywords: &[
+                "browser",
+                "link",
+                "url",
+                "web",
+                "open",
+                "external",
+                "default app",
+                "system",
+                "内置浏览器",
+                "默认应用",
+                "网页",
+                "网址",
+                "地址",
+                "链接",
+                "外部浏览器",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Browser,
             title: t("Start page", "起始页", "起始頁"),
             description: t(
                 "Default page opened for new browser tabs",

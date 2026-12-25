@@ -215,21 +215,21 @@ use vibex_desktop_model::{
     AgentOrderEntry, AgentOrdering, AgentPlanProjection, AgentSortStrategy,
     BACKGROUND_IMAGE_EXTENSIONS, BACKGROUND_IMAGE_MAX_BLUR_PERCENT,
     BACKGROUND_IMAGE_MAX_DIM_PERCENT, BACKGROUND_IMAGE_MIN_BLUR_PERCENT,
-    BACKGROUND_IMAGE_MIN_DIM_PERCENT, BackgroundImageFit, BrowserSearchEngine, BrowserStartPage,
-    BrowserUiState, CloseBehavior, ComposerAttachment, ComposerQueueCommand, ComposerQueueEntry,
-    ComposerQueueSendMode, ComposerSuggestionSelection, ComposerTrigger, ComputerPanelMode,
-    ComputerUiState, DesktopBehaviorUiState, DesktopUiStateV1, EditorAutosaveMode, GitSelectionKey,
-    LocaleMode, MessageSendKey, NavigationHistory, NetworkProxyMode, NetworkProxyUiState,
-    NewSessionLocation, NewSessionProjectTicket, NewSessionSubmissionStage, NewSessionTransport,
-    NewSessionWorkspaceState, Pane, PaneLayout, PaneTree, PhoneUiState, PredictedSessionInput,
-    PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode,
-    ReasoningExpansionMode, RepoHubDefaultTab, RuntimeCascadeChoice, RuntimeCascadeProjection,
-    RuntimeModelFavorite, SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
-    SUBAGENT_NESTING_LIMIT, SessionContentWidthMode, SessionGroupSplitPosition,
-    SessionGroupUiState, SessionUiState, SidebarHierarchyMode, SidebarModeTabOrder,
-    SidebarMutationOutcome, SidebarMutationRejection, SidebarOrganizationItem,
-    SidebarOrganizationScope, SidebarOrganizationState, SidebarOrganizationView,
-    SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
+    BACKGROUND_IMAGE_MIN_DIM_PERCENT, BackgroundImageFit, BrowserLinkOpenMode, BrowserSearchEngine,
+    BrowserStartPage, BrowserUiState, CloseBehavior, ComposerAttachment, ComposerQueueCommand,
+    ComposerQueueEntry, ComposerQueueSendMode, ComposerSuggestionSelection, ComposerTrigger,
+    ComputerPanelMode, ComputerUiState, DesktopBehaviorUiState, DesktopUiStateV1,
+    EditorAutosaveMode, GitSelectionKey, LocaleMode, MessageSendKey, NavigationHistory,
+    NetworkProxyMode, NetworkProxyUiState, NewSessionLocation, NewSessionProjectTicket,
+    NewSessionSubmissionStage, NewSessionTransport, NewSessionWorkspaceState, Pane, PaneLayout,
+    PaneTree, PhoneUiState, PredictedSessionInput, PreviewWindowMode,
+    RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode, ReasoningExpansionMode,
+    RepoHubDefaultTab, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
+    SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS, SUBAGENT_NESTING_LIMIT,
+    SessionContentWidthMode, SessionGroupSplitPosition, SessionGroupUiState, SessionUiState,
+    SidebarHierarchyMode, SidebarModeTabOrder, SidebarMutationOutcome, SidebarMutationRejection,
+    SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
+    SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
     SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope, SidebarScheduledSend,
     SidebarSessionSort, SidebarState, SidebarTopNavItem, SidebarTopNavMoveAction, SidebarUiState,
     SidebarWorkspaceProjection, StartupDestination, SubagentCardFacts, TerminalOpenMode,
@@ -18553,6 +18553,7 @@ impl VibexWorkbench {
             .clone()
             .unwrap_or_else(|| crate::theme::default_mono_font_family().to_string());
         let code_font_size = ui_state.appearance.code_font.size;
+        let initial_browser_preferences = ui_state.browser.clone();
         let initial_repo_hub_git_card = ui_state.workbench.repo_hub_git_branch_card;
         let initial_repo_hub_default_tab =
             repo_hub_tab_from_default(ui_state.workbench.repo_hub_default_tab);
@@ -18575,6 +18576,7 @@ impl VibexWorkbench {
                 cx,
             );
             workbench.right_rail_mode = restored_right_rail_mode;
+            workbench.set_browser_preferences(initial_browser_preferences, cx);
             workbench.set_repo_hub_enabled(initial_repo_hub_git_card, cx);
             workbench
         });
@@ -63602,6 +63604,7 @@ impl VibexWorkbench {
             .filter(|session| session.workspace_id == terminal.workspace_id)
             .map(|session| std::path::PathBuf::from(&session.workspace_root))
             .unwrap_or_else(|| std::path::PathBuf::from(&terminal.cwd));
+        let workbench = cx.entity().downgrade();
         let surface = self
             .composer_terminal_surfaces
             .entry(terminal_id)
@@ -63614,6 +63617,13 @@ impl VibexWorkbench {
                         window,
                         cx,
                     )
+                    .with_open_url_handler(move |url, window, cx| {
+                        workbench
+                            .update(cx, |this, cx| {
+                                this.try_open_web_link_in_embedded_browser(url, window, cx)
+                            })
+                            .unwrap_or(false)
+                    })
                 })
             })
             .clone();
@@ -64111,19 +64121,21 @@ impl VibexWorkbench {
         self.open_workspace_reference_in_tab(&path, window, cx);
     }
 
-    /// Opens a web address where the reader already is.
+    /// Opens a web address according to the configured Browser preference.
     ///
-    /// The embedded browser is part of this window, so a link in a conversation
-    /// opens in it rather than pulling the reader out to another application.
-    /// The system browser stays the fallback for a project whose runtime has no
-    /// panel to show the page in.
+    /// In embedded-browser mode, a link opens in this window's panel and falls
+    /// back to the local default application when the panel cannot host a page.
+    /// In system-default mode, the link goes directly to the local default
+    /// application.
     fn open_web_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let opened = self.code_workbench.update(cx, |workbench, cx| {
-            workbench.open_web_link(url.to_string(), window, cx)
-        });
-        if opened {
-            self.reveal_code_preview(cx);
-            return;
+        if self.ui_state.browser.link_open_mode.uses_embedded_browser() {
+            let opened = self.code_workbench.update(cx, |workbench, cx| {
+                workbench.open_web_link(url.to_string(), window, cx)
+            });
+            if opened {
+                self.reveal_code_preview(cx);
+                return;
+            }
         }
         if let Err(error) = validate_external_open_url(url)
             .and_then(|validated| crate::platform::open_external_url(&validated.url))
@@ -79683,6 +79695,36 @@ impl VibexWorkbench {
         self.ui_state.terminal_preferences.shell = (!shell.is_empty()).then_some(shell);
         self.queue_ui_state();
         cx.notify();
+    }
+
+    fn try_open_web_link_in_embedded_browser(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.ui_state.browser.link_open_mode.uses_embedded_browser() {
+            return false;
+        }
+        let opened = self.code_workbench.update(cx, |workbench, cx| {
+            workbench.open_web_link(url.to_string(), window, cx)
+        });
+        if opened {
+            self.reveal_code_preview(cx);
+        }
+        opened
+    }
+
+    fn set_browser_link_open_mode(
+        &mut self,
+        link_open_mode: BrowserLinkOpenMode,
+        cx: &mut Context<Self>,
+    ) {
+        let next = BrowserUiState {
+            link_open_mode,
+            ..self.ui_state.browser.clone()
+        };
+        self.apply_browser_preferences(next, cx);
     }
 
     fn set_browser_start_page(&mut self, start_page: BrowserStartPage, cx: &mut Context<Self>) {
@@ -107544,10 +107586,13 @@ impl VibexWorkbench {
         );
 
         if let Some(url) = single_external_url(&selection.text) {
+            let open_entity = entity.clone();
             menu = menu.item(
                 PopupMenuItem::new(locale::text("Open Link", "打开链接", "開啟連結")).on_click(
-                    move |_, _, cx| {
-                        cx.open_url(&url);
+                    move |_, window, cx| {
+                        let _ = open_entity.update(cx, |this, cx| {
+                            this.open_web_link(&url, window, cx);
+                        });
                     },
                 ),
             );
@@ -119278,6 +119323,7 @@ impl VibexWorkbench {
                 updated_at_ms: surface_session.updated_at_ms,
                 closed_at_ms: None,
             };
+            let workbench = cx.entity().downgrade();
             let surface = cx.new(|cx| {
                 TerminalSurface::from_session_shared_session_with_transport(
                     transport,
@@ -119286,6 +119332,13 @@ impl VibexWorkbench {
                     window,
                     cx,
                 )
+                .with_open_url_handler(move |url, window, cx| {
+                    workbench
+                        .update(cx, |this, cx| {
+                            this.try_open_web_link_in_embedded_browser(url, window, cx)
+                        })
+                        .unwrap_or(false)
+                })
             });
             entry.insert(surface);
         }
@@ -136342,6 +136395,17 @@ impl FoundationSettings {
             .unwrap_or(false)
     }
 
+    fn set_browser_link_open_mode(
+        &mut self,
+        link_open_mode: BrowserLinkOpenMode,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.set_browser_link_open_mode(link_open_mode, cx)
+        });
+        cx.notify();
+    }
+
     fn set_browser_start_page(&mut self, start_page: BrowserStartPage, cx: &mut Context<Self>) {
         let _ = self
             .workbench
@@ -140351,6 +140415,9 @@ impl FoundationSettings {
             }
 
             // Browser
+            SettingsCommand::SetBrowserLinkOpenMode(mode) => {
+                self.set_browser_link_open_mode(mode, cx);
+            }
             SettingsCommand::SetBrowserStartPage(page) => {
                 self.set_browser_start_page(page, cx);
             }
@@ -172917,8 +172984,11 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("pub fn render_computer_page("))
             .map(|(body, _)| body)
             .expect("the NSH browser settings page should remain inspectable");
+        assert!(page.contains("BrowserLinkOpenMode::EmbeddedBrowser"));
+        assert!(page.contains("BrowserLinkOpenMode::SystemDefault"));
         assert!(page.contains("BrowserStartPage::Custom"));
         assert!(page.contains("BrowserSearchEngine::Custom"));
+        assert!(page.contains("SettingsCommand::SetBrowserLinkOpenMode("));
         assert!(page.contains("SettingsCommand::SetBrowserStartPage("));
         assert!(page.contains("SettingsCommand::SetBrowserSearchEngine("));
         assert!(
@@ -172933,6 +173003,7 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\nimpl Render for FoundationSettings"))
             .map(|(body, _)| body)
             .expect("the NSH command handler should remain inspectable");
+        assert!(handler.contains("self.set_browser_link_open_mode("));
         assert!(handler.contains("self.set_browser_start_page("));
         assert!(handler.contains("self.set_browser_search_engine("));
         assert!(handler.contains("self.set_browser_start_page_url("));
@@ -172942,9 +173013,18 @@ mod tests {
             settings_section_for_query("搜索引擎"),
             Some(SettingsSection::Browser)
         );
+        assert_eq!(
+            settings_section_for_query("网页链接"),
+            Some(SettingsSection::Browser)
+        );
         let english = locale::strings(locale::ResolvedLocale::En);
         assert!(
             settings_search_candidates_for_query("start page", english)
+                .iter()
+                .any(|candidate| candidate.section == SettingsSection::Browser)
+        );
+        assert!(
+            settings_search_candidates_for_query("default app", english)
                 .iter()
                 .any(|candidate| candidate.section == SettingsSection::Browser)
         );

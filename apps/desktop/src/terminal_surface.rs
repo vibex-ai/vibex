@@ -292,6 +292,8 @@ struct TerminalScrollbarGeometry {
     thumb: Bounds<Pixels>,
 }
 
+type TerminalOpenUrlHandler = Arc<dyn Fn(&str, &mut Window, &mut App) -> bool>;
+
 pub struct TerminalSurface {
     transport: Arc<dyn TerminalTransport>,
     background: BackgroundExecutor,
@@ -309,6 +311,7 @@ pub struct TerminalSurface {
     selection_anchor: Option<TerminalGridPoint>,
     selection_text: Option<String>,
     active_hyperlink: Option<String>,
+    open_url_handler: Option<TerminalOpenUrlHandler>,
     /// The detected link under the pointer: its row and the columns it covers.
     ///
     /// Kept so the paint pass can underline it. `OSC 8` links already carry
@@ -670,6 +673,7 @@ impl TerminalSurface {
             selection_anchor: None,
             selection_text: None,
             active_hyperlink: None,
+            open_url_handler: None,
             hovered_link: None,
             row_links: std::cell::RefCell::new(None),
             scrollbar_drag: false,
@@ -1917,11 +1921,23 @@ impl TerminalSurface {
         }
     }
 
+    /// Intercepts validated hyperlink activations before falling back to the
+    /// local default application. Returning `true` indicates the host handled
+    /// opening the URL (for example in the embedded browser).
+    pub fn with_open_url_handler(
+        mut self,
+        handler: impl Fn(&str, &mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.open_url_handler = Some(Arc::new(handler));
+        self
+    }
+
     fn on_cell_mouse_up(
         &mut self,
         point: TerminalGridPoint,
         hyperlink: Option<String>,
         event: &MouseUpEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let modes = self
@@ -1942,7 +1958,7 @@ impl TerminalSurface {
             let link = hyperlink.or_else(|| self.link_at(point).map(|link| link.url));
             if event.modifiers.secondary(cx) && link.is_some() {
                 self.active_hyperlink = link;
-                self.open_hyperlink(cx);
+                self.open_hyperlink(window, cx);
             } else if self.selection_anchor == Some(point) {
                 self.active_hyperlink = link;
             }
@@ -2376,7 +2392,7 @@ impl TerminalSurface {
         }
     }
 
-    fn open_hyperlink(&mut self, cx: &mut Context<Self>) {
+    fn open_hyperlink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(url) = self.active_hyperlink.clone() else {
             return;
         };
@@ -2389,6 +2405,14 @@ impl TerminalSurface {
                 return;
             }
         };
+        if let Some(handler) = self.open_url_handler.clone()
+            && handler(&url, window, cx)
+        {
+            self.note = "Link opened in embedded browser".into();
+            self.last_error_code = None;
+            cx.notify();
+            return;
+        }
         match spawn_external_url(&url) {
             Ok(mut child) => {
                 std::thread::spawn(move || {
@@ -2587,7 +2611,9 @@ impl TerminalSurface {
                                 .compact()
                                 .icon(IconName::ExternalLink)
                                 .tooltip(locale::text("Open link", "打开链接", "開啟連結"))
-                                .on_click(cx.listener(|this, _, _, cx| this.open_hyperlink(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_hyperlink(window, cx)
+                                })),
                         )
                     })
                     .child(
@@ -2765,7 +2791,7 @@ impl TerminalSurface {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
                     if this.scrollbar_drag {
                         this.end_scrollbar_drag();
                         return;
@@ -2779,7 +2805,7 @@ impl TerminalSurface {
                         .and_then(|index| this.tabs.get(index))
                         .and_then(|tab| tab.frame.cell(point))
                         .and_then(|cell| cell.hyperlink.clone());
-                    this.on_cell_mouse_up(point, hyperlink, event, cx);
+                    this.on_cell_mouse_up(point, hyperlink, event, window, cx);
                 }),
             )
             // The whole grid is one element: cells are painted by hand instead of

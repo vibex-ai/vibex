@@ -6,8 +6,9 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use vibex_core::{BrowserCaptureQuality, ComputerApprovalPolicy};
 use vibex_desktop_model::{
-    BrowserSearchEngine, BrowserStartPage, ComputerPanelMode, PhoneLivePreviewRoute,
-    SpeechAcceleration, SpeechSttSource, TerminalOpenMode, TerminalWorkingDirectory,
+    BrowserLinkOpenMode, BrowserSearchEngine, BrowserStartPage, ComputerPanelMode,
+    PhoneLivePreviewRoute, SpeechAcceleration, SpeechSttSource, TerminalOpenMode,
+    TerminalWorkingDirectory,
 };
 
 use crate::{
@@ -237,6 +238,61 @@ pub fn render_browser_page(
     let search_is_custom =
         computed(move || snap_sig.get().browser.search_engine == BrowserSearchEngine::Custom);
 
+    let b_link_row = bridge.clone();
+    let link_open_mode_row = dynamic(move || {
+        let snap = snap_sig.get();
+        let stacked = stacked_sig.get();
+        let link_idx = match snap.browser.link_open_mode {
+            BrowserLinkOpenMode::EmbeddedBrowser => 0,
+            BrowserLinkOpenMode::SystemDefault => 1,
+        };
+        let b_link = b_link_row.clone();
+        let link_title = locale.tr("Open web links in", "网页链接打开方式", "網頁連結開啟方式");
+        setting_row(
+            link_title,
+            Some(
+                locale
+                    .tr(
+                        "Choose whether web links in conversations, previews, and terminals open in the embedded browser or your local default app.",
+                        "设置对话、文档预览与终端中的网页链接使用内置浏览器打开，或交由本地默认应用打开。",
+                        "設定對話、文件預覽與終端機中的網頁連結使用內建瀏覽器開啟，或交由本機預設應用程式開啟。",
+                    )
+                    .to_string(),
+            ),
+            segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr(
+                        "Embedded browser",
+                        "内置浏览器",
+                        "內建瀏覽器",
+                    )),
+                    SegmentItem::text(locale.tr(
+                        "Local default app",
+                        "本地默认应用",
+                        "本機預設應用",
+                    )),
+                ],
+                link_idx,
+                true,
+                30.0,
+                false,
+                theme,
+                move |idx| {
+                    let mode = if idx == 0 {
+                        BrowserLinkOpenMode::EmbeddedBrowser
+                    } else {
+                        BrowserLinkOpenMode::SystemDefault
+                    };
+                    b_link.send(SettingsCommand::SetBrowserLinkOpenMode(mode));
+                },
+            ),
+            stacked,
+            is_highlighted(signals, link_title),
+            theme,
+        )
+    })
+    .into_element();
+
     let b_sp_row = bridge.clone();
     let start_page_row = dynamic(move || {
         let snap = snap_sig.get();
@@ -450,6 +506,7 @@ pub fn render_browser_page(
         None,
         None,
         vec![
+            link_open_mode_row,
             start_page_row,
             start_custom_block,
             search_engine_row,
