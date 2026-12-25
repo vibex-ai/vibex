@@ -43924,7 +43924,7 @@
       "version": "3.09",
       "licenses": [
         {
-          "expression": "Zlib"
+          "expression": "Zlib AND CPL-1.0"
         }
       ],
       "hashes": [
@@ -43950,11 +43950,15 @@
         },
         {
           "name": "vibex:selected-license",
-          "value": "Zlib"
+          "value": "(Zlib AND CPL-1.0)"
         },
         {
           "name": "vibex:distribution-role",
-          "value": "embedded Windows installer runtime using only the zlib compression module"
+          "value": "embedded Windows installer runtime using the /SOLID lzma compression module"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "NSIS 3.09 COPYING licenses the installer stub under Zlib and the unmodified LZMA compression module under CPL-1.0 with an explicit linking exception (Igor Pavlov and Amir Szekely) permitting linking without subjecting linked code to CPL-1.0."
         }
       ]
     },

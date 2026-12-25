@@ -202,6 +202,10 @@ function validatePackaging() {
     "the PATH helper edits HKCU, so the NSIS installer must stay currentUser"
   );
   assert(
+    windowsConfig.includes('compression = "lzma"'),
+    "the Windows NSIS installer must use lzma compression"
+  );
+  assert(
     source("scripts/build-channel.mjs").includes('"vibex-installer-env"'),
     "the channel build does not build the Windows PATH helper"
   );

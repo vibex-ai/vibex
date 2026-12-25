@@ -43,6 +43,10 @@
       "rationale": "Permissive data license used by the webpki-root-certs trust anchors in the ACP/reqwest platform-verifier graph."
     },
     {
+      "id": "CPL-1.0",
+      "rationale": "Approved solely for the unmodified NSIS 3.09 LZMA compression module embedded in the Windows installer stub under NSIS COPYING's linking exception; the stub is a standalone self-extracting installer wrapper and is not linked into Vibex binaries."
+    },
+    {
       "id": "FTL",
       "rationale": "PDFium FreeType runtime license; binary distributions retain the required acknowledgement and disclaimer."
     },
@@ -378,10 +382,11 @@
       "platforms": [
         "windows"
       ],
-      "licenseExpression": "Zlib",
+      "licenseExpression": "Zlib AND CPL-1.0",
       "source": "https://github.com/tauri-apps/binary-releases/releases/tag/nsis-3.9",
       "sha256": "f5dc52eef1f3884230520199bac6f36b82d643d86b003ce51bd24b05c6ba7c91",
-      "distribution": "embedded Windows installer runtime using only the zlib compression module"
+      "licenseEvidence": "NSIS 3.09 COPYING licenses the installer stub under Zlib and the unmodified LZMA compression module under CPL-1.0 with an explicit linking exception (Igor Pavlov and Amir Szekely) permitting linking without subjecting linked code to CPL-1.0.",
+      "distribution": "embedded Windows installer runtime using the /SOLID lzma compression module"
     },
     {
       "id": "nsis-application-id",

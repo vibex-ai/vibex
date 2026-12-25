@@ -106,6 +106,13 @@ embeds the other product's assets.
   complete is an error, never an empty value to write back.
 - The installer stays `installMode = "currentUser"` because the helper edits
   `HKCU`. A per-machine installer would need a separate implementation.
+- The NSIS configuration sets `compression = "lzma"` (`SetCompressor /SOLID
+  "lzma"`) so the Windows installer compresses large static Rust/GPUI binaries
+  and deduplicates shared runtime code across `vibex-desktop.exe` and
+  `vibex.exe`, mirroring Linux deb's xz compression. The unmodified NSIS 3.09
+  LZMA module's licensing terms (CPL-1.0 with NSIS COPYING's linking exception)
+  are tracked in `docs/licenses/desktop-policy.json`, and `pnpm check:release`
+  enforces `compression = "lzma"`.
 - `scripts/build-channel.mjs` builds the helper for Windows targets and
   `scripts/package-desktop-release.mjs` adds it to the generated Packager
   config. `pnpm check:release` rejects a template that reintroduces

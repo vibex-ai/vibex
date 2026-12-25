@@ -59,7 +59,9 @@ files = { "packaging/dev.vibex.desktop.preview.desktop" = "/usr/share/applicatio
 
 [nsis]
 installMode = "currentUser"
-compression = "zlib"
+# Solid LZMA matches Linux deb's xz compression for large Rust/GPUI binaries
+# and deduplicates shared runtime code across vibex-desktop.exe and vibex.exe.
+compression = "lzma"
 # The vendored template adds the install directory to the user PATH on install
 # and removes it on uninstall; see the header comment in the file for the two
 # differences from cargo-packager's own template.
