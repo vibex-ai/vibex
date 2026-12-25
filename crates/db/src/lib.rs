@@ -3373,6 +3373,12 @@ impl SessionRepository {
                     AND archived_at_ms IS NOT NULL
                     AND NOT EXISTS (
                         SELECT 1
+                        FROM bot_sessions bs
+                        WHERE bs.session_id = agent_sessions.session_id
+                          AND bs.kind = 'standby_topic'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
                         FROM session_ownership_edges
                         WHERE session_ownership_edges.child_session_id = agent_sessions.session_id
                     )
@@ -3411,6 +3417,12 @@ impl SessionRepository {
                     FROM agent_sessions
                     WHERE deleted_at_ms IS NULL
                         AND archived_at_ms IS NOT NULL
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM bot_sessions bs
+                            WHERE bs.session_id = agent_sessions.session_id
+                              AND bs.kind = 'standby_topic'
+                        )
                         AND NOT EXISTS (
                             SELECT 1
                             FROM session_ownership_edges
@@ -9430,11 +9442,28 @@ impl TimelineRepository {
         session: &AgentSession,
         items: &[TimelineAppend],
     ) -> VibexResult<Vec<TimelineItem>> {
+        Self::insert_session_with_bot_link_and_append_many(conn, session, None, items)
+    }
+
+    /// Atomically inserts `session`, an optional `bot_sessions` link (for
+    /// example a hidden `BotSessionKind::StandbyTopic` row that must never be
+    /// observable as an unlinked root session), and initial timeline items in
+    /// one SQLite transaction.
+    pub fn insert_session_with_bot_link_and_append_many(
+        conn: &mut Connection,
+        session: &AgentSession,
+        bot_link: Option<&vibex_core::BotSessionLink>,
+        items: &[TimelineAppend],
+    ) -> VibexResult<Vec<TimelineItem>> {
         let tx = conn.transaction().map_err(storage_err(
             "session_transaction_failed",
             "failed to start session transaction",
         ))?;
         SessionRepository::insert(&tx, session)?;
+        if let Some(link) = bot_link {
+            debug_assert_eq!(link.session_id, session.id);
+            BotSessionRepository::link(&tx, link)?;
+        }
 
         let mut appended = Vec::with_capacity(items.len());
         for item in items {

@@ -5720,4 +5720,154 @@ mod tests {
         assert_eq!(still_canceled.status, BotWaitStatus::Canceled);
         assert_eq!(still_canceled.trigger["headSha"], "sha_orig");
     }
+
+    #[test]
+    fn standby_topic_excluded_from_archived_pages_and_inserted_atomically_with_link() {
+        let mut conn = migrated_conn();
+        let (_project, workspace) = crate::WorkspaceRepository::ensure(
+            &conn,
+            "~/tmp/vibex-db-standby-archived-atomic-test",
+            vibex_core::WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let mut bot = sample_bot("standby-archived-atomic-bot");
+        bot.home_workspace_id = workspace.id.clone();
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        let now = unix_timestamp_ms();
+        let make_session = |title: &str, archived_at_ms: Option<i64>| vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: title.to_string(),
+            project_id: workspace.project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        // 1. Atomic session + standby link commit keeps the row invisible from the first moment.
+        let live_standby = make_session("Atomic Live Standby", None);
+        let live_standby_link = BotSessionLink {
+            bot_id: bot.id.clone(),
+            session_id: live_standby.id.clone(),
+            kind: BotSessionKind::StandbyTopic,
+            external_ref: Some("fp-live".to_string()),
+            is_home: false,
+            created_at_ms: now,
+        };
+        crate::TimelineRepository::insert_session_with_bot_link_and_append_many(
+            &mut conn,
+            &live_standby,
+            Some(&live_standby_link),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            BotSessionRepository::get_by_session(&conn, &live_standby.id)
+                .unwrap()
+                .map(|link| link.kind),
+            Some(BotSessionKind::StandbyTopic)
+        );
+        assert!(
+            crate::SessionRepository::list(&conn, true)
+                .unwrap()
+                .iter()
+                .all(|s| s.id != live_standby.id)
+        );
+        assert!(
+            crate::SessionRepository::list_root_sessions(&conn, true)
+                .unwrap()
+                .iter()
+                .all(|s| s.id != live_standby.id)
+        );
+
+        // 2. If linking fails (e.g. bot deleted concurrently), the transaction rolls back
+        //    so no unlinked orphan row leaks into agent_sessions.
+        let orphan_standby = make_session("Rollback Standby", None);
+        let missing_bot_link = BotSessionLink {
+            bot_id: BotId::new(),
+            session_id: orphan_standby.id.clone(),
+            kind: BotSessionKind::StandbyTopic,
+            external_ref: Some("fp-missing-bot".to_string()),
+            is_home: false,
+            created_at_ms: now,
+        };
+        assert!(
+            crate::TimelineRepository::insert_session_with_bot_link_and_append_many(
+                &mut conn,
+                &orphan_standby,
+                Some(&missing_bot_link),
+                &[],
+            )
+            .is_err(),
+            "linking against a missing bot_id must fail"
+        );
+        assert!(
+            crate::SessionRepository::get(&conn, &orphan_standby.id)
+                .unwrap()
+                .is_none(),
+            "failed bot_link insert must roll back the agent_sessions insert atomically"
+        );
+
+        // 3. Archived standby_topic rows are excluded from list_archived_page (both count and rows)
+        //    and list_archived, while archived normal and Bot home sessions remain visible.
+        let archived_normal = make_session("Archived Project Session", Some(now - 300));
+        let archived_bot_home = make_session("Archived Bot Home", Some(now - 200));
+        let archived_standby = make_session("Archived Hidden Standby", Some(now - 100));
+        crate::SessionRepository::insert(&conn, &archived_normal).unwrap();
+        crate::TimelineRepository::insert_session_with_bot_link_and_append_many(
+            &mut conn,
+            &archived_bot_home,
+            Some(&BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: archived_bot_home.id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: false,
+                created_at_ms: now - 200,
+            }),
+            &[],
+        )
+        .unwrap();
+        crate::TimelineRepository::insert_session_with_bot_link_and_append_many(
+            &mut conn,
+            &archived_standby,
+            Some(&BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: archived_standby.id.clone(),
+                kind: BotSessionKind::StandbyTopic,
+                external_ref: Some("fp-archived".to_string()),
+                is_home: false,
+                created_at_ms: now - 100,
+            }),
+            &[],
+        )
+        .unwrap();
+
+        let page = crate::SessionRepository::list_archived_page(&conn, 50, 0).unwrap();
+        assert_eq!(
+            page.total_count, 2,
+            "archived standby_topic must not be counted in list_archived_page total_count"
+        );
+        assert!(!page.has_more);
+        let page_ids: std::collections::BTreeSet<_> =
+            page.sessions.iter().map(|s| s.id.clone()).collect();
+        assert!(!page_ids.contains(&archived_standby.id));
+        assert!(page_ids.contains(&archived_normal.id));
+        assert!(page_ids.contains(&archived_bot_home.id));
+
+        let listed = crate::SessionRepository::list_archived(&conn, 50).unwrap();
+        assert!(listed.iter().all(|s| s.id != archived_standby.id));
+        assert_eq!(listed.len(), 2);
+    }
 }

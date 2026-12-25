@@ -2176,6 +2176,7 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
             title_lock,
+            None,
         )
         .await
     }
@@ -2200,6 +2201,7 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
             InitialTitleLock::LockIfProvided,
+            None,
         )
         .await
     }
@@ -2221,6 +2223,7 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
             InitialTitleLock::LockIfProvided,
+            None,
         )
         .await
     }
@@ -2239,6 +2242,7 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
             InitialTitleLock::LockIfProvided,
+            None,
         )
         .await
     }
@@ -2264,6 +2268,7 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Owned,
             InitialTitleLock::LockIfProvided,
+            None,
         )
         .await
     }
@@ -2284,6 +2289,31 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Owned,
             InitialTitleLock::Unlocked,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::create_owned_session_with_id_unlocked_title`], and writes
+    /// `bot_link` in the same SQLite transaction as the `agent_sessions` row so
+    /// hidden `standby_topic` sessions are never observable as unlinked roots
+    /// during deferred runtime initialization.
+    pub async fn create_owned_session_with_id_unlocked_title_and_bot_link(
+        &self,
+        request: CreateAgentSessionRequest,
+        session_id: VibexSessionId,
+        bot_link: vibex_core::BotSessionLink,
+    ) -> VibexResult<AgentSession> {
+        self.create_session_with_timeline_and_materialization(
+            request,
+            Vec::new(),
+            |_| {},
+            InitialRuntimeMaterialization::Deferred,
+            Some(session_id),
+            SessionForkOrigin::default(),
+            SessionCreationAnnouncement::Owned,
+            InitialTitleLock::Unlocked,
+            Some(bot_link),
         )
         .await
     }
@@ -2307,6 +2337,7 @@ impl AgentManager {
             fork,
             SessionCreationAnnouncement::Committed,
             InitialTitleLock::LockIfProvided,
+            None,
         )
         .await
     }
@@ -2322,6 +2353,7 @@ impl AgentManager {
         fork: SessionForkOrigin,
         announcement: SessionCreationAnnouncement,
         title_lock: InitialTitleLock,
+        initial_bot_link: Option<vibex_core::BotSessionLink>,
     ) -> VibexResult<AgentSession>
     where
         F: FnOnce(AgentSession) + Send,
@@ -2478,9 +2510,18 @@ impl AgentManager {
                 ));
             }
         }
-        let copied_items = TimelineRepository::insert_session_and_append_many(
+        if let Some(link) = initial_bot_link.as_ref()
+            && link.session_id != session.id
+        {
+            return Err(VibexError::validation(
+                "bot_session_link_session_mismatch",
+                "initial bot session link does not match created session id",
+            ));
+        }
+        let copied_items = TimelineRepository::insert_session_with_bot_link_and_append_many(
             &mut conn,
             &session,
+            initial_bot_link.as_ref(),
             &initial_timeline,
         )?;
         if let Some(parent_session_id) = side_chat_parent_session_id.as_ref() {

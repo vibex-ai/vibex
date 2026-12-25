@@ -365,27 +365,39 @@ impl AgentAuthContextRepository {
         Ok(())
     }
 
-    /// Returns every logical session whose desired/effective selection or
-    /// historical binding references this account context. The query exposes
-    /// only Vibex session ids; native ids and credential state stay private.
+    /// Returns every visible logical session whose desired/effective selection
+    /// or historical binding references this account context. Hidden Bot
+    /// `standby_topic` pre-warm rows are excluded so background standby
+    /// allocation/eviction never skews account impact counts or logout guards.
+    /// The query exposes only Vibex session ids; native ids and credential
+    /// state stay private.
     pub fn referencing_session_ids(
         conn: &Connection,
         auth_context_id: &AgentAuthContextId,
     ) -> VibexResult<Vec<VibexSessionId>> {
         let mut statement = conn
             .prepare(
-                "SELECT session_id FROM session_runtime_bindings
-                 WHERE auth_source_kind = 'agent_account' AND auth_source_id = ?1
-                 UNION
-                 SELECT session_id FROM agent_sessions
-                 WHERE (
-                    json_extract(desired_runtime_selection_json, '$.authSource.kind') = 'agent_account'
-                    AND json_extract(desired_runtime_selection_json, '$.authSource.authContextId') = ?1
-                 ) OR (
-                    json_extract(effective_runtime_selection_json, '$.authSource.kind') = 'agent_account'
-                    AND json_extract(effective_runtime_selection_json, '$.authSource.authContextId') = ?1
+                "SELECT refs.session_id
+                 FROM (
+                     SELECT session_id FROM session_runtime_bindings
+                     WHERE auth_source_kind = 'agent_account' AND auth_source_id = ?1
+                     UNION
+                     SELECT session_id FROM agent_sessions
+                     WHERE (
+                        json_extract(desired_runtime_selection_json, '$.authSource.kind') = 'agent_account'
+                        AND json_extract(desired_runtime_selection_json, '$.authSource.authContextId') = ?1
+                     ) OR (
+                        json_extract(effective_runtime_selection_json, '$.authSource.kind') = 'agent_account'
+                        AND json_extract(effective_runtime_selection_json, '$.authSource.authContextId') = ?1
+                     )
+                 ) AS refs
+                 WHERE NOT EXISTS (
+                     SELECT 1
+                     FROM bot_sessions bs
+                     WHERE bs.session_id = refs.session_id
+                       AND bs.kind = 'standby_topic'
                  )
-                 ORDER BY session_id ASC",
+                 ORDER BY refs.session_id ASC",
             )
             .map_err(storage_err(
                 "agent_auth_context_impact_query_failed",
@@ -1599,6 +1611,199 @@ mod tests {
             .unwrap()
             .as_deref(),
             Some("legacy_upgrade")
+        );
+    }
+
+    #[test]
+    fn referencing_session_ids_excludes_hidden_bot_standby_topics() {
+        let mut connection = migrated_connection();
+        let agent_id = AgentId::parse("codex").unwrap();
+        let context = AgentAuthContextRepository::ensure_default(&connection, &agent_id).unwrap();
+        let (_project, workspace) = crate::WorkspaceRepository::ensure(
+            &connection,
+            "~/tmp/vibex-auth-standby-filter-test",
+            vibex_core::WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let now = unix_timestamp_ms();
+        let bot_id = vibex_core::BotId::new();
+        let bot = vibex_core::BotRecord {
+            id: bot_id.clone(),
+            slug: "auth-standby-filter-bot".to_string(),
+            name: "Auth Standby Bot".to_string(),
+            description: String::new(),
+            template_id: None,
+            avatar: vibex_core::BotAvatar::default(),
+            reply_style: vibex_core::BotReplyStyle::Concise,
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: false,
+            default_runtime: None,
+            autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: Default::default(),
+            execution_policy: Default::default(),
+            allowed_project_ids: vec![workspace.project_id.clone()],
+            skill_project_ids: Vec::new(),
+            home_workspace_id: workspace.id.clone(),
+            home_session_id: None,
+            accepted_offers: Vec::new(),
+            memory_config: Default::default(),
+            look_around: Default::default(),
+            peer_link_preset: Default::default(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            archived_at_ms: None,
+        };
+        crate::BotRepository::insert(&connection, &bot).unwrap();
+
+        let make_session = |title: &str| vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: title.to_string(),
+            project_id: workspace.project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: agent_id.clone(),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        let visible_session = make_session("Visible Project Session");
+        let bot_home_session = make_session("Visible Bot Home");
+        let standby_by_selection = make_session("Hidden Standby Selection");
+        let standby_by_binding = make_session("Hidden Standby Binding");
+
+        for session in [
+            &visible_session,
+            &bot_home_session,
+            &standby_by_selection,
+            &standby_by_binding,
+        ] {
+            crate::SessionRepository::insert(&connection, session).unwrap();
+        }
+        crate::BotSessionRepository::link(
+            &connection,
+            &vibex_core::BotSessionLink {
+                bot_id: bot_id.clone(),
+                session_id: bot_home_session.id.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+        crate::BotSessionRepository::link(
+            &connection,
+            &vibex_core::BotSessionLink {
+                bot_id: bot_id.clone(),
+                session_id: standby_by_selection.id.clone(),
+                kind: vibex_core::BotSessionKind::StandbyTopic,
+                external_ref: Some("fp-sel".to_string()),
+                is_home: false,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+        crate::BotSessionRepository::link(
+            &connection,
+            &vibex_core::BotSessionLink {
+                bot_id: bot_id.clone(),
+                session_id: standby_by_binding.id.clone(),
+                kind: vibex_core::BotSessionKind::StandbyTopic,
+                external_ref: Some("fp-bind".to_string()),
+                is_home: false,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+
+        let selection_json =
+            serde_json::to_string(&vibex_core::SessionRuntimeSelection::agent_default(
+                agent_id.clone(),
+                context.id.clone(),
+            ))
+            .unwrap();
+        for sid in [&visible_session.id, &standby_by_selection.id] {
+            connection
+                .execute(
+                    "UPDATE agent_sessions
+                     SET desired_runtime_selection_json = ?2,
+                         effective_runtime_selection_json = ?2
+                     WHERE session_id = ?1",
+                    params![sid.as_str(), selection_json],
+                )
+                .unwrap();
+        }
+        for sid in [&bot_home_session.id, &standby_by_binding.id] {
+            crate::RuntimeBindingRepository::insert(
+                &connection,
+                &vibex_core::RuntimeBinding {
+                    binding_id: vibex_core::RuntimeBindingId::new(),
+                    session_id: sid.clone(),
+                    agent_id: agent_id.clone(),
+                    transport_kind: vibex_core::TransportKind::Acp,
+                    auth_source: vibex_core::RuntimeAuthSource::agent_account(context.id.clone()),
+                    auth_source_revision: context.revision,
+                    adapter_id: vibex_core::AcpAdapterId::parse("codex-acp").unwrap(),
+                    adapter_version: "1.0.0".to_string(),
+                    adapter_compatibility_identity: "codex-acp@v1".to_string(),
+                    native_session_id: Some(format!("native-{}", sid.as_str())),
+                    native_state_home_id: vibex_core::NativeStateHomeId::new(),
+                    provider_resume_identity: None,
+                    process_spawn_fingerprint: "fp-test".to_string(),
+                    session_runtime_config_state: Default::default(),
+                    capability_snapshot: None,
+                    restore_compatibility_key: None,
+                    last_context_sequence: 0,
+                    last_summary_sequence: 0,
+                    context_bridge_version: 0,
+                    activation_generation: 0,
+                    binding_state: vibex_core::BindingState::Current,
+                    created_by_switch_id: None,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                },
+            )
+            .unwrap();
+        }
+
+        let mut expected = vec![visible_session.id.clone(), bot_home_session.id.clone()];
+        expected.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(
+            AgentAuthContextRepository::referencing_session_ids(&connection, &context.id).unwrap(),
+            expected,
+            "referencing_session_ids must exclude hidden standby_topic rows from both selection and binding arms"
+        );
+
+        // Once a standby topic is atomically claimed into a visible direct topic,
+        // it immediately counts as a referencing session.
+        assert!(
+            crate::BotSessionRepository::claim_standby_topic(
+                &mut connection,
+                &bot_id,
+                &standby_by_selection.id,
+                "Claimed Topic",
+                true,
+                now + 100,
+            )
+            .unwrap()
+        );
+        expected.push(standby_by_selection.id.clone());
+        expected.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(
+            AgentAuthContextRepository::referencing_session_ids(&connection, &context.id).unwrap(),
+            expected
         );
     }
 }
