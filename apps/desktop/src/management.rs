@@ -10571,6 +10571,8 @@ fn agent_install_url(agent: &AgentSnapshotEntry) -> Option<&str> {
         Some("https://geminicli.com/")
     } else if has_token(&["goose"]) {
         Some("https://goose-docs.ai/docs/getting-started/installation")
+    } else if has_token(&["jcode"]) {
+        Some("https://jcode.sh")
     } else if has_token(&["qoder"]) {
         Some("https://qoder.com/zh/cli")
     } else if has_token(&["kiro"]) {

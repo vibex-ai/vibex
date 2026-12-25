@@ -310,6 +310,7 @@ fn classify_cli_install_method_from_path_str(raw: &str) -> Option<CliInstallMeth
         || normalized.contains("/.opencode/bin/")
         || normalized.contains("/.gemini/antigravity")
         || normalized.contains("/.cursor/")
+        || normalized.contains("/.jcode/")
         || normalized.contains("/.kimi/")
         || normalized.contains("/.codebuddy/")
         || normalized.contains("/.local/bin/")
@@ -350,6 +351,7 @@ pub(crate) fn push_extended_user_binary_candidates(
             &[".gemini", "antigravity", "bin"][..],
             &[".cargo", "bin"][..],
             &[".uv", "bin"][..],
+            &[".jcode", "builds", "current"][..],
             &[".kimi", "bin"][..],
             &[".codebuddy", "bin"][..],
             &[".cursor", "bin"][..],
@@ -1254,6 +1256,16 @@ mod tests {
                 None
             ),
             CliInstallMethod::VibexManaged
+        );
+        assert_eq!(
+            classify_cli_install_method(Path::new("/home/dev/.jcode/builds/current/jcode"), None),
+            CliInstallMethod::VendorScript
+        );
+        assert_eq!(
+            CliInstallMethod::VendorScript
+                .upgrade_command("jcode")
+                .as_deref(),
+            Some("jcode update")
         );
     }
 
