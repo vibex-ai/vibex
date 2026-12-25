@@ -5,8 +5,10 @@
 //! - `vibex-server peer remove <instance_id> [--json]`
 //! - `vibex-server peer pair [--permission ...] [--ttl-ms N] [--json]`
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use vibex_core::{
@@ -407,37 +409,181 @@ fn run_peer_remove(
     Ok(())
 }
 
+static PEER_CREDENTIAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn validate_peer_credential_ref(credential_ref: &str) -> Result<(), VibexError> {
+    let invalid = |reason: &str| {
+        VibexError::validation(
+            "server_peer_credential_ref_invalid",
+            format!("invalid peer credential reference: {reason}"),
+        )
+    };
+    if credential_ref.is_empty() || credential_ref.trim().is_empty() {
+        return Err(invalid("credential_ref cannot be empty"));
+    }
+    if matches!(credential_ref, "." | "..")
+        || credential_ref.contains('/')
+        || credential_ref.contains('\\')
+        || credential_ref.contains('\0')
+    {
+        return Err(invalid(
+            "credential_ref must be a single path-safe file name",
+        ));
+    }
+    let mut components = Path::new(credential_ref).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(invalid(
+            "credential_ref must be a single path-safe file name",
+        )),
+    }
+}
+
 pub(crate) fn write_peer_credential_file(
     home_dir: &Path,
     credential_ref: &str,
     cfg: &HeadlessPeerEndpointConfig,
 ) -> Result<PathBuf, VibexError> {
-    let peers_dir = home_dir.join("peers");
-    fs::create_dir_all(&peers_dir).map_err(|err| {
-        VibexError::storage(
-            "server_peer_dir_create_failed",
-            format!("failed to create {}: {err}", peers_dir.display()),
-        )
-    })?;
-    let path = peers_dir.join(format!("{credential_ref}.json"));
+    validate_peer_credential_ref(credential_ref)?;
+
     let body = serde_json::to_string_pretty(cfg).map_err(|err| {
         VibexError::storage(
             "server_peer_credential_encode_failed",
             format!("failed to serialize peer credentials: {err}"),
         )
     })?;
-    fs::write(&path, body).map_err(|err| {
-        VibexError::storage(
-            "server_peer_credential_write_failed",
-            format!("failed to write {}: {err}", path.display()),
-        )
-    })?;
+
+    let peers_dir = home_dir.join("peers");
+    if let Some(parent) = peers_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            VibexError::storage(
+                "server_peer_dir_create_failed",
+                format!("failed to create {}: {err}", peers_dir.display()),
+            )
+        })?;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&peers_dir).map_err(|err| {
+            VibexError::storage(
+                "server_peer_dir_create_failed",
+                format!("failed to create {}: {err}", peers_dir.display()),
+            )
+        })?;
+        fs::set_permissions(&peers_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            VibexError::storage(
+                "server_peer_dir_permissions_failed",
+                format!("failed to secure {}: {err}", peers_dir.display()),
+            )
+        })?;
     }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&peers_dir).map_err(|err| {
+            VibexError::storage(
+                "server_peer_dir_create_failed",
+                format!("failed to create {}: {err}", peers_dir.display()),
+            )
+        })?;
+    }
+
+    let path = peers_dir.join(format!("{credential_ref}.json"));
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = PEER_CREDENTIAL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = peers_dir.join(format!(".{credential_ref}.json.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(VibexError::storage(
+                            "server_peer_credential_permissions_failed",
+                            format!("failed to secure {}: {err}", tmp_path.display()),
+                        ));
+                    }
+                }
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "server_peer_credential_write_failed",
+                    format!(
+                        "failed to create temporary credential file {}: {err}",
+                        tmp_path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(VibexError::storage(
+            "server_peer_credential_write_failed",
+            format!(
+                "could not allocate unique temporary file for {}",
+                path.display()
+            ),
+        ));
+    };
+
+    let write_result = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VibexError::storage(
+            "server_peer_credential_write_failed",
+            format!("failed to write {}: {err}", path.display()),
+        ));
+    }
+
+    if let Err(err) = rename_replacing(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VibexError::storage(
+            "server_peer_credential_write_failed",
+            format!("failed to publish {}: {err}", path.display()),
+        ));
+    }
+
     Ok(path)
+}
+
+fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn upsert_peer_in_db(
@@ -478,11 +624,7 @@ fn remove_peer_in_db(
     let mut credential_removed = false;
     if let Some(record) = existing {
         let cred_ref = record.credential_ref.trim();
-        if !cred_ref.is_empty()
-            && !cred_ref.contains('/')
-            && !cred_ref.contains('\\')
-            && !cred_ref.contains("..")
-        {
+        if validate_peer_credential_ref(cred_ref).is_ok() {
             let path = config
                 .home_dir
                 .join("peers")
@@ -686,5 +828,134 @@ mod tests {
                 .expect("empty after remove")
                 .is_empty()
         );
+    }
+
+    fn sample_peer_endpoint_config(auth_token: &str) -> HeadlessPeerEndpointConfig {
+        HeadlessPeerEndpointConfig {
+            url: "https://peer-b.local:4242".to_string(),
+            auth: RemoteAuthProof {
+                device_id: DeviceId::new(),
+                auth_token: auth_token.to_string(),
+            },
+            client_type: Some(RemoteClientType::PeerRuntime),
+            identity_private_key: Some("priv_key_b64".to_string()),
+            expected_server_id: Some("srv_peer_b".to_string()),
+            expected_server_identity_public_key: Some("pub_key_b64".to_string()),
+            pinned_tls_certificate_der: None,
+            allow_insecure_local_dev: false,
+            relay: None,
+        }
+    }
+
+    #[test]
+    fn write_peer_credential_file_secures_dir_and_overwrites_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("home");
+        let peers_dir = home_dir.join("peers");
+
+        let first = sample_peer_endpoint_config("tok_initial");
+        let path = write_peer_credential_file(&home_dir, "peer-gpu-box", &first)
+            .expect("write initial cred");
+        assert_eq!(path, peers_dir.join("peer-gpu-box.json"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&peers_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            // Pre-existing permissive peers/ directory must also be tightened to 0700.
+            fs::set_permissions(&peers_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let updated = sample_peer_endpoint_config("tok_rotated");
+        let overwritten = write_peer_credential_file(&home_dir, "peer-gpu-box", &updated)
+            .expect("overwrite cred");
+        assert_eq!(overwritten, path);
+        let parsed: HeadlessPeerEndpointConfig =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed.auth.auth_token, "tok_rotated");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&peers_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let leftover_temps: Vec<_> = fs::read_dir(&peers_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "no temporary credential files should remain: {leftover_temps:?}"
+        );
+    }
+
+    #[test]
+    fn write_peer_credential_file_cleans_up_temp_file_on_publish_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("home");
+        let peers_dir = home_dir.join("peers");
+        let target_collision = peers_dir.join("peer-collision.json");
+        fs::create_dir_all(&target_collision).unwrap();
+
+        let cfg = sample_peer_endpoint_config("tok_secret");
+        let err = write_peer_credential_file(&home_dir, "peer-collision", &cfg)
+            .expect_err("rename over directory must fail");
+        assert_eq!(err.code, "server_peer_credential_write_failed");
+
+        let leftover_temps: Vec<_> = fs::read_dir(&peers_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "failed publish must clean up temp file: {leftover_temps:?}"
+        );
+    }
+
+    #[test]
+    fn write_peer_credential_file_rejects_invalid_and_traversal_refs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("home");
+        let cfg = sample_peer_endpoint_config("tok_secret");
+
+        for invalid_ref in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../outside",
+            "..\\outside",
+            "a/b",
+            "a\\b",
+            "peer\0bad",
+            "/etc/passwd",
+        ] {
+            let Err(err) = write_peer_credential_file(&home_dir, invalid_ref, &cfg) else {
+                panic!("expected rejection for {invalid_ref:?}");
+            };
+            assert_eq!(
+                err.code, "server_peer_credential_ref_invalid",
+                "unexpected error code for {invalid_ref:?}"
+            );
+        }
+        assert!(!dir.path().join("outside.json").exists());
+        assert!(!home_dir.join("outside.json").exists());
+        assert!(!home_dir.join("peers").exists());
     }
 }

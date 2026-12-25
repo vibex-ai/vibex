@@ -80,9 +80,18 @@ pub(crate) fn write_host_file_atomic(path: &Path, contents: &str) -> VibexResult
         "ACP write parent directory could not be created",
     ))?;
 
+    let existing_permissions = fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions());
+
     let temporary = host_temporary_path(path)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(permissions) = existing_permissions.as_ref() {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        options.mode(permissions.mode() & 0o777);
+    }
     let mut file = options.open(&temporary).map_err(host_fs_error(
         "acp_fs_write_create_failed",
         "ACP write temporary file could not be created",
@@ -92,6 +101,12 @@ pub(crate) fn write_host_file_atomic(path: &Path, contents: &str) -> VibexResult
             "acp_fs_write_failed",
             "ACP write could not be completed",
         ))?;
+        if let Some(permissions) = existing_permissions {
+            file.set_permissions(permissions).map_err(host_fs_error(
+                "acp_fs_write_permissions_failed",
+                "ACP write permissions could not be preserved",
+            ))?;
+        }
         file.sync_all().map_err(host_fs_error(
             "acp_fs_write_sync_failed",
             "ACP write could not be synchronized",
@@ -280,5 +295,54 @@ mod tests {
             "acp_fs_write_too_large"
         );
         assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwriting_existing_files_preserves_permissions_and_new_files_still_work() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        let script = root.join("deploy.sh");
+        fs::write(&script, "#!/bin/sh\necho old\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_host_file_atomic(&script, "#!/bin/sh\necho new\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            "#!/bin/sh\necho new\n"
+        );
+        assert_eq!(
+            fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let secret = root.join("secret.env");
+        fs::write(&secret, "TOKEN=old\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+
+        write_host_file_atomic(&secret, "TOKEN=new\n").unwrap();
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "TOKEN=new\n");
+        assert_eq!(
+            fs::metadata(&secret).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let fresh = root.join("brand-new.txt");
+        write_host_file_atomic(&fresh, "hello fresh").unwrap();
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "hello fresh");
+        let fresh_mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fresh_mode & 0o700, 0o600);
+        assert_eq!(fresh_mode & 0o111, 0);
+
+        assert!(fs::read_dir(root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".acp-tmp-")
+        }));
     }
 }

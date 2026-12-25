@@ -5,9 +5,10 @@
 //! and verifies the size and SHA-256 before the install step may upload it.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
@@ -135,6 +136,57 @@ pub async fn download_server_artifact_for_os(
     .await
 }
 
+fn shared_download_client() -> Result<&'static reqwest::Client, ArtifactError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+                .user_agent(concat!("Vibex/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| {
+            ArtifactError::new(
+                "ssh_artifact_http_client_failed",
+                format!("the download client could not be initialized: {error}"),
+            )
+        })
+}
+
+fn create_private_part_file(part: &Path) -> Result<File, ArtifactError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(part).map_err(|_| {
+        ArtifactError::new(
+            "ssh_artifact_io_failed",
+            "the server artifact cache file could not be created",
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .is_err()
+        {
+            drop(file);
+            let _ = fs::remove_file(part);
+            return Err(ArtifactError::new(
+                "ssh_artifact_io_failed",
+                "the server artifact cache file permissions could not be restricted",
+            ));
+        }
+    }
+    Ok(file)
+}
+
 /// [`download_server_artifact_for_os`] with the silence budget as an argument.
 ///
 /// Only the timeout differs, and it is a parameter so a test can watch the
@@ -182,27 +234,26 @@ async fn download_server_artifact_with_read_timeout(
         "{file_name}.{}.part",
         vibex_core::RequestId::new().as_str()
     ));
-    let client = reqwest::Client::builder()
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .read_timeout(read_timeout)
-        .user_agent(concat!("Vibex/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|error| {
-            ArtifactError::new(
-                "ssh_artifact_http_client_failed",
-                format!("the download client could not be initialized: {error}"),
-            )
-        })?;
-    let mut response = client
-        .get(artifact.url.clone())
-        .send()
-        .await
-        .map_err(|error| {
-            ArtifactError::retryable(
-                "ssh_artifact_download_failed",
-                format!("the server artifact download failed: {error}"),
-            )
-        })?;
+    let client = shared_download_client()?;
+    let mut response =
+        match tokio::time::timeout(read_timeout, client.get(artifact.url.clone()).send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                return Err(ArtifactError::retryable(
+                    "ssh_artifact_download_failed",
+                    format!("the server artifact download failed: {error}"),
+                ));
+            }
+            Err(_) => {
+                return Err(ArtifactError::retryable(
+                    "ssh_artifact_download_failed",
+                    format!(
+                        "the server artifact download timed out after {} ms waiting for response",
+                        read_timeout.as_millis()
+                    ),
+                ));
+            }
+        };
     if !response.status().is_success() {
         return Err(ArtifactError::retryable(
             "ssh_artifact_download_status",
@@ -221,24 +272,30 @@ async fn download_server_artifact_with_read_timeout(
         ));
     }
 
-    let mut file = File::create(&part).map_err(|_| {
-        ArtifactError::new(
-            "ssh_artifact_io_failed",
-            "the server artifact cache file could not be created",
-        )
-    })?;
+    let mut file = create_private_part_file(&part)?;
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
     loop {
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) => {
+        let chunk = match tokio::time::timeout(read_timeout, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
                 drop(file);
                 let _ = fs::remove_file(&part);
                 return Err(ArtifactError::retryable(
                     "ssh_artifact_download_failed",
                     format!("the server artifact download was interrupted: {error}"),
+                ));
+            }
+            Err(_) => {
+                drop(file);
+                let _ = fs::remove_file(&part);
+                return Err(ArtifactError::retryable(
+                    "ssh_artifact_download_failed",
+                    format!(
+                        "the server artifact download timed out after {} ms without data",
+                        read_timeout.as_millis()
+                    ),
                 ));
             }
         };
@@ -667,5 +724,150 @@ mod tests {
         assert_eq!(error.code, "ssh_artifact_download_failed");
         let remains = fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(remains, 0, "the partial file must not outlive the failure");
+    }
+
+    #[test]
+    fn shared_download_client_reuses_a_single_pooled_instance() {
+        let first = shared_download_client().unwrap();
+        let second = shared_download_client().unwrap();
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[tokio::test]
+    async fn downloaded_artifact_is_created_with_owner_private_permissions() {
+        let body = b"private cached tarball payload".to_vec();
+        let expected_size = body.len() as u64;
+        let expected_sha = digest(&body);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_body = body.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&server_body);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = ServerArtifact {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            url: url::Url::parse(&format!("http://{address}/artifact.tar.gz")).unwrap(),
+            size: expected_size,
+            sha256: expected_sha,
+        };
+        let local = download_server_artifact(
+            &artifact,
+            "0.1.0-rc.8",
+            RemoteArch::X86_64,
+            dir.path(),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&local.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let existing = dir.path().join("already-present.part");
+        fs::write(&existing, b"occupied").unwrap();
+        assert_eq!(
+            create_private_part_file(&existing).unwrap_err().code,
+            "ssh_artifact_io_failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_chunk_read_timeout_allows_slow_active_stream_and_bounds_stalled_headers() {
+        let chunks: [&[u8]; 4] = [b"chunk1", b"chunk2", b"chunk3", b"chunk4"];
+        let body: Vec<u8> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect();
+        let expected_size = body.len() as u64;
+        let expected_sha = digest(&body);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {expected_size}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.flush();
+            for chunk in chunks {
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = stream.write_all(chunk);
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = ServerArtifact {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            url: url::Url::parse(&format!("http://{address}/slow.tar.gz")).unwrap(),
+            size: expected_size,
+            sha256: expected_sha,
+        };
+        // Total duration (~320 ms) exceeds the 250 ms per-chunk read_timeout,
+        // while every individual chunk arrives well within 250 ms.
+        let local = download_server_artifact_with_read_timeout(
+            &artifact,
+            "linux",
+            "0.1.0-rc.8",
+            RemoteArch::X86_64,
+            dir.path(),
+            Duration::from_millis(250),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(&local.path).unwrap(), body);
+
+        // A server that stalls before sending HTTP headers must fail within read_timeout.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_address = stalled_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = stalled_listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        let stalled_dir = tempfile::tempdir().unwrap();
+        let stalled_artifact = ServerArtifact {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            url: url::Url::parse(&format!("http://{stalled_address}/stalled.tar.gz")).unwrap(),
+            size: 16,
+            sha256: "c".repeat(64),
+        };
+        let error = download_server_artifact_with_read_timeout(
+            &stalled_artifact,
+            "linux",
+            "0.1.0-rc.8",
+            RemoteArch::X86_64,
+            stalled_dir.path(),
+            Duration::from_millis(150),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(error.retryable);
+        assert_eq!(error.code, "ssh_artifact_download_failed");
+        assert_eq!(fs::read_dir(stalled_dir.path()).unwrap().count(), 0);
     }
 }
