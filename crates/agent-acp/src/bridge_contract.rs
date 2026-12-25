@@ -33,6 +33,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const MCP_MARKER_TIMEOUT: Duration = Duration::from_secs(20);
 const CANCEL_DELAY: Duration = Duration::from_millis(300);
+const MAX_BRIDGE_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct BridgeContractMcpFixture {
@@ -669,9 +670,9 @@ impl BridgeConnection {
             Arc::clone(&pending),
             Arc::clone(&permission_requests),
         ));
+        let mut stderr = stderr;
         let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(_line)) = lines.next_line().await {}
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
         });
         Ok(Self {
             child,
@@ -824,6 +825,76 @@ fn rpc_error_is_blocked(error: &Value) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
+enum BoundedLineOutcome {
+    Line,
+    OversizedDiscarded,
+    Eof,
+}
+
+async fn read_bounded_line<R>(
+    reader: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLineOutcome>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    buf.clear();
+    let mut oversized = false;
+    let mut saw_any = false;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(BoundedLineOutcome::Eof);
+            }
+            if oversized {
+                return Ok(BoundedLineOutcome::OversizedDiscarded);
+            }
+            break;
+        }
+        saw_any = true;
+
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let segment = available[..newline_pos]
+                .strip_suffix(b"\r")
+                .unwrap_or(&available[..newline_pos]);
+            if !oversized {
+                if buf.len().saturating_add(segment.len()) > max_bytes {
+                    oversized = true;
+                    buf.clear();
+                    buf.shrink_to(0);
+                } else {
+                    buf.extend_from_slice(segment);
+                }
+            }
+            reader.consume(newline_pos + 1);
+            if oversized {
+                return Ok(BoundedLineOutcome::OversizedDiscarded);
+            }
+            break;
+        }
+
+        let len = available.len();
+        if !oversized {
+            if buf.len().saturating_add(len) > max_bytes {
+                oversized = true;
+                buf.clear();
+                buf.shrink_to(0);
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(BoundedLineOutcome::Line)
+}
+
 async fn read_adapter_output<R, W>(
     stdout: R,
     stdin: Arc<AsyncMutex<W>>,
@@ -833,9 +904,35 @@ async fn read_adapter_output<R, W>(
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+    read_adapter_output_with_limit(
+        stdout,
+        stdin,
+        pending,
+        permission_requests,
+        MAX_BRIDGE_STDOUT_LINE_BYTES,
+    )
+    .await;
+}
+
+async fn read_adapter_output_with_limit<R, W>(
+    stdout: R,
+    stdin: Arc<AsyncMutex<W>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    permission_requests: Arc<AtomicU64>,
+    max_line_bytes: usize,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
+    while let Ok(outcome) = read_bounded_line(&mut reader, &mut line_buf, max_line_bytes).await {
+        match outcome {
+            BoundedLineOutcome::Eof => break,
+            BoundedLineOutcome::OversizedDiscarded => continue,
+            BoundedLineOutcome::Line => {}
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(&line_buf) else {
             continue;
         };
         let _decoded = decode_incoming(&message);
@@ -1245,6 +1342,77 @@ mod tests {
             .await
             .expect("response must be delivered even after pending mutex poison");
         assert_eq!(delivered["result"]["ok"], true);
+        assert!(
+            pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_adapter_output_discards_oversized_newline_free_line_and_resumes() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct OversizedThenValidReader {
+            prefix_remaining: usize,
+            tail: &'static [u8],
+            tail_offset: usize,
+            suffix_remaining: usize,
+        }
+
+        impl tokio::io::AsyncRead for OversizedThenValidReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.prefix_remaining > 0 {
+                    let count = self.prefix_remaining.min(buf.remaining()).min(16 * 1024);
+                    buf.initialize_unfilled_to(count).fill(b'x');
+                    buf.advance(count);
+                    self.prefix_remaining -= count;
+                    return Poll::Ready(Ok(()));
+                }
+                if self.tail_offset < self.tail.len() {
+                    let remaining = &self.tail[self.tail_offset..];
+                    let count = remaining.len().min(buf.remaining());
+                    buf.put_slice(&remaining[..count]);
+                    self.tail_offset += count;
+                    return Poll::Ready(Ok(()));
+                }
+                if self.suffix_remaining > 0 {
+                    let count = self.suffix_remaining.min(buf.remaining()).min(16 * 1024);
+                    buf.initialize_unfilled_to(count).fill(b'y');
+                    buf.advance(count);
+                    self.suffix_remaining -= count;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending.lock().unwrap().insert(42, tx);
+
+        // Stream a >16 MiB newline-free line, a newline, a valid JSON-RPC response,
+        // and then an unterminated >16 MiB trailing line at EOF.
+        let reader = OversizedThenValidReader {
+            prefix_remaining: MAX_BRIDGE_STDOUT_LINE_BYTES + 64 * 1024,
+            tail: b"\n{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"recovered\":true}}\r\n",
+            tail_offset: 0,
+            suffix_remaining: MAX_BRIDGE_STDOUT_LINE_BYTES + 32 * 1024,
+        };
+        let stdin = Arc::new(AsyncMutex::new(tokio::io::sink()));
+        let permission_requests = Arc::new(AtomicU64::new(0));
+        read_adapter_output(reader, stdin, Arc::clone(&pending), permission_requests).await;
+
+        let delivered = rx
+            .await
+            .expect("valid JSON-RPC line following oversized line must still be delivered");
+        assert_eq!(delivered["result"]["recovered"], true);
         assert!(
             pending
                 .lock()

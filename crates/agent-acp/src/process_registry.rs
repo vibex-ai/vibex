@@ -326,6 +326,22 @@ struct RegistryInner<P> {
     observability: Arc<RuntimeObservability>,
 }
 
+impl<P> RegistryInner<P> {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, RegistryState<P>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_acquire_locks(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<ProcessAcquireKey, Arc<AsyncMutex<()>>>> {
+        self.acquire_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// Process registry shared by the ACP runtime and the future attachment
 /// registry.
 pub struct AcpProcessRegistry<P: AcpProcessHandle> {
@@ -365,23 +381,17 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
         }
     }
 
-    fn key_lock(&self, key: &ProcessAcquireKey) -> VibexResult<Arc<AsyncMutex<()>>> {
-        let mut locks = self
-            .inner
-            .acquire_locks
-            .lock()
-            .map_err(|_| lock_poisoned("acquireLocks"))?;
-        Ok(Arc::clone(
+    fn key_lock(&self, key: &ProcessAcquireKey) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.inner.lock_acquire_locks();
+        Arc::clone(
             locks
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        ))
+        )
     }
 
     fn maybe_drop_key_lock(&self, key: &ProcessAcquireKey, lock: &Arc<AsyncMutex<()>>) {
-        let Ok(mut locks) = self.inner.acquire_locks.lock() else {
-            return;
-        };
+        let mut locks = self.inner.lock_acquire_locks();
         // One reference lives in the map and one is held by this caller. Any
         // additional strong reference is an active/waiting acquire.
         if Arc::strong_count(lock) == 2 {
@@ -447,7 +457,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
         IFut: Future<Output = VibexResult<()>>,
     {
         Self::validate_spawn_config(&key, spawn_config.as_ref())?;
-        let lock = self.key_lock(&key)?;
+        let lock = self.key_lock(&key);
         let guard = lock.lock().await;
 
         if let Some(lease) = self.ready_for_key(&key)? {
@@ -542,7 +552,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
         IFut: Future<Output = VibexResult<()>>,
     {
         Self::validate_spawn_config(&key, spawn_config.as_ref())?;
-        let lock = self.key_lock(&key)?;
+        let lock = self.key_lock(&key);
         let guard = lock.lock().await;
         let instance_id = AcpProcessInstanceId::new();
         let process = match spawn(instance_id.clone()).await {
@@ -591,11 +601,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
     }
 
     fn ready_for_key(&self, key: &ProcessAcquireKey) -> VibexResult<Option<ProcessLease<P>>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let Some(instance_id) = state.reusable_ready.get(key).cloned() else {
             return Ok(None);
         };
@@ -631,11 +637,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
             ));
         }
         let (crash_sender, _) = broadcast::channel(CRASH_BROADCAST_CAPACITY);
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         state.instances.insert(
             instance_id.clone(),
             RegisteredProcess {
@@ -664,11 +666,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
     }
 
     fn mark_ready(&self, instance_id: &AcpProcessInstanceId) -> VibexResult<ProcessLease<P>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let (key, process, reusable) = {
             let registered = state.instances.get_mut(instance_id).ok_or_else(|| {
                 VibexError::process(
@@ -705,11 +703,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
 
     /// Marks an instance as attached to one session/attachment.
     pub fn attach(&self, instance_id: &AcpProcessInstanceId) -> VibexResult<()> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let registered = state.instances.get_mut(instance_id).ok_or_else(|| {
             VibexError::process(
                 "acp_process_instance_missing",
@@ -748,11 +742,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
 
     /// Removes one attachment without implicitly killing a reusable process.
     pub fn detach(&self, instance_id: &AcpProcessInstanceId) -> VibexResult<usize> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let registered = state.instances.get_mut(instance_id).ok_or_else(|| {
             VibexError::process(
                 "acp_process_instance_missing",
@@ -766,11 +756,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
 
     /// Touches one exact live process for warm-cache accounting.
     pub fn touch(&self, instance_id: &AcpProcessInstanceId, now_ms: i64) -> VibexResult<()> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let registered = state.instances.get_mut(instance_id).ok_or_else(|| {
             VibexError::process(
                 "acp_process_instance_missing",
@@ -797,11 +783,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
         &self,
         instance_id: &AcpProcessInstanceId,
     ) -> VibexResult<broadcast::Receiver<AcpProcessCrash>> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         let registered = state.instances.get(instance_id).ok_or_else(|| {
             VibexError::process(
                 "acp_process_instance_missing",
@@ -814,11 +796,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
     /// Reports an unexpected process exit. Returns false for duplicate reports
     /// or an instance that has already reached a terminal state.
     pub fn report_crash(&self, instance_id: &AcpProcessInstanceId) -> VibexResult<bool> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let reusable_key = {
             let registered = state.instances.get_mut(instance_id).ok_or_else(|| {
                 VibexError::process(
@@ -856,11 +834,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
 
     /// Returns a bounded process snapshot.
     pub fn snapshot(&self, instance_id: &AcpProcessInstanceId) -> VibexResult<AcpProcessSnapshot> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         let registered = state.instances.get(instance_id).ok_or_else(|| {
             VibexError::process(
                 "acp_process_instance_missing",
@@ -873,11 +847,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
     /// Returns bounded snapshots for all registered process instances. The
     /// caller must still re-check a chosen instance with `claim_idle_close`.
     pub fn snapshots(&self) -> VibexResult<Vec<AcpProcessSnapshot>> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         Ok(state
             .instances
             .iter()
@@ -891,11 +861,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
         &self,
         auth_source: &RuntimeAuthSource,
     ) -> VibexResult<Vec<AcpProcessInstanceId>> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         Ok(state
             .instances
             .iter()
@@ -910,11 +876,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
         &self,
         agent_id: &vibex_core::AgentId,
     ) -> VibexResult<Vec<Arc<P>>> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         Ok(state
             .instances
             .values()
@@ -938,11 +900,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
         idle_timeout_ms: i64,
         quota_victim: bool,
     ) -> VibexResult<Option<ProcessLease<P>>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let (key, process) = {
             let Some(registered) = state.instances.get_mut(instance_id) else {
                 return Ok(None);
@@ -993,11 +951,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
             ProcessSpawnConfigSnapshot,
         )>,
     > {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         Ok(state
             .instances
             .iter()
@@ -1030,11 +984,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
         current: ProcessSpawnConfigSnapshot,
     ) -> VibexResult<Option<ProcessConfigStatusEvent>> {
         let event = {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| lock_poisoned("state"))?;
+            let mut state = self.inner.lock_state();
             let registered = state.instances.get_mut(instance_id).ok_or_else(|| {
                 VibexError::process(
                     "acp_process_instance_missing",
@@ -1105,11 +1055,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
     /// The concrete process shutdown is awaited outside the registry state lock.
     pub async fn shutdown(&self, instance_id: &AcpProcessInstanceId) -> VibexResult<()> {
         let shutdown_lock = {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| lock_poisoned("state"))?;
+            let state = self.inner.lock_state();
             let Some(registered) = state.instances.get(instance_id) else {
                 return Ok(());
             };
@@ -1117,11 +1063,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
         };
         let _shutdown_guard = shutdown_lock.lock().await;
         let process = {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| lock_poisoned("state"))?;
+            let mut state = self.inner.lock_state();
             let (key, process) = {
                 let Some(registered) = state.instances.get_mut(instance_id) else {
                     return Ok(());
@@ -1138,11 +1080,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
             process
         };
         process.shutdown().await;
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let reusable_key = state.instances.get_mut(instance_id).and_then(|registered| {
             if !registered.crash_reported {
                 registered.status = AcpProcessStatus::Closed;
@@ -1158,11 +1096,7 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
     /// Removes terminal entries after their process has been shut down. This
     /// is intentionally explicit so crash diagnostics can be consumed first.
     pub fn remove(&self, instance_id: &AcpProcessInstanceId) -> VibexResult<()> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let Some(registered) = state.instances.remove(instance_id) else {
             return Ok(());
         };
@@ -1172,20 +1106,12 @@ impl<P: AcpProcessHandle> AcpProcessRegistry<P> {
 
     #[cfg(test)]
     fn ready_instance_for_key(&self, key: &ProcessAcquireKey) -> Option<AcpProcessInstanceId> {
-        self.inner
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.reusable_ready.get(key).cloned())
+        self.inner.lock_state().reusable_ready.get(key).cloned()
     }
 
     #[cfg(test)]
     fn acquire_lock_count(&self) -> usize {
-        self.inner
-            .acquire_locks
-            .lock()
-            .map(|locks| locks.len())
-            .unwrap_or_default()
+        self.inner.lock_acquire_locks().len()
     }
 }
 
@@ -1310,14 +1236,6 @@ impl<P: AcpProcessHandle> ProcessLease<P> {
         };
         registry.snapshot(&self.process_instance_id)
     }
-}
-
-fn lock_poisoned(scope: &str) -> VibexError {
-    VibexError::process(
-        "acp_process_registry_lock_poisoned",
-        "ACP process registry state is unavailable",
-    )
-    .with_diagnostic("scope", scope)
 }
 
 #[cfg(test)]
@@ -2070,5 +1988,47 @@ mod tests {
             replacement.process_instance_id(),
             lease.process_instance_id()
         );
+    }
+
+    #[tokio::test]
+    async fn process_registry_recovers_poisoned_state_and_acquire_locks_mutexes() {
+        let temp = tempfile::tempdir().unwrap();
+        let acquire_key = key(&temp, "fp-poison");
+        let registry = AcpProcessRegistry::<FakeProcess>::new();
+
+        let state_ref = Arc::clone(&registry.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = state_ref.state.lock().unwrap();
+            panic!("intentional process registry state poison");
+        })
+        .join();
+        let locks_ref = Arc::clone(&registry.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = locks_ref.acquire_locks.lock().unwrap();
+            panic!("intentional process registry acquire_locks poison");
+        })
+        .join();
+        assert!(registry.inner.state.is_poisoned());
+        assert!(registry.inner.acquire_locks.is_poisoned());
+
+        let lease = registry
+            .acquire_reusable(
+                acquire_key.clone(),
+                |_| async { Ok(Arc::new(FakeProcess::default())) },
+                |_| async { Ok(()) },
+            )
+            .await
+            .expect("acquire_reusable must recover poisoned mutexes");
+        assert_eq!(registry.acquire_lock_count(), 0);
+        lease.attach().unwrap();
+        assert_eq!(lease.snapshot().unwrap().attached_session_count, 1);
+        assert_eq!(registry.snapshots().unwrap().len(), 1);
+        assert_eq!(lease.detach().unwrap(), 0);
+        registry
+            .shutdown(lease.process_instance_id())
+            .await
+            .unwrap();
+        registry.remove(lease.process_instance_id()).unwrap();
+        assert_eq!(registry.ready_instance_for_key(&acquire_key), None);
     }
 }

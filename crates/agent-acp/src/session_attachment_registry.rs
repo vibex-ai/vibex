@@ -286,6 +286,22 @@ struct RegistryInner<A> {
     observability: Arc<RuntimeObservability>,
 }
 
+impl<A> RegistryInner<A> {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, RegistryState<A>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_acquire_locks(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<SessionAttachmentAcquireKey, Weak<AsyncMutex<()>>>> {
+        self.acquire_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 struct AcquireLockEntryGuard<A> {
     registry: Weak<RegistryInner<A>>,
     key: SessionAttachmentAcquireKey,
@@ -297,9 +313,7 @@ impl<A> Drop for AcquireLockEntryGuard<A> {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        let Ok(mut locks) = registry.acquire_locks.lock() else {
-            return;
-        };
+        let mut locks = registry.lock_acquire_locks();
         let candidate = Arc::downgrade(&self.lock);
         if Arc::strong_count(&self.lock) == 1
             && locks
@@ -350,28 +364,20 @@ impl<A> SessionAttachmentRegistry<A> {
         }
     }
 
-    fn key_lock(&self, key: &SessionAttachmentAcquireKey) -> VibexResult<Arc<AsyncMutex<()>>> {
-        let mut locks = self
-            .inner
-            .acquire_locks
-            .lock()
-            .map_err(|_| registry_lock_poisoned("acquireLocks"))?;
+    fn key_lock(&self, key: &SessionAttachmentAcquireKey) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.inner.lock_acquire_locks();
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
-            return Ok(lock);
+            return lock;
         }
         let lock = Arc::new(AsyncMutex::new(()));
         locks.insert(key.clone(), Arc::downgrade(&lock));
-        Ok(lock)
+        lock
     }
 
     #[cfg(test)]
     fn acquire_lock_count(&self) -> usize {
-        self.inner
-            .acquire_locks
-            .lock()
-            .map(|locks| locks.len())
-            .unwrap_or_default()
+        self.inner.lock_acquire_locks().len()
     }
 
     /// Runs one attachment side effect under the per-key lock. The closure is
@@ -390,7 +396,7 @@ impl<A> SessionAttachmentRegistry<A> {
         let lock_entry = AcquireLockEntryGuard {
             registry: Arc::downgrade(&self.inner),
             key: key.clone(),
-            lock: self.key_lock(&key)?,
+            lock: self.key_lock(&key),
         };
         let guard = Arc::clone(&lock_entry.lock).lock_owned().await;
         let result = async {
@@ -445,11 +451,7 @@ impl<A> SessionAttachmentRegistry<A> {
         session_id: &VibexSessionId,
         key: &SessionAttachmentAcquireKey,
     ) -> VibexResult<Option<SessionAttachmentHandle<A>>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let Some(existing) = state.attachments.get(&key.binding_id) else {
             return Ok(None);
         };
@@ -489,11 +491,7 @@ impl<A> SessionAttachmentRegistry<A> {
             process_instance_id: key.process_instance_id.clone(),
             native_session_id,
         };
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
 
         if let Some(existing_binding) = state.native_routes.get(&route_key)
             && existing_binding != &key.binding_id
@@ -555,11 +553,7 @@ impl<A> SessionAttachmentRegistry<A> {
         expected: &SessionAttachmentEventFence,
         prompt_closed: bool,
     ) -> VibexResult<SessionAttachmentHandle<A>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let (session_id, current_state) = {
             let record = state.attachments.get(&expected.binding_id).ok_or_else(|| {
                 VibexError::conflict(
@@ -647,11 +641,7 @@ impl<A> SessionAttachmentRegistry<A> {
         expected: &SessionAttachmentEventFence,
         next_generation: u64,
     ) -> VibexResult<SessionAttachmentHandle<A>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let (session_id, next_fence) = {
             let record = state.attachments.get(&expected.binding_id).ok_or_else(|| {
                 VibexError::conflict(
@@ -721,14 +711,7 @@ impl<A> SessionAttachmentRegistry<A> {
                 method,
             ));
         }
-        let Ok(state) = self.inner.state.lock() else {
-            return SessionAttachmentRoute::Diagnostic(SessionAttachmentRouteDiagnostic::new(
-                process_instance_id.clone(),
-                SessionAttachmentRouteRejection::UnknownNativeSessionId,
-                Some(native_session_id),
-                method,
-            ));
-        };
+        let state = self.inner.lock_state();
         let route_key = NativeRouteKey {
             process_instance_id: process_instance_id.clone(),
             native_session_id: native_session_id.to_string(),
@@ -752,14 +735,7 @@ impl<A> SessionAttachmentRegistry<A> {
         expected: &SessionAttachmentEventFence,
         method: Option<&str>,
     ) -> SessionAttachmentRoute<A> {
-        let Ok(state) = self.inner.state.lock() else {
-            return SessionAttachmentRoute::Diagnostic(SessionAttachmentRouteDiagnostic::new(
-                expected.process_instance_id.clone(),
-                SessionAttachmentRouteRejection::FenceMismatch,
-                Some(&expected.native_session_id),
-                method,
-            ));
-        };
+        let state = self.inner.lock_state();
         let route_key = NativeRouteKey {
             process_instance_id: expected.process_instance_id.clone(),
             native_session_id: expected.native_session_id.clone(),
@@ -839,11 +815,7 @@ impl<A> SessionAttachmentRegistry<A> {
         &self,
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<SessionAttachmentHandle<A>>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let Some(binding_id) = state.current_by_session.get(session_id).cloned() else {
             return Ok(None);
         };
@@ -861,11 +833,7 @@ impl<A> SessionAttachmentRegistry<A> {
         &self,
         binding_id: &RuntimeBindingId,
     ) -> VibexResult<Option<SessionAttachmentHandle<A>>> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         Ok(state
             .attachments
             .get(binding_id)
@@ -877,11 +845,7 @@ impl<A> SessionAttachmentRegistry<A> {
     /// fence/state recheck before cleanup because replacement may race the
     /// enumeration.
     pub fn attachments(&self) -> VibexResult<Vec<SessionAttachmentHandle<A>>> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         Ok(state
             .attachments
             .iter()
@@ -892,11 +856,7 @@ impl<A> SessionAttachmentRegistry<A> {
     /// Touches an exact fence for warm-cache accounting. A stale fence is a
     /// no-op error rather than a reason to update a replacement attachment.
     pub fn touch(&self, expected: &SessionAttachmentEventFence, now_ms: i64) -> VibexResult<()> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let record = state
             .attachments
             .get_mut(&expected.binding_id)
@@ -921,11 +881,7 @@ impl<A> SessionAttachmentRegistry<A> {
         &self,
         expected: &SessionAttachmentEventFence,
     ) -> VibexResult<(i64, i64)> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         let record = state.attachments.get(&expected.binding_id).ok_or_else(|| {
             VibexError::conflict(
                 "acp_attachment_missing",
@@ -963,11 +919,7 @@ impl<A> SessionAttachmentRegistry<A> {
     where
         F: FnOnce(&A) -> bool,
     {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let Some(record) = state.attachments.get(&expected.binding_id) else {
             return Ok(None);
         };
@@ -1020,11 +972,7 @@ impl<A> SessionAttachmentRegistry<A> {
     where
         F: FnOnce(&A, bool, bool) -> bool,
     {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let Some(record) = state.attachments.get(&expected.binding_id) else {
             return Ok(None);
         };
@@ -1081,11 +1029,7 @@ impl<A> SessionAttachmentRegistry<A> {
     where
         F: FnOnce(&A) -> R,
     {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         let record = state.attachments.get(&expected.binding_id).ok_or_else(|| {
             VibexError::conflict(
                 "acp_attachment_missing",
@@ -1115,11 +1059,7 @@ impl<A> SessionAttachmentRegistry<A> {
     where
         F: FnOnce(&A) -> R,
     {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         let record = state.attachments.get(&expected.binding_id).ok_or_else(|| {
             VibexError::conflict(
                 "acp_attachment_missing",
@@ -1145,11 +1085,7 @@ impl<A> SessionAttachmentRegistry<A> {
         expected: &SessionAttachmentEventFence,
         closed: bool,
     ) -> VibexResult<()> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let (session_id, record_state) = state
             .attachments
             .get(&expected.binding_id)
@@ -1188,11 +1124,7 @@ impl<A> SessionAttachmentRegistry<A> {
         &self,
         expected: &SessionAttachmentEventFence,
     ) -> VibexResult<Option<SessionAttachmentHandle<A>>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let Some(record) = state.attachments.get(&expected.binding_id) else {
             return Ok(None);
         };
@@ -1223,11 +1155,7 @@ impl<A> SessionAttachmentRegistry<A> {
         &self,
         process_instance_id: &AcpProcessInstanceId,
     ) -> VibexResult<Vec<SessionAttachmentHandle<A>>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let binding_ids = state
             .attachments
             .iter()
@@ -1263,11 +1191,7 @@ impl<A> SessionAttachmentRegistry<A> {
         &self,
         expected: &SessionAttachmentEventFence,
     ) -> VibexResult<Option<SessionAttachmentHandle<A>>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let mut state = self.inner.lock_state();
         let Some(record) = state.attachments.get(&expected.binding_id) else {
             return Ok(None);
         };
@@ -1288,11 +1212,7 @@ impl<A> SessionAttachmentRegistry<A> {
         &self,
         expected: &SessionAttachmentEventFence,
     ) -> VibexResult<SessionAttachmentHandle<A>> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let state = self.inner.lock_state();
         let Some(record) = state.attachments.get(&expected.binding_id) else {
             return Err(VibexError::conflict(
                 "acp_attachment_missing",
@@ -1319,11 +1239,7 @@ impl<A> SessionAttachmentRegistry<A> {
         expected: &SessionAttachmentEventFence,
     ) -> VibexResult<SessionAttachmentPromptGuard<A>> {
         let prompt_lock = {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| registry_lock_poisoned("state"))?;
+            let state = self.inner.lock_state();
             let record = state.attachments.get(&expected.binding_id).ok_or_else(|| {
                 VibexError::conflict(
                     "acp_attachment_missing",
@@ -1349,11 +1265,7 @@ impl<A> SessionAttachmentRegistry<A> {
         };
         let lock_guard = prompt_lock.lock_owned().await;
         let result = {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| registry_lock_poisoned("state"))?;
+            let mut state = self.inner.lock_state();
             let (session_id, fence, record_state, prompt_active, prompt_closed) = {
                 let record = state.attachments.get(&expected.binding_id).ok_or_else(|| {
                     VibexError::conflict(
@@ -1415,9 +1327,7 @@ impl<A> SessionAttachmentRegistry<A> {
     /// Whether an active prompt currently holds the prompt admission slot on
     /// `expected`.
     pub fn is_prompt_active(&self, expected: &SessionAttachmentEventFence) -> bool {
-        let Ok(state) = self.inner.state.lock() else {
-            return false;
-        };
+        let state = self.inner.lock_state();
         state
             .attachments
             .get(&expected.binding_id)
@@ -1425,9 +1335,7 @@ impl<A> SessionAttachmentRegistry<A> {
     }
 
     fn release_prompt(&self, binding_id: &RuntimeBindingId, fence: &SessionAttachmentEventFence) {
-        let Ok(mut state) = self.inner.state.lock() else {
-            return;
-        };
+        let mut state = self.inner.lock_state();
         if let Some(record) = state.attachments.get_mut(binding_id)
             && record.fence == *fence
         {
@@ -1521,10 +1429,7 @@ impl<A> SessionAttachmentHandle<A> {
                 "ACP session attachment registry is no longer available",
             )
         })?;
-        let state = inner
-            .state
-            .lock()
-            .map_err(|_| registry_lock_poisoned("state"))?;
+        let state = inner.lock_state();
         let record = state.attachments.get(&self.binding_id).ok_or_else(|| {
             VibexError::conflict(
                 "acp_attachment_missing",
@@ -1628,14 +1533,6 @@ fn hash_native_id(native_session_id: &str) -> String {
 
 pub(crate) fn redact_native_id(native_session_id: &str) -> String {
     format!("sha256:{}", hash_native_id(native_session_id))
-}
-
-fn registry_lock_poisoned(scope: &str) -> VibexError {
-    VibexError::process(
-        "acp_session_attachment_registry_lock_poisoned",
-        "ACP session attachment registry state is unavailable",
-    )
-    .with_diagnostic("scope", scope)
 }
 
 #[cfg(test)]
@@ -2446,5 +2343,49 @@ mod tests {
         let debug = format!("{diagnostic:?}");
         assert!(!debug.contains(native_id));
         assert!(diagnostic.native_session_hash.is_some());
+    }
+
+    #[tokio::test]
+    async fn session_attachment_registry_recovers_poisoned_state_and_acquire_locks_mutexes() {
+        let registry = SessionAttachmentRegistry::<usize>::new();
+        let (session_id, binding_id, process_id) = ids();
+        let acquire_key = key(binding_id, process_id.clone(), 0, None);
+
+        let state_ref = Arc::clone(&registry.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = state_ref.state.lock().unwrap();
+            panic!("intentional session attachment state poison");
+        })
+        .join();
+        let locks_ref = Arc::clone(&registry.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = locks_ref.acquire_locks.lock().unwrap();
+            panic!("intentional session attachment acquire_locks poison");
+        })
+        .join();
+        assert!(registry.inner.state.is_poisoned());
+        assert!(registry.inner.acquire_locks.is_poisoned());
+
+        let handle = create(&registry, session_id.clone(), acquire_key, 11).await;
+        assert_eq!(registry.acquire_lock_count(), 0);
+        registry.activate(handle.fence()).unwrap();
+        assert_eq!(handle.state().unwrap(), SessionAttachmentState::Committed);
+        assert!(matches!(
+            registry.route(&process_id, Some("native-11"), Some("session/update")),
+            SessionAttachmentRoute::Deliver(_)
+        ));
+        assert!(matches!(
+            registry.route_fenced(handle.fence(), Some("session/update")),
+            SessionAttachmentRoute::Deliver(_)
+        ));
+
+        let prompt_guard = registry.acquire_prompt(handle.fence()).await.unwrap();
+        assert!(registry.is_prompt_active(handle.fence()));
+        drop(prompt_guard);
+        assert!(!registry.is_prompt_active(handle.fence()));
+
+        assert!(registry.current(&session_id).unwrap().is_some());
+        assert!(registry.remove(handle.fence()).unwrap().is_some());
+        assert!(registry.current(&session_id).unwrap().is_none());
     }
 }

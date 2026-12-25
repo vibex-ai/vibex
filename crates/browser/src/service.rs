@@ -64,6 +64,8 @@ pub const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
 pub const SCREENCAST_JPEG_QUALITY: i64 = 80;
 /// Short timeout for commands whose failure is not worth waiting on.
 pub(crate) const SHORT_TIMEOUT_MS: u64 = 2_000;
+/// Upper bound on workspaces retained in the dev-server terminal output scanner.
+const MAX_DEV_SERVER_WORKSPACES: usize = 256;
 
 /// Events the runtime publishes about the browser subsystem.
 #[derive(Debug, Clone)]
@@ -891,9 +893,19 @@ impl BrowserService {
             return;
         };
         let candidates = {
-            let Ok(mut scanners) = self.inner.dev_servers.lock() else {
-                return;
-            };
+            let mut scanners = self
+                .inner
+                .dev_servers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !scanners.contains_key(workspace_id) {
+                while scanners.len() >= MAX_DEV_SERVER_WORKSPACES {
+                    let Some(evict_key) = scanners.keys().next().cloned() else {
+                        break;
+                    };
+                    scanners.remove(&evict_key);
+                }
+            }
             scanners
                 .entry(workspace_id.clone())
                 .or_default()
@@ -2434,6 +2446,13 @@ impl BrowserService {
             .trim()
             .to_string();
         if url.is_empty() {
+            return Ok(None);
+        }
+        let page_url = {
+            let state = self.inner.state.lock().await;
+            state.tabs.get(tab_id).map(|tab| tab.url.clone())
+        };
+        if !favicon_allowed_for_page(page_url.as_deref(), &url) {
             return Ok(None);
         }
         fetch_favicon(&url).await
@@ -4255,6 +4274,91 @@ async fn refresh_navigation_state(
 const MAX_FAVICON_BYTES: usize = 512 * 1024;
 /// Upper bound on base64-encoded `data:` favicon payload length before decoding.
 const MAX_FAVICON_DATA_BASE64_LEN: usize = (MAX_FAVICON_BYTES * 4) / 3 + 16;
+/// Maximum number of HTTP redirects followed when fetching a favicon.
+const MAX_FAVICON_REDIRECTS: usize = 5;
+
+fn is_local_or_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || a == 0
+        || ip.is_broadcast()
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_local_or_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_local_or_private_ipv4(v4);
+    }
+    let first = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+}
+
+fn is_local_or_private_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || matches!(
+                    host.as_str(),
+                    "metadata.google.internal" | "metadata.goog" | "instance-data"
+                )
+        }
+        Some(url::Host::Ipv4(ip)) => is_local_or_private_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => is_local_or_private_ipv6(ip),
+        None => false,
+    }
+}
+
+fn favicon_allowed_for_page(page_url: Option<&str>, icon_url: &str) -> bool {
+    let Ok(icon) = url::Url::parse(icon_url) else {
+        return true;
+    };
+    if !matches!(icon.scheme(), "http" | "https") {
+        return true;
+    }
+    let Some(page_raw) = page_url else {
+        return true;
+    };
+    let Ok(page) = url::Url::parse(page_raw) else {
+        return true;
+    };
+    !(matches!(page.scheme(), "http" | "https")
+        && !is_local_or_private_host(&page)
+        && is_local_or_private_host(&icon))
+}
+
+fn favicon_redirect_allowed(previous: &[url::Url], target: &url::Url) -> Result<(), &'static str> {
+    if previous.len() > MAX_FAVICON_REDIRECTS {
+        return Err("too many favicon redirects");
+    }
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("unsupported favicon redirect scheme");
+    }
+    if let Some(prev) = previous.last()
+        && !is_local_or_private_host(prev)
+        && is_local_or_private_host(target)
+    {
+        return Err("cross-network favicon redirect blocked");
+    }
+    Ok(())
+}
+
+fn favicon_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match favicon_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
 
 /// Shared pooled HTTP client for favicon fetches so TLS roots and connection
 /// pools are initialized once rather than per page navigation.
@@ -4264,7 +4368,7 @@ fn favicon_http_client() -> Option<&'static reqwest::Client> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
-                .redirect(reqwest::redirect::Policy::limited(5))
+                .redirect(favicon_redirect_policy())
                 .build()
                 .ok()
         })
@@ -5479,5 +5583,249 @@ mod tests {
             .await
             .expect("over-limit data URI should return Ok(None)");
         assert!(over_limit.is_none());
+    }
+
+    #[tokio::test]
+    async fn dev_servers_recovers_poisoned_mutex_and_caps_workspace_cardinality() {
+        let home = tempfile::tempdir().unwrap();
+        let service = BrowserService::new(BrowserServiceConfig::new(home.path()));
+
+        let poisoned_inner = Arc::clone(&service.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_inner.dev_servers.lock().unwrap();
+            panic!("intentional dev_servers poison");
+        })
+        .join();
+        assert!(service.inner.dev_servers.is_poisoned());
+
+        let mut last_ws = WorkspaceId::new();
+        for i in 0..(MAX_DEV_SERVER_WORKSPACES + 32) {
+            let ws = WorkspaceId::new();
+            service.observe_terminal_output(&ws, &format!("plain output {i}\n"));
+            last_ws = ws;
+        }
+        // Re-observing an existing workspace must not grow past the cap.
+        service.observe_terminal_output(&last_ws, "more output\n");
+
+        let scanners = service
+            .inner
+            .dev_servers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(scanners.len(), MAX_DEV_SERVER_WORKSPACES);
+        assert!(scanners.contains_key(&last_ws));
+    }
+
+    #[test]
+    fn is_local_or_private_host_and_page_favicon_pna_policy() {
+        for local in [
+            "http://localhost/icon.png",
+            "http://app.localhost:5173/icon.png",
+            "http://localhost./icon.png",
+            "http://127.0.0.1:8080/icon.png",
+            "http://127.255.0.1/icon.png",
+            "http://10.0.0.1/icon.png",
+            "http://172.16.0.1/icon.png",
+            "http://172.31.255.254/icon.png",
+            "http://192.168.1.1/icon.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/icon.png",
+            "http://100.127.255.254/icon.png",
+            "http://0.0.0.0/icon.png",
+            "http://0.1.2.3/icon.png",
+            "http://255.255.255.255/icon.png",
+            "http://[::1]:3000/icon.png",
+            "http://[::]/icon.png",
+            "http://[fc00::1]/icon.png",
+            "http://[fd12:3456::1]/icon.png",
+            "http://[fe80::1]/icon.png",
+            "http://[::ffff:127.0.0.1]/icon.png",
+            "http://[::ffff:169.254.169.254]/icon.png",
+            "http://[::ffff:10.0.0.1]/icon.png",
+        ] {
+            let parsed = url::Url::parse(local).expect(local);
+            assert!(
+                is_local_or_private_host(&parsed),
+                "expected {local} to be classified as local/private"
+            );
+        }
+
+        for public in [
+            "https://example.com/favicon.ico",
+            "https://cdn.attacker.example/icon.png",
+            "https://1.1.1.1/favicon.ico",
+            "https://8.8.8.8/favicon.ico",
+            "https://172.32.0.1/favicon.ico",
+            "https://100.63.255.255/favicon.ico",
+            "https://100.128.0.1/favicon.ico",
+            "https://[2606:4700:4700::1111]/favicon.ico",
+            "https://[::ffff:1.1.1.1]/favicon.ico",
+        ] {
+            let parsed = url::Url::parse(public).expect(public);
+            assert!(
+                !is_local_or_private_host(&parsed),
+                "expected {public} to be classified as public"
+            );
+        }
+
+        // Public page pointing link.href at loopback / cloud metadata is blocked.
+        assert!(!favicon_allowed_for_page(
+            Some("https://attacker.example/index.html"),
+            "http://127.0.0.1:8080/secret.png",
+        ));
+        assert!(!favicon_allowed_for_page(
+            Some("https://attacker.example/index.html"),
+            "http://169.254.169.254/latest/meta-data/",
+        ));
+        assert!(!favicon_allowed_for_page(
+            Some("https://attacker.example/index.html"),
+            "http://[::ffff:127.0.0.1]:9000/icon.png",
+        ));
+        // Public page pointing at public CDN or inline data URI is allowed.
+        assert!(favicon_allowed_for_page(
+            Some("https://attacker.example/index.html"),
+            "https://cdn.example.net/favicon.png",
+        ));
+        assert!(favicon_allowed_for_page(
+            Some("https://attacker.example/index.html"),
+            "data:image/png;base64,AAAA",
+        ));
+        // Local dev-server page pointing at loopback/local favicon continues to work.
+        assert!(favicon_allowed_for_page(
+            Some("http://localhost:5173/dashboard"),
+            "http://127.0.0.1:5173/favicon.ico",
+        ));
+        assert!(favicon_allowed_for_page(
+            Some("http://192.168.1.42:3000/"),
+            "http://192.168.1.42:3000/favicon.svg",
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_favicon_redirect_policy_blocks_public_to_private_and_allows_local_redirects() {
+        let public_src = url::Url::parse("https://attacker.example/icon.png").unwrap();
+        let public_cdn = url::Url::parse("https://cdn.example.net/icon.png").unwrap();
+        let local_a = url::Url::parse("http://127.0.0.1:3000/old.ico").unwrap();
+        let local_b = url::Url::parse("http://127.0.0.1:3000/new.png").unwrap();
+        let metadata = url::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        let file_url = url::Url::parse("file:///etc/passwd").unwrap();
+
+        assert!(favicon_redirect_allowed(std::slice::from_ref(&public_src), &public_cdn).is_ok());
+        assert!(favicon_redirect_allowed(std::slice::from_ref(&local_a), &local_b).is_ok());
+        assert!(favicon_redirect_allowed(std::slice::from_ref(&public_src), &local_b).is_err());
+        assert!(favicon_redirect_allowed(std::slice::from_ref(&public_src), &metadata).is_err());
+        assert!(
+            favicon_redirect_allowed(&[local_a.clone(), public_src.clone()], &local_b).is_err()
+        );
+        assert!(favicon_redirect_allowed(std::slice::from_ref(&public_src), &file_url).is_err());
+        assert!(
+            favicon_redirect_allowed(
+                &[
+                    public_src.clone(),
+                    public_cdn.clone(),
+                    public_src.clone(),
+                    public_cdn.clone(),
+                    public_src.clone(),
+                    public_cdn.clone(),
+                ],
+                &public_src,
+            )
+            .is_err()
+        );
+
+        // End-to-end: same-local 302 redirect succeeds via `fetch_favicon`.
+        let payload = b"\x89PNG\r\n\x1a\nredirected-local-favicon".to_vec();
+        let local_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind local redirect favicon server");
+        let local_addr = local_listener.local_addr().unwrap();
+        let expected_payload = payload.clone();
+        let local_server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                if let Ok((mut socket, _)) = local_listener.accept().await {
+                    let mut req = [0u8; 2048];
+                    let n = socket.read(&mut req).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&req[..n]);
+                    if req_text.starts_with("GET /old.ico") {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{local_addr}/new.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            expected_payload.len()
+                        );
+                        let _ = socket.write_all(headers.as_bytes()).await;
+                        let _ = socket.write_all(&expected_payload).await;
+                    }
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+
+        let local_icon = fetch_favicon(&format!("http://{local_addr}/old.ico"))
+            .await
+            .expect("same-local redirect should not error")
+            .expect("same-local redirect should return favicon");
+        assert_eq!(local_icon.bytes, payload);
+        local_server.abort();
+
+        // End-to-end: public host redirecting 302 -> 127.0.0.1 is blocked before
+        // connecting to the internal loopback listener.
+        let secret_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind secret loopback listener");
+        let secret_addr = secret_listener.local_addr().unwrap();
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let secret_hits_clone = Arc::clone(&secret_hits);
+        let secret_server = tokio::spawn(async move {
+            while secret_listener.accept().await.is_ok() {
+                secret_hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let attacker_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind simulated public host listener");
+        let attacker_addr = attacker_listener.local_addr().unwrap();
+        let attacker_server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut socket, _)) = attacker_listener.accept().await {
+                let mut req = [0u8; 2048];
+                let _ = socket.read(&mut req).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{secret_addr}/secret.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .resolve("attacker.example", attacker_addr)
+            .redirect(favicon_redirect_policy())
+            .build()
+            .expect("build favicon test client");
+        let err = client
+            .get(format!(
+                "http://attacker.example:{}/icon.png",
+                attacker_addr.port()
+            ))
+            .send()
+            .await
+            .expect_err("public -> loopback 302 redirect must be blocked");
+        assert!(err.is_redirect(), "expected redirect error, got {err}");
+        assert_eq!(
+            secret_hits.load(Ordering::SeqCst),
+            0,
+            "blocked redirect must never connect to loopback target"
+        );
+
+        attacker_server.abort();
+        secret_server.abort();
     }
 }

@@ -36,6 +36,8 @@ const MAX_GIT_METADATA_FILE_BYTES: usize = 64 * 1024;
 const MAX_CONFLICT_BINARY_PROBE_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_GIT_READ_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const GIT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const GIT_MUTATION_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const GIT_REMOTE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HISTORY_LIMIT: u32 = 100;
 const DEFAULT_HISTORY_LIMIT: u32 = 50;
 const MAX_HISTORY_SEARCH_SCAN: u32 = 10_000;
@@ -201,6 +203,7 @@ fn git_command() -> Command {
     );
     command.stdin(Stdio::null());
     command.env("GIT_TERMINAL_PROMPT", "0");
+    command.env("GCM_INTERACTIVE", "never");
     command
 }
 
@@ -2473,20 +2476,19 @@ fn parse_stash_branch(summary: &str) -> Option<String> {
 }
 
 fn run_git_non_interactive(root: &Path, args: &[String]) -> VibexResult<Output> {
-    git_command()
+    let mut command = git_command();
+    command
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
         .args(["-c", "core.editor=true"])
-        .args(args)
-        .output()
-        .map_err(|error| {
-            VibexError::process(
-                "git_spawn_failed",
-                format!("failed to spawn git command: {error}"),
-            )
-            .with_diagnostic("path", root.display().to_string())
-        })
+        .args(args);
+    run_bounded_command_output(
+        &mut command,
+        MAX_GIT_READ_STDOUT_BYTES,
+        GIT_MUTATION_TIMEOUT,
+    )
+    .map_err(|error| error.with_diagnostic("path", root.display().to_string()))
 }
 
 fn combine_git_output(output: &Output) -> String {
@@ -3090,17 +3092,16 @@ fn fetch_output(root: &Path, request: &GitRemoteActionRequest) -> VibexResult<St
         return Ok(String::new());
     }
     let args = fetch_args(request)?;
-    let output = git_command()
+    let mut command = git_command();
+    command
         .arg("-C")
         .arg(root)
         .stdin(std::process::Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(&args)
-        .output()
-        .map_err(|err| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", err.to_string())
-        })?;
+        .args(&args);
+    let output =
+        run_bounded_command_output(&mut command, MAX_GIT_READ_STDOUT_BYTES, GIT_REMOTE_TIMEOUT)
+            .map_err(|err| err.with_diagnostic("args", args.join(" ")))?;
     if !output.status.success() {
         return Err(
             git_command_error("git_command_failed", "git command failed", &output)
@@ -3324,17 +3325,16 @@ fn push_output(root: &Path, request: &GitRemoteActionRequest) -> VibexResult<Str
 }
 
 fn run_git_push(root: &Path, args: &[String], explicit_target: bool) -> VibexResult<String> {
-    let output = git_command()
+    let mut command = git_command();
+    command
         .arg("-C")
         .arg(root)
         .stdin(std::process::Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(args)
-        .output()
-        .map_err(|err| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", err.to_string())
-        })?;
+        .args(args);
+    let output =
+        run_bounded_command_output(&mut command, MAX_GIT_READ_STDOUT_BYTES, GIT_REMOTE_TIMEOUT)
+            .map_err(|err| err.with_diagnostic("args", args.join(" ")))?;
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4357,6 +4357,26 @@ pub(crate) fn run_command_with_timeout_and_cap(
     }
 }
 
+fn run_bounded_command_output(
+    command: &mut Command,
+    max_stdout_bytes: usize,
+    timeout: Duration,
+) -> VibexResult<Output> {
+    let output = run_command_with_timeout_and_cap(command, Some(max_stdout_bytes), timeout)?;
+    ensure_git_stdout_within_cap(&output)?;
+    let status = output.status.ok_or_else(|| {
+        VibexError::process(
+            "git_wait_failed",
+            "git command terminated without exit status",
+        )
+    })?;
+    Ok(Output {
+        status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
+}
+
 fn run_git_read(root: &Path, args: &[&str]) -> VibexResult<String> {
     let mut command = git_read_command();
     command.arg("-C").arg(root).args(args);
@@ -4506,10 +4526,12 @@ fn run_git_owned(root: &Path, args: &[String]) -> VibexResult<String> {
     if args.iter().any(|arg| arg == "core.editor=true") {
         command.env("GIT_EDITOR", "true");
     }
-    let output = command.output().map_err(|err| {
-        VibexError::process("git_spawn_failed", "failed to spawn git")
-            .with_diagnostic("error", err.to_string())
-    })?;
+    let output = run_bounded_command_output(
+        &mut command,
+        MAX_GIT_READ_STDOUT_BYTES,
+        GIT_MUTATION_TIMEOUT,
+    )
+    .map_err(|err| err.with_diagnostic("args", args.join(" ")))?;
 
     if !output.status.success() {
         return Err(
@@ -4525,15 +4547,14 @@ fn run_git_owned(root: &Path, args: &[String]) -> VibexResult<String> {
 }
 
 fn run_git(root: &Path, args: &[&str]) -> VibexResult<String> {
-    let output = git_command()
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .map_err(|err| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", err.to_string())
-        })?;
+    let mut command = git_command();
+    command.arg("-C").arg(root).args(args);
+    let output = run_bounded_command_output(
+        &mut command,
+        MAX_GIT_READ_STDOUT_BYTES,
+        GIT_MUTATION_TIMEOUT,
+    )
+    .map_err(|err| err.with_diagnostic("args", args.join(" ")))?;
 
     if !output.status.success() {
         return Err(
@@ -4574,10 +4595,12 @@ fn run_git_paths(root: &Path, args: &[&str], paths: &[String]) -> VibexResult<St
     for path in paths {
         command.arg(path);
     }
-    let output = command.output().map_err(|err| {
-        VibexError::process("git_spawn_failed", "failed to spawn git")
-            .with_diagnostic("error", err.to_string())
-    })?;
+    let output = run_bounded_command_output(
+        &mut command,
+        MAX_GIT_READ_STDOUT_BYTES,
+        GIT_MUTATION_TIMEOUT,
+    )
+    .map_err(|err| err.with_diagnostic("args", args.join(" ")))?;
     if !output.status.success() {
         return Err(
             git_command_error("git_command_failed", "git command failed", &output)
@@ -7825,6 +7848,10 @@ mod tests {
             base_envs.get("GIT_TERMINAL_PROMPT").map(String::as_str),
             Some("0")
         );
+        assert_eq!(
+            base_envs.get("GCM_INTERACTIVE").map(String::as_str),
+            Some("never")
+        );
         assert!(!base_envs.contains_key("GIT_OPTIONAL_LOCKS"));
 
         let read_envs: HashMap<String, String> = git_read_command()
@@ -7839,6 +7866,10 @@ mod tests {
         assert_eq!(
             read_envs.get("GIT_TERMINAL_PROMPT").map(String::as_str),
             Some("0")
+        );
+        assert_eq!(
+            read_envs.get("GCM_INTERACTIVE").map(String::as_str),
+            Some("never")
         );
         assert_eq!(
             read_envs.get("GIT_OPTIONAL_LOCKS").map(String::as_str),
@@ -8274,6 +8305,47 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&rebase_repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_mutation_runner_enforces_timeout_and_stdout_cap() {
+        assert_eq!(GIT_MUTATION_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(GIT_REMOTE_TIMEOUT, Duration::from_secs(120));
+
+        let dir = temp_repo("bounded-mutation-runner");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo_with_commit(&dir, "note.txt", "seed\n", "initial");
+
+        let non_interactive = run_git_non_interactive(&dir, &["status".into(), "--short".into()])
+            .expect("non-interactive bounded helper should succeed");
+        assert!(non_interactive.status.success());
+
+        #[cfg(unix)]
+        {
+            let mut hung = Command::new("sleep");
+            hung.arg("10");
+            let started = Instant::now();
+            let timeout_err =
+                run_bounded_command_output(&mut hung, 1024, Duration::from_millis(50))
+                    .expect_err("hung child should time out");
+            assert_eq!(timeout_err.code, "git_command_timed_out");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "hung child should be killed promptly, took {:?}",
+                started.elapsed()
+            );
+
+            let mut noisy = Command::new("/bin/sh");
+            noisy.args([
+                "-c",
+                "dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\\0' 'a'",
+            ]);
+            let cap_err = run_bounded_command_output(&mut noisy, 1024, Duration::from_secs(5))
+                .expect_err("oversized stdout should be rejected");
+            assert_eq!(cap_err.code, "git_output_too_large");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

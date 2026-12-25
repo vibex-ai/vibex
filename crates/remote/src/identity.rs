@@ -12,6 +12,113 @@ use vibex_core::{RequestId, VibexError, VibexResult};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const REMOTE_IDENTITY_FORMAT_VERSION: u16 = 1;
+const MAX_REMOTE_IDENTITY_FILE_BYTES: usize = 64 * 1024;
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn is_unix_nofollow_symlink_error(error: &std::io::Error) -> bool {
+    let Some(errno) = error.raw_os_error() else {
+        return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        errno == 40 // ELOOP
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        errno == 62 // ELOOP
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        errno == 31 || errno == 62 // EMLINK / ELOOP
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        errno == 79 || errno == 62 // EFTYPE / ELOOP
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = errno;
+        false
+    }
+}
+
+#[cfg(not(unix))]
+fn is_unix_nofollow_symlink_error(_error: &std::io::Error) -> bool {
+    false
+}
 
 #[derive(Clone)]
 pub struct RemoteIdentity {
@@ -87,11 +194,59 @@ impl RemoteIdentityStore {
     }
 
     fn load(&self) -> VibexResult<RemoteIdentity> {
-        let metadata = fs::symlink_metadata(&self.path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                VibexError::storage(
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(unix_o_nofollow_flag());
+        }
+        let file = match options.open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(VibexError::storage(
                     "remote_identity_missing",
                     "remote desktop identity does not exist",
+                ));
+            }
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::IsADirectory
+                    || is_unix_nofollow_symlink_error(&error)
+                    || fs::symlink_metadata(&self.path)
+                        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+                {
+                    return Err(VibexError::storage(
+                        "remote_identity_invalid",
+                        "remote desktop identity must be a real file",
+                    ));
+                }
+                return Err(identity_io_error(
+                    "remote_identity_open_failed",
+                    "failed to open remote desktop identity",
+                    &error,
+                ));
+            }
+        };
+
+        let fstat = file.metadata().map_err(|error| {
+            identity_io_error(
+                "remote_identity_metadata_failed",
+                "failed to inspect remote desktop identity",
+                &error,
+            )
+        })?;
+        if !fstat.is_file() {
+            return Err(VibexError::storage(
+                "remote_identity_invalid",
+                "remote desktop identity must be a real file",
+            ));
+        }
+
+        let lstat = fs::symlink_metadata(&self.path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                VibexError::storage(
+                    "remote_identity_invalid",
+                    "remote desktop identity changed while opening",
                 )
             } else {
                 identity_io_error(
@@ -101,39 +256,53 @@ impl RemoteIdentityStore {
                 )
             }
         })?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+        if lstat.file_type().is_symlink() || !lstat.is_file() {
             return Err(VibexError::storage(
                 "remote_identity_invalid",
                 "remote desktop identity must be a real file",
             ));
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .open(&self.path)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+                return Err(VibexError::storage(
+                    "remote_identity_invalid",
+                    "remote desktop identity changed while opening",
+                ));
+            }
+        }
+
+        enforce_private_file_permissions(&file, &fstat)?;
+
+        if fstat.len() > MAX_REMOTE_IDENTITY_FILE_BYTES as u64 {
+            return Err(VibexError::storage(
+                "remote_identity_invalid",
+                "remote desktop identity file exceeds maximum size",
+            ));
+        }
+
+        let mut raw = Vec::with_capacity(
+            usize::try_from(fstat.len())
+                .unwrap_or(0)
+                .min(MAX_REMOTE_IDENTITY_FILE_BYTES),
+        );
+        file.take((MAX_REMOTE_IDENTITY_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut raw)
             .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    VibexError::storage(
-                        "remote_identity_missing",
-                        "remote desktop identity does not exist",
-                    )
-                } else {
-                    identity_io_error(
-                        "remote_identity_open_failed",
-                        "failed to open remote desktop identity",
-                        &error,
-                    )
-                }
+                identity_io_error(
+                    "remote_identity_read_failed",
+                    "failed to read remote desktop identity",
+                    &error,
+                )
             })?;
-        enforce_private_permissions(&self.path)?;
-        let mut encoded = String::new();
-        file.read_to_string(&mut encoded).map_err(|error| {
-            identity_io_error(
-                "remote_identity_read_failed",
-                "failed to read remote desktop identity",
-                &error,
-            )
-        })?;
-        let stored: StoredIdentity = serde_json::from_str(&encoded).map_err(|_| {
+        if raw.len() > MAX_REMOTE_IDENTITY_FILE_BYTES {
+            return Err(VibexError::storage(
+                "remote_identity_invalid",
+                "remote desktop identity file exceeds maximum size",
+            ));
+        }
+        let stored: StoredIdentity = serde_json::from_slice(&raw).map_err(|_| {
             VibexError::storage(
                 "remote_identity_invalid",
                 "remote desktop identity file is invalid",
@@ -296,6 +465,28 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> VibexResult<()> {
 }
 
 #[cfg(unix)]
+fn enforce_private_file_permissions(file: &fs::File, metadata: &fs::Metadata) -> VibexResult<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if metadata.mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| {
+                identity_io_error(
+                    "remote_identity_permissions_failed",
+                    "failed to protect remote desktop identity permissions",
+                    &error,
+                )
+            })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn enforce_private_file_permissions(_file: &fs::File, _metadata: &fs::Metadata) -> VibexResult<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn enforce_private_permissions(path: &Path) -> VibexResult<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -390,5 +581,68 @@ mod tests {
             .load_or_create()
             .unwrap_err();
         assert_eq!(error.code, "remote_identity_invalid");
+
+        // Dangling symlink must also be rejected rather than treated as missing.
+        let dangling_link = directory.path().join("dangling-identity-link.json");
+        symlink(directory.path().join("does-not-exist.json"), &dangling_link).unwrap();
+        let dangling_err = RemoteIdentityStore::new(&dangling_link)
+            .load_or_create()
+            .unwrap_err();
+        assert_eq!(dangling_err.code, "remote_identity_invalid");
+    }
+
+    #[test]
+    fn identity_rejects_directories_and_oversized_files() {
+        let directory = tempfile::tempdir().unwrap();
+
+        // Missing file preserves `remote_identity_missing`.
+        let missing_err = RemoteIdentityStore::new(directory.path().join("missing.json"))
+            .load()
+            .unwrap_err();
+        assert_eq!(missing_err.code, "remote_identity_missing");
+
+        // Directory at the identity path is rejected as `remote_identity_invalid`.
+        let dir_path = directory.path().join("identity-dir");
+        fs::create_dir(&dir_path).unwrap();
+        let dir_err = RemoteIdentityStore::new(&dir_path)
+            .load_or_create()
+            .unwrap_err();
+        assert_eq!(dir_err.code, "remote_identity_invalid");
+
+        // Create a valid identity and verify exact 64 KiB cap succeeds (and tightens mode)
+        // while 64 KiB + 1 byte is rejected as `remote_identity_invalid`.
+        let valid_path = directory.path().join("valid-identity.json");
+        let created = RemoteIdentityStore::new(&valid_path)
+            .load_or_create()
+            .unwrap();
+        let base_json = fs::read_to_string(&valid_path).unwrap();
+
+        let at_limit_path = directory.path().join("at-limit.json");
+        let mut at_limit = base_json.clone();
+        at_limit.push_str(&" ".repeat(MAX_REMOTE_IDENTITY_FILE_BYTES - at_limit.len()));
+        assert_eq!(at_limit.len(), MAX_REMOTE_IDENTITY_FILE_BYTES);
+        fs::write(&at_limit_path, &at_limit).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&at_limit_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let loaded = RemoteIdentityStore::new(&at_limit_path).load().unwrap();
+        assert_eq!(loaded.server_id(), created.server_id());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&at_limit_path).unwrap().mode() & 0o077, 0);
+        }
+
+        let oversized_path = directory.path().join("oversized.json");
+        let mut oversized = base_json;
+        oversized.push_str(&" ".repeat(MAX_REMOTE_IDENTITY_FILE_BYTES + 1 - oversized.len()));
+        assert_eq!(oversized.len(), MAX_REMOTE_IDENTITY_FILE_BYTES + 1);
+        fs::write(&oversized_path, &oversized).unwrap();
+        let oversized_err = RemoteIdentityStore::new(&oversized_path)
+            .load()
+            .unwrap_err();
+        assert_eq!(oversized_err.code, "remote_identity_invalid");
     }
 }
