@@ -10918,16 +10918,13 @@ impl BotService {
         suggestions: &[BotUpNextSuggestion],
     ) -> VibexResult<()> {
         let path = self.suggestions_file_path(slug);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let payload = serde_json::to_string_pretty(suggestions).map_err(|err| {
             VibexError::storage(
                 "bot_suggestions_encode_failed",
                 format!("failed to encode bot suggestions: {err}"),
             )
         })?;
-        std::fs::write(&path, payload).map_err(|err| {
+        write_bot_private_file_atomic(&path, payload.as_bytes()).map_err(|err| {
             VibexError::storage(
                 "bot_suggestions_write_failed",
                 format!("failed to write bot suggestions: {err}"),
@@ -11179,16 +11176,13 @@ impl BotService {
 
     fn write_offers_for_slug(&self, slug: &str, offers: &[BotOfferCard]) -> VibexResult<()> {
         let path = self.offers_file_path(slug);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let payload = serde_json::to_string_pretty(offers).map_err(|err| {
             VibexError::storage(
                 "bot_offers_encode_failed",
                 format!("failed to encode bot offers: {err}"),
             )
         })?;
-        std::fs::write(&path, payload).map_err(|err| {
+        write_bot_private_file_atomic(&path, payload.as_bytes()).map_err(|err| {
             VibexError::storage(
                 "bot_offers_write_failed",
                 format!("failed to write bot offers: {err}"),
@@ -20703,41 +20697,108 @@ fn apply_inherited_direct_topic_runtime_defaults(
     target
 }
 
-fn atomic_write_bot_file(path: &std::path::Path, bytes: &[u8]) -> VibexResult<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = path.parent().ok_or_else(|| {
-        VibexError::storage(
-            "bot_bundle_memory_write_failed",
-            format!("missing parent directory for {}", path.display()),
-        )
-    })?;
-    std::fs::create_dir_all(parent).map_err(|err| {
-        VibexError::storage(
-            "bot_bundle_memory_write_failed",
-            format!("failed to create directory {}: {err}", parent.display()),
-        )
-    })?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}.{seq}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id(),
-    ));
-    if let Err(err) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(VibexError::storage(
-            "bot_bundle_memory_write_failed",
-            format!("failed to write temp file {}: {err}", tmp.display()),
-        ));
+static BOT_PRIVATE_FILE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_private_bot_temp(
+    path: &std::path::Path,
+    file_name: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = BOT_PRIVATE_FILE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
-    std::fs::rename(&tmp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary bot file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_bot_file_replacing(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_bot_private_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bot file path must include a file name",
+            )
+        })?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (tmp_path, mut file) = create_unique_private_bot_temp(path, &file_name)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = rename_bot_file_replacing(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn atomic_write_bot_file(path: &std::path::Path, bytes: &[u8]) -> VibexResult<()> {
+    write_bot_private_file_atomic(path, bytes).map_err(|err| {
         VibexError::storage(
             "bot_bundle_memory_write_failed",
-            format!("failed to replace {} atomically: {err}", path.display()),
+            format!("failed to write {} atomically: {err}", path.display()),
         )
-    })?;
-    Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -34157,5 +34218,321 @@ mod tests {
             stray_tmps.is_empty(),
             "failed atomic write must clean up temp files, found: {stray_tmps:?}"
         );
+    }
+
+    fn bot_tmp_entries(dir: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("read bot dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_bot_private_file_atomic_enforces_0600_symlink_safety_and_cleanup() {
+        let tmp = test_tempdir();
+        let target = tmp.path().join("memory").join("SOUL.md");
+
+        // Verify temp file is created with 0600 immediately on Unix.
+        std::fs::create_dir_all(target.parent().unwrap()).expect("create parent");
+        let (probe_tmp, probe_file) =
+            create_unique_private_bot_temp(&target, "SOUL.md").expect("create probe temp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = probe_file
+                .metadata()
+                .expect("probe temp metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "bot temp file must be created with 0600 mode");
+        }
+        drop(probe_file);
+        std::fs::remove_file(&probe_tmp).expect("remove probe temp");
+
+        write_bot_private_file_atomic(&target, b"# Soul\nv1\n").expect("write initial soul");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read soul"),
+            "# Soul\nv1\n"
+        );
+        assert!(
+            bot_tmp_entries(target.parent().unwrap()).is_empty(),
+            "successful write must leave no .tmp. files"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&target)
+                .expect("soul metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "written bot file must be 0600");
+        }
+
+        // Symlink non-traversal for both colliding temp names and destination symlink.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = tmp.path().join("sentinel.txt");
+            std::fs::write(&sentinel, b"sentinel-secret").expect("write sentinel");
+
+            let symlink_dir = tmp.path().join("symlink-case");
+            std::fs::create_dir_all(&symlink_dir).expect("create symlink dir");
+            let dest_link = symlink_dir.join("MEMORY.md");
+            symlink(&sentinel, &dest_link).expect("create destination symlink");
+
+            let pid = std::process::id();
+            let base_seq = BOT_PRIVATE_FILE_TEMP_SEQ.load(Ordering::Relaxed);
+            for seq in base_seq..base_seq + 8 {
+                let colliding_tmp = symlink_dir.join(format!(".MEMORY.md.tmp.{pid}.{seq}"));
+                symlink(&sentinel, &colliding_tmp).expect("seed colliding temp symlink");
+            }
+
+            write_bot_private_file_atomic(&dest_link, b"# Memory\nupdated\n")
+                .expect("write must skip temp symlinks and replace destination symlink");
+            assert_eq!(
+                std::fs::read(&sentinel).expect("read sentinel"),
+                b"sentinel-secret",
+                "symlink target must never be overwritten"
+            );
+            let meta = std::fs::symlink_metadata(&dest_link).expect("dest symlink metadata");
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        // Rename onto an existing directory must fail and clean up sibling .tmp. file.
+        let blocked_dir = tmp.path().join("blocked.md");
+        std::fs::create_dir_all(&blocked_dir).expect("create blocking dir");
+        let err = write_bot_private_file_atomic(&blocked_dir, b"blocked")
+            .expect_err("rename over directory must fail");
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            bot_tmp_entries(tmp.path()).is_empty(),
+            "failed rename must clean up sibling .tmp. files"
+        );
+
+        let invalid = write_bot_private_file_atomic(std::path::Path::new(""), b"x")
+            .expect_err("empty path must be rejected");
+        assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by write_bot_private_file_atomic_supports_bare_relative_filename"]
+    fn write_bot_private_file_atomic_bare_relative_helper() {
+        if std::env::var_os("VIBEX_BOT_PRIVATE_FILE_BARE_RELATIVE_TEST").is_none() {
+            return;
+        }
+        let path = std::path::Path::new("MEMORY.md");
+        assert_eq!(path.parent(), Some(std::path::Path::new("")));
+        atomic_write_bot_file(path, b"# Bare relative\n")
+            .expect("bare relative atomic_write_bot_file must succeed");
+    }
+
+    #[test]
+    fn write_bot_private_file_atomic_supports_bare_relative_filename() {
+        let temp_dir = test_tempdir();
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(temp_dir.path())
+            .args([
+                "--exact",
+                "bot::tests::write_bot_private_file_atomic_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_BOT_PRIVATE_FILE_BARE_RELATIVE_TEST", "1")
+            .output()
+            .expect("run bare relative helper");
+        assert!(
+            output.status.success(),
+            "bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written = temp_dir.path().join("MEMORY.md");
+        assert_eq!(
+            std::fs::read_to_string(&written).expect("read bare relative file"),
+            "# Bare relative\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&written)
+                .expect("bare relative metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(
+            bot_tmp_entries(temp_dir.path()).is_empty(),
+            "bare relative write must leave no sibling .tmp. files"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_suggestions_and_offers_for_slug_persist_atomically_0600_and_clean_up() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+        let slug = "atomic-0600-bot";
+        let now = unix_timestamp_ms();
+        let bot_id = BotId::new();
+
+        let suggestions = vec![BotUpNextSuggestion {
+            id: "sug-atomic-1".to_string(),
+            bot_id: bot_id.clone(),
+            title: "Tighten bot persistence".to_string(),
+            detail: "Verify 0600 mode and atomic replacement".to_string(),
+            project_id: None,
+            orphan_workspace_id: None,
+            status: BotSuggestionStatus::Listed,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }];
+        let offers = vec![BotOfferCard {
+            offer_id: "offer-atomic-1".to_string(),
+            kind: "project_access".to_string(),
+            title: "Review workspace".to_string(),
+            description: "Inspect repository files.".to_string(),
+            action_label: "Allow".to_string(),
+            payload: serde_json::json!({ "scope": "read" }),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: now,
+            session_id: None,
+        }];
+
+        bots.service
+            .write_suggestions_for_slug(slug, &suggestions)
+            .expect("write suggestions");
+        bots.service
+            .write_offers_for_slug(slug, &offers)
+            .expect("write offers");
+
+        let suggestions_path = bots.service.suggestions_file_path(slug);
+        let offers_path = bots.service.offers_file_path(slug);
+        let meta_dir = suggestions_path.parent().expect("meta dir");
+
+        assert_eq!(
+            bots.service
+                .load_suggestions_for_slug(slug)
+                .expect("load suggestions")
+                .len(),
+            1
+        );
+        assert_eq!(
+            bots.service
+                .load_offers_for_slug(slug)
+                .expect("load offers")
+                .len(),
+            1
+        );
+        assert!(
+            bot_tmp_entries(meta_dir).is_empty(),
+            "writes must leave no .tmp. files in meta_dir"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let sug_mode = std::fs::metadata(&suggestions_path)
+                .expect("suggestions metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            let off_mode = std::fs::metadata(&offers_path)
+                .expect("offers metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(sug_mode, 0o600, "suggestions.json must be 0600");
+            assert_eq!(off_mode, 0o600, "offers.json must be 0600");
+        }
+
+        // Symlink non-traversal on suggestions.json and offers.json.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = home.path().join("bot-sentinel.txt");
+            std::fs::write(&sentinel, b"sentinel-untouched").expect("write sentinel");
+
+            std::fs::remove_file(&suggestions_path).expect("remove suggestions");
+            std::fs::remove_file(&offers_path).expect("remove offers");
+            symlink(&sentinel, &suggestions_path).expect("symlink suggestions");
+            symlink(&sentinel, &offers_path).expect("symlink offers");
+
+            bots.service
+                .write_suggestions_for_slug(slug, &suggestions)
+                .expect("atomic replace symlinked suggestions");
+            bots.service
+                .write_offers_for_slug(slug, &offers)
+                .expect("atomic replace symlinked offers");
+
+            assert_eq!(
+                std::fs::read(&sentinel).expect("read sentinel"),
+                b"sentinel-untouched"
+            );
+            for path in [&suggestions_path, &offers_path] {
+                let meta = std::fs::symlink_metadata(path).expect("symlink metadata");
+                assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            }
+        }
+
+        // Failure cleanup when target is replaced by a blocking directory.
+        std::fs::remove_file(&suggestions_path).expect("remove suggestions");
+        std::fs::create_dir_all(&suggestions_path).expect("create blocking suggestions dir");
+        let sug_err = bots
+            .service
+            .write_suggestions_for_slug(slug, &suggestions)
+            .expect_err("blocking suggestions dir must fail");
+        assert_eq!(sug_err.code, "bot_suggestions_write_failed");
+
+        std::fs::remove_file(&offers_path).expect("remove offers");
+        std::fs::create_dir_all(&offers_path).expect("create blocking offers dir");
+        let off_err = bots
+            .service
+            .write_offers_for_slug(slug, &offers)
+            .expect_err("blocking offers dir must fail");
+        assert_eq!(off_err.code, "bot_offers_write_failed");
+
+        assert!(
+            bot_tmp_entries(meta_dir).is_empty(),
+            "failed suggestion/offer writes must clean up sibling .tmp. files"
+        );
+
+        // Parent directory creation failure must surface as write error rather than be ignored.
+        let blocked_slug = "blocked-parent-bot";
+        let blocked_meta_dir = bots
+            .service
+            .suggestions_file_path(blocked_slug)
+            .parent()
+            .expect("blocked meta dir")
+            .to_path_buf();
+        std::fs::create_dir_all(blocked_meta_dir.parent().unwrap()).expect("create bot root");
+        std::fs::write(&blocked_meta_dir, b"not-a-directory").expect("block meta dir with file");
+
+        let mkdir_sug_err = bots
+            .service
+            .write_suggestions_for_slug(blocked_slug, &suggestions)
+            .expect_err("blocked parent dir must fail suggestions write");
+        assert_eq!(mkdir_sug_err.code, "bot_suggestions_write_failed");
+
+        let mkdir_off_err = bots
+            .service
+            .write_offers_for_slug(blocked_slug, &offers)
+            .expect_err("blocked parent dir must fail offers write");
+        assert_eq!(mkdir_off_err.code, "bot_offers_write_failed");
     }
 }

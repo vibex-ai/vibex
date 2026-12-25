@@ -5,7 +5,10 @@
 //! `operator-endpoint.json` discovery file, and retention pruning lifecycle.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -4534,9 +4537,83 @@ fn write_json_profile_list(path: &Path, profiles: &[serde_json::Value]) -> Vibex
     write_json_atomic_0600(path, &payload)
 }
 
+static OPERATOR_STORE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_private_store_temp(
+    path: &Path,
+    file_name: &str,
+) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = OPERATOR_STORE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary store file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_store_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn write_json_atomic_0600(path: &Path, value: &serde_json::Value) -> VibexResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            VibexError::storage(
+                "store_write_failed",
+                format!("store path must include a file name: {}", path.display()),
+            )
+        })?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| {
             VibexError::storage(
                 "store_mkdir_failed",
                 format!("failed to create directory {}: {error}", parent.display()),
@@ -4549,28 +4626,31 @@ fn write_json_atomic_0600(path: &Path, value: &serde_json::Value) -> VibexResult
             format!("failed to serialize store JSON: {error}"),
         )
     })?;
-    let tmp = path.with_extension(format!(
-        "tmp.{}",
-        vibex_core::new_session_clone_transfer_id()
-    ));
-    std::fs::write(&tmp, &bytes).map_err(|error| {
+    let (tmp, mut file) = create_unique_private_store_temp(path, &file_name).map_err(|error| {
         VibexError::storage(
             "store_write_failed",
-            format!("failed to write temporary store {}: {error}", tmp.display()),
+            format!(
+                "failed to create temporary store for {}: {error}",
+                path.display()
+            ),
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    let write_result = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(VibexError::storage(
+            "store_write_failed",
+            format!("failed to write temporary store {}: {error}", tmp.display()),
+        ));
     }
-    std::fs::rename(&tmp, path).map_err(|error| {
-        let _ = std::fs::remove_file(&tmp);
-        VibexError::storage(
+    if let Err(error) = rename_store_file_replacing(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(VibexError::storage(
             "store_rename_failed",
             format!("failed to replace store {}: {error}", path.display()),
-        )
-    })?;
+        ));
+    }
     Ok(())
 }
 
@@ -5766,5 +5846,177 @@ mod tests {
         assert_eq!(seen.remove(&s3), Some(Some(1)));
         assert_eq!(seen.len(), 2);
         assert_eq!(seen.order.len(), 2);
+    }
+
+    fn store_tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read store dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_json_atomic_0600_enforces_0600_symlink_safety_and_cleanup() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let store_path = temp_dir.path().join("profiles.json");
+
+        // Verify newly created temp file is immediately 0600 on Unix.
+        let (probe_tmp, probe_file) =
+            create_unique_private_store_temp(&store_path, "profiles.json")
+                .expect("create unique private store temp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = probe_file
+                .metadata()
+                .expect("probe temp metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "temp file must be created with 0600 mode");
+        }
+        drop(probe_file);
+        fs::remove_file(&probe_tmp).expect("remove probe temp");
+
+        let payload = serde_json::json!({ "schemaVersion": 1, "profiles": ["alpha"] });
+        write_json_atomic_0600(&store_path, &payload).expect("initial store write");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store_path).expect("read store"))
+                .expect("parse store json");
+        assert_eq!(parsed, payload);
+        assert!(
+            store_tmp_entries(temp_dir.path()).is_empty(),
+            "successful write must leave no sibling .tmp. files"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&store_path)
+                .expect("store metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "written store file must be 0600");
+        }
+
+        // Symlink non-traversal on both colliding temp candidates and destination path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = temp_dir.path().join("sentinel.txt");
+            fs::write(&sentinel, b"do-not-overwrite").expect("write sentinel");
+
+            let symlink_dir = temp_dir.path().join("symlink-case");
+            fs::create_dir_all(&symlink_dir).expect("create symlink case dir");
+            let dest_link = symlink_dir.join("profiles.json");
+            symlink(&sentinel, &dest_link).expect("create destination symlink");
+
+            let pid = std::process::id();
+            let base_seq = OPERATOR_STORE_TEMP_SEQ.load(Ordering::Relaxed);
+            for seq in base_seq..base_seq + 8 {
+                let colliding_tmp = symlink_dir.join(format!(".profiles.json.tmp.{pid}.{seq}"));
+                symlink(&sentinel, &colliding_tmp).expect("seed colliding temp symlink");
+            }
+
+            let updated = serde_json::json!({ "schemaVersion": 1, "profiles": ["beta"] });
+            write_json_atomic_0600(&dest_link, &updated)
+                .expect("write must skip temp symlinks and replace destination symlink");
+
+            assert_eq!(
+                fs::read(&sentinel).expect("read sentinel"),
+                b"do-not-overwrite",
+                "symlink target must never be modified"
+            );
+            let meta = fs::symlink_metadata(&dest_link).expect("dest symlink metadata");
+            assert!(
+                meta.file_type().is_file() && !meta.file_type().is_symlink(),
+                "destination symlink must be replaced with a regular file"
+            );
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            let parsed_updated: serde_json::Value =
+                serde_json::from_slice(&fs::read(&dest_link).expect("read replaced store"))
+                    .expect("parse updated store");
+            assert_eq!(parsed_updated, updated);
+        }
+
+        // Rename over existing directory must fail with store_rename_failed and clean up temp.
+        let blocked_dir = temp_dir.path().join("blocked.json");
+        fs::create_dir_all(&blocked_dir).expect("create blocking dir");
+        let rename_err = write_json_atomic_0600(&blocked_dir, &payload)
+            .expect_err("rename over directory must fail");
+        assert_eq!(rename_err.code, "store_rename_failed");
+        assert!(
+            store_tmp_entries(temp_dir.path()).is_empty(),
+            "failed rename must clean up sibling .tmp. file"
+        );
+
+        // Empty path / missing file name must fail with store_write_failed.
+        let empty_err = write_json_atomic_0600(Path::new(""), &payload)
+            .expect_err("empty path must be rejected");
+        assert_eq!(empty_err.code, "store_write_failed");
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by write_json_atomic_0600_supports_bare_relative_filename"]
+    fn write_json_atomic_0600_bare_relative_helper() {
+        if std::env::var_os("VIBEX_OPERATOR_STORE_BARE_RELATIVE_TEST").is_none() {
+            return;
+        }
+        let path = Path::new("profiles.json");
+        assert_eq!(path.parent(), Some(Path::new("")));
+        let payload = serde_json::json!({ "schemaVersion": 1, "profiles": ["relative"] });
+        write_json_atomic_0600(path, &payload).expect("bare relative store write must succeed");
+    }
+
+    #[test]
+    fn write_json_atomic_0600_supports_bare_relative_filename() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(temp_dir.path())
+            .args([
+                "--exact",
+                "operator::tests::write_json_atomic_0600_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_OPERATOR_STORE_BARE_RELATIVE_TEST", "1")
+            .output()
+            .expect("run bare relative helper");
+        assert!(
+            output.status.success(),
+            "bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written = temp_dir.path().join("profiles.json");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&written).expect("read bare relative store"))
+                .expect("parse bare relative store");
+        assert_eq!(
+            parsed,
+            serde_json::json!({ "schemaVersion": 1, "profiles": ["relative"] })
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&written)
+                .expect("bare relative store metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "bare relative store file must be 0600");
+        }
+        assert!(
+            store_tmp_entries(temp_dir.path()).is_empty(),
+            "bare relative write must leave no sibling .tmp. files"
+        );
     }
 }

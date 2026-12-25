@@ -7,6 +7,7 @@
 //! `claude`, `codex`, `opencode`, `gemini`, etc.) and every `RuntimeAuthSource`
 //! (`AgentAccount`, `ProviderProfile`, `ModelRoute`).
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -830,12 +831,70 @@ async fn execute_agent_turn(
 }
 
 fn write_temp_live_frame(home_dir: &Path, jpeg_bytes: &[u8]) -> std::io::Result<PathBuf> {
+    write_temp_live_frame_at_ts(home_dir, jpeg_bytes, unix_timestamp_ms())
+}
+
+fn write_temp_live_frame_at_ts(
+    home_dir: &Path,
+    jpeg_bytes: &[u8],
+    ts_ms: i64,
+) -> std::io::Result<PathBuf> {
     let dir = home_dir.join(".vibex-live");
-    std::fs::create_dir_all(&dir)?;
-    let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("frame-{}-{seq}.jpg", unix_timestamp_ms()));
-    std::fs::write(&path, jpeg_bytes)?;
-    Ok(path)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&dir)?;
+    }
+
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("frame-{ts_ms}-{pid}-{seq}.jpg"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(error);
+                    }
+                }
+                if let Err(error) = file.write_all(jpeg_bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique live frame file in {}",
+            dir.display()
+        ),
+    ))
 }
 
 fn cleanup_temp_frames_sync(paths: &[PathBuf]) {
@@ -985,5 +1044,144 @@ mod tests {
         ));
         assert!(replace_active_turn(&slot, None));
         assert!(!replace_active_turn(&slot, None));
+    }
+
+    #[test]
+    fn write_temp_live_frame_enforces_0700_dir_0600_file_and_cleans_up() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let jpeg = b"\xff\xd8\xff\xe0live-frame-bytes\xff\xd9";
+
+        let frame_path = write_temp_live_frame(home.path(), jpeg).expect("write live frame");
+        let live_dir = home.path().join(".vibex-live");
+        assert_eq!(frame_path.parent(), Some(live_dir.as_path()));
+        let file_name = frame_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("frame file name");
+        let pid_segment = format!("-{}-", std::process::id());
+        assert!(
+            file_name.starts_with("frame-")
+                && file_name.contains(&pid_segment)
+                && file_name.ends_with(".jpg"),
+            "unexpected frame file name: {file_name}"
+        );
+        assert_eq!(std::fs::read(&frame_path).expect("read frame"), jpeg);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::metadata(&live_dir)
+                .expect("live dir metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, ".vibex-live directory must be 0700");
+
+            let file_mode = std::fs::metadata(&frame_path)
+                .expect("frame metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "live frame file must be 0600");
+
+            // Pre-existing overly permissive .vibex-live must be tightened back to 0700.
+            std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("loosen live dir permissions");
+            let second_frame =
+                write_temp_live_frame(home.path(), b"second-frame").expect("write second frame");
+            let tightened_mode = std::fs::metadata(&live_dir)
+                .expect("tightened live dir metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(tightened_mode, 0o700, ".vibex-live must tighten to 0700");
+            cleanup_temp_frames_sync(&[second_frame.clone()]);
+            assert!(!second_frame.exists());
+        }
+
+        cleanup_temp_frames_sync(&[frame_path.clone()]);
+        assert!(
+            !frame_path.exists(),
+            "cleanup_temp_frames_sync must remove frame file"
+        );
+    }
+
+    #[test]
+    fn write_temp_live_frame_retries_past_collisions_and_symlinks() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let live_dir = home.path().join(".vibex-live");
+        std::fs::create_dir_all(&live_dir).expect("create live dir");
+
+        let sentinel = home.path().join("sentinel.jpg");
+        std::fs::write(&sentinel, b"sentinel-frame").expect("write sentinel");
+
+        let pid = std::process::id();
+        let fixed_ts = 1_700_000_000_000i64;
+        let base_seq = FRAME_SEQ.load(Ordering::Relaxed);
+        let mut seeded = Vec::new();
+        for offset in 0..8u64 {
+            let seq = base_seq + offset;
+            let candidate = live_dir.join(format!("frame-{fixed_ts}-{pid}-{seq}.jpg"));
+            if offset % 2 == 0 {
+                std::fs::write(&candidate, b"pre-existing-frame").expect("seed regular collision");
+            } else {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&sentinel, &candidate)
+                        .expect("seed symlink collision");
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::write(&candidate, b"pre-existing-frame")
+                        .expect("seed regular collision");
+                }
+            }
+            seeded.push(candidate);
+        }
+
+        let created = write_temp_live_frame_at_ts(home.path(), b"fresh-jpeg", fixed_ts)
+            .expect("must skip colliding regular files and symlinks");
+        assert!(
+            !seeded.contains(&created),
+            "created frame must not overwrite any colliding path"
+        );
+        assert_eq!(
+            std::fs::read(&created).expect("read created"),
+            b"fresh-jpeg"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).expect("read sentinel"),
+            b"sentinel-frame",
+            "symlink target must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(&seeded[0]).expect("read seeded regular file"),
+            b"pre-existing-frame",
+            "pre-existing colliding frame must remain untouched"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = std::fs::symlink_metadata(&created).expect("created metadata");
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        cleanup_temp_frames_sync(&[created.clone()]);
+        assert!(!created.exists());
+
+        // Exhausting all 64 retry attempts must fail with AlreadyExists.
+        let exhausted_ts = 1_700_000_000_999i64;
+        let exhausted_base = FRAME_SEQ.load(Ordering::Relaxed);
+        for offset in 0..70u64 {
+            let candidate = live_dir.join(format!(
+                "frame-{exhausted_ts}-{pid}-{}.jpg",
+                exhausted_base + offset
+            ));
+            std::fs::write(&candidate, b"occupied").expect("seed exhaustion collision");
+        }
+        let err = write_temp_live_frame_at_ts(home.path(), b"cannot-fit", exhausted_ts)
+            .expect_err("exhausting 64 collisions must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     }
 }
