@@ -32,7 +32,8 @@ pub use identity::*;
 const MAX_DIFF_BYTES: usize = 512 * 1024;
 const DIFF_STREAM_CEILING_BYTES: usize = MAX_DIFF_BYTES + 64 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
-const GIT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MAX_GIT_READ_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const GIT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HISTORY_LIMIT: u32 = 100;
 const DEFAULT_HISTORY_LIMIT: u32 = 50;
 const MAX_HISTORY_SEARCH_SCAN: u32 = 10_000;
@@ -78,10 +79,11 @@ fn host_shell_env_lock() -> &'static RwLock<HostShellEnvState> {
 /// runtime so GUI-launched `git` subprocesses inherit user-configured `PATH`,
 /// proxy settings, SSH agent sockets, and credential helpers.
 pub fn set_host_shell_env(search_paths: Vec<PathBuf>, vars: BTreeMap<String, String>) {
-    if let Ok(mut guard) = host_shell_env_lock().write() {
-        guard.search_paths = search_paths;
-        guard.vars = vars;
-    }
+    let mut guard = host_shell_env_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.search_paths = search_paths;
+    guard.vars = vars;
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -176,8 +178,8 @@ fn apply_host_shell_env_to_command(
 fn git_command() -> Command {
     let snapshot = host_shell_env_lock()
         .read()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut command = Command::new(resolve_git_program(&snapshot.search_paths));
     vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
     vibex_core::process_environment::apply_windows_no_window(&mut command);
@@ -195,6 +197,7 @@ fn git_command() -> Command {
         |key| std::env::var_os(key),
         app_dir.as_deref(),
     );
+    command.stdin(Stdio::null());
     command.env("GIT_TERMINAL_PROMPT", "0");
     command
 }
@@ -2393,17 +2396,21 @@ fn ensure_git_repo(repo_path: &Path) -> VibexResult<()> {
         );
     }
 
-    let output = git_read_command()
+    let mut command = git_read_command();
+    command
         .arg("-C")
         .arg(repo_path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .map_err(|err| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", err.to_string())
-        })?;
+        .args(["rev-parse", "--is-inside-work-tree"]);
+    let output = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(MAX_GIT_READ_STDOUT_BYTES),
+        GIT_READ_TIMEOUT,
+    )?;
+    ensure_git_stdout_within_cap(&output)?;
 
-    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "true" {
+    if !output.status.is_some_and(|status| status.success())
+        || String::from_utf8_lossy(&output.stdout).trim() != "true"
+    {
         return Err(VibexError::validation(
             "not_git_repository",
             "path is not inside a Git work tree",
@@ -2474,16 +2481,20 @@ fn expand_untracked_directory(root: &Path, raw_path: &str) -> Vec<GitChange> {
     };
     // `-z` keeps every path unquoted and new-line separated even when a
     // repository contains quoted or newline-bearing names.
-    let Ok(output) = git_read_command()
+    let mut command = git_read_command();
+    command
         .arg("-C")
         .arg(root)
         .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
-        .arg(directory)
-        .output()
-    else {
+        .arg(directory);
+    let Ok(output) = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(MAX_GIT_READ_STDOUT_BYTES),
+        GIT_READ_TIMEOUT,
+    ) else {
         return Vec::new();
     };
-    if !output.status.success() {
+    if output.stdout_capped || !output.status.is_some_and(|status| status.success()) {
         return Vec::new();
     }
     let Ok(stdout) = String::from_utf8(output.stdout) else {
@@ -2851,22 +2862,26 @@ fn rebase_state_value(root: &Path, name: &str) -> VibexResult<Option<String>> {
 fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> VibexResult<bool> {
     validate_commitish(ancestor)?;
     validate_commitish(descendant)?;
-    let output = git_read_command()
+    let mut command = git_read_command();
+    command
         .arg("-C")
         .arg(root)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .output()
-        .map_err(|error| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", error.to_string())
-        })?;
-    match output.status.code() {
+        .args(["merge-base", "--is-ancestor", ancestor, descendant]);
+    let output = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(MAX_GIT_READ_STDOUT_BYTES),
+        GIT_READ_TIMEOUT,
+    )?;
+    ensure_git_stdout_within_cap(&output)?;
+    match output.status.and_then(|status| status.code()) {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(git_command_error(
+        _ => Err(git_command_error_from_parts(
             "git_command_failed",
             "git merge-base failed",
-            &output,
+            output.status,
+            &output.stdout,
+            &output.stderr,
         )),
     }
 }
@@ -2887,22 +2902,26 @@ fn is_untracked(root: &Path, path: &str) -> VibexResult<bool> {
 }
 
 fn has_staged_changes(root: &Path) -> VibexResult<bool> {
-    let output = git_read_command()
+    let mut command = git_read_command();
+    command
         .arg("-C")
         .arg(root)
-        .args(["diff", "--staged", "--quiet"])
-        .output()
-        .map_err(|err| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", err.to_string())
-        })?;
-    match output.status.code() {
+        .args(["diff", "--staged", "--quiet"]);
+    let output = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(MAX_GIT_READ_STDOUT_BYTES),
+        GIT_READ_TIMEOUT,
+    )?;
+    ensure_git_stdout_within_cap(&output)?;
+    match output.status.and_then(|status| status.code()) {
         Some(0) => Ok(false),
         Some(1) => Ok(true),
-        _ => Err(git_command_error(
+        _ => Err(git_command_error_from_parts(
             "git_command_failed",
             "git staged diff check failed",
-            &output,
+            output.status,
+            &output.stdout,
+            &output.stderr,
         )),
     }
 }
@@ -3948,16 +3967,18 @@ fn validate_commitish(value: &str) -> VibexResult<()> {
 fn validate_existing_commitish(root: &Path, value: &str) -> VibexResult<()> {
     validate_commitish(value)?;
     let verify_ref = format!("{value}^{{commit}}");
-    let output = git_read_command()
+    let mut command = git_read_command();
+    command
         .arg("-C")
         .arg(root)
-        .args(["rev-parse", "--verify", &verify_ref])
-        .output()
-        .map_err(|err| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", err.to_string())
-        })?;
-    if !output.status.success() {
+        .args(["rev-parse", "--verify", &verify_ref]);
+    let output = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(MAX_GIT_READ_STDOUT_BYTES),
+        GIT_READ_TIMEOUT,
+    )?;
+    ensure_git_stdout_within_cap(&output)?;
+    if !output.status.is_some_and(|status| status.success()) {
         return Err(
             VibexError::validation("git_ref_not_found", "Git ref was not found")
                 .with_diagnostic("ref", value)
@@ -3976,16 +3997,18 @@ fn validate_existing_commitish(root: &Path, value: &str) -> VibexResult<()> {
 
 fn validate_branch_name(root: &Path, value: &str) -> VibexResult<()> {
     validate_ref_arg(value)?;
-    let output = git_read_command()
+    let mut command = git_read_command();
+    command
         .arg("-C")
         .arg(root)
-        .args(["check-ref-format", "--branch", value])
-        .output()
-        .map_err(|err| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", err.to_string())
-        })?;
-    if !output.status.success() {
+        .args(["check-ref-format", "--branch", value]);
+    let output = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(MAX_GIT_READ_STDOUT_BYTES),
+        GIT_READ_TIMEOUT,
+    )?;
+    ensure_git_stdout_within_cap(&output)?;
+    if !output.status.is_some_and(|status| status.success()) {
         return Err(VibexError::validation(
             "git_invalid_branch_name",
             "Git branch name is invalid",
@@ -4017,11 +4040,21 @@ fn validate_ref_arg(value: &str) -> VibexResult<()> {
     Ok(())
 }
 
-struct BoundedCommandOutput {
-    status: Option<ExitStatus>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    stdout_capped: bool,
+pub(crate) struct BoundedCommandOutput {
+    pub(crate) status: Option<ExitStatus>,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) stdout_capped: bool,
+}
+
+pub(crate) fn ensure_git_stdout_within_cap(output: &BoundedCommandOutput) -> VibexResult<()> {
+    if output.stdout_capped {
+        return Err(VibexError::process(
+            "git_output_too_large",
+            "git output exceeded safety limit",
+        ));
+    }
+    Ok(())
 }
 
 enum StdoutReadOutcome {
@@ -4058,7 +4091,7 @@ fn wait_child_until(child: &mut std::process::Child, deadline: Instant) -> Vibex
     }
 }
 
-fn run_command_with_timeout_and_cap(
+pub(crate) fn run_command_with_timeout_and_cap(
     command: &mut Command,
     max_stdout_bytes: Option<usize>,
     timeout: Duration,
@@ -4205,7 +4238,12 @@ fn run_command_with_timeout_and_cap(
 fn run_git_read(root: &Path, args: &[&str]) -> VibexResult<String> {
     let mut command = git_read_command();
     command.arg("-C").arg(root).args(args);
-    let output = run_command_with_timeout_and_cap(&mut command, None, GIT_READ_TIMEOUT)?;
+    let output = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(MAX_GIT_READ_STDOUT_BYTES),
+        GIT_READ_TIMEOUT,
+    )?;
+    ensure_git_stdout_within_cap(&output)?;
     let status = output.status;
     if !status.is_some_and(|s| s.success()) {
         return Err(git_command_error_from_parts(
@@ -4226,7 +4264,12 @@ fn run_git_read(root: &Path, args: &[&str]) -> VibexResult<String> {
 fn run_git_read_owned(root: &Path, args: &[String]) -> VibexResult<String> {
     let mut command = git_read_command();
     command.arg("-C").arg(root).args(args);
-    let output = run_command_with_timeout_and_cap(&mut command, None, GIT_READ_TIMEOUT)?;
+    let output = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(MAX_GIT_READ_STDOUT_BYTES),
+        GIT_READ_TIMEOUT,
+    )?;
+    ensure_git_stdout_within_cap(&output)?;
     let status = output.status;
     if !status.is_some_and(|s| s.success()) {
         return Err(git_command_error_from_parts(
@@ -4247,7 +4290,12 @@ fn run_git_read_owned(root: &Path, args: &[String]) -> VibexResult<String> {
 fn run_git_read_owned_lossy(root: &Path, args: &[String]) -> VibexResult<String> {
     let mut command = git_read_command();
     command.arg("-C").arg(root).args(args);
-    let output = run_command_with_timeout_and_cap(&mut command, None, GIT_READ_TIMEOUT)?;
+    let output = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(MAX_GIT_READ_STDOUT_BYTES),
+        GIT_READ_TIMEOUT,
+    )?;
+    ensure_git_stdout_within_cap(&output)?;
     let status = output.status;
     if !status.is_some_and(|s| s.success()) {
         return Err(git_command_error_from_parts(
@@ -4381,7 +4429,12 @@ fn run_git(root: &Path, args: &[&str]) -> VibexResult<String> {
 fn run_git_optional(root: &Path, args: &[&str]) -> VibexResult<Option<String>> {
     let mut command = git_read_command();
     command.arg("-C").arg(root).args(args);
-    let output = run_command_with_timeout_and_cap(&mut command, None, GIT_READ_TIMEOUT)?;
+    let output = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(MAX_GIT_READ_STDOUT_BYTES),
+        GIT_READ_TIMEOUT,
+    )?;
+    ensure_git_stdout_within_cap(&output)?;
 
     if !output.status.is_some_and(|s| s.success()) {
         return Ok(None);
@@ -7879,5 +7932,84 @@ mod tests {
             "timeout should terminate promptly, took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn host_shell_env_lock_recovers_after_poison() {
+        struct RestoreGuard;
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                set_host_shell_env(Vec::new(), BTreeMap::new());
+                host_shell_env_lock().clear_poison();
+            }
+        }
+
+        let _restore = RestoreGuard;
+        let _ = std::thread::spawn(|| {
+            let _guard = host_shell_env_lock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            panic!("intentional poison for RwLock recovery test");
+        })
+        .join();
+        assert!(host_shell_env_lock().is_poisoned());
+
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "VIBEX_GIT_POISON_TEST".to_string(),
+            "recovered_ok".to_string(),
+        );
+        set_host_shell_env(Vec::new(), vars);
+
+        let envs: HashMap<String, String> = git_command()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            envs.get("VIBEX_GIT_POISON_TEST").map(String::as_str),
+            Some("recovered_ok")
+        );
+        assert_eq!(
+            envs.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn git_command_closes_stdin_and_read_probes_bound_stdout_cap() {
+        // `git hash-object --stdin` exits immediately with the empty-blob SHA
+        // only because `git_command()` wires `Stdio::null()`.
+        let output = git_command()
+            .args(["hash-object", "--stdin"])
+            .output()
+            .expect("git hash-object --stdin should run without blocking");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+
+        assert_eq!(MAX_GIT_READ_STDOUT_BYTES, 16 * 1024 * 1024);
+
+        #[cfg(unix)]
+        {
+            let mut noisy = Command::new("/bin/sh");
+            noisy.args([
+                "-c",
+                "dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\\0' 'a'",
+            ]);
+            let bounded =
+                run_command_with_timeout_and_cap(&mut noisy, Some(1024), Duration::from_secs(5))
+                    .expect("capped read should return BoundedCommandOutput");
+            assert!(bounded.stdout_capped);
+            assert_eq!(bounded.stdout.len(), 1024);
+            let err = ensure_git_stdout_within_cap(&bounded).unwrap_err();
+            assert_eq!(err.code, "git_output_too_large");
+        }
     }
 }

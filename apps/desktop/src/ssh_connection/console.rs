@@ -18,10 +18,11 @@ use std::process::Command;
 #[cfg(windows)]
 pub(crate) const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// A `Command` for a remote-instance helper that never gets a console window.
+/// A `Command` for a remote-instance helper that never gets a console window
+/// and does not inherit Linux AppImage bundle paths.
 pub(crate) fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     #[cfg(windows)]
-    let command = {
+    let mut command = {
         use std::os::windows::process::CommandExt as _;
 
         let mut command = Command::new(program);
@@ -29,7 +30,8 @@ pub(crate) fn hidden_command(program: impl AsRef<OsStr>) -> Command {
         command
     };
     #[cfg(not(windows))]
-    let command = Command::new(program);
+    let mut command = Command::new(program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
     command
 }
 
@@ -89,5 +91,92 @@ mod tests {
         let command = hidden_command("ssh");
 
         assert_eq!(command.get_program(), OsStr::new("ssh"));
+    }
+
+    #[test]
+    fn hidden_command_sanitizes_inherited_appimage_environment() {
+        let source = include_str!("console.rs");
+        let production = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .map(|(production, _)| production)
+            .unwrap_or(source);
+        assert!(
+            production.contains(
+                "vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);"
+            ),
+            "hidden_command must sanitize inherited Linux AppImage environment"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::collections::BTreeMap;
+            use std::ffi::OsString;
+
+            struct EnvRestoreGuard {
+                saved: Vec<(&'static str, Option<OsString>)>,
+            }
+
+            impl Drop for EnvRestoreGuard {
+                fn drop(&mut self) {
+                    for (key, value) in &self.saved {
+                        // SAFETY: serialized by `test_support::process_guard()`.
+                        unsafe {
+                            match value {
+                                Some(value) => std::env::set_var(key, value),
+                                None => std::env::remove_var(key),
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _guard = crate::ssh_connection::test_support::process_guard();
+            let prev_ld = std::env::var_os("LD_LIBRARY_PATH");
+            let _restore = EnvRestoreGuard {
+                saved: vec![
+                    ("APPDIR", std::env::var_os("APPDIR")),
+                    ("APPIMAGE", std::env::var_os("APPIMAGE")),
+                    ("LD_LIBRARY_PATH", prev_ld.clone()),
+                ],
+            };
+
+            let mount = "/tmp/.mount_vibex_ssh_console_test";
+            let host_paths: Vec<std::path::PathBuf> = match prev_ld {
+                Some(existing) if !existing.is_empty() => std::env::split_paths(&existing)
+                    .filter(|path| !path.as_os_str().is_empty() && !path.starts_with(mount))
+                    .collect(),
+                _ => vec![std::path::PathBuf::from("/opt/host/lib")],
+            };
+            let host_paths = if host_paths.is_empty() {
+                vec![std::path::PathBuf::from("/opt/host/lib")]
+            } else {
+                host_paths
+            };
+            let expected_ld = std::env::join_paths(&host_paths).unwrap();
+            let mut poisoned_paths = vec![std::path::PathBuf::from(format!("{mount}/usr/lib"))];
+            poisoned_paths.extend(host_paths);
+            let poisoned_ld = std::env::join_paths(&poisoned_paths).unwrap();
+
+            // SAFETY: serialized by `test_support::process_guard()` and restored on drop.
+            unsafe {
+                std::env::set_var("APPDIR", mount);
+                std::env::set_var("APPIMAGE", "/opt/Vibex.AppImage");
+                std::env::set_var("LD_LIBRARY_PATH", &poisoned_ld);
+            }
+
+            let command = hidden_command("ssh");
+            let overrides: BTreeMap<OsString, Option<OsString>> = command
+                .get_envs()
+                .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+                .collect();
+
+            assert_eq!(
+                overrides.get(OsStr::new("LD_LIBRARY_PATH")),
+                Some(&Some(expected_ld)),
+                "AppImage mount entries must be stripped from LD_LIBRARY_PATH"
+            );
+            assert_eq!(overrides.get(OsStr::new("APPDIR")), Some(&None));
+            assert_eq!(overrides.get(OsStr::new("APPIMAGE")), Some(&None));
+        }
     }
 }

@@ -50,6 +50,43 @@ pub fn is_temporary_session_root(path: &std::path::Path) -> bool {
     )
 }
 
+/// Returns the calling process's effective Unix user ID.
+#[cfg(unix)]
+pub fn current_effective_uid() -> u32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        unsafe { geteuid() }
+    }
+}
+
+fn reject_symlink_path(path: &std::path::Path, root: &std::path::Path) -> crate::VibexResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(crate::VibexError::storage(
+            "temporary_workspace_create_failed",
+            "temporary session workspace path must not be a symlink",
+        )
+        .with_diagnostic("path", root.display().to_string())
+        .with_diagnostic("symlink", path.display().to_string())),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(crate::VibexError::storage(
+            "temporary_workspace_create_failed",
+            "failed to inspect temporary session workspace",
+        )
+        .with_diagnostic("path", root.display().to_string())
+        .with_diagnostic("error", error.to_string())),
+    }
+}
+
 /// Creates and resolves an authority's temporary session root.
 ///
 /// The root lives under the operating system's temporary directory on the
@@ -58,17 +95,108 @@ pub fn is_temporary_session_root(path: &std::path::Path) -> bool {
 /// therefore part of every path that is about to use it, not just the first
 /// session that happens to create the project.
 pub fn ensure_temporary_session_root(root: &std::path::Path) -> crate::VibexResult<String> {
-    std::fs::create_dir_all(root).map_err(|error| {
-        crate::VibexError::storage(
-            "temporary_workspace_create_failed",
-            "failed to create temporary session workspace",
-        )
-        .with_diagnostic("path", root.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
-    root.canonicalize()
+    let expected_temp_shape = is_temporary_session_root(root);
+
+    if expected_temp_shape && let Some(parent) = root.parent() {
+        reject_symlink_path(parent, root)?;
+    }
+    reject_symlink_path(root, root)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(root).map_err(|error| {
+            crate::VibexError::storage(
+                "temporary_workspace_create_failed",
+                "failed to create temporary session workspace",
+            )
+            .with_diagnostic("path", root.display().to_string())
+            .with_diagnostic("error", error.to_string())
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(root).map_err(|error| {
+            crate::VibexError::storage(
+                "temporary_workspace_create_failed",
+                "failed to create temporary session workspace",
+            )
+            .with_diagnostic("path", root.display().to_string())
+            .with_diagnostic("error", error.to_string())
+        })?;
+    }
+
+    if expected_temp_shape && let Some(parent) = root.parent() {
+        reject_symlink_path(parent, root)?;
+    }
+    reject_symlink_path(root, root)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let euid = current_effective_uid();
+        let meta = std::fs::symlink_metadata(root).map_err(|error| {
+            crate::VibexError::storage(
+                "temporary_workspace_create_failed",
+                "failed to verify temporary session workspace",
+            )
+            .with_diagnostic("path", root.display().to_string())
+            .with_diagnostic("error", error.to_string())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+            return Err(crate::VibexError::storage(
+                "temporary_workspace_create_failed",
+                "temporary session workspace must be a user-owned real directory",
+            )
+            .with_diagnostic("path", root.display().to_string())
+            .with_diagnostic("uid", meta.uid().to_string())
+            .with_diagnostic("expectedUid", euid.to_string()));
+        }
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| {
+                crate::VibexError::storage(
+                    "temporary_workspace_create_failed",
+                    "failed to secure temporary session workspace permissions",
+                )
+                .with_diagnostic("path", root.display().to_string())
+                .with_diagnostic("error", error.to_string())
+            },
+        )?;
+
+        if expected_temp_shape
+            && let Some(parent) = root.parent()
+            && let Ok(parent_meta) = std::fs::symlink_metadata(parent)
+        {
+            if parent_meta.file_type().is_symlink() {
+                return Err(crate::VibexError::storage(
+                    "temporary_workspace_create_failed",
+                    "temporary session workspace parent must not be a symlink",
+                )
+                .with_diagnostic("path", root.display().to_string())
+                .with_diagnostic("symlink", parent.display().to_string()));
+            }
+            if parent_meta.is_dir() && parent_meta.uid() == euid {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |error| {
+                        crate::VibexError::storage(
+                            "temporary_workspace_create_failed",
+                            "failed to secure temporary session workspace parent permissions",
+                        )
+                        .with_diagnostic("path", parent.display().to_string())
+                        .with_diagnostic("error", error.to_string())
+                    },
+                )?;
+            }
+        }
+    }
+
+    let canonical = root
+        .canonicalize()
         .map(simplify_windows_verbatim_path)
-        .map(|path| path.to_string_lossy().into_owned())
         .map_err(|error| {
             crate::VibexError::storage(
                 "temporary_workspace_canonicalize_failed",
@@ -76,7 +204,16 @@ pub fn ensure_temporary_session_root(root: &std::path::Path) -> crate::VibexResu
             )
             .with_diagnostic("path", root.display().to_string())
             .with_diagnostic("error", error.to_string())
-        })
+        })?;
+    if expected_temp_shape && !is_temporary_session_root(&canonical) {
+        return Err(crate::VibexError::storage(
+            "temporary_workspace_canonicalize_failed",
+            "resolved temporary session workspace escaped the expected vibex/sessions path",
+        )
+        .with_diagnostic("path", root.display().to_string())
+        .with_diagnostic("canonicalPath", canonical.display().to_string()));
+    }
+    Ok(canonical.to_string_lossy().into_owned())
 }
 
 /// Strips the Windows `\\?\` (and `\\?\UNC\`) verbatim prefix from a
@@ -375,5 +512,87 @@ mod tests {
             None
         );
         assert_eq!(simplify_windows_verbatim_str(r"\\?\C:\project/mixed"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_temporary_session_root_enforces_0700_and_preserves_shape() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = std::env::temp_dir().join(format!(
+            "vibex-temp-perms-{}",
+            crate::RequestId::new().as_str()
+        ));
+        let vibex_dir = parent.join("vibex");
+        let sessions_dir = vibex_dir.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::set_permissions(&vibex_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved = ensure_temporary_session_root(&sessions_dir).unwrap();
+        assert!(
+            is_temporary_session_root(std::path::Path::new(&resolved)),
+            "resolved root must remain a temporary session root: {resolved}"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&sessions_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&vibex_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_temporary_session_root_rejects_symlinks_and_foreign_uid() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "vibex-temp-symlink-{}",
+            crate::RequestId::new().as_str()
+        ));
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Direct symlink at .../vibex/sessions is rejected.
+        let direct_parent = base.join("direct").join("vibex");
+        std::fs::create_dir_all(&direct_parent).unwrap();
+        let direct_root = direct_parent.join("sessions");
+        symlink(&outside, &direct_root).unwrap();
+        let err = ensure_temporary_session_root(&direct_root).unwrap_err();
+        assert_eq!(err.code, "temporary_workspace_create_failed");
+
+        // 2. Symlinked "vibex" parent redirecting outside .../vibex/sessions is rejected.
+        let redirected_holder = base.join("redirect");
+        std::fs::create_dir_all(&redirected_holder).unwrap();
+        let symlinked_vibex = redirected_holder.join("vibex");
+        symlink(&outside, &symlinked_vibex).unwrap();
+        let redirected_root = symlinked_vibex.join("sessions");
+        let err = ensure_temporary_session_root(&redirected_root).unwrap_err();
+        assert_eq!(err.code, "temporary_workspace_create_failed");
+        assert!(
+            !outside.join("sessions").exists(),
+            "must not create sessions inside symlink target"
+        );
+
+        // 3. Foreign-UID directory is rejected when running as non-root.
+        if current_effective_uid() != 0 {
+            let err = ensure_temporary_session_root(std::path::Path::new("/")).unwrap_err();
+            assert_eq!(err.code, "temporary_workspace_create_failed");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

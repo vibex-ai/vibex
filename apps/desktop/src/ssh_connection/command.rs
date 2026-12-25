@@ -22,6 +22,8 @@ const CONNECT_TIMEOUT_SECONDS: u32 = 10;
 const ALIVE_INTERVAL_SECONDS: u32 = 15;
 const ALIVE_COUNT_MAX: u32 = 3;
 const MAX_SCRIPT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_SSH_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SSH_STDERR_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshDestination {
@@ -230,11 +232,11 @@ impl SshCommand {
         };
         let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
-            let _ = stdout_tx.send(read_all(stdout));
+            let _ = stdout_tx.send(read_bounded_and_drain(stdout, MAX_SSH_STDOUT_BYTES));
         });
         let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
-            let _ = stderr_tx.send(read_all(stderr));
+            let _ = stderr_tx.send(read_bounded_and_drain(stderr, MAX_SSH_STDERR_BYTES));
         });
 
         let started = Instant::now();
@@ -351,11 +353,11 @@ impl SshCommand {
         };
         let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
-            let _ = stdout_tx.send(read_all(stdout));
+            let _ = stdout_tx.send(read_bounded_and_drain(stdout, MAX_SSH_STDOUT_BYTES));
         });
         let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
-            let _ = stderr_tx.send(read_all(stderr));
+            let _ = stderr_tx.send(read_bounded_and_drain(stderr, MAX_SSH_STDERR_BYTES));
         });
 
         let started = Instant::now();
@@ -433,9 +435,23 @@ fn invalid(field: &str) -> VibexError {
         .with_diagnostic("field", field)
 }
 
-fn read_all(mut reader: impl Read) -> Vec<u8> {
+pub(crate) fn read_bounded_and_drain(mut reader: impl Read, max_bytes: usize) -> Vec<u8> {
     let mut buffer = Vec::new();
-    let _ = reader.read_to_end(&mut buffer);
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                let remaining = max_bytes.saturating_sub(buffer.len());
+                if remaining > 0 {
+                    let keep = read.min(remaining);
+                    buffer.extend_from_slice(&chunk[..keep]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
     buffer
 }
 
@@ -736,5 +752,41 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.kind, SshFailureKind::Timeout);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn read_bounded_and_drain_caps_buffer_and_drains_reader_to_eof() {
+        let mut payload = Vec::with_capacity(64 * 1024);
+        for index in 0..(64 * 1024) {
+            payload.push((index % 251) as u8);
+        }
+        let mut cursor = std::io::Cursor::new(payload.as_slice());
+        let captured = read_bounded_and_drain(&mut cursor, 1024);
+
+        assert_eq!(captured.len(), 1024);
+        assert_eq!(captured.as_slice(), &payload[..1024]);
+        assert_eq!(
+            cursor.position() as usize,
+            payload.len(),
+            "excess bytes must be drained to EOF so children never block or receive SIGPIPE"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_stderr_is_capped_and_drained_without_blocking_child() {
+        let dir = tempfile::tempdir().unwrap();
+        // Emit 1.25 MiB (> MAX_SSH_STDERR_BYTES) to stderr, then write a sentinel to stdout.
+        let ssh = fake_ssh(
+            dir.path(),
+            "dd if=/dev/zero bs=1024 count=1280 2>/dev/null | tr '\\0' 'e' >&2\nprintf 'done\\n'",
+        );
+        let output = SshCommand::new(&ssh)
+            .run_with_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(output.success());
+        assert_eq!(output.stdout_lossy(), "done\n");
+        assert_eq!(output.stderr.len(), MAX_SSH_STDERR_BYTES);
+        assert!(output.stderr.iter().all(|&byte| byte == b'e'));
     }
 }

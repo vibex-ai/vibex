@@ -7,7 +7,6 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
@@ -22,6 +21,8 @@ const MAX_INCLUDE_DEPTH: usize = 8;
 const MAX_WARNINGS: usize = 32;
 const MAX_ALIAS_LEN: usize = 255;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RESOLVE_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_RESOLVE_STDERR_BYTES: usize = 64 * 1024;
 
 /// A concrete alias found in one config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,21 +111,23 @@ fn resolve_effective_with_timeout(
             .with_diagnostic("error", error.to_string())
     })?;
     let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
-    if let Some(mut stdout) = child.stdout.take() {
+    if let Some(stdout) = child.stdout.take() {
         thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = stdout.read_to_end(&mut buffer);
-            let _ = stdout_tx.send(buffer);
+            let _ = stdout_tx.send(super::command::read_bounded_and_drain(
+                stdout,
+                MAX_RESOLVE_STDOUT_BYTES,
+            ));
         });
     } else {
         let _ = stdout_tx.send(Vec::new());
     }
     let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(stderr) = child.stderr.take() {
         thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = stderr.read_to_end(&mut buffer);
-            let _ = stderr_tx.send(buffer);
+            let _ = stderr_tx.send(super::command::read_bounded_and_drain(
+                stderr,
+                MAX_RESOLVE_STDERR_BYTES,
+            ));
         });
     } else {
         let _ = stderr_tx.send(Vec::new());
@@ -682,5 +685,26 @@ mod tests {
             resolve_effective_with_timeout(&script, None, "build-box", Duration::from_millis(120))
                 .unwrap_err();
         assert_eq!(error.code, "ssh_g_timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_effective_drains_oversized_stdout_and_stderr_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::ssh_connection::test_support::unique_path(dir.path(), "noisy-ssh");
+        crate::ssh_connection::test_support::write_executable(
+            &script,
+            "#!/bin/sh\n\
+             printf 'hostname 10.0.0.9\\nuser dev\\nport 2200\\n'\n\
+             dd if=/dev/zero bs=1024 count=1200 2>/dev/null | tr '\\0' 'x'\n\
+             dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'w' >&2\n",
+        );
+        let _guard = crate::ssh_connection::test_support::process_guard();
+        let config =
+            resolve_effective_with_timeout(&script, None, "build-box", Duration::from_secs(10))
+                .unwrap();
+        assert_eq!(config.hostname.as_deref(), Some("10.0.0.9"));
+        assert_eq!(config.user.as_deref(), Some("dev"));
+        assert_eq!(config.port, Some(2200));
     }
 }

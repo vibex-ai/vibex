@@ -3,7 +3,6 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
-use std::process::Output;
 
 use vibex_core::{
     GitPathIdentity, GitProjectEligibility, GitProjectEligibilityState, GitProjectIneligibleReason,
@@ -99,7 +98,7 @@ pub fn project_git_eligibility(
     }
 
     let bare = match git_output(project_path, &["rev-parse", "--is-bare-repository"]) {
-        Ok(output) if output.status.success() => {
+        Ok(output) if output.status.is_some_and(|status| status.success()) => {
             String::from_utf8_lossy(&output.stdout).trim() == "true"
         }
         Ok(_) => false,
@@ -206,7 +205,7 @@ fn resolve_ref_head_at_root(root: &Path, reference: &str) -> VibexResult<String>
     super::validate_ref_arg(reference)?;
     let reference = format!("{reference}^{{commit}}");
     let output = git_output(root, &["rev-parse", "--verify", &reference])?;
-    if !output.status.success() {
+    if !output.status.is_some_and(|status| status.success()) {
         return Err(VibexError::validation(
             "git_ref_not_found",
             "Git ref does not resolve to a commit",
@@ -232,7 +231,7 @@ pub fn local_branch_head(repo_path: impl AsRef<Path>, branch: &str) -> VibexResu
     let root = Path::new(&identity.repository_root.normalized_path);
     let reference = format!("refs/heads/{branch}^{{commit}}");
     let output = git_output(root, &["rev-parse", "--verify", &reference])?;
-    if !output.status.success() {
+    if !output.status.is_some_and(|status| status.success()) {
         return Ok(None);
     }
     let head = String::from_utf8(output.stdout)
@@ -394,7 +393,9 @@ fn reason_label(reason: GitProjectIneligibleReason) -> &'static str {
 
 fn ensure_working_tree(path: &Path) -> VibexResult<()> {
     let output = git_output(path, &["rev-parse", "--is-inside-work-tree"])?;
-    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "true" {
+    if !output.status.is_some_and(|status| status.success())
+        || String::from_utf8_lossy(&output.stdout).trim() != "true"
+    {
         return Err(VibexError::validation(
             "not_git_repository",
             "path is not inside a Git work tree",
@@ -405,7 +406,7 @@ fn ensure_working_tree(path: &Path) -> VibexResult<()> {
 
 fn git_stdout(path: &Path, args: &[&str]) -> VibexResult<String> {
     let output = git_output(path, args)?;
-    if !output.status.success() {
+    if !output.status.is_some_and(|status| status.success()) {
         return Err(VibexError::process(
             "git_identity_probe_failed",
             "Git repository identity probe failed",
@@ -417,7 +418,7 @@ fn git_stdout(path: &Path, args: &[&str]) -> VibexResult<String> {
 
 fn git_stdout_optional(path: &Path, args: &[&str]) -> VibexResult<Option<String>> {
     let output = git_output(path, args)?;
-    if !output.status.success() {
+    if !output.status.is_some_and(|status| status.success()) {
         return Ok(None);
     }
     String::from_utf8(output.stdout)
@@ -425,16 +426,16 @@ fn git_stdout_optional(path: &Path, args: &[&str]) -> VibexResult<Option<String>
         .map_err(|_| VibexError::process("git_output_not_utf8", "Git output was not valid UTF-8"))
 }
 
-fn git_output(path: &Path, args: &[&str]) -> VibexResult<Output> {
-    crate::git_read_command()
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()
-        .map_err(|error| {
-            VibexError::process("git_spawn_failed", "failed to spawn Git")
-                .with_diagnostic("errorKind", format!("{:?}", error.kind()))
-        })
+fn git_output(path: &Path, args: &[&str]) -> VibexResult<crate::BoundedCommandOutput> {
+    let mut command = crate::git_read_command();
+    command.arg("-C").arg(path).args(args);
+    let output = crate::run_command_with_timeout_and_cap(
+        &mut command,
+        Some(crate::MAX_GIT_READ_STDOUT_BYTES),
+        crate::GIT_READ_TIMEOUT,
+    )?;
+    crate::ensure_git_stdout_within_cap(&output)?;
+    Ok(output)
 }
 
 fn canonical_path_identity_from_text(original: &str) -> GitPathIdentity {

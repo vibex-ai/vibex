@@ -1618,17 +1618,148 @@ impl CuaDriverCli {
     }
 }
 
+/// Maximum Unix domain socket path length kept safely below the ~104-108 byte
+/// `sockaddr_un.sun_path` ceiling on Linux and macOS.
+const MAX_WAYLAND_PROBE_SOCKET_BYTES: usize = 96;
+
 /// The socket a Wayland probe daemon binds.
 ///
 /// It must not be the socket the live helper's daemon owns: the two views have
 /// to be measured independently, and the backend-on view would otherwise be
 /// compared against itself.
 fn wayland_probe_socket(wayland: bool) -> PathBuf {
+    wayland_probe_socket_from(
+        wayland,
+        std::process::id(),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::var_os("TMPDIR"),
+        std::env::var_os("HOME"),
+        std::env::temp_dir(),
+    )
+}
+
+#[cfg(unix)]
+fn is_private_xdg_runtime_dir(dir: &Path, euid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if !dir.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && meta.uid() == euid
+        && (meta.permissions().mode() & 0o077) == 0
+}
+
+#[cfg(unix)]
+fn ensure_private_unix_dir(dir: &Path, euid: u32) -> bool {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+                return false;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            if builder.create(dir).is_err() {
+                return false;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(dir) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok()
+}
+
+fn non_empty_absolute_dir(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    raw.filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn wayland_probe_socket_from(
+    wayland: bool,
+    pid: u32,
+    xdg_runtime_dir: Option<std::ffi::OsString>,
+    tmpdir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    fallback_temp: PathBuf,
+) -> PathBuf {
     let suffix = if wayland { "backend" } else { "x11" };
-    std::env::temp_dir().join(format!(
-        "vibex-wayland-probe-{}-{suffix}.sock",
-        std::process::id()
-    ))
+    let file_name = format!("p-{pid}-{suffix}.sock");
+
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+        let euid = unsafe { libc::geteuid() };
+
+        if let Some(xdg) = non_empty_absolute_dir(xdg_runtime_dir)
+            && is_private_xdg_runtime_dir(&xdg, euid)
+        {
+            let dir = xdg.join("vibex-wl");
+            let socket = dir.join(&file_name);
+            if socket.as_os_str().as_encoded_bytes().len() < MAX_WAYLAND_PROBE_SOCKET_BYTES
+                && ensure_private_unix_dir(&dir, euid)
+            {
+                return socket;
+            }
+        }
+
+        let user_dir_name = format!("vibex-wl-{euid}");
+        let mut bases = Vec::with_capacity(3);
+        if let Some(dir) = non_empty_absolute_dir(tmpdir) {
+            bases.push((dir, false));
+        }
+        if let Some(home_dir) = non_empty_absolute_dir(home) {
+            bases.push((home_dir.join("tmp"), true));
+        }
+        bases.push((fallback_temp.clone(), false));
+
+        for (base, reject_base_symlink) in bases {
+            let dir = base.join(&user_dir_name);
+            let socket = dir.join(&file_name);
+            if socket.as_os_str().as_encoded_bytes().len() >= MAX_WAYLAND_PROBE_SOCKET_BYTES {
+                continue;
+            }
+            if reject_base_symlink
+                && let Ok(meta) = std::fs::symlink_metadata(&base)
+                && (meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                continue;
+            }
+            if ensure_private_unix_dir(&dir, euid) {
+                return socket;
+            }
+        }
+
+        let pid_dir = fallback_temp.join(format!("vibex-wl-{euid}-{pid}"));
+        let pid_socket = pid_dir.join(&file_name);
+        if pid_socket.as_os_str().as_encoded_bytes().len() < MAX_WAYLAND_PROBE_SOCKET_BYTES
+            && ensure_private_unix_dir(&pid_dir, euid)
+        {
+            return pid_socket;
+        }
+        fallback_temp.join(&file_name)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (xdg_runtime_dir, tmpdir, home);
+        let dir = fallback_temp.join("vibex-wl");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(file_name)
+    }
 }
 
 /// How many observations' element handles are kept.
@@ -5887,5 +6018,135 @@ exit 1
             .unwrap();
         assert_eq!(state_old.elements.len(), 1);
         assert_eq!(state_old.elements[0].name, "Legacy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wayland_probe_socket_uses_private_0700_dir_rejects_symlinks_and_bounds_path_length() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        // Keep base test path short so socket path length tests remain well under 96 bytes
+        // even when TMPDIR is long; also construct an explicit short fallback dir if needed.
+        let xdg = root.path().join("x");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fallback = root.path().join("f");
+        std::fs::create_dir_all(&fallback).unwrap();
+
+        // 1. Private 0700 XDG_RUNTIME_DIR is preferred when the resulting socket fits < 96 bytes.
+        let expected_xdg_socket = xdg.join("vibex-wl").join("p-4242-backend.sock");
+        if expected_xdg_socket.as_os_str().as_encoded_bytes().len() < MAX_WAYLAND_PROBE_SOCKET_BYTES
+        {
+            let socket = wayland_probe_socket_from(
+                true,
+                4242,
+                Some(xdg.as_os_str().to_os_string()),
+                None,
+                None,
+                fallback.clone(),
+            );
+            assert_eq!(socket, expected_xdg_socket);
+            assert!(socket.as_os_str().as_encoded_bytes().len() < 100);
+            let mode = std::fs::symlink_metadata(socket.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        // 2. Non-private (0755) or symlinked XDG_RUNTIME_DIR is rejected in favor of TMPDIR.
+        let wide_xdg = root.path().join("w");
+        std::fs::create_dir_all(&wide_xdg).unwrap();
+        std::fs::set_permissions(&wide_xdg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sym_xdg = root.path().join("sx");
+        symlink(&xdg, &sym_xdg).unwrap();
+
+        let tmp = root.path().join("t");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let euid = unsafe { libc::geteuid() };
+        let expected_tmp_dir = tmp.join(format!("vibex-wl-{euid}"));
+        let expected_tmp_socket = expected_tmp_dir.join("p-4242-x11.sock");
+
+        if expected_tmp_socket.as_os_str().as_encoded_bytes().len() < MAX_WAYLAND_PROBE_SOCKET_BYTES
+        {
+            for bad_xdg in [&wide_xdg, &sym_xdg] {
+                let socket = wayland_probe_socket_from(
+                    false,
+                    4242,
+                    Some(bad_xdg.as_os_str().to_os_string()),
+                    Some(tmp.as_os_str().to_os_string()),
+                    None,
+                    fallback.clone(),
+                );
+                assert_eq!(socket, expected_tmp_socket);
+                assert!(socket.as_os_str().as_encoded_bytes().len() < 100);
+                let mode = std::fs::symlink_metadata(&expected_tmp_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700);
+            }
+        }
+
+        // 3. Symlinked `<tmpdir>/vibex-wl-<uid>` is rejected and falls through to `$HOME/tmp`.
+        let sym_tmp = root.path().join("st");
+        std::fs::create_dir_all(&sym_tmp).unwrap();
+        let decoy_target = root.path().join("decoy");
+        std::fs::create_dir_all(&decoy_target).unwrap();
+        symlink(&decoy_target, sym_tmp.join(format!("vibex-wl-{euid}"))).unwrap();
+
+        let fake_home = root.path().join("h");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let expected_home_socket = fake_home
+            .join("tmp")
+            .join(format!("vibex-wl-{euid}"))
+            .join("p-4242-backend.sock");
+        if expected_home_socket.as_os_str().as_encoded_bytes().len()
+            < MAX_WAYLAND_PROBE_SOCKET_BYTES
+        {
+            let socket = wayland_probe_socket_from(
+                true,
+                4242,
+                None,
+                Some(sym_tmp.as_os_str().to_os_string()),
+                Some(fake_home.as_os_str().to_os_string()),
+                fallback.clone(),
+            );
+            assert_eq!(socket, expected_home_socket);
+            assert!(socket.as_os_str().as_encoded_bytes().len() < 100);
+            let mode = std::fs::symlink_metadata(socket.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        // 4. Over-long XDG_RUNTIME_DIR / TMPDIR / HOME paths are skipped to protect sun_path (< 100 bytes).
+        let long_dir = root.path().join("a".repeat(80));
+        std::fs::create_dir_all(&long_dir).unwrap();
+        std::fs::set_permissions(&long_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = wayland_probe_socket_from(
+            true,
+            4242,
+            Some(long_dir.as_os_str().to_os_string()),
+            Some(long_dir.as_os_str().to_os_string()),
+            Some(long_dir.as_os_str().to_os_string()),
+            fallback.clone(),
+        );
+        assert!(
+            !socket.starts_with(&long_dir),
+            "over-long socket base must be skipped: {}",
+            socket.display()
+        );
+        assert!(
+            socket.as_os_str().as_encoded_bytes().len() < 100,
+            "socket path must remain under 100 bytes: {}",
+            socket.display()
+        );
     }
 }

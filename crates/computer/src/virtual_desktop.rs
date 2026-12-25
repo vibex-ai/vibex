@@ -458,6 +458,7 @@ mod linux_impl {
     const DISPLAY_START: u32 = 89;
     const DISPLAY_END: u32 = 120;
     const MAX_XVFB_BIND_ATTEMPTS: usize = 4;
+    const XSETROOT_TIMEOUT: Duration = Duration::from_secs(2);
     const LIGHTWEIGHT_WMS: &[&str] = &[
         "openbox",
         "fluxbox",
@@ -571,12 +572,107 @@ mod linux_impl {
         Err(last_error.unwrap_or_else(|| "no free X11 display number found for Xvfb".to_string()))
     }
 
+    pub(super) fn prepare_private_state_dir(state_dir: &Path) -> Result<(), String> {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+        // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+        let euid = unsafe { libc::geteuid() };
+
+        match std::fs::symlink_metadata(state_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to use symlinked virtual desktop directory: {}",
+                        state_dir.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "virtual desktop state path is not a directory: {}",
+                        state_dir.display()
+                    ));
+                }
+                if meta.uid() != euid {
+                    return Err(format!(
+                        "refusing to use virtual desktop directory owned by uid {} (expected {}): {}",
+                        meta.uid(),
+                        euid,
+                        state_dir.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(state_dir).map_err(|error| {
+                    format!("failed to prepare virtual desktop directory: {error}")
+                })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "failed to inspect virtual desktop directory: {error}"
+                ));
+            }
+        }
+
+        let meta = std::fs::symlink_metadata(state_dir)
+            .map_err(|error| format!("failed to verify virtual desktop directory: {error}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to use symlinked virtual desktop directory: {}",
+                state_dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "virtual desktop state path is not a directory: {}",
+                state_dir.display()
+            ));
+        }
+        if meta.uid() != euid {
+            return Err(format!(
+                "refusing to use virtual desktop directory owned by uid {} (expected {}): {}",
+                meta.uid(),
+                euid,
+                state_dir.display()
+            ));
+        }
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("failed to secure virtual desktop directory: {error}"))?;
+        Ok(())
+    }
+
+    pub(super) fn run_command_bounded(
+        mut command: Command,
+        timeout: Duration,
+    ) -> Option<std::process::ExitStatus> {
+        let mut child = command.spawn().ok()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+
     pub(super) fn start(state_dir: &Path) -> Result<Option<VirtualDesktop>, String> {
         let Some(xvfb_path) = lookup_on_path("Xvfb") else {
             return Ok(None);
         };
-        std::fs::create_dir_all(state_dir)
-            .map_err(|error| format!("failed to prepare virtual desktop directory: {error}"))?;
+        prepare_private_state_dir(state_dir)?;
         let screen = format!("{VIRTUAL_DESKTOP_WIDTH}x{VIRTUAL_DESKTOP_HEIGHT}x24");
         let (display_num, xvfb) = start_xvfb_on_free_display(
             DISPLAY_START,
@@ -600,7 +696,10 @@ mod linux_impl {
         // Paint a clean dark slate backdrop so an empty virtual desktop looks
         // intentional inside the preview window.
         if let Some(xsetroot) = lookup_on_path("xsetroot") {
-            let _ = build_xsetroot_command(&xsetroot, &display).status();
+            let _ = run_command_bounded(
+                build_xsetroot_command(&xsetroot, &display),
+                XSETROOT_TIMEOUT,
+            );
         }
 
         // Start a lightweight window manager when one is installed so launched
@@ -1367,5 +1466,87 @@ mod tests {
         let display_num = desktop.label().trim_start_matches(':');
         assert!(Path::new(&format!("/tmp/.X11-unix/X{display_num}")).exists());
         drop(desktop);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepare_private_state_dir_enforces_0700_and_rejects_symlinks_and_foreign_uid() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. Creates a missing directory with 0700 permissions.
+        let created = root.path().join("fresh-vdesk");
+        linux_impl::prepare_private_state_dir(&created).unwrap();
+        let mode = std::fs::symlink_metadata(&created)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // 2. Tightens an existing 0755 directory to 0700.
+        let wide = root.path().join("wide-vdesk");
+        std::fs::create_dir_all(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).unwrap();
+        linux_impl::prepare_private_state_dir(&wide).unwrap();
+        let tightened = std::fs::symlink_metadata(&wide)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(tightened, 0o700);
+
+        // 3. Rejects symlinks (both live and dangling) and regular files.
+        let live_link = root.path().join("live-link");
+        symlink(&created, &live_link).unwrap();
+        let err = linux_impl::prepare_private_state_dir(&live_link).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+
+        let dangling_link = root.path().join("dangling-link");
+        symlink(root.path().join("does-not-exist"), &dangling_link).unwrap();
+        let err = linux_impl::prepare_private_state_dir(&dangling_link).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+
+        let file_path = root.path().join("not-a-dir");
+        std::fs::write(&file_path, b"x").unwrap();
+        let err = linux_impl::prepare_private_state_dir(&file_path).unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+
+        // 4. Rejects a foreign-UID directory when running as non-root.
+        if unsafe { libc::geteuid() } != 0 {
+            let err = linux_impl::prepare_private_state_dir(Path::new("/")).unwrap_err();
+            assert!(err.contains("uid"), "{err}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_command_bounded_kills_hung_xsetroot_helper_within_timeout() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut fast = Command::new("/bin/sh");
+        fast.args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = linux_impl::run_command_bounded(fast, Duration::from_secs(2))
+            .expect("fast command should return exit status");
+        assert!(status.success());
+
+        let mut hung = Command::new("/bin/sh");
+        hung.args(["-c", "exec sleep 10"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let started = Instant::now();
+        let outcome = linux_impl::run_command_bounded(hung, Duration::from_millis(120));
+        assert!(outcome.is_none(), "hung command must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded helper took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

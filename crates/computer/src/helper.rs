@@ -2053,6 +2053,92 @@ fn decode_action(value: Value) -> ComputerResult<EngineActionResult> {
     Ok(result.into())
 }
 
+/// Maximum Unix domain socket path length kept safely below the ~104-108 byte
+/// `sockaddr_un.sun_path` ceiling on Linux and macOS.
+const MAX_VIRTUAL_DESKTOP_SOCKET_BYTES: usize = 96;
+
+fn non_empty_absolute_dir(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    raw.filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn fits_virtual_desktop_socket_limit(dir: &Path, socket_name: &str) -> bool {
+    #[cfg(unix)]
+    {
+        dir.join(socket_name).as_os_str().as_encoded_bytes().len()
+            < MAX_VIRTUAL_DESKTOP_SOCKET_BYTES
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, socket_name);
+        true
+    }
+}
+
+fn resolve_default_virtual_desktop_dir_from(
+    pid: u32,
+    vibex_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    tmpdir: Option<std::ffi::OsString>,
+    fallback_temp: PathBuf,
+) -> PathBuf {
+    let socket_name = format!("cua-vdesk-{pid}.sock");
+
+    if let Some(vibex_home) = non_empty_absolute_dir(vibex_home) {
+        let candidate = vibex_home.join("tmp").join("vdesk");
+        if fits_virtual_desktop_socket_limit(&candidate, &socket_name) {
+            return candidate;
+        }
+    }
+
+    let home_dir = non_empty_absolute_dir(home);
+    if let Some(home_dir) = &home_dir {
+        let candidate = home_dir.join(".vibex").join("tmp").join("vdesk");
+        if fits_virtual_desktop_socket_limit(&candidate, &socket_name) {
+            return candidate;
+        }
+    }
+
+    #[cfg(unix)]
+    let uid_dir = {
+        // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+        format!("vibex-vdesk-{}", unsafe { libc::geteuid() })
+    };
+    #[cfg(not(unix))]
+    let uid_dir = "vibex-vdesk".to_string();
+
+    if let Some(tmpdir) = non_empty_absolute_dir(tmpdir) {
+        let candidate = tmpdir.join(&uid_dir);
+        if fits_virtual_desktop_socket_limit(&candidate, &socket_name) {
+            return candidate;
+        }
+    }
+
+    if let Some(home_dir) = &home_dir {
+        let candidate = home_dir.join("tmp").join(&uid_dir);
+        if fits_virtual_desktop_socket_limit(&candidate, &socket_name) {
+            return candidate;
+        }
+    }
+
+    fallback_temp.join(uid_dir)
+}
+
+fn default_virtual_desktop_dir() -> PathBuf {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    resolve_default_virtual_desktop_dir_from(
+        std::process::id(),
+        std::env::var_os("VIBEX_HOME"),
+        home,
+        std::env::var_os("TMPDIR"),
+        std::env::temp_dir(),
+    )
+}
+
 /// Runs the helper entry point from its environment, until its parent goes
 /// away.
 ///
@@ -2074,8 +2160,9 @@ pub fn run_helper_from_environment() -> Result<(), String> {
         == Some("1");
     let virtual_desktop = if wants_virtual_desktop {
         let state_dir = std::env::var_os(crate::virtual_desktop::HELPER_VIRTUAL_DESKTOP_DIR_ENV)
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("vibex-virtual-desktop"));
+            .unwrap_or_else(default_virtual_desktop_dir);
         match crate::virtual_desktop::VirtualDesktop::start(&state_dir) {
             Ok(Some(desktop)) => Some(desktop),
             Ok(None) => None,
@@ -2904,5 +2991,77 @@ mod tests {
         for pid in pids {
             assert_pid_reaped(pid);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_virtual_desktop_dir_prefers_private_user_roots_and_bounds_socket_path() {
+        use std::ffi::OsString;
+
+        let euid = unsafe { libc::geteuid() };
+
+        // 1. VIBEX_HOME wins when concise.
+        let dir = resolve_default_virtual_desktop_dir_from(
+            4242,
+            Some(OsString::from("/var/lib/vb")),
+            Some(OsString::from("/home/u")),
+            Some(OsString::from("/home/u/tmp")),
+            PathBuf::from("/tmp"),
+        );
+        assert_eq!(dir, PathBuf::from("/var/lib/vb/tmp/vdesk"));
+        assert!(
+            dir.join("cua-vdesk-4242.sock")
+                .as_os_str()
+                .as_encoded_bytes()
+                .len()
+                < 100
+        );
+
+        // 2. HOME/.vibex/tmp/vdesk is preferred when VIBEX_HOME is unset or relative.
+        let dir = resolve_default_virtual_desktop_dir_from(
+            4242,
+            Some(OsString::from("relative/home")),
+            Some(OsString::from("/home/u")),
+            Some(OsString::from("/home/u/tmp")),
+            PathBuf::from("/tmp"),
+        );
+        assert_eq!(dir, PathBuf::from("/home/u/.vibex/tmp/vdesk"));
+        assert!(
+            dir.join("cua-vdesk-4242.sock")
+                .as_os_str()
+                .as_encoded_bytes()
+                .len()
+                < 100
+        );
+
+        // 3. Falls back to <TMPDIR>/vibex-vdesk-<uid> when VIBEX_HOME & HOME are absent or too long.
+        let too_long = format!("/home/{}", "x".repeat(80));
+        let dir = resolve_default_virtual_desktop_dir_from(
+            4242,
+            Some(OsString::from(&too_long)),
+            Some(OsString::from(&too_long)),
+            Some(OsString::from("/var/tmp")),
+            PathBuf::from("/tmp"),
+        );
+        assert_eq!(dir, PathBuf::from(format!("/var/tmp/vibex-vdesk-{euid}")));
+        assert!(
+            dir.join("cua-vdesk-4242.sock")
+                .as_os_str()
+                .as_encoded_bytes()
+                .len()
+                < 100
+        );
+
+        // 4. Falls back to <fallback_temp>/vibex-vdesk-<uid> (never world-shared vibex-virtual-desktop).
+        let dir =
+            resolve_default_virtual_desktop_dir_from(4242, None, None, None, PathBuf::from("/tmp"));
+        assert_eq!(dir, PathBuf::from(format!("/tmp/vibex-vdesk-{euid}")));
+        assert!(
+            dir.join("cua-vdesk-4242.sock")
+                .as_os_str()
+                .as_encoded_bytes()
+                .len()
+                < 100
+        );
     }
 }

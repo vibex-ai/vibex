@@ -6,9 +6,18 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use super::command::read_bounded_and_drain;
 use super::console::hidden_command;
 use super::error::SshFailure;
+
+const KNOWN_HOSTS_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_KNOWN_HOSTS_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_KNOWN_HOSTS_STDERR_BYTES: usize = 64 * 1024;
 
 /// `~/.ssh/known_hosts` on Unix and `%USERPROFILE%\.ssh\known_hosts` on Windows.
 pub fn default_known_hosts_path() -> Option<PathBuf> {
@@ -30,27 +39,93 @@ pub fn known_hosts_contains(
     known_hosts: &Path,
     host: &str,
 ) -> Result<bool, SshFailure> {
+    known_hosts_contains_with_timeout(ssh_keygen, known_hosts, host, KNOWN_HOSTS_TIMEOUT)
+}
+
+fn known_hosts_contains_with_timeout(
+    ssh_keygen: &Path,
+    known_hosts: &Path,
+    host: &str,
+    timeout: Duration,
+) -> Result<bool, SshFailure> {
     #[cfg(test)]
     let _process_guard = crate::ssh_connection::test_support::process_guard();
     validate_host(host)?;
-    let output = hidden_command(ssh_keygen)
+    let mut command = hidden_command(ssh_keygen);
+    command
         .args(["-F", host, "-f"])
         .arg(known_hosts)
         .env("LC_ALL", "C")
-        .output()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                SshFailure::client_missing(&error.to_string())
-            } else {
-                SshFailure::spawn(&error.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SshFailure::client_missing(&error.to_string())
+        } else {
+            SshFailure::spawn(&error.to_string())
+        }
+    })?;
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(SshFailure::spawn(
+            "the ssh-keygen stdout pipe is unavailable",
+        ));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(SshFailure::spawn(
+            "the ssh-keygen stderr pipe is unavailable",
+        ));
+    };
+
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = stdout_tx.send(read_bounded_and_drain(stdout, MAX_KNOWN_HOSTS_STDOUT_BYTES));
+    });
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = stderr_tx.send(read_bounded_and_drain(stderr, MAX_KNOWN_HOSTS_STDERR_BYTES));
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SshFailure::spawn(&error.to_string()));
             }
-        })?;
-    match output.status.code() {
-        Some(0) => Ok(!output.stdout.is_empty()),
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let Some(status) = status else {
+        let stderr = stderr_rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or_default();
+        return Err(SshFailure::timeout(&String::from_utf8_lossy(&stderr)));
+    };
+    let stdout = stdout_rx.recv().unwrap_or_default();
+    let stderr = stderr_rx.recv().unwrap_or_default();
+
+    match status.code() {
+        Some(0) => Ok(!stdout.is_empty()),
         Some(1) => Ok(false),
         _ => Err(SshFailure::from_parts(
-            output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
+            status.code(),
+            &String::from_utf8_lossy(&stderr),
         )),
     }
 }
@@ -110,5 +185,41 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(failure.kind, SshFailureKind::InvalidRequest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn times_out_a_hung_ssh_keygen() {
+        let dir = tempfile::tempdir().unwrap();
+        let hung = fake_keygen(dir.path(), "exec sleep 5");
+        let started = Instant::now();
+        let failure = known_hosts_contains_with_timeout(
+            &hung,
+            &dir.path().join("known_hosts"),
+            "host",
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, SshFailureKind::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drains_oversized_ssh_keygen_output_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let noisy = fake_keygen(
+            dir.path(),
+            "printf 'host ssh-ed25519 AAAA\\n'\ndd if=/dev/zero bs=1024 count=1200 2>/dev/null | tr '\\0' 'a'",
+        );
+        assert!(
+            known_hosts_contains_with_timeout(
+                &noisy,
+                &dir.path().join("known_hosts"),
+                "host",
+                Duration::from_secs(10),
+            )
+            .unwrap()
+        );
     }
 }

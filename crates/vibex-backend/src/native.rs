@@ -1935,10 +1935,161 @@ impl WorkspaceBackend for NativeBackend {
     }
 }
 
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    vibex_core::workspace::current_effective_uid()
+}
+
+fn non_empty_absolute_dir(raw: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    raw.filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+#[cfg(unix)]
+fn ensure_private_user_base_dir(dir: &std::path::Path, euid: u32) -> vibex_core::VibexResult<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+                return Err(vibex_core::VibexError::storage(
+                    "temporary_workspace_create_failed",
+                    "temporary session workspace base must be a user-owned real directory",
+                )
+                .with_diagnostic("path", dir.display().to_string()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir).map_err(|create_err| {
+                vibex_core::VibexError::storage(
+                    "temporary_workspace_create_failed",
+                    "failed to create temporary session workspace base",
+                )
+                .with_diagnostic("path", dir.display().to_string())
+                .with_diagnostic("error", create_err.to_string())
+            })?;
+            let meta = std::fs::symlink_metadata(dir).map_err(|meta_err| {
+                vibex_core::VibexError::storage(
+                    "temporary_workspace_create_failed",
+                    "failed to verify temporary session workspace base",
+                )
+                .with_diagnostic("path", dir.display().to_string())
+                .with_diagnostic("error", meta_err.to_string())
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+                return Err(vibex_core::VibexError::storage(
+                    "temporary_workspace_create_failed",
+                    "temporary session workspace base must be a user-owned real directory",
+                )
+                .with_diagnostic("path", dir.display().to_string()));
+            }
+        }
+        Err(error) => {
+            return Err(vibex_core::VibexError::storage(
+                "temporary_workspace_create_failed",
+                "failed to inspect temporary session workspace base",
+            )
+            .with_diagnostic("path", dir.display().to_string())
+            .with_diagnostic("error", error.to_string()));
+        }
+    }
+
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
+        vibex_core::VibexError::storage(
+            "temporary_workspace_create_failed",
+            "failed to secure temporary session workspace base permissions",
+        )
+        .with_diagnostic("path", dir.display().to_string())
+        .with_diagnostic("error", error.to_string())
+    })
+}
+
+fn resolve_temporary_session_root_path(
+    vibex_home: Option<std::ffi::OsString>,
+    tmpdir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    fallback_temp: std::path::PathBuf,
+) -> (std::path::PathBuf, Option<std::path::PathBuf>) {
+    if let Some(vibex_home) = non_empty_absolute_dir(vibex_home) {
+        return (vibex_home.join("tmp").join("vibex").join("sessions"), None);
+    }
+
+    if let Some(tmpdir) = non_empty_absolute_dir(tmpdir) {
+        #[cfg(unix)]
+        {
+            let user_base = tmpdir.join(format!("vibex-{}", current_euid()));
+            return (user_base.join("vibex").join("sessions"), Some(user_base));
+        }
+        #[cfg(not(unix))]
+        {
+            return (tmpdir.join("vibex").join("sessions"), None);
+        }
+    }
+
+    if let Some(home) = non_empty_absolute_dir(home)
+        && home.is_dir()
+    {
+        return (
+            home.join(".vibex")
+                .join("tmp")
+                .join("vibex")
+                .join("sessions"),
+            None,
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let user_base = fallback_temp.join(format!("vibex-{}", current_euid()));
+        (user_base.join("vibex").join("sessions"), Some(user_base))
+    }
+    #[cfg(not(unix))]
+    {
+        (fallback_temp.join("vibex").join("sessions"), None)
+    }
+}
+
+fn temporary_session_root_from(
+    vibex_home: Option<std::ffi::OsString>,
+    tmpdir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    fallback_temp: std::path::PathBuf,
+) -> vibex_core::VibexResult<String> {
+    let (root, private_base) =
+        resolve_temporary_session_root_path(vibex_home, tmpdir, home, fallback_temp);
+    #[cfg(unix)]
+    if let Some(user_base) = private_base.as_deref() {
+        ensure_private_user_base_dir(user_base, current_euid())?;
+    }
+    #[cfg(not(unix))]
+    let _ = private_base;
+
+    let resolved = vibex_core::workspace::ensure_temporary_session_root(&root)?;
+    if !vibex_core::workspace::is_temporary_session_root(std::path::Path::new(&resolved)) {
+        return Err(vibex_core::VibexError::storage(
+            "temporary_workspace_canonicalize_failed",
+            "resolved temporary session workspace does not preserve vibex/sessions shape",
+        )
+        .with_diagnostic("path", resolved));
+    }
+    Ok(resolved)
+}
+
 /// Creates and resolves the authority's temporary session root.
 fn temporary_session_root() -> vibex_core::VibexResult<String> {
-    let root = std::env::temp_dir().join("vibex").join("sessions");
-    vibex_core::workspace::ensure_temporary_session_root(&root)
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    temporary_session_root_from(
+        std::env::var_os("VIBEX_HOME"),
+        std::env::var_os("TMPDIR"),
+        home,
+        std::env::temp_dir(),
+    )
 }
 
 impl FileBackend for NativeBackend {
@@ -9792,5 +9943,139 @@ mod tests {
             .await
             .expect("list after uninstall");
         assert!(final_list.plugins.is_empty());
+    }
+
+    #[test]
+    fn temporary_session_root_prefers_private_roots_and_preserves_shape() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let vibex_home = base.path().join("vibex-home");
+        let tmpdir = base.path().join("user-tmp");
+        let home = base.path().join("user-home");
+        let fallback = base.path().join("fallback-tmp");
+        std::fs::create_dir_all(&vibex_home).unwrap();
+        std::fs::create_dir_all(&tmpdir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+
+        // 1. VIBEX_HOME -> <VIBEX_HOME>/tmp/vibex/sessions
+        let resolved_vh = temporary_session_root_from(
+            Some(vibex_home.as_os_str().to_os_string()),
+            Some(tmpdir.as_os_str().to_os_string()),
+            Some(home.as_os_str().to_os_string()),
+            fallback.clone(),
+        )
+        .unwrap();
+        let vh_path = std::path::Path::new(&resolved_vh);
+        assert!(vibex_core::workspace::is_temporary_session_root(vh_path));
+        assert!(vh_path.starts_with(vibex_home.canonicalize().unwrap().join("tmp")));
+
+        // 2. TMPDIR -> <TMPDIR>/vibex-<uid>/vibex/sessions on Unix
+        let resolved_tmp = temporary_session_root_from(
+            None,
+            Some(tmpdir.as_os_str().to_os_string()),
+            Some(home.as_os_str().to_os_string()),
+            fallback.clone(),
+        )
+        .unwrap();
+        let tmp_path = std::path::Path::new(&resolved_tmp);
+        assert!(vibex_core::workspace::is_temporary_session_root(tmp_path));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let euid = current_euid();
+            let user_base = tmpdir.join(format!("vibex-{euid}"));
+            assert!(tmp_path.starts_with(user_base.canonicalize().unwrap()));
+            for dir in [
+                &user_base,
+                &user_base.join("vibex"),
+                &user_base.join("vibex").join("sessions"),
+            ] {
+                let mode = std::fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "expected 0700 on {}", dir.display());
+            }
+        }
+
+        // 3. HOME (existing dir) -> <HOME>/.vibex/tmp/vibex/sessions
+        let resolved_home = temporary_session_root_from(
+            None,
+            None,
+            Some(home.as_os_str().to_os_string()),
+            fallback.clone(),
+        )
+        .unwrap();
+        let home_path = std::path::Path::new(&resolved_home);
+        assert!(vibex_core::workspace::is_temporary_session_root(home_path));
+        assert!(home_path.starts_with(home.canonicalize().unwrap().join(".vibex").join("tmp")));
+
+        // 4. Fallback when HOME is absent or missing -> <fallback>/vibex-<uid>/vibex/sessions
+        let missing_home = base.path().join("does-not-exist");
+        let resolved_fallback = temporary_session_root_from(
+            None,
+            None,
+            Some(missing_home.as_os_str().to_os_string()),
+            fallback.clone(),
+        )
+        .unwrap();
+        let fallback_path = std::path::Path::new(&resolved_fallback);
+        assert!(vibex_core::workspace::is_temporary_session_root(
+            fallback_path
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let user_base = fallback.join(format!("vibex-{}", current_euid()));
+            assert!(fallback_path.starts_with(user_base.canonicalize().unwrap()));
+            assert_eq!(
+                std::fs::symlink_metadata(&user_base)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(fallback_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+
+        // 5. On Unix, symlinked user base or symlinked "vibex" parent is rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = base.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+
+            let sym_tmp = base.path().join("sym-tmp");
+            std::fs::create_dir_all(&sym_tmp).unwrap();
+            symlink(&outside, sym_tmp.join(format!("vibex-{}", current_euid()))).unwrap();
+            let err = temporary_session_root_from(
+                None,
+                Some(sym_tmp.as_os_str().to_os_string()),
+                None,
+                fallback.clone(),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "temporary_workspace_create_failed");
+
+            let sym_vh = base.path().join("sym-vh");
+            std::fs::create_dir_all(sym_vh.join("tmp")).unwrap();
+            symlink(&outside, sym_vh.join("tmp").join("vibex")).unwrap();
+            let err = temporary_session_root_from(
+                Some(sym_vh.as_os_str().to_os_string()),
+                None,
+                None,
+                fallback,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "temporary_workspace_create_failed");
+        }
     }
 }
