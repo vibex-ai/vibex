@@ -16,22 +16,26 @@ use chrono::{DateTime, Local, Utc};
 use nsh_core::prelude::*;
 use vibex_backend::{BotBackend, ForgeBackend};
 use vibex_core::{
-    AutomationRuleMode, BindRepoStewardInput, BotRecord, BotTemplateId, BranchForgeStatus,
-    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState, CheckRollupState,
-    CiRunListQuery, CreateBotRequest, ForgeAutomationRun, ForgeCapabilities, ForgeDiffFile,
-    ForgeIssueDetail, ForgeRepoRef, ForgeStewardWorkflow, IssueListQuery,
-    MergeCleanupDecisionInput, MergeCleanupStatus, RepoAutomationPolicy, RepoStewardBinding,
-    WorkspaceId,
+    AutomationRuleMode, BindRepoStewardInput, BotAvatar, BotExpressionState, BotRecord,
+    BotTemplateId, BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery,
+    ChangeRequestState, CheckRollupState, CiRunListQuery, CreateBotRequest, ForgeAutomationRun,
+    ForgeCapabilities, ForgeDiffFile, ForgeIssueDetail, ForgeRepoRef, ForgeStewardWorkflow,
+    IssueListQuery, MergeCleanupDecisionInput, MergeCleanupStatus, RepoAutomationPolicy,
+    RepoStewardBinding, WorkspaceId,
 };
 use vibex_mobile_ui::{
     copy,
-    screens::forge::{
-        ForgeBranchCardView, ForgeCheckRowView, ForgeCiRowView, ForgeCommentRowView,
-        ForgeDetailKind, ForgeDiffFileRowView, ForgeFailedLogView, ForgeHost, ForgeIssueDetailView,
-        ForgeIssueRowView, ForgePrDetailView, ForgePrRowView, ForgeReviewThreadView,
-        ForgeStateFilter, ForgeStewardBotOptionView, ForgeStewardOfferRowView,
-        ForgeStewardRuleRowView, ForgeStewardRunRowView, ForgeStewardStateView,
-        ForgeStewardWorkflowRowView, ForgeTabView, ForgeTone, ForgeWorkspaceOptionView,
+    screens::{
+        bot_chat::BotAvatarRenderer,
+        forge::{
+            ForgeBranchCardView, ForgeCheckRowView, ForgeCiRowView, ForgeCommentRowView,
+            ForgeDetailKind, ForgeDiffFileRowView, ForgeFailedLogView, ForgeHost,
+            ForgeIssueDetailView, ForgeIssueRowView, ForgePrDetailView, ForgePrRowView,
+            ForgeReviewThreadView, ForgeStateFilter, ForgeStewardBotOptionView,
+            ForgeStewardOfferRowView, ForgeStewardRuleRowView, ForgeStewardRunRowView,
+            ForgeStewardStateView, ForgeStewardWorkflowRowView, ForgeTabView, ForgeTone,
+            ForgeWorkspaceOptionView,
+        },
     },
 };
 use vibex_ui::{
@@ -859,12 +863,16 @@ impl ForgeController {
             cache.steward_revision = cache.steward_revision.saturating_add(1);
             let revision = cache.steward_revision;
             let binding = cache.steward_binding.as_ref();
-            let bot_name = binding.and_then(|b| {
-                cache
-                    .steward_bots
-                    .iter()
-                    .find(|bot| bot.id == b.bot_id)
-                    .map(|bot| bot.name.clone())
+            let bound_bot =
+                binding.and_then(|b| cache.steward_bots.iter().find(|bot| bot.id == b.bot_id));
+            let bot_name = bound_bot.map(|bot| bot.name.clone());
+            let bot_avatar_svg = bound_bot.map(|bot| {
+                let expr = if !binding.is_some_and(|b| b.enabled) || bot.paused {
+                    BotExpressionState::Paused
+                } else {
+                    BotExpressionState::Idle
+                };
+                crate::bot::bot_avatar_svg(&bot.avatar, expr)
             });
             let summary = project_steward_status(
                 binding,
@@ -936,11 +944,19 @@ impl ForgeController {
             let bots = cache
                 .steward_bots
                 .iter()
-                .map(|bot| ForgeStewardBotOptionView {
-                    id: bot.id.as_str().to_string(),
-                    name: bot.name.clone(),
-                    paused: bot.paused,
-                    is_steward_template: bot.template_id == Some(BotTemplateId::RepoSteward),
+                .map(|bot| {
+                    let expr = if bot.paused {
+                        BotExpressionState::Paused
+                    } else {
+                        BotExpressionState::Idle
+                    };
+                    ForgeStewardBotOptionView {
+                        id: bot.id.as_str().to_string(),
+                        name: bot.name.clone(),
+                        avatar_svg: Some(crate::bot::bot_avatar_svg(&bot.avatar, expr)),
+                        paused: bot.paused,
+                        is_steward_template: bot.template_id == Some(BotTemplateId::RepoSteward),
+                    }
                 })
                 .collect();
             let mut sorted_workflows: Vec<&ForgeStewardWorkflow> =
@@ -1060,6 +1076,7 @@ impl ForgeController {
                 remote_only: summary.remote_only,
                 bot_id: binding.map(|b| b.bot_id.as_str().to_string()),
                 bot_name: summary.bot_name,
+                bot_avatar_svg,
                 status_label: health.effective_status_label,
                 status_tone: map_tone(health.effective_tone),
                 capsule_metric: summary.capsule_metric,
@@ -1617,6 +1634,33 @@ impl ForgeController {
         });
     }
 
+    fn avatar_renderer(&self) -> BotAvatarRenderer {
+        let cache = self.cache.clone();
+        Rc::new(move |bot_id: &str, size_px: f32, _interactive: bool| {
+            let (avatar, expression) = {
+                let guard = cache.borrow();
+                let binding_disabled = guard
+                    .steward_binding
+                    .as_ref()
+                    .is_some_and(|b| b.bot_id.as_str() == bot_id && !b.enabled);
+                guard
+                    .steward_bots
+                    .iter()
+                    .find(|bot| bot.id.as_str() == bot_id)
+                    .map(|bot| {
+                        let expr = if bot.paused || binding_disabled {
+                            BotExpressionState::Paused
+                        } else {
+                            BotExpressionState::Idle
+                        };
+                        (bot.avatar.clone(), expr)
+                    })
+                    .unwrap_or_else(|| (BotAvatar::default(), BotExpressionState::Idle))
+            };
+            crate::bot_avatar::render_mobile_bot_avatar_static(&avatar, expression, size_px)
+        })
+    }
+
     pub(crate) fn host(&self, callbacks: ForgeNavigationCallbacks) -> ForgeHost {
         let ForgeNavigationCallbacks {
             resolve_workspace,
@@ -1648,6 +1692,7 @@ impl ForgeController {
             detail: self.detail,
             failed_log: self.failed_log,
             branch_card: self.branch_card,
+            render_avatar: Some(self.avatar_renderer()),
             on_open: {
                 let ctrl = self.clone();
                 let resolve_workspace = resolve_workspace.clone();

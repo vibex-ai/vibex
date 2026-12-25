@@ -25,8 +25,8 @@ use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
 use vibex_ui::bot_avatar::{
     AvatarFrame, AvatarMood, AvatarMotionState, AvatarPose, AvatarRenderPalette, AvatarRgba,
     BotIdlePersonality, DEFAULT_AVATAR_DEPTH, ProjectedEye, ProjectedRibbon, SliceFillRule,
-    blend_poses, compute_pose_with_personality, gallery_presets, get_or_build_volume, hash_seed,
-    project_frame, render_bot_avatar_svg, resolve_bot_silhouette,
+    blend_poses, compute_pose_with_personality, compute_static_pose, gallery_presets,
+    get_or_build_volume, hash_seed, project_frame, render_bot_avatar_svg, resolve_bot_silhouette,
 };
 
 static NEXT_MOBILE_AVATAR_CLOCK_ID: AtomicU64 = AtomicU64::new(1);
@@ -465,6 +465,54 @@ fn paint_ribbon(mut p: Painter, ribbon: &ProjectedRibbon) -> Painter {
         .line_cap(LineCap::Round)
         .line_join(LineJoin::Round)
         .stroke()
+}
+
+/// Renders a crisp static 3D volumetric Bot avatar on Native Shell `canvas`
+/// without spawning an animation timer, adapting dynamically to light and dark
+/// appearance with pointer events disabled for enclosing buttons.
+pub(crate) fn render_mobile_bot_avatar_static(
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    size_px: f32,
+) -> AnyElement {
+    let root = view()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .pointer_events(PointerEvents::None);
+
+    if matches!(avatar.kind, BotAvatarKind::Emoji { .. }) {
+        let avatar_clone = avatar.clone();
+        return root
+            .child(dynamic(move || {
+                let svg_markup = render_bot_avatar_svg(&avatar_clone, expression, dark(), 96);
+                image(ImageSrc::svg_markup(&svg_markup))
+                    .size(px(size_px))
+                    .into_element()
+            }))
+            .into_element();
+    }
+
+    let spec = resolve_bot_silhouette(avatar);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let tile_color = avatar.tile_color;
+    let pose = compute_static_pose(
+        AvatarMotionState::from(expression),
+        AvatarMood::Neutral,
+        None,
+    );
+
+    root.child(
+        canvas(move || {
+            let palette = AvatarRenderPalette::from_bot_color(tile_color, dark());
+            let frame = project_frame(&volume, &pose, palette);
+            paint_avatar_frame(&frame, size_px)
+        })
+        .size(px(size_px)),
+    )
+    .into_element()
 }
 
 /// Renders a live 30fps animated volumetric Bot avatar on Native Shell `canvas`.

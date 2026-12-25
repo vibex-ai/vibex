@@ -17,7 +17,10 @@ use nsh_core::{element::TextSelectionEvent, prelude::*};
 
 use crate::{
     copy, layout,
-    screens::{git_diff, session},
+    screens::{
+        bot_chat::{BotAvatarRenderer, render_bot_avatar},
+        git_diff, session,
+    },
     theme,
     ui::{
         action, field, markdown,
@@ -239,6 +242,7 @@ pub struct ForgeWorkspaceOptionView {
 pub struct ForgeStewardBotOptionView {
     pub id: String,
     pub name: String,
+    pub avatar_svg: Option<String>,
     pub paused: bool,
     pub is_steward_template: bool,
 }
@@ -307,6 +311,7 @@ pub struct ForgeStewardStateView {
     pub remote_only: bool,
     pub bot_id: Option<String>,
     pub bot_name: Option<String>,
+    pub bot_avatar_svg: Option<String>,
     pub status_label: String,
     pub status_tone: ForgeTone,
     pub capsule_metric: String,
@@ -440,6 +445,7 @@ pub struct ForgeHost {
     pub detail: Signal<ForgeDetailKind>,
     pub failed_log: Signal<Option<ForgeFailedLogView>>,
     pub branch_card: Signal<Option<ForgeBranchCardView>>,
+    pub render_avatar: Option<BotAvatarRenderer>,
     pub on_open: Rc<dyn Fn()>,
     pub on_close: Rc<dyn Fn()>,
     pub on_refresh: Rc<dyn Fn()>,
@@ -494,6 +500,7 @@ impl ForgeHost {
             detail: signal(ForgeDetailKind::None),
             failed_log: signal(None),
             branch_card: signal(None),
+            render_avatar: None,
             on_open: Rc::new(|| {}),
             on_close: Rc::new(|| {}),
             on_refresh: Rc::new(|| {}),
@@ -666,6 +673,7 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
     let on_bind_steward = host.on_bind_steward.clone();
     let on_create_and_bind_steward = host.on_create_and_bind_steward.clone();
     let on_unbind_steward = host.on_unbind_steward.clone();
+    let render_avatar = host.render_avatar.clone();
 
     view()
         .flex_1()
@@ -889,6 +897,7 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
             steward_manage_open,
             steward,
             stale,
+            render_avatar,
             on_bind_steward,
             on_create_and_bind_steward,
             on_unbind_steward,
@@ -1202,10 +1211,12 @@ fn failed_log_viewer_sheet(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn steward_manage_sheet(
     open: Signal<bool>,
     steward: Signal<ForgeStewardStateView>,
     stale: Signal<bool>,
+    render_avatar: Option<BotAvatarRenderer>,
     on_bind_steward: Rc<dyn Fn(String)>,
     on_create_and_bind_steward: Rc<dyn Fn()>,
     on_unbind_steward: Rc<dyn Fn()>,
@@ -1231,6 +1242,7 @@ fn steward_manage_sheet(
             ))
             .child(scroll().flex_shrink(1.0).min_h(px(0.0)).child(
                 sheet_body().child(dynamic({
+                    let render_avatar = render_avatar.clone();
                     let on_bind_steward = on_bind_steward.clone();
                     let on_create_and_bind_steward = on_create_and_bind_steward.clone();
                     let on_unbind_steward = on_unbind_steward.clone();
@@ -1239,6 +1251,7 @@ fn steward_manage_sheet(
                         let saving = state.saving;
                         let current_bot_id = state.bot_id.clone();
                         let bots = state.bots.clone();
+                        let render_avatar = render_avatar.clone();
                         let on_bind = on_bind_steward.clone();
                         let on_create = on_create_and_bind_steward.clone();
                         let on_unbind = on_unbind_steward.clone();
@@ -1259,6 +1272,13 @@ fn steward_manage_sheet(
                                         let is_selected =
                                             current_bot_id.as_deref() == Some(bot.id.as_str());
                                         let bot_id = bot.id.clone();
+                                        let avatar_el = render_bot_avatar(
+                                            &render_avatar,
+                                            &bot.id,
+                                            bot.avatar_svg.as_deref(),
+                                            theme::TILE_SIZE,
+                                            false,
+                                        );
                                         let on_bind = on_bind.clone();
                                         let caption = if bot.paused {
                                             copy::text("Paused", "已暂停", "已暫停")
@@ -1285,7 +1305,7 @@ fn steward_manage_sheet(
                                                 }
                                                 open.set(false);
                                             })
-                                            .child(surface::tile(icon!("bot")))
+                                            .child(avatar_el)
                                             .child(
                                                 view()
                                                     .flex_1()
@@ -1470,6 +1490,7 @@ fn l1_list_view(
     let on_apply_steward_preset = host.on_apply_steward_preset.clone();
     let on_cycle_steward_rule = host.on_cycle_steward_rule.clone();
     let on_accept_steward_offer = host.on_accept_steward_offer.clone();
+    let render_avatar = host.render_avatar.clone();
 
     view()
         .flex_1()
@@ -1830,6 +1851,7 @@ fn l1_list_view(
                     .child(when(
                         move || active_tab.get() == ForgeTabView::Automation,
                         {
+                            let render_avatar = render_avatar.clone();
                             let on_bind_steward = on_bind_steward.clone();
                             let on_create_and_bind_steward = on_create_and_bind_steward.clone();
                             let on_toggle_steward_enabled = on_toggle_steward_enabled.clone();
@@ -1845,6 +1867,7 @@ fn l1_list_view(
                                     busy,
                                     rules_expanded,
                                     steward_manage_open,
+                                    render_avatar.clone(),
                                     on_bind_steward.clone(),
                                     on_create_and_bind_steward.clone(),
                                     on_toggle_steward_enabled.clone(),
@@ -1927,6 +1950,7 @@ fn steward_console_mobile(
     busy: Signal<bool>,
     rules_expanded: Signal<bool>,
     steward_manage_open: Signal<bool>,
+    render_avatar: Option<BotAvatarRenderer>,
     on_bind_steward: Rc<dyn Fn(String)>,
     on_create_and_bind_steward: Rc<dyn Fn()>,
     on_toggle_steward_enabled: Rc<dyn Fn(bool)>,
@@ -1946,6 +1970,7 @@ fn steward_console_mobile(
                 busy,
                 rules_expanded,
                 steward_manage_open,
+                render_avatar.clone(),
                 on_bind_steward.clone(),
                 on_create_and_bind_steward.clone(),
                 on_toggle_steward_enabled.clone(),
@@ -1966,6 +1991,7 @@ fn render_steward_console_snapshot(
     busy: Signal<bool>,
     rules_expanded: Signal<bool>,
     steward_manage_open: Signal<bool>,
+    render_avatar: Option<BotAvatarRenderer>,
     on_bind_steward: Rc<dyn Fn(String)>,
     on_create_and_bind_steward: Rc<dyn Fn()>,
     on_toggle_steward_enabled: Rc<dyn Fn(bool)>,
@@ -2012,6 +2038,18 @@ fn render_steward_console_snapshot(
         .count();
     let off_rule_count = rules.len().saturating_sub(auto_rule_count + ask_rule_count);
 
+    let hero_avatar: AnyElement = if let Some(bot_id) = state.bot_id.as_deref().filter(|_| bound) {
+        render_bot_avatar(
+            &render_avatar,
+            bot_id,
+            state.bot_avatar_svg.as_deref(),
+            36.0,
+            false,
+        )
+    } else {
+        surface::tile(icon!("bot")).into_element()
+    };
+
     view()
         .flex_col()
         .gap(px(theme::SPACING_MD))
@@ -2026,7 +2064,7 @@ fn render_steward_console_snapshot(
                         .flex_row()
                         .items_center()
                         .gap(px(theme::SPACING_SM))
-                        .child(surface::tile(icon!("bot")))
+                        .child(hero_avatar)
                         .child(
                             view()
                                 .flex_1()
@@ -2240,9 +2278,11 @@ fn render_steward_console_snapshot(
                 // Unbound setup onboarding right inline
                 .child(when(move || !bound, {
                     let bots = bots.clone();
+                    let render_avatar = render_avatar.clone();
                     let on_bind_steward = on_bind_steward.clone();
                     let on_create_and_bind_steward = on_create_and_bind_steward.clone();
                     move || {
+                        let render_avatar = render_avatar.clone();
                         let on_bind_steward = on_bind_steward.clone();
                         let on_create = on_create_and_bind_steward.clone();
                         let has_bots = !bots.is_empty();
@@ -2262,8 +2302,10 @@ fn render_steward_console_snapshot(
                             )
                             .child(when(move || has_bots, {
                                 let bots = bots.clone();
+                                let render_avatar = render_avatar.clone();
                                 let on_bind_steward = on_bind_steward.clone();
                                 move || {
+                                    let render_avatar = render_avatar.clone();
                                     let on_bind_steward = on_bind_steward.clone();
                                     view()
                                         .flex_row()
@@ -2271,6 +2313,13 @@ fn render_steward_console_snapshot(
                                         .gap(px(6.0))
                                         .children(bots.clone().into_iter().map(move |bot| {
                                             let bot_id = bot.id.clone();
+                                            let avatar_el = render_bot_avatar(
+                                                &render_avatar,
+                                                &bot.id,
+                                                bot.avatar_svg.as_deref(),
+                                                22.0,
+                                                false,
+                                            );
                                             let on_bind = on_bind_steward.clone();
                                             let label = if bot.is_steward_template {
                                                 format!(
@@ -2285,12 +2334,16 @@ fn render_steward_console_snapshot(
                                                 .on_press(move || on_bind(bot_id.clone()))
                                                 .disabled(move || saving || stale.get())
                                                 .h(px(34.0))
-                                                .px(px(theme::SPACING_MD))
+                                                .pl(px(8.0))
+                                                .pr(px(theme::SPACING_MD))
                                                 .rounded_full()
                                                 .bg(theme::fill)
+                                                .flex_row()
                                                 .items_center()
                                                 .justify_center()
+                                                .gap(px(6.0))
                                                 .active(|style| style.opacity(0.7))
+                                                .child(avatar_el)
                                                 .child(
                                                     text(label)
                                                         .text_size(px(theme::font_caption()))
@@ -4493,11 +4546,22 @@ mod tests {
             bots: vec![ForgeStewardBotOptionView {
                 id: "bot-1".to_string(),
                 name: "Repo Steward".to_string(),
+                avatar_svg: None,
                 paused: false,
                 is_steward_template: true,
             }],
             ..ForgeStewardStateView::default()
         });
+        host.render_avatar = Some(Rc::new(move |_bot_id: &str, size_px: f32, _interactive| {
+            let tid = if (size_px - 36.0).abs() < 0.5 {
+                "steward-3d-avatar-hero"
+            } else if (size_px - theme::TILE_SIZE).abs() < 0.5 {
+                "steward-3d-avatar-row"
+            } else {
+                "steward-3d-avatar-chip"
+            };
+            view().test_id(tid).size(px(size_px)).into_element()
+        }));
 
         let active_tab = host.active_tab;
         let active_workspace = host.active_workspace_id;
@@ -4621,11 +4685,13 @@ mod tests {
             "failed log sheet must dismiss when Close is pressed"
         );
 
-        // 4. Automation tab Steward manage sheet opens and closes cleanly.
+        // 4. Automation tab renders 3D Steward Bot avatars and Steward manage sheet closes cleanly.
         app.press("role:button[Automation]").unwrap();
         app.wait_for("id:steward-manage-trigger").unwrap();
+        app.wait_for("id:steward-3d-avatar-hero").unwrap();
         app.press("id:steward-manage-trigger").unwrap();
         app.wait_for("id:repo-hub-steward-manage-sheet").unwrap();
+        app.wait_for("id:steward-3d-avatar-row").unwrap();
         app.press("role:button[Close]").unwrap();
         assert!(
             app.screen()
