@@ -11237,16 +11237,12 @@ impl CodeWorkbench {
                         else {
                             continue;
                         };
-                        let Ok(meta) = std::fs::metadata(src_path) else {
+                        let Some(bytes) =
+                            read_regular_image_file_bounded(src_path, IMAGE_SOURCE_MAX_BYTES)
+                        else {
                             continue;
                         };
-                        if !meta.is_file() || meta.len() as usize > IMAGE_SOURCE_MAX_BYTES {
-                            continue;
-                        }
-                        let Ok(bytes) = std::fs::read(src_path) else {
-                            continue;
-                        };
-                        if bytes.is_empty() || bytes.len() > IMAGE_SOURCE_MAX_BYTES {
+                        if bytes.is_empty() {
                             continue;
                         }
                         let alt = src_path
@@ -11890,21 +11886,11 @@ impl CodeWorkbench {
                     } else {
                         parent_dir.join(&asset_path)
                     };
-                    let Ok(metadata) = std::fs::metadata(&candidate) else {
+                    let max_bytes = IMAGE_SOURCE_MAX_BYTES
+                        .min(MARKDOWN_LOCAL_IMAGE_TOTAL_BYTES.saturating_sub(total_bytes));
+                    let Some(bytes) = read_regular_image_file_bounded(&candidate, max_bytes) else {
                         continue;
                     };
-                    if metadata.len() as usize > IMAGE_SOURCE_MAX_BYTES {
-                        continue;
-                    }
-                    let Ok(bytes) = std::fs::read(&candidate) else {
-                        continue;
-                    };
-                    if bytes.len() > IMAGE_SOURCE_MAX_BYTES
-                        || total_bytes.saturating_add(bytes.len())
-                            > MARKDOWN_LOCAL_IMAGE_TOTAL_BYTES
-                    {
-                        continue;
-                    }
                     total_bytes = total_bytes.saturating_add(bytes.len());
                     resolved.push((source, asset_path, mime.to_string(), bytes));
                 }
@@ -37011,6 +36997,41 @@ fn local_external_path(path: &str) -> Result<PathBuf, BackendError> {
     })
 }
 
+/// Opens an image file once with `O_NONBLOCK` on Unix (so FIFOs never block
+/// `open()`, while symlinks to regular image files still resolve), verifies it
+/// is a regular file within `max_bytes`, and reads via `.take(max_bytes + 1)`.
+fn read_regular_image_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0004);
+    }
+
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+
+    let initial_cap = (meta.len() as usize).min(max_bytes).min(256 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
 fn read_local_file_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BackendError> {
     let file = std::fs::File::open(path).map_err(|error| {
         BackendError::failed(
@@ -46450,6 +46471,68 @@ mod tests {
             .expect_err("symlinked target file must be rejected");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
             assert_eq!(std::fs::read(&outside_victim).unwrap(), b"untouched");
+        }
+    }
+
+    #[test]
+    fn read_regular_image_file_bounded_handles_caps_symlinks_dirs_and_fifos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let payload = b"\x89PNG\r\n\x1a\nsample-image-data";
+        let image_path = dir.path().join("sample.png");
+        std::fs::write(&image_path, payload).expect("write image");
+
+        // Exact cap passes and cap - 1 rejects.
+        assert_eq!(
+            read_regular_image_file_bounded(&image_path, payload.len()).as_deref(),
+            Some(payload.as_slice())
+        );
+        assert!(read_regular_image_file_bounded(&image_path, payload.len() - 1).is_none());
+
+        // Empty regular file is allowed by helper (ExternalPaths skips empty separately).
+        let empty_path = dir.path().join("empty.png");
+        std::fs::write(&empty_path, b"").expect("write empty");
+        assert_eq!(
+            read_regular_image_file_bounded(&empty_path, IMAGE_SOURCE_MAX_BYTES).as_deref(),
+            Some(&[][..])
+        );
+
+        // Oversized regular file (> IMAGE_SOURCE_MAX_BYTES) is rejected without reading unbounded bytes.
+        let oversized = dir.path().join("oversized.png");
+        let file = std::fs::File::create(&oversized).expect("create oversized");
+        file.set_len((IMAGE_SOURCE_MAX_BYTES as u64) + 1)
+            .expect("extend oversized");
+        drop(file);
+        assert!(read_regular_image_file_bounded(&oversized, IMAGE_SOURCE_MAX_BYTES).is_none());
+
+        // Directory is rejected.
+        let subdir = dir.path().join("subdir.png");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        assert!(read_regular_image_file_bounded(&subdir, IMAGE_SOURCE_MAX_BYTES).is_none());
+
+        // Symlinks to regular image files are allowed.
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("linked.png");
+            std::os::unix::fs::symlink(&image_path, &link_path).expect("create symlink");
+            assert_eq!(
+                read_regular_image_file_bounded(&link_path, IMAGE_SOURCE_MAX_BYTES).as_deref(),
+                Some(payload.as_slice())
+            );
+        }
+
+        // FIFO never blocks and returns None immediately.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo = dir.path().join("image.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr fifo");
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(
+                read_regular_image_file_bounded(&fifo, IMAGE_SOURCE_MAX_BYTES).is_none(),
+                "FIFO must return None immediately without blocking"
+            );
         }
     }
 }

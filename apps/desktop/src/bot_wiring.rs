@@ -59,6 +59,59 @@ use super::{
     inline_tokens, sidebar_icon, timeline_live_event_is_well_formed,
 };
 
+const MAX_BOT_BUNDLE_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Opens a user-selected Bot bundle file once (allowing symlinks to regular
+/// files, while avoiding blocking on FIFOs via `O_NONBLOCK`), verifies it is a
+/// regular file, and caps reads at [`MAX_BOT_BUNDLE_IMPORT_BYTES`] (64 MiB).
+fn read_bot_bundle_import_file(path: &Path) -> Result<Vec<u8>, String> {
+    read_bot_bundle_import_file_with_limit(path, MAX_BOT_BUNDLE_IMPORT_BYTES)
+}
+
+fn read_bot_bundle_import_file_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0004);
+    }
+
+    let file = options.open(path).map_err(|err| err.to_string())?;
+    let meta = file.metadata().map_err(|err| err.to_string())?;
+    if !meta.is_file() {
+        return Err("Bot bundle must be a regular file.".to_string());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "Bot bundle exceeds the maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+
+    let initial_cap = (meta.len() as usize).min(max_bytes).min(256 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "Bot bundle exceeds the maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+    Ok(bytes)
+}
+
 fn bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
 }
@@ -5999,7 +6052,7 @@ impl VibexWorkbench {
             else {
                 return Ok::<Option<BotRecord>, String>(None);
             };
-            let bytes = std::fs::read(file.path()).map_err(|err| err.to_string())?;
+            let bytes = read_bot_bundle_import_file(file.path())?;
             let archive_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             backend
                 .bot()
@@ -9024,5 +9077,65 @@ mod tests {
             vec!["nova.tar.gz".to_string()],
             "failed bundle export must remove its sibling temp file"
         );
+    }
+
+    #[test]
+    fn read_bot_bundle_import_file_bounds_size_allows_symlinks_and_rejects_non_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let valid = dir.path().join("nova.vibex-bot");
+        std::fs::write(&valid, b"PK\x03\x04bundle-bytes").expect("write bundle");
+        assert_eq!(
+            read_bot_bundle_import_file(&valid).expect("valid bundle"),
+            b"PK\x03\x04bundle-bytes"
+        );
+
+        // User-picked symlinks to regular files are allowed.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("downloads-link.vibex-bot");
+            std::os::unix::fs::symlink(&valid, &link).expect("create symlink");
+            assert_eq!(
+                read_bot_bundle_import_file(&link).expect("symlink to regular bundle"),
+                b"PK\x03\x04bundle-bytes"
+            );
+        }
+
+        // Oversized (> 64 MiB) bundle is rejected.
+        let oversized = dir.path().join("oversized.vibex-bot");
+        let file = std::fs::File::create(&oversized).expect("create oversized");
+        file.set_len((MAX_BOT_BUNDLE_IMPORT_BYTES as u64) + 1)
+            .expect("extend oversized");
+        drop(file);
+        let err = read_bot_bundle_import_file(&oversized).expect_err("oversized bundle must fail");
+        assert!(err.contains("maximum allowed size"));
+
+        // Exact limit succeeds, limit - 1 fails.
+        assert!(
+            read_bot_bundle_import_file_with_limit(&valid, b"PK\x03\x04bundle-bytes".len()).is_ok()
+        );
+        assert!(
+            read_bot_bundle_import_file_with_limit(&valid, b"PK\x03\x04bundle-bytes".len() - 1)
+                .is_err()
+        );
+
+        // Directory is rejected.
+        let subdir = dir.path().join("folder.vibex-bot");
+        std::fs::create_dir(&subdir).expect("create dir");
+        assert!(read_bot_bundle_import_file(&subdir).is_err());
+
+        // FIFO fails immediately without blocking.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo = dir.path().join("bundle.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr fifo");
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(
+                read_bot_bundle_import_file(&fifo).is_err(),
+                "FIFO must fail immediately without blocking"
+            );
+        }
     }
 }

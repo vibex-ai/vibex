@@ -1307,12 +1307,12 @@ pub(super) fn build_fc_match_family_command(family: &str) -> Command {
 /// Asks fontconfig which file backs `family`, refusing a substitution: a
 /// fallback match would silently pull in a different face than requested.
 fn resolved_system_font_data(family: &str) -> Option<Vec<u8>> {
-    let output = build_fc_match_family_command(family).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    let stdout = super::run_fontconfig_stdout(
+        build_fc_match_family_command(family),
+        super::FONTCONFIG_FC_MATCH_MAX_STDOUT_BYTES,
+    )?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout);
     let (matched_family, path) = stdout.lines().next()?.split_once('\t')?;
     let family_matches = matched_family
         .split(',')
@@ -1321,7 +1321,7 @@ fn resolved_system_font_data(family: &str) -> Option<Vec<u8>> {
         return None;
     }
 
-    std::fs::read(path.trim()).ok()
+    super::read_system_font_file(Path::new(path.trim())).ok()
 }
 
 /// Checks whether a fontconfig `%{lang}` list (pipe-separated BCP-47 tags)
@@ -1446,12 +1446,12 @@ pub(super) fn build_fc_match_cjk_command(pattern: &str) -> Command {
 /// declared `%{lang}` set does not cover `required_lang_prefix` or whose file
 /// is unreadable.
 fn fc_match_cjk_face(pattern: &str, required_lang_prefix: &str) -> Option<ResolvedSystemCjkFace> {
-    let output = build_fc_match_cjk_command(pattern).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    let stdout = super::run_fontconfig_stdout(
+        build_fc_match_cjk_command(pattern),
+        super::FONTCONFIG_FC_MATCH_MAX_STDOUT_BYTES,
+    )?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout);
     let mut fields = stdout.lines().next()?.split('\t');
     let families = parse_fontconfig_families(fields.next()?);
     let (weight_min, weight_max) = parse_fontconfig_weight_range(fields.next()?)?;
@@ -1521,7 +1521,7 @@ fn resolve_same_family_cjk_ladder(
         let ok = if let Some(&cached) = path_loaded.get(&face.path) {
             cached
         } else {
-            match std::fs::read(&face.path) {
+            match super::read_system_font_file(&face.path) {
                 Ok(data) => {
                     fonts.push(data);
                     path_loaded.insert(face.path.clone(), true);

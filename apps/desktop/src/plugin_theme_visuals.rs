@@ -19,9 +19,9 @@ use gpui::{
 };
 use gpui_component::Icon;
 use vibex_core::{
-    PLUGIN_THEME_ALLOWED_ICON_SLOTS, PLUGIN_THEME_MAX_DECORATIONS, PluginAmbientEffect,
-    PluginComposerBorderEffect, PluginThemeContribution, PluginThemeDecorationSlot,
-    is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
+    PLUGIN_THEME_ALLOWED_ICON_SLOTS, PLUGIN_THEME_MAX_DECORATIONS, PLUGIN_THEME_MAX_SVG_BYTES,
+    PluginAmbientEffect, PluginComposerBorderEffect, PluginThemeContribution,
+    PluginThemeDecorationSlot, is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
 };
 use vibex_desktop_model::{
     BACKGROUND_IMAGE_MAX_BLUR_PERCENT, BACKGROUND_IMAGE_MAX_DIM_PERCENT, BackgroundImageFit,
@@ -30,6 +30,53 @@ use vibex_desktop_model::{
 use vibex_ui::{GpuiThemeMode, PluginThemeRegistration};
 
 const DYNAMIC_ASSET_PREFIX: &str = "plugin-theme-asset/";
+
+/// Opens a plugin theme SVG asset once without following symlinks or blocking
+/// on FIFOs, verifies it is a regular file, and reads at most
+/// [`PLUGIN_THEME_MAX_SVG_BYTES`] bytes before SVG sanitization runs.
+fn read_bounded_plugin_svg_bytes(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > PLUGIN_THEME_MAX_SVG_BYTES as u64 {
+        return None;
+    }
+
+    let initial_cap = (meta.len() as usize)
+        .min(PLUGIN_THEME_MAX_SVG_BYTES)
+        .min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((PLUGIN_THEME_MAX_SVG_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > PLUGIN_THEME_MAX_SVG_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedThemeWallpaper {
@@ -200,7 +247,7 @@ pub fn collect_visuals_for_optional_source(
             let Some(path) = resolve_confined(rel) else {
                 continue;
             };
-            let Ok(bytes) = fs::read(&path) else {
+            let Some(bytes) = read_bounded_plugin_svg_bytes(&path) else {
                 continue;
             };
             if !is_safe_plugin_svg_bytes(&bytes) {
@@ -223,7 +270,7 @@ pub fn collect_visuals_for_optional_source(
             };
             let lower = deco.asset.to_ascii_lowercase();
             let media = if lower.ends_with(".svg") {
-                let Ok(bytes) = fs::read(&path) else {
+                let Some(bytes) = read_bounded_plugin_svg_bytes(&path) else {
                     continue;
                 };
                 if !is_safe_plugin_svg_bytes(&bytes) {
@@ -924,5 +971,104 @@ mod tests {
         assert_eq!(vis.decorations.len(), 1);
         assert!(vis.composer_border.is_some());
         assert!(vis.ambient.is_some());
+    }
+
+    #[test]
+    fn bounded_plugin_svg_reader_rejects_oversized_empty_non_regular_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        let valid_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M1 1h22"/></svg>"#;
+        let valid_path = assets.join("ok.svg");
+        fs::write(&valid_path, valid_svg).unwrap();
+        assert_eq!(
+            read_bounded_plugin_svg_bytes(&valid_path).as_deref(),
+            Some(valid_svg.as_slice())
+        );
+
+        let empty_path = assets.join("empty.svg");
+        fs::write(&empty_path, b"").unwrap();
+        assert!(read_bounded_plugin_svg_bytes(&empty_path).is_none());
+
+        let oversized_path = assets.join("oversized.svg");
+        let oversized_file = fs::File::create(&oversized_path).unwrap();
+        oversized_file
+            .set_len((PLUGIN_THEME_MAX_SVG_BYTES as u64) + 1)
+            .unwrap();
+        drop(oversized_file);
+        assert!(read_bounded_plugin_svg_bytes(&oversized_path).is_none());
+
+        let subdir = assets.join("subdir.svg");
+        fs::create_dir(&subdir).unwrap();
+        assert!(read_bounded_plugin_svg_bytes(&subdir).is_none());
+
+        #[cfg(unix)]
+        {
+            let link_path = assets.join("link.svg");
+            std::os::unix::fs::symlink(&valid_path, &link_path).unwrap();
+            assert!(
+                read_bounded_plugin_svg_bytes(&link_path).is_none(),
+                "symlink SVG must be rejected by O_NOFOLLOW"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo_path = assets.join("blocked.svg");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(
+                read_bounded_plugin_svg_bytes(&fifo_path).is_none(),
+                "FIFO SVG must be rejected without blocking"
+            );
+        }
+
+        // Verify collection drops oversized and symlinked icon/decoration SVGs.
+        let (compiled, errs) = vibex_ui::load_plugin_themes_str(
+            "vibex-ai.bounds-theme",
+            "bounds-theme",
+            "0.2.0",
+            r##"{"schemaVersion":"vibex-theme-file.v1","themes":[{"id":"bounds-dark","name":"Bounds Dark","mode":"dark","semanticColors":{"background":"#111111","foreground":"#eeeeee"}}]}"##,
+        )
+        .unwrap();
+        assert!(errs.is_empty());
+
+        let mut icons = BTreeMap::new();
+        icons.insert(
+            "composer_send".to_owned(),
+            "assets/oversized.svg".to_owned(),
+        );
+        #[cfg(unix)]
+        icons.insert("brand_mark".to_owned(), "assets/link.svg".to_owned());
+
+        let contrib = PluginThemeContribution {
+            path: "themes/bounds.json".to_owned(),
+            wallpaper: None,
+            icon_overrides: icons,
+            decorations: vec![PluginThemeDecoration {
+                slot: PluginThemeDecorationSlot::ComposerTopLeft,
+                asset: "assets/oversized.svg".to_owned(),
+                mode: None,
+                width: 32.0,
+                height: 32.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                opacity: Some(1.0),
+            }],
+            effects: None,
+        };
+
+        let mut batch = ThemeVisualsRegistry::default();
+        collect_visuals_for_source(&mut batch, dir.path(), &contrib, &compiled);
+        let vis = batch
+            .by_theme_id
+            .get("bounds-theme--bounds-dark")
+            .expect("theme registered");
+        assert!(vis.icon_overrides.is_empty());
+        assert!(vis.decorations.is_empty());
+        assert!(batch.svg_assets.is_empty());
     }
 }

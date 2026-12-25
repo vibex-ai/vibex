@@ -481,7 +481,7 @@ pub fn load_selected_font_families(cx: &mut App, families: &[&str]) -> Result<()
             {
                 continue;
             }
-            let data = fs::read(&path).map_err(|error| {
+            let data = read_system_font_file(&path).map_err(|error| {
                 format!("failed to read system font {}: {error}", path.display())
             })?;
             font_data.push(Cow::Owned(data));
@@ -565,13 +565,180 @@ fn build_fc_match_command(pattern: &str) -> Command {
 }
 
 #[cfg(target_os = "linux")]
-fn fc_match_path(pattern: &str, requested_family: &str) -> Option<PathBuf> {
-    let output = build_fc_match_command(pattern).output().ok()?;
-    if !output.status.success() {
-        return None;
+const MAX_SYSTEM_FONT_FILE_BYTES: usize = 128 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const FONTCONFIG_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const FONTCONFIG_FC_MATCH_MAX_STDOUT_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const FONTCONFIG_FC_LIST_MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn read_system_font_file(path: &Path) -> io::Result<Vec<u8>> {
+    read_system_font_file_bounded(path, MAX_SYSTEM_FONT_FILE_BYTES)
+}
+
+#[cfg(target_os = "linux")]
+fn read_system_font_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    // Do NOT pass `O_NOFOLLOW`: on NixOS and Debian/Ubuntu, system font paths
+    // returned by `fc-match` are routinely symlinks to regular font files.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "system font path is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("system font file exceeds maximum size of {max_bytes} bytes"),
+        ));
     }
 
-    let line = String::from_utf8_lossy(&output.stdout);
+    let initial_cap = (meta.len() as usize).min(max_bytes).min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("system font file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn kill_and_reap_fontconfig_child(child: &mut Child) {
+    if let Ok(pgid) = libc::pid_t::try_from(child.id())
+        && pgid > 1
+    {
+        // SAFETY: `child` was placed in its own process group (`pgid == child.id()`)
+        // via `CommandExt::process_group(0)` and has not been reaped yet, so `-pgid`
+        // targets only this probe group and `pgid > 1` never signals our own group
+        // (`0`) or all processes (`-1`).
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(target_os = "linux")]
+fn drain_bounded_pipe<R: io::Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut scratch = [0u8; 8192];
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(captured.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    captured.extend_from_slice(&scratch[..take]);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+#[cfg(target_os = "linux")]
+fn run_bounded_fontconfig_command(
+    mut command: Command,
+    timeout: std::time::Duration,
+    max_stdout_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::os::unix::process::CommandExt as _;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = command.spawn().ok()?;
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|stdout| std::thread::spawn(move || drain_bounded_pipe(stdout, max_stdout_bytes)));
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let _ = drain_bounded_pipe(stderr, 0);
+        })
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut poll_delay = std::time::Duration::from_millis(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    kill_and_reap_fontconfig_child(&mut child);
+                    if let Some(handle) = stdout_handle {
+                        let _ = handle.join();
+                    }
+                    if let Some(handle) = stderr_handle {
+                        let _ = handle.join();
+                    }
+                    return None;
+                }
+                let sleep_for = poll_delay.min(deadline.saturating_duration_since(now));
+                std::thread::sleep(sleep_for);
+                poll_delay = (poll_delay * 2).min(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                kill_and_reap_fontconfig_child(&mut child);
+                if let Some(handle) = stdout_handle {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
+                return None;
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if let Some(handle) = stderr_handle {
+        let _ = handle.join();
+    }
+
+    if !status.success() {
+        return None;
+    }
+    Some(stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn run_fontconfig_stdout(command: Command, max_stdout_bytes: usize) -> Option<Vec<u8>> {
+    run_bounded_fontconfig_command(command, FONTCONFIG_COMMAND_TIMEOUT, max_stdout_bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn fc_match_path(pattern: &str, requested_family: &str) -> Option<PathBuf> {
+    let stdout = run_fontconfig_stdout(
+        build_fc_match_command(pattern),
+        FONTCONFIG_FC_MATCH_MAX_STDOUT_BYTES,
+    )?;
+
+    let line = String::from_utf8_lossy(&stdout);
     let (matched_family, path) = line.lines().next()?.split_once('\t')?;
     if !font_family_matches(requested_family, matched_family) {
         return None;
@@ -647,15 +814,13 @@ fn discover_system_font_families() -> Vec<String> {
     // This asks fontconfig for names only. The child process may inspect its
     // own caches, but no font files are loaded into Vibex's address space until
     // the user selects a family through `load_selected_font_families`.
-    let output = build_fc_list_command().output();
-    let Ok(output) = output else {
+    let Some(stdout) =
+        run_fontconfig_stdout(build_fc_list_command(), FONTCONFIG_FC_LIST_MAX_STDOUT_BYTES)
+    else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
 
-    String::from_utf8_lossy(&output.stdout)
+    String::from_utf8_lossy(&stdout)
         .lines()
         .flat_map(|line| line.split(','))
         .map(str::trim)
@@ -1871,6 +2036,144 @@ mod tests {
             "AppImage sanitization helper failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_system_font_file_allows_symlinks_and_rejects_oversized_dirs_and_fifos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let font_bytes = b"\x00\x01\x00\x00fake-ttf-font-data";
+        let font_path = dir.path().join("sample.ttf");
+        fs::write(&font_path, font_bytes).expect("write font");
+
+        // Regular font file reads cleanly.
+        assert_eq!(
+            read_system_font_file(&font_path).expect("read regular font"),
+            font_bytes
+        );
+
+        // Exact limit succeeds, limit - 1 fails.
+        assert!(read_system_font_file_bounded(&font_path, font_bytes.len()).is_ok());
+        assert_eq!(
+            read_system_font_file_bounded(&font_path, font_bytes.len() - 1)
+                .expect_err("cap - 1 must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Symlink to regular font file must be accepted (NixOS/Debian/Ubuntu font layouts).
+        let link_path = dir.path().join("linked.ttf");
+        std::os::unix::fs::symlink(&font_path, &link_path).expect("create font symlink");
+        assert_eq!(
+            read_system_font_file(&link_path).expect("read symlinked font"),
+            font_bytes
+        );
+
+        // Oversized (> 128 MiB) font file is rejected without unbounded reads.
+        let oversized = dir.path().join("oversized.ttc");
+        let file = fs::File::create(&oversized).expect("create oversized");
+        file.set_len((MAX_SYSTEM_FONT_FILE_BYTES as u64) + 1)
+            .expect("extend oversized font");
+        drop(file);
+        assert_eq!(
+            read_system_font_file(&oversized)
+                .expect_err("oversized font must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Directory is rejected.
+        let subdir = dir.path().join("fonts.d");
+        fs::create_dir(&subdir).expect("create subdir");
+        assert_eq!(
+            read_system_font_file(&subdir)
+                .expect_err("directory font must fail")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // FIFO fails immediately without blocking.
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        let fifo = dir.path().join("font.fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr fifo");
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_system_font_file(&fifo)
+                .expect_err("FIFO font must fail without blocking")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fontconfig_command_runner_caps_pipes_without_deadlock_and_kills_timed_out_group() {
+        // 1. Verbose stdout + stderr (> 64 KiB pipe buffer each) completes without
+        // deadlocking and strictly caps captured stdout bytes.
+        let mut flood = Command::new("/bin/sh");
+        flood.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'A'; \
+             dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'E' >&2",
+        ]);
+        let captured =
+            run_bounded_fontconfig_command(flood, std::time::Duration::from_secs(5), 4096)
+                .expect("flood command should succeed");
+        assert_eq!(captured.len(), 4096);
+        assert!(captured.iter().all(|&b| b == b'A'));
+
+        // 2. Non-zero exit returns None.
+        let mut failing = Command::new("/bin/sh");
+        failing.args(["-c", "echo ok; exit 7"]);
+        assert!(
+            run_bounded_fontconfig_command(failing, std::time::Duration::from_secs(5), 4096)
+                .is_none()
+        );
+
+        // 3. Timed-out subprocess kills and reaps the entire process group
+        // (including spawned grandchild holding pipes open).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let mut hang = Command::new("/bin/sh");
+        hang.args([
+            "-c",
+            "sleep 30 & pid=$!; printf '%s' \"$pid\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait",
+            "--",
+            &grandchild_pid_file.to_string_lossy(),
+        ]);
+        let started = std::time::Instant::now();
+        let outcome =
+            run_bounded_fontconfig_command(hang, std::time::Duration::from_millis(300), 4096);
+        assert!(outcome.is_none(), "hanging fontconfig probe must time out");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "timeout must not block waiting on grandchild"
+        );
+
+        let raw_pid = fs::read_to_string(&grandchild_pid_file)
+            .expect("grandchild pid file should be written before timeout");
+        let grandchild_pid = raw_pid
+            .trim()
+            .parse::<libc::pid_t>()
+            .expect("valid grandchild pid");
+        assert!(grandchild_pid > 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: signal 0 only probes process existence.
+            let rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if rc != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            !alive,
+            "timed-out grandchild {grandchild_pid} must be terminated by SIGKILL to -pgid"
         );
     }
 }

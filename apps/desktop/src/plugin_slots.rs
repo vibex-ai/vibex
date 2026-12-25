@@ -36,10 +36,10 @@ use nsh_platform_gpui::titlebar_options;
 use serde_json::json;
 use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
-    InstalledPlugin, PLUGIN_MAX_ICON_BYTES, PluginCustomEditorPriority, PluginDetailRequest,
-    PluginHookRule, PluginId, PluginLifecycleState, PluginPermissionsUpdateRequest,
-    PluginSetEnabledRequest, PluginSlotKind, PluginUiBundleRequest, PluginViewContribution,
-    WorkspaceId, is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
+    InstalledPlugin, PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_MAX_ICON_BYTES, PluginCustomEditorPriority,
+    PluginDetailRequest, PluginHookRule, PluginId, PluginLifecycleState,
+    PluginPermissionsUpdateRequest, PluginSetEnabledRequest, PluginSlotKind, PluginUiBundleRequest,
+    PluginViewContribution, WorkspaceId, is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
 };
 
 use crate::app::VibexWorkbench;
@@ -1954,6 +1954,71 @@ fn verify_plugin_ui_bundle_integrity(
     Ok(())
 }
 
+/// Opens a local dev plugin UI bundle once without following symlinks or
+/// blocking on FIFOs, verifies it is a regular file, and caps reads at
+/// [`PLUGIN_MAX_ARCHIVE_BYTES`] (16 MiB).
+fn read_local_dev_plugin_bundle(path: &Path) -> Result<Vec<u8>, (String, String)> {
+    use std::io::Read as _;
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let lstat = fs::symlink_metadata(path)
+            .map_err(|err| ("plugin_bundle_read_failed".to_owned(), err.to_string()))?;
+        if lstat.file_type().is_symlink() {
+            return Err((
+                "plugin_bundle_read_failed".to_owned(),
+                "plugin bundle must not be a symbolic link".to_owned(),
+            ));
+        }
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+
+    let file = options
+        .open(path)
+        .map_err(|err| ("plugin_bundle_read_failed".to_owned(), err.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| ("plugin_bundle_read_failed".to_owned(), err.to_string()))?;
+    if !meta.is_file() {
+        return Err((
+            "plugin_bundle_read_failed".to_owned(),
+            "plugin bundle is not a regular file".to_owned(),
+        ));
+    }
+    if meta.len() > PLUGIN_MAX_ARCHIVE_BYTES {
+        return Err((
+            "plugin_bundle_read_failed".to_owned(),
+            format!("plugin bundle exceeds maximum size of {PLUGIN_MAX_ARCHIVE_BYTES} bytes"),
+        ));
+    }
+
+    let initial_cap = meta.len().min(PLUGIN_MAX_ARCHIVE_BYTES).min(256 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(PLUGIN_MAX_ARCHIVE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| ("plugin_bundle_read_failed".to_owned(), err.to_string()))?;
+    if (bytes.len() as u64) > PLUGIN_MAX_ARCHIVE_BYTES {
+        return Err((
+            "plugin_bundle_read_failed".to_owned(),
+            format!("plugin bundle exceeds maximum size of {PLUGIN_MAX_ARCHIVE_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
 async fn fetch_bundle_bytes_async(
     backend: Option<Arc<BackendFacade>>,
     tokio_handle: Option<tokio::runtime::Handle>,
@@ -1981,8 +2046,7 @@ async fn fetch_bundle_bytes_async(
         let path =
             crate::plugin_host::resolve_confined_workspace_path(std::path::Path::new(&dir), &entry)
                 .map_err(|e| (e.code, e.message))?;
-        return std::fs::read(path)
-            .map_err(|err| ("plugin_bundle_read_failed".to_owned(), err.to_string()));
+        return read_local_dev_plugin_bundle(&path);
     }
     Err((
         "plugin_backend_unavailable".to_owned(),
@@ -3112,6 +3176,76 @@ fn sniff_plugin_icon_mime(bytes: &[u8]) -> Option<&'static str> {
 
 const PLUGIN_SLOT_ICON_MAX_EDGE_PX: u32 = 64;
 
+/// Reads a plugin view's local icon asset strictly confined inside
+/// `install_dir` via a single `O_NOFOLLOW | O_NONBLOCK` regular-file open,
+/// verifying `(dev, ino)` identity against the canonicalized path on Unix and
+/// bounding the read to [`PLUGIN_MAX_ICON_BYTES`].
+fn read_confined_plugin_slot_icon_bytes(install_dir: &Path, rel_path: &str) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    if !is_safe_plugin_relative_path(rel_path) {
+        return None;
+    }
+    let candidate = install_dir.join(rel_path);
+    let lstat = fs::symlink_metadata(&candidate).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.is_file() {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(install_dir).ok()?;
+    let canonical_file = fs::canonicalize(&candidate).ok()?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return None;
+    }
+    #[cfg(unix)]
+    let canonical_meta = {
+        let meta = fs::symlink_metadata(&canonical_file).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        meta
+    };
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+
+    let file = options.open(&candidate).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (file_meta.dev(), file_meta.ino()) != (canonical_meta.dev(), canonical_meta.ino()) {
+            return None;
+        }
+    }
+    if file_meta.len() > PLUGIN_MAX_ICON_BYTES {
+        return None;
+    }
+
+    let initial_cap = file_meta.len().min(PLUGIN_MAX_ICON_BYTES).min(64 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(PLUGIN_MAX_ICON_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > PLUGIN_MAX_ICON_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Loads and rasterizes a plugin view's local icon asset (`svg` or raster
 /// image) strictly confined inside `install_dir`, also returning a base64 data
 /// URI for `nsh` surfaces such as Command Palette.
@@ -3119,30 +3253,7 @@ fn load_confined_plugin_slot_icon_and_uri(
     install_dir: &Path,
     rel_path: &str,
 ) -> (Option<Arc<RenderImage>>, Option<String>) {
-    if !is_safe_plugin_relative_path(rel_path) {
-        return (None, None);
-    }
-    let candidate = install_dir.join(rel_path);
-    let Ok(meta) = fs::symlink_metadata(&candidate) else {
-        return (None, None);
-    };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.len() == 0
-        || meta.len() > PLUGIN_MAX_ICON_BYTES
-    {
-        return (None, None);
-    }
-    let Ok(canonical_root) = fs::canonicalize(install_dir) else {
-        return (None, None);
-    };
-    let Ok(canonical_file) = fs::canonicalize(&candidate) else {
-        return (None, None);
-    };
-    if !canonical_file.starts_with(&canonical_root) {
-        return (None, None);
-    }
-    let Ok(bytes) = fs::read(&canonical_file) else {
+    let Some(bytes) = read_confined_plugin_slot_icon_bytes(install_dir, rel_path) else {
         return (None, None);
     };
     let mime_hint = rel_path
@@ -3354,5 +3465,92 @@ mod tests {
         malformed.sha256 = "not-a-valid-sha256".to_owned();
         let err = verify_plugin_ui_bundle_integrity(&malformed).unwrap_err();
         assert_eq!(err.0, "plugin_integrity_failed");
+    }
+
+    #[test]
+    fn read_local_dev_plugin_bundle_bounds_size_and_rejects_symlinks_and_non_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("bundle.js");
+        fs::write(&valid, b"export default {};").unwrap();
+        assert_eq!(
+            read_local_dev_plugin_bundle(&valid).expect("valid bundle"),
+            b"export default {};"
+        );
+
+        let oversized = dir.path().join("oversized.js");
+        let oversized_file = fs::File::create(&oversized).unwrap();
+        oversized_file
+            .set_len(PLUGIN_MAX_ARCHIVE_BYTES + 1)
+            .unwrap();
+        drop(oversized_file);
+        let err = read_local_dev_plugin_bundle(&oversized).expect_err("oversized bundle must fail");
+        assert_eq!(err.0, "plugin_bundle_read_failed");
+
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let err = read_local_dev_plugin_bundle(&subdir).expect_err("directory bundle must fail");
+        assert_eq!(err.0, "plugin_bundle_read_failed");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("linked.js");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            let err = read_local_dev_plugin_bundle(&link).expect_err("symlink bundle must fail");
+            assert_eq!(err.0, "plugin_bundle_read_failed");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo = dir.path().join("bundle.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            let err =
+                read_local_dev_plugin_bundle(&fifo).expect_err("FIFO bundle must fail immediately");
+            assert_eq!(err.0, "plugin_bundle_read_failed");
+        }
+    }
+
+    #[test]
+    fn load_confined_plugin_slot_icon_rejects_oversized_empty_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("plugin");
+        let assets = install_dir.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        let valid_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#2dd4bf"/></svg>"##;
+        let valid_path = assets.join("valid.svg");
+        fs::write(&valid_path, valid_svg).unwrap();
+        assert!(load_confined_plugin_slot_icon(&install_dir, "assets/valid.svg").is_some());
+
+        let empty_path = assets.join("empty.svg");
+        fs::write(&empty_path, b"").unwrap();
+        assert!(load_confined_plugin_slot_icon(&install_dir, "assets/empty.svg").is_none());
+
+        let oversized_path = assets.join("oversized.svg");
+        let oversized_file = fs::File::create(&oversized_path).unwrap();
+        oversized_file.set_len(PLUGIN_MAX_ICON_BYTES + 1).unwrap();
+        drop(oversized_file);
+        assert!(load_confined_plugin_slot_icon(&install_dir, "assets/oversized.svg").is_none());
+
+        #[cfg(unix)]
+        {
+            let link_path = assets.join("symlink.svg");
+            std::os::unix::fs::symlink(&valid_path, &link_path).unwrap();
+            assert!(
+                load_confined_plugin_slot_icon(&install_dir, "assets/symlink.svg").is_none(),
+                "symlinked icon file must be rejected"
+            );
+
+            let outside_dir = dir.path().join("outside");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("escape.svg"), valid_svg).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, install_dir.join("linked_dir")).unwrap();
+            assert!(
+                load_confined_plugin_slot_icon(&install_dir, "linked_dir/escape.svg").is_none(),
+                "icon behind symlinked directory escaping install_dir must be rejected"
+            );
+        }
     }
 }

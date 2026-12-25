@@ -245,6 +245,7 @@ fn text_filled(
 }
 
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+const MAX_BOT_TOPIC_DOC_BYTES: usize = 8 * 1024 * 1024;
 const BOT_IDLE_THRESHOLD_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 
 /// Active full-canvas NSH sub-view layered over the Bot Space center stage.
@@ -5247,7 +5248,7 @@ impl VibexWorkbench {
                 let title = title_override.unwrap_or_else(|| format!("{slug}.md"));
                 let content = mem
                     .and_then(|m| resolve_bot_doc_path(&m.home_dir, &target))
-                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .and_then(|p| read_bot_topic_doc_bounded(&p))
                     .unwrap_or_default();
                 (title, content, 200, 16 * 1024)
             }
@@ -5395,7 +5396,7 @@ impl VibexWorkbench {
                 };
                 match write_bot_doc_file(&path, &content) {
                     Ok(redacted_count) => {
-                        let written = std::fs::read_to_string(&path).unwrap_or(content);
+                        let written = read_bot_topic_doc_bounded(&path).unwrap_or(content);
                         if let Some(BotNshSubView::MemoryDoc(doc)) =
                             self.bot_shell.nsh_subview.as_mut()
                         {
@@ -6510,22 +6511,12 @@ impl VibexWorkbench {
         let Some(resolved) = confine_path_to_home(&home_dir, &path) else {
             return;
         };
-        if !resolved.is_file() {
-            return;
-        }
         let name = resolved
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
-        match std::fs::read(&resolved) {
-            Ok(bytes) => {
-                let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-                let slice = if truncated {
-                    &bytes[..MAX_PREVIEW_BYTES]
-                } else {
-                    &bytes[..]
-                };
-                let content = String::from_utf8_lossy(slice).to_string();
+        match read_nsh_workspace_file_preview(&resolved, MAX_PREVIEW_BYTES) {
+            Ok(Some((content, truncated))) => {
                 if matches!(
                     self.bot_shell.nsh_subview,
                     Some(BotNshSubView::MemoryDoc(_))
@@ -6540,6 +6531,7 @@ impl VibexWorkbench {
                 });
                 cx.notify();
             }
+            Ok(None) => {}
             Err(err) => {
                 self.bot_shell.action_error = Some(err.to_string());
                 cx.notify();
@@ -6685,6 +6677,122 @@ impl VibexWorkbench {
             });
         }));
     }
+}
+
+fn open_regular_file_nofollow_nonblock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let lstat = std::fs::symlink_metadata(path)?;
+        if lstat.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symbolic link",
+            ));
+        }
+        if lstat.is_dir() {
+            return Ok(None);
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(target_os = "linux")]
+        Err(err) if err.raw_os_error() == Some(libc::EISDIR) => return Ok(None),
+        #[cfg(target_os = "macos")]
+        Err(err) if err.raw_os_error() == Some(21) => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::IsADirectory => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+/// Streams at most `max_bytes + 1` bytes from a non-symlink regular file so
+/// UI-thread Bot workspace file previews never slurp multi-GB files or block on
+/// FIFOs. Returns `Ok(None)` for directories and non-regular files.
+fn read_nsh_workspace_file_preview(
+    path: &Path,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>> {
+    use std::io::Read as _;
+
+    let Some(file) = open_regular_file_nofollow_nonblock(path)? else {
+        return Ok(None);
+    };
+    let initial_cap = file
+        .metadata()
+        .ok()
+        .map(|meta| (meta.len() as usize).min(max_bytes.saturating_add(1)))
+        .unwrap_or(0)
+        .min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+
+    let truncated = bytes.len() > max_bytes;
+    let slice = if truncated {
+        &bytes[..max_bytes]
+    } else {
+        &bytes[..]
+    };
+    let content = if truncated {
+        match std::str::from_utf8(slice) {
+            Ok(valid) => valid.to_string(),
+            Err(err) if err.error_len().is_none() => {
+                // Truncated mid multi-byte UTF-8 sequence; drop trailing partial bytes.
+                std::str::from_utf8(&slice[..err.valid_up_to()])
+                    .unwrap_or_default()
+                    .to_string()
+            }
+            Err(_) => String::from_utf8_lossy(slice).into_owned(),
+        }
+    } else {
+        String::from_utf8_lossy(slice).into_owned()
+    };
+    Ok(Some((content, truncated)))
+}
+
+/// Reads a Bot topic Markdown document via a single non-symlink regular-file
+/// open capped at [`MAX_BOT_TOPIC_DOC_BYTES`] (8 MiB).
+fn read_bot_topic_doc_bounded(path: &Path) -> Option<String> {
+    read_bot_topic_doc_bounded_with_limit(path, MAX_BOT_TOPIC_DOC_BYTES)
+}
+
+fn read_bot_topic_doc_bounded_with_limit(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+
+    let file = open_regular_file_nofollow_nonblock(path).ok()??;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let initial_cap = (meta.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn confine_path_to_home(home_dir: &str, candidate: &str) -> Option<PathBuf> {
@@ -9543,5 +9651,115 @@ mod tests {
             vec!["SOUL.md".to_string()],
             "failed bot doc write must clean up its sibling temp file"
         );
+    }
+
+    #[test]
+    fn bot_workspace_preview_reader_streams_bounded_prefix_and_rejects_symlinks_and_non_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Regular file within MAX_PREVIEW_BYTES returns full content with truncated = false.
+        let small = dir.path().join("small.txt");
+        std::fs::write(&small, "hello bot preview").expect("write small");
+        let (content, truncated) =
+            super::read_nsh_workspace_file_preview(&small, MAX_PREVIEW_BYTES)
+                .expect("small preview")
+                .expect("regular file");
+        assert_eq!(content, "hello bot preview");
+        assert!(!truncated);
+
+        // Huge sparse file (1 GiB) streams only MAX_PREVIEW_BYTES + 1 bytes and marks truncated = true.
+        let huge = dir.path().join("huge.log");
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&huge).expect("create huge");
+            file.write_all(b"HEADER:").expect("write prefix");
+            file.set_len(1024 * 1024 * 1024)
+                .expect("set 1 GiB sparse len");
+        }
+        let (huge_preview, huge_truncated) =
+            super::read_nsh_workspace_file_preview(&huge, MAX_PREVIEW_BYTES)
+                .expect("huge preview")
+                .expect("regular file");
+        assert!(huge_truncated);
+        assert_eq!(huge_preview.len(), MAX_PREVIEW_BYTES);
+        assert!(huge_preview.starts_with("HEADER:"));
+
+        // Multi-byte UTF-8 boundary truncation drops partial trailing bytes cleanly.
+        let utf8_path = dir.path().join("cjk.txt");
+        let repeated = "中".repeat(10); // 30 bytes (3 bytes per char)
+        std::fs::write(&utf8_path, &repeated).expect("write cjk");
+        let (utf8_preview, utf8_truncated) = super::read_nsh_workspace_file_preview(&utf8_path, 10)
+            .expect("utf8 preview")
+            .expect("regular file");
+        assert!(utf8_truncated);
+        assert_eq!(utf8_preview, "中中中");
+
+        // Directory silently returns Ok(None).
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        assert!(
+            super::read_nsh_workspace_file_preview(&subdir, MAX_PREVIEW_BYTES)
+                .expect("dir no-op")
+                .is_none()
+        );
+
+        // Symlink is rejected via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&small, &link).expect("create symlink");
+            assert!(
+                super::read_nsh_workspace_file_preview(&link, MAX_PREVIEW_BYTES).is_err(),
+                "symlink preview must be rejected"
+            );
+        }
+
+        // FIFO returns Ok(None) immediately without blocking.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo = dir.path().join("preview.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr fifo");
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(
+                super::read_nsh_workspace_file_preview(&fifo, MAX_PREVIEW_BYTES)
+                    .expect("fifo non-blocking no-op")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn bot_topic_doc_reader_enforces_8mib_cap_utf8_and_nofollow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let valid = dir.path().join("topic.md");
+        std::fs::write(&valid, "# Topic\nNotes here.\n").expect("write topic");
+        assert_eq!(
+            super::read_bot_topic_doc_bounded(&valid).as_deref(),
+            Some("# Topic\nNotes here.\n")
+        );
+
+        let oversized = dir.path().join("oversized.md");
+        let file = std::fs::File::create(&oversized).expect("create oversized");
+        file.set_len((super::MAX_BOT_TOPIC_DOC_BYTES as u64) + 1)
+            .expect("extend oversized");
+        drop(file);
+        assert!(super::read_bot_topic_doc_bounded(&oversized).is_none());
+
+        let subdir = dir.path().join("dir.md");
+        std::fs::create_dir(&subdir).expect("create dir");
+        assert!(super::read_bot_topic_doc_bounded(&subdir).is_none());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("linked.md");
+            std::os::unix::fs::symlink(&valid, &link).expect("symlink topic");
+            assert!(
+                super::read_bot_topic_doc_bounded(&link).is_none(),
+                "symlinked topic doc must be rejected"
+            );
+        }
     }
 }

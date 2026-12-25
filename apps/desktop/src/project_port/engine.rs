@@ -40,6 +40,11 @@ use vibex_workspace_snapshot::{
 /// Version of `job.json`.
 const JOURNAL_VERSION: u32 = 1;
 const JOURNAL_FILE: &str = "job.json";
+/// Maximum size accepted for a staged `job.json` journal file.
+const MAX_PORT_JOURNAL_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of entries scanned under `<staging>/imports` when listing
+/// unfinished port journals.
+const MAX_SCANNED_PORT_IMPORT_DIRS: usize = 512;
 /// Sessions exported per request from a remote runtime, so a timeline batch
 /// stays well below a Relay frame (the Session Clone dialog uses the same).
 const REMOTE_EXPORT_SESSIONS_PER_BATCH: usize = 3;
@@ -430,9 +435,80 @@ fn write_journal(path: &Path, journal: &mut PortJournal) -> Result<(), PortStop>
     Ok(())
 }
 
+enum ReadJournalFileError {
+    MissingOrUnreadable(String),
+    TooLarge,
+}
+
+/// Opens a staged `job.json` file once without following symlinks or blocking
+/// on FIFOs, verifies it is a regular file, and reads at most
+/// [`MAX_PORT_JOURNAL_BYTES`] bytes.
+fn read_journal_bytes(path: &Path) -> Result<Vec<u8>, ReadJournalFileError> {
+    use std::io::Read as _;
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let lstat = std::fs::symlink_metadata(path)
+            .map_err(|error| ReadJournalFileError::MissingOrUnreadable(error.to_string()))?;
+        if lstat.file_type().is_symlink() {
+            return Err(ReadJournalFileError::MissingOrUnreadable(
+                "journal path must not be a symbolic link".to_string(),
+            ));
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+
+    let file = options
+        .open(path)
+        .map_err(|error| ReadJournalFileError::MissingOrUnreadable(error.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| ReadJournalFileError::MissingOrUnreadable(error.to_string()))?;
+    if !meta.is_file() {
+        return Err(ReadJournalFileError::MissingOrUnreadable(
+            "journal path is not a regular file".to_string(),
+        ));
+    }
+    if meta.len() > MAX_PORT_JOURNAL_BYTES as u64 {
+        return Err(ReadJournalFileError::TooLarge);
+    }
+
+    let initial_cap = (meta.len() as usize)
+        .min(MAX_PORT_JOURNAL_BYTES)
+        .min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((MAX_PORT_JOURNAL_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| ReadJournalFileError::MissingOrUnreadable(error.to_string()))?;
+    if bytes.len() > MAX_PORT_JOURNAL_BYTES {
+        return Err(ReadJournalFileError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 fn read_journal(staging: &ImportStaging) -> Result<PortJournal, PortStop> {
-    let bytes = std::fs::read(journal_path(staging))
-        .map_err(|error| PortStop::failed("project_port_journal_missing", error.to_string()))?;
+    let bytes = read_journal_bytes(&journal_path(staging)).map_err(|error| match error {
+        ReadJournalFileError::MissingOrUnreadable(message) => {
+            PortStop::failed("project_port_journal_missing", message)
+        }
+        ReadJournalFileError::TooLarge => PortStop::failed(
+            "project_port_journal_invalid",
+            format!("journal file exceeds maximum size of {MAX_PORT_JOURNAL_BYTES} bytes"),
+        ),
+    })?;
     serde_json::from_slice(&bytes)
         .map_err(|error| PortStop::failed("project_port_journal_invalid", error.to_string()))
 }
@@ -452,8 +528,12 @@ pub(crate) fn list_journals(staging_root: &Path) -> Vec<PortJournal> {
     };
     let mut journals: Vec<PortJournal> = read_dir
         .flatten()
+        .take(MAX_SCANNED_PORT_IMPORT_DIRS)
         .filter_map(|item| {
-            let bytes = std::fs::read(item.path().join(JOURNAL_FILE)).ok()?;
+            if !item.file_type().ok().is_some_and(|ft| ft.is_dir()) {
+                return None;
+            }
+            let bytes = read_journal_bytes(&item.path().join(JOURNAL_FILE)).ok()?;
             let journal: PortJournal = serde_json::from_slice(&bytes).ok()?;
             (journal.version == JOURNAL_VERSION
                 && journal.phase != PortPhase::Completed
@@ -1377,5 +1457,145 @@ mod journal_tests {
         assert_eq!(snapshot.bytes_done, 512);
         assert_eq!(snapshot.sessions_total, 4);
         assert_eq!(snapshot.sessions_done, 2);
+    }
+
+    #[test]
+    fn read_journal_rejects_symlinks_non_regular_files_and_oversized_journals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Valid regular journal succeeds.
+        let id_ok = "00000000-0000-4000-8000-000000000001";
+        let staging_ok = ImportStaging::open(dir.path(), id_ok).expect("open ok staging");
+        let mut journal_ok = sample_journal(PortPhase::Downloading);
+        journal_ok.import_id = id_ok.to_string();
+        write_journal(&journal_path(&staging_ok), &mut journal_ok).expect("write valid journal");
+        let loaded = read_journal(&staging_ok).expect("read valid journal");
+        assert_eq!(loaded.import_id, id_ok);
+
+        // Oversized journal (> MAX_PORT_JOURNAL_BYTES) maps to project_port_journal_invalid.
+        let staging_big = ImportStaging::open(dir.path(), "00000000-0000-4000-8000-000000000002")
+            .expect("open big staging");
+        let big_file = std::fs::File::create(journal_path(&staging_big)).expect("create big");
+        big_file
+            .set_len((MAX_PORT_JOURNAL_BYTES as u64) + 1)
+            .expect("extend big journal");
+        drop(big_file);
+        let big_err = read_journal(&staging_big).expect_err("oversized journal must fail");
+        assert_eq!(big_err.code(), "project_port_journal_invalid");
+
+        // Invalid JSON maps to project_port_journal_invalid.
+        let staging_bad_json =
+            ImportStaging::open(dir.path(), "00000000-0000-4000-8000-000000000003")
+                .expect("open bad json staging");
+        std::fs::write(journal_path(&staging_bad_json), b"{not valid json")
+            .expect("write bad json");
+        let json_err = read_journal(&staging_bad_json).expect_err("invalid json must fail");
+        assert_eq!(json_err.code(), "project_port_journal_invalid");
+
+        // Directory at job.json maps to project_port_journal_missing.
+        let staging_dir = ImportStaging::open(dir.path(), "00000000-0000-4000-8000-000000000004")
+            .expect("open dir staging");
+        std::fs::create_dir(journal_path(&staging_dir)).expect("create dir at job.json");
+        let dir_err = read_journal(&staging_dir).expect_err("dir job.json must fail");
+        assert_eq!(dir_err.code(), "project_port_journal_missing");
+
+        // Symlinked job.json maps to project_port_journal_missing.
+        #[cfg(unix)]
+        {
+            let staging_link =
+                ImportStaging::open(dir.path(), "00000000-0000-4000-8000-000000000005")
+                    .expect("open link staging");
+            std::os::unix::fs::symlink(journal_path(&staging_ok), journal_path(&staging_link))
+                .expect("symlink job.json");
+            let link_err = read_journal(&staging_link).expect_err("symlinked job.json must fail");
+            assert_eq!(link_err.code(), "project_port_journal_missing");
+        }
+
+        // FIFO at job.json never blocks and maps to project_port_journal_missing.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let staging_fifo =
+                ImportStaging::open(dir.path(), "00000000-0000-4000-8000-000000000006")
+                    .expect("open fifo staging");
+            let fifo_path = journal_path(&staging_fifo);
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstr fifo");
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            let fifo_err = read_journal(&staging_fifo).expect_err("FIFO job.json must fail");
+            assert_eq!(fifo_err.code(), "project_port_journal_missing");
+        }
+    }
+
+    #[test]
+    fn list_journals_skips_symlinks_oversized_and_caps_scanned_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let imports_dir = dir.path().join(IMPORTS_DIR_NAME);
+        std::fs::create_dir_all(&imports_dir).expect("create imports dir");
+
+        // 1. Valid unfinished journal is returned.
+        let valid_dir = imports_dir.join("import-valid");
+        std::fs::create_dir_all(&valid_dir).expect("create valid dir");
+        let mut valid_journal = sample_journal(PortPhase::Downloading);
+        valid_journal.import_id = "import-valid".to_string();
+        write_journal(&valid_dir.join(JOURNAL_FILE), &mut valid_journal)
+            .expect("write valid journal");
+
+        // 2. Oversized journal is skipped.
+        let oversized_dir = imports_dir.join("import-oversized");
+        std::fs::create_dir_all(&oversized_dir).expect("create oversized dir");
+        let oversized_file =
+            std::fs::File::create(oversized_dir.join(JOURNAL_FILE)).expect("create oversized");
+        oversized_file
+            .set_len((MAX_PORT_JOURNAL_BYTES as u64) + 1)
+            .expect("extend oversized");
+        drop(oversized_file);
+
+        // 3. Regular file under imports/ is skipped.
+        std::fs::write(imports_dir.join("junk-file"), b"junk").expect("write junk file");
+
+        // 4. Symlinked import directory and symlinked job.json are skipped.
+        #[cfg(unix)]
+        {
+            let outside_dir = dir.path().join("outside-import");
+            std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+            let mut linked_dir_journal = sample_journal(PortPhase::Downloading);
+            linked_dir_journal.import_id = "import-linked-dir".to_string();
+            write_journal(&outside_dir.join(JOURNAL_FILE), &mut linked_dir_journal)
+                .expect("write outside journal");
+            std::os::unix::fs::symlink(&outside_dir, imports_dir.join("import-linked-dir"))
+                .expect("symlink import dir");
+
+            let linked_file_dir = imports_dir.join("import-linked-file");
+            std::fs::create_dir_all(&linked_file_dir).expect("create linked file dir");
+            let outside_job = dir.path().join("outside-job.json");
+            let mut linked_file_journal = sample_journal(PortPhase::Downloading);
+            linked_file_journal.import_id = "import-linked-file".to_string();
+            write_journal(&outside_job, &mut linked_file_journal).expect("write outside job");
+            std::os::unix::fs::symlink(&outside_job, linked_file_dir.join(JOURNAL_FILE))
+                .expect("symlink job.json");
+        }
+
+        let listed = list_journals(dir.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].import_id, "import-valid");
+
+        // 5. Scanning stops at MAX_SCANNED_PORT_IMPORT_DIRS entries.
+        let cap_dir = tempfile::tempdir().expect("cap tempdir");
+        let cap_imports = cap_dir.path().join(IMPORTS_DIR_NAME);
+        std::fs::create_dir_all(&cap_imports).expect("create cap imports dir");
+        let total_created = MAX_SCANNED_PORT_IMPORT_DIRS + 32;
+        for idx in 0..total_created {
+            let import_id = format!("import-cap-{idx:04}");
+            let entry_dir = cap_imports.join(&import_id);
+            std::fs::create_dir(&entry_dir).expect("create cap import dir");
+            let mut journal = sample_journal(PortPhase::Downloading);
+            journal.import_id = import_id;
+            journal.updated_at_ms = 1_000 + idx as i64;
+            let bytes = serde_json::to_vec(&journal).expect("serialize cap journal");
+            std::fs::write(entry_dir.join(JOURNAL_FILE), bytes).expect("write cap journal");
+        }
+        let capped = list_journals(cap_dir.path());
+        assert_eq!(capped.len(), MAX_SCANNED_PORT_IMPORT_DIRS);
     }
 }
