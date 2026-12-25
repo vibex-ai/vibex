@@ -111,7 +111,8 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vibex_backend::BackendEvent;
@@ -591,12 +592,48 @@ pub fn system_delivery() -> Option<SystemDelivery> {
     SystemDelivery::detect()
 }
 
+/// Maximum time the background reaper waits for a desktop notification helper
+/// (`notify-send` / `osascript`) before killing and reaping it.
+const SYSTEM_DELIVERY_REAP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Polling interval used while waiting for a desktop notification helper to exit.
+const SYSTEM_DELIVERY_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Waits for `child` to exit within `timeout`; if it stays wedged past the
+/// deadline, kills and reaps it so neither the helper process nor the reaper
+/// thread leaks.
+///
+/// Returns `true` when the child exited before `timeout`, or `false` if it was
+/// terminated on timeout.
+fn reap_child_bounded(mut child: Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(SYSTEM_DELIVERY_REAP_POLL_INTERVAL));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
 /// Hand one notification to the host's popup, without waiting for it.
 ///
 /// The child is reaped on a thread of its own: a notification outlives the turn
 /// that raised it, and a process left unreaped per notification would be a
-/// zombie per notification. Every failure is silent — a desktop that is not
-/// running is not news worth interrupting the reader over.
+/// zombie per notification. Waiting is bounded so a wedged desktop notification
+/// daemon cannot leak helper processes or reaper threads. Every failure is
+/// silent — a desktop that is not running is not news worth interrupting the
+/// reader over.
 pub fn deliver_system(notification: &SystemNotification) {
     let Some(delivery) = SystemDelivery::detect() else {
         return;
@@ -606,9 +643,9 @@ pub fn deliver_system(notification: &SystemNotification) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Ok(mut child) = command.spawn() {
+    if let Ok(child) = command.spawn() {
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let _ = reap_child_bounded(child, SYSTEM_DELIVERY_REAP_TIMEOUT);
         });
     }
 }
@@ -2248,6 +2285,72 @@ mod tests {
                 request_id: vibex_core::RequestId::new(),
             }),
             NotificationKind::NeedsInput
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_child_bounded_reaps_fast_exiting_child_cleanly() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fast-exiting child");
+        let pid = child.id();
+        let started = Instant::now();
+
+        assert!(
+            reap_child_bounded(child, Duration::from_secs(2)),
+            "fast-exiting child should exit within timeout"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            !Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("run kill -0")
+                .success(),
+            "reaped child pid {pid} should no longer exist in process table"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_child_bounded_kills_and_reaps_wedged_child_on_timeout() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeping child");
+        let pid = child.id();
+        let started = Instant::now();
+
+        assert!(
+            !reap_child_bounded(child, Duration::from_millis(120)),
+            "sleeping child must be killed when timeout expires"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded reaper should stop promptly after timeout (took {elapsed:?})"
+        );
+        assert!(
+            !Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("run kill -0")
+                .success(),
+            "timed-out child pid {pid} must be killed and reaped"
         );
     }
 

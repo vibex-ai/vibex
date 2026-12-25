@@ -44,6 +44,8 @@ const RECEIPTS_FILE: &str = "receipts.jsonl";
 const JOBS_META_DIR: &str = "jobs-meta";
 /// The receipt ledger is rewritten to its newest entries past this size.
 const RECEIPTS_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum tail window read from `receipts.jsonl` during startup loading.
+const RECEIPTS_LOAD_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const RECEIPTS_KEEP: usize = 500;
 /// Finished jobs remembered per runtime (without output past retention).
 const FINISHED_KEEP_PER_CLIENT: usize = 64;
@@ -123,12 +125,26 @@ struct Job {
     finishing: bool,
 }
 
+fn job_output_total_bytes(output: &Mutex<OutputLog>) -> u64 {
+    output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .total_bytes()
+}
+
+fn push_job_output(output: &Mutex<OutputLog>, stream: ComputeOutputStream, bytes: &[u8]) {
+    output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(stream, bytes);
+}
+
 impl Job {
     fn view(&self, queue_position: Option<u32>) -> ComputeJobView {
         let output_bytes = self
             .output
-            .as_ref()
-            .and_then(|log| log.lock().ok().map(|log| log.total_bytes()))
+            .as_deref()
+            .map(job_output_total_bytes)
             .unwrap_or(self.output_bytes);
         ComputeJobView {
             job_id: self.id.clone(),
@@ -951,9 +967,7 @@ impl JobEngine {
                 match pipe.read(&mut buffer).await {
                     Ok(0) | Err(_) => break,
                     Ok(read) => {
-                        if let Ok(mut log) = output.lock() {
-                            log.push(stream, &buffer[..read]);
-                        }
+                        push_job_output(&output, stream, &buffer[..read]);
                         engine.notify();
                     }
                 }
@@ -1080,8 +1094,8 @@ impl JobEngine {
             job.running = false;
             job.output_bytes = job
                 .output
-                .as_ref()
-                .and_then(|log| log.lock().ok().map(|log| log.total_bytes()))
+                .as_deref()
+                .map(job_output_total_bytes)
                 .unwrap_or(0);
             ReceiptLine {
                 client: job.client.clone(),
@@ -1369,7 +1383,7 @@ impl JobEngine {
     // -----------------------------------------------------------------------
 
     fn load_receipts(&self) {
-        let Ok(raw) = std::fs::read_to_string(&self.inner.receipts_path) else {
+        let Ok(raw) = read_receipts_tail(&self.inner.receipts_path, RECEIPTS_LOAD_MAX_BYTES) else {
             return;
         };
         let now = unix_timestamp_ms();
@@ -1636,6 +1650,40 @@ fn read_meta(meta_dir: &Path, job_id: &str) -> std::io::Result<JobMeta> {
         ));
     }
     serde_json::from_slice(&std::fs::read(path)?).map_err(std::io::Error::other)
+}
+
+/// Reads at most the trailing `max_bytes` of `path` without following symlinks
+/// on Unix. When the read starts mid-file (`offset > 0`), the partial leading
+/// line up through the first `'\n'` is discarded so only complete lines remain.
+fn read_receipts_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("receipts path is not a regular file"));
+    }
+    let file_len = metadata.len();
+    let offset = file_len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(offset))?;
+    let to_read = file_len - offset;
+    let mut buf = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0));
+    (&mut file).take(to_read).read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    if offset > 0 {
+        Ok(match text.split_once('\n') {
+            Some((_, tail)) => tail.to_string(),
+            None => String::new(),
+        })
+    } else {
+        Ok(text.into_owned())
+    }
 }
 
 /// Appends one receipt line. Appends and rotations are serialised by `lock`;
@@ -1912,5 +1960,116 @@ mod write_meta_tests {
         );
 
         let _ = std::fs::remove_dir_all(&meta_dir);
+    }
+
+    #[test]
+    fn read_receipts_tail_returns_full_file_when_within_max_bytes() {
+        let dir = scratch_meta_dir("receipts-full");
+        let path = dir.join(RECEIPTS_FILE);
+        let content = "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n";
+        std::fs::write(&path, content).expect("write receipts");
+
+        assert_eq!(
+            read_receipts_tail(&path, content.len() as u64).unwrap(),
+            content
+        );
+        assert_eq!(
+            read_receipts_tail(&path, (content.len() as u64) + 1024).unwrap(),
+            content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_receipts_tail_discards_partial_leading_line_when_offset_is_nonzero() {
+        let dir = scratch_meta_dir("receipts-tail");
+        let path = dir.join(RECEIPTS_FILE);
+        let line1 = "{\"id\":1,\"payload\":\"aaaaaaaaaaaaaaaaaaaa\"}\n";
+        let line2 = "{\"id\":2,\"payload\":\"bbbbbbbbbb\"}\n";
+        let line3 = "{\"id\":3,\"payload\":\"cccccccccc\"}\n";
+        let content = format!("{line1}{line2}{line3}");
+        std::fs::write(&path, &content).expect("write receipts");
+
+        // Window covers the middle of line1 plus all of line2 and line3.
+        let window = (line2.len() + line3.len() + 10) as u64;
+        assert_eq!(
+            read_receipts_tail(&path, window).unwrap(),
+            format!("{line2}{line3}")
+        );
+
+        // Window smaller than the final line with no newline inside yields "".
+        let single_long = format!("{{\"id\":9,\"payload\":\"{}\"}}", "x".repeat(200));
+        let single_path = dir.join("single.jsonl");
+        std::fs::write(&single_path, &single_long).expect("write single line");
+        assert_eq!(read_receipts_tail(&single_path, 64).unwrap(), "");
+
+        // Directories (non-regular files) are rejected.
+        assert!(read_receipts_tail(&dir, RECEIPTS_LOAD_MAX_BYTES).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_receipts_tail_rejects_symlinks_on_unix() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch_meta_dir("receipts-symlink");
+        let target = dir.join("target.jsonl");
+        std::fs::write(&target, "{\"id\":1}\n").expect("write target");
+        let link = dir.join(RECEIPTS_FILE);
+        symlink(&target, &link).expect("create symlink");
+
+        assert!(
+            read_receipts_tail(&link, RECEIPTS_LOAD_MAX_BYTES).is_err(),
+            "O_NOFOLLOW must reject symlinked receipts.jsonl"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_output_mutex_recovers_after_poison() {
+        let output = Arc::new(Mutex::new(OutputLog::new(4096)));
+        push_job_output(&output, ComputeOutputStream::Stdout, b"hello ");
+
+        let poisoned_ref = Arc::clone(&output);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_ref.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(output.is_poisoned());
+
+        push_job_output(&output, ComputeOutputStream::Stderr, b"world");
+        assert_eq!(job_output_total_bytes(&output), 11);
+
+        let (stop, _) = watch::channel(None);
+        let job = Job {
+            id: "job-poison".to_string(),
+            client: "srv-1".to_string(),
+            idempotency_key: String::new(),
+            fingerprint: String::new(),
+            spec: placeholder_spec(),
+            parts: Vec::new(),
+            manifest_sha256: String::new(),
+            state: ComputeJobState::Running,
+            seq: 1,
+            created_at_ms: 0,
+            started_at_ms: Some(1),
+            finished_at_ms: None,
+            exit: ExitInfo::default(),
+            error_code: None,
+            received_bytes: 0,
+            expected_bytes: 0,
+            output: Some(output),
+            output_bytes: 0,
+            stop,
+            io: Arc::new(tokio::sync::Mutex::new(())),
+            receipt: None,
+            last_activity_ms: 0,
+            running: true,
+            finishing: false,
+        };
+        assert_eq!(job.view(None).output_bytes, 11);
     }
 }

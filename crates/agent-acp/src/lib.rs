@@ -1050,12 +1050,10 @@ impl AcpClient for OpenCodeAcpClient {
             history_events: Vec::new(),
         };
 
-        let mut active_session = self.active_session.lock().map_err(|_| {
-            VibexError::provider(
-                "provider/acp_opencode_session_lock_poisoned",
-                "OpenCode ACP runtime session state could not be locked",
-            )
-        })?;
+        let mut active_session = self
+            .active_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *active_session = Some(session);
         Ok(acp_session)
     }
@@ -1080,12 +1078,10 @@ impl AcpClient for OpenCodeAcpClient {
                     "OpenCode ACP runtime cannot send a turn without a native session id",
                 )
             })?;
-        let mut active_session = self.active_session.lock().map_err(|_| {
-            VibexError::provider(
-                "provider/acp_opencode_session_lock_poisoned",
-                "OpenCode ACP runtime session state could not be locked",
-            )
-        })?;
+        let mut active_session = self
+            .active_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let session = active_session.as_mut().ok_or_else(|| {
             VibexError::provider(
                 "provider/acp_opencode_session_not_active",
@@ -1293,11 +1289,7 @@ impl OpenCodeAcpStdioSession {
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
-                if let Ok(mut lines) = stderr_lines_for_thread.lock()
-                    && lines.len() < 20
-                {
-                    lines.push(line);
-                }
+                push_opencode_stderr_line(&stderr_lines_for_thread, line);
             }
         });
 
@@ -1580,12 +1572,7 @@ impl OpenCodeAcpStdioSession {
     }
 
     fn stderr_summary(&self) -> Option<String> {
-        let lines = self.stderr_lines.lock().ok()?;
-        if lines.is_empty() {
-            return None;
-        }
-        let joined = lines.join("\n");
-        Some(bounded_text(&joined))
+        summarize_opencode_stderr_lines(&self.stderr_lines)
     }
 
     fn shutdown(mut self) -> Option<i32> {
@@ -1600,6 +1587,26 @@ impl Drop for OpenCodeAcpStdioSession {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn push_opencode_stderr_line(stderr_lines: &Mutex<Vec<String>>, line: String) {
+    let mut lines = stderr_lines
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if lines.len() < 20 {
+        lines.push(line);
+    }
+}
+
+fn summarize_opencode_stderr_lines(stderr_lines: &Mutex<Vec<String>>) -> Option<String> {
+    let lines = stderr_lines
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    Some(bounded_text(&joined))
 }
 
 fn parse_json_rpc_line(line: &str) -> VibexResult<Value> {
@@ -2230,26 +2237,34 @@ impl CommandCatalogCache {
         let Some(key) = Self::key(request) else {
             return;
         };
-        if let Ok(mut catalogs) = self.0.lock() {
-            if commands.is_empty() {
-                catalogs.remove(&key);
-            } else {
-                catalogs.insert(key, commands.to_vec());
-            }
+        let mut catalogs = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if commands.is_empty() {
+            catalogs.remove(&key);
+        } else {
+            catalogs.insert(key, commands.to_vec());
         }
     }
 
     fn recall(&self, request: &AgentCommandDiscoverRequest) -> Option<Vec<AcpRuntimeCommand>> {
         let key = Self::key(request)?;
-        self.0.lock().ok()?.get(&key).cloned()
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
     }
 
     fn forget_profile(&self, provider_profile_id: &ProviderProfileId) {
-        if let Ok(mut catalogs) = self.0.lock() {
-            catalogs.retain(|(_, profile_id, _), _| {
-                profile_id.as_deref() != Some(provider_profile_id.as_str())
-            });
-        }
+        let mut catalogs = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        catalogs.retain(|(_, profile_id, _), _| {
+            profile_id.as_deref() != Some(provider_profile_id.as_str())
+        });
     }
 }
 
@@ -6268,6 +6283,99 @@ mod tests {
         assert!(
             !shm_path.exists(),
             "smoke db-shm file must be removed on drop"
+        );
+    }
+
+    #[test]
+    fn command_catalog_cache_recovers_after_mutex_poison() {
+        let cache = CommandCatalogCache::default();
+        let profile_id = ProviderProfileId::new();
+        let workspace_id = vibex_core::WorkspaceId::new();
+        let mut request = claude_discover_request(Some(workspace_id));
+        request.provider_profile_id = Some(profile_id.clone());
+
+        let poisoned_ref = Arc::clone(&cache.0);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_ref.lock().unwrap();
+            panic!("intentional command catalog poison");
+        })
+        .join();
+        assert!(cache.0.is_poisoned());
+
+        let commands = vec![AcpRuntimeCommand {
+            name: "review".to_string(),
+            description: Some("Review changes".to_string()),
+        }];
+        cache.remember(&request, &commands);
+        assert_eq!(cache.recall(&request), Some(commands));
+
+        cache.forget_profile(&profile_id);
+        assert_eq!(cache.recall(&request), None);
+    }
+
+    #[tokio::test]
+    async fn opencode_stderr_and_session_mutexes_recover_after_poison() {
+        let stderr_lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        push_opencode_stderr_line(&stderr_lines, "first line".to_string());
+
+        let poisoned_stderr = Arc::clone(&stderr_lines);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_stderr.lock().unwrap();
+            panic!("intentional stderr mutex poison");
+        })
+        .join();
+        assert!(stderr_lines.is_poisoned());
+
+        push_opencode_stderr_line(&stderr_lines, "second line".to_string());
+        assert_eq!(
+            summarize_opencode_stderr_lines(&stderr_lines).as_deref(),
+            Some("first line\nsecond line")
+        );
+
+        let client = OpenCodeAcpClient::new(OpenCodeAcpRuntimeConfig {
+            command: PathBuf::from("opencode"),
+            args: vec!["acp".to_string()],
+            cwd_template: Some("{workspaceRoot}".to_string()),
+            model: None,
+            mode: None,
+            features: Vec::new(),
+        });
+        let poisoned_session = Arc::clone(&client.active_session);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_session.lock().unwrap();
+            panic!("intentional active_session poison");
+        })
+        .join();
+        assert!(client.active_session.is_poisoned());
+
+        let workspace = tempfile::Builder::new()
+            .prefix("vibex-opencode-poison-")
+            .tempdir_in(resolve_smoke_temp_dir())
+            .unwrap();
+        let session_id = VibexSessionId::new();
+        let mut binding = test_binding(session_id.clone());
+        binding.native.native_session_id = Some("native-1".to_string());
+        let err = client
+            .send_turn(AcpSendTurnRequest {
+                session_id,
+                message_submission_id: Some(MessageSubmissionId::new()),
+                required_runtime: None,
+                text: "hello".to_string(),
+                attachments: Vec::new(),
+                workspace_root: workspace.path().display().to_string(),
+                binding,
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, "provider/acp_opencode_session_not_active",
+            "send_turn must recover the poisoned session lock rather than failing with lock_poisoned"
         );
     }
 }

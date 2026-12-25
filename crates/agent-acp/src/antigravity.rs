@@ -2216,17 +2216,27 @@ fn read_transcript_step_entry(
     expected_step_idx: i64,
     max_bytes: u64,
 ) -> Option<Value> {
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
+    read_transcript_step_entry_from_file(file, file_len, expected_step_idx, max_bytes)
+}
+
+fn read_transcript_step_entry_from_file(
+    mut file: File,
+    file_len: u64,
+    expected_step_idx: i64,
+    max_bytes: u64,
+) -> Option<Value> {
     if file_len == 0 {
         return None;
     }
     let mut window = TRANSCRIPT_TAIL_INITIAL_BYTES.min(file_len).min(max_bytes);
     loop {
         let offset = file_len.saturating_sub(window);
+        let to_read = file_len - offset;
         file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut buf = Vec::with_capacity(usize::try_from(file_len - offset).ok()?);
-        file.read_to_end(&mut buf).ok()?;
+        let mut buf = Vec::with_capacity(usize::try_from(to_read).ok()?);
+        (&mut file).take(to_read).read_to_end(&mut buf).ok()?;
         let text = String::from_utf8_lossy(&buf);
         let trimmed = text.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -2270,17 +2280,24 @@ fn read_transcript_step_entry(
 }
 
 fn read_transcript_tail_lines(path: &Path) -> Option<Vec<String>> {
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
+    read_transcript_tail_lines_from_file(file, file_len)
+}
+
+fn read_transcript_tail_lines_from_file(mut file: File, file_len: u64) -> Option<Vec<String>> {
     if file_len == 0 {
         return None;
     }
-    let mut window = TRANSCRIPT_TAIL_INITIAL_BYTES.min(file_len);
+    let mut window = TRANSCRIPT_TAIL_INITIAL_BYTES
+        .min(file_len)
+        .min(TRANSCRIPT_TAIL_MAX_BYTES);
     loop {
         let offset = file_len.saturating_sub(window);
+        let to_read = file_len - offset;
         file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut buf = Vec::with_capacity(usize::try_from(file_len - offset).ok()?);
-        file.read_to_end(&mut buf).ok()?;
+        let mut buf = Vec::with_capacity(usize::try_from(to_read).ok()?);
+        (&mut file).take(to_read).read_to_end(&mut buf).ok()?;
         let text = String::from_utf8_lossy(&buf);
         let trimmed = text.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -5380,6 +5397,60 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "rename error must clean up temporary sibling files: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn transcript_tail_readers_bound_reads_when_file_grows_after_metadata() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let initial = "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\"}\n{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\"}\n";
+        std::fs::write(&path, initial).unwrap();
+
+        let snapshot_file_tail = File::open(&path).unwrap();
+        let snapshot_file_step = File::open(&path).unwrap();
+        let snapshot_file_missing_step = File::open(&path).unwrap();
+        let recorded_len = snapshot_file_tail.metadata().unwrap().len();
+
+        // Simulate an active Antigravity process streaming a huge newly
+        // appended line after `metadata().len()` was sampled.
+        let mut appender = OpenOptions::new().append(true).open(&path).unwrap();
+        let appended = format!(
+            "{{\"step_index\":99,\"payload\":\"{}\"}}\n",
+            "z".repeat(256 * 1024)
+        );
+        appender.write_all(appended.as_bytes()).unwrap();
+        appender.flush().unwrap();
+
+        let lines = read_transcript_tail_lines_from_file(snapshot_file_tail, recorded_len)
+            .expect("tail lines within recorded file_len");
+        assert_eq!(
+            lines,
+            vec![
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\"}".to_string(),
+                "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\"}".to_string(),
+            ],
+            "read_transcript_tail_lines must never read newly appended bytes past file_len"
+        );
+
+        let found = read_transcript_step_entry_from_file(
+            snapshot_file_step,
+            recorded_len,
+            2,
+            TRANSCRIPT_FULL_TAIL_MAX_BYTES,
+        )
+        .expect("step 2 within recorded file_len must be found");
+        assert_eq!(found["step_index"], 2);
+
+        let not_seen = read_transcript_step_entry_from_file(
+            snapshot_file_missing_step,
+            recorded_len,
+            99,
+            TRANSCRIPT_FULL_TAIL_MAX_BYTES,
+        );
+        assert!(
+            not_seen.is_none(),
+            "read_transcript_step_entry must not read step 99 appended past file_len"
         );
     }
 }

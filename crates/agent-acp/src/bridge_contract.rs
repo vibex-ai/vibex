@@ -714,7 +714,7 @@ impl BridgeConnection {
         let (sender, receiver) = oneshot::channel();
         self.pending
             .lock()
-            .map_err(|_| contract_lock_error())?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(id, sender);
         let message = json!({
             "jsonrpc": "2.0",
@@ -725,7 +725,7 @@ impl BridgeConnection {
         if let Err(error) = write_json_line(&self.stdin, &message).await {
             self.pending
                 .lock()
-                .map_err(|_| contract_lock_error())?
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&id);
             return Err(error);
         }
@@ -746,9 +746,10 @@ impl BridgeConnection {
                 ));
             }
             Err(_) => {
-                if let Ok(mut requests) = self.pending.lock() {
-                    requests.remove(&pending.id);
-                }
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&pending.id);
                 return Err(VibexError::process(
                     "acp_bridge_contract_request_timeout",
                     "ACP bridge contract request timed out",
@@ -823,13 +824,14 @@ fn rpc_error_is_blocked(error: &Value) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-async fn read_adapter_output<R>(
+async fn read_adapter_output<R, W>(
     stdout: R,
-    stdin: Arc<AsyncMutex<ChildStdin>>,
+    stdin: Arc<AsyncMutex<W>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     permission_requests: Arc<AtomicU64>,
 ) where
     R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
 {
     let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -839,11 +841,14 @@ async fn read_adapter_output<R>(
         let _decoded = decode_incoming(&message);
         if message.get("method").is_none() {
             let id = message.get("id").and_then(Value::as_u64);
-            if let Some(id) = id
-                && let Ok(mut requests) = pending.lock()
-                && let Some(sender) = requests.remove(&id)
-            {
-                let _ = sender.send(message);
+            if let Some(id) = id {
+                let sender = pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&id);
+                if let Some(sender) = sender {
+                    let _ = sender.send(message);
+                }
             }
             continue;
         }
@@ -900,7 +905,10 @@ fn permission_denied_response(request: &Value) -> Value {
     })
 }
 
-async fn write_json_line(stdin: &Arc<AsyncMutex<ChildStdin>>, message: &Value) -> VibexResult<()> {
+async fn write_json_line<W>(stdin: &Arc<AsyncMutex<W>>, message: &Value) -> VibexResult<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let mut bytes = serde_json::to_vec(message).map_err(|error| {
         VibexError::validation(
             "acp_bridge_contract_request_encode_failed",
@@ -1092,13 +1100,6 @@ fn validate_contract_workspace(workspace: &Path) -> VibexResult<()> {
     Ok(())
 }
 
-fn contract_lock_error() -> VibexError {
-    VibexError::provider(
-        "acp_bridge_contract_lock_poisoned",
-        "ACP bridge contract pending request state could not be locked",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1213,5 +1214,42 @@ mod tests {
             assert_eq!(err.code, "acp_bridge_contract_attachment_write_failed");
             assert_eq!(fs::read(&victim).unwrap(), b"untouched");
         }
+    }
+
+    #[tokio::test]
+    async fn read_adapter_output_recovers_poisoned_pending_mutex() {
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending.lock().unwrap().insert(7, tx);
+
+        let poisoned_ref = Arc::clone(&pending);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_ref.lock().unwrap();
+            panic!("intentional pending map poison");
+        })
+        .join();
+        assert!(pending.is_poisoned());
+
+        let stdout = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n";
+        let stdin = Arc::new(AsyncMutex::new(tokio::io::sink()));
+        let permission_requests = Arc::new(AtomicU64::new(0));
+        read_adapter_output(
+            &stdout[..],
+            stdin,
+            Arc::clone(&pending),
+            permission_requests,
+        )
+        .await;
+
+        let delivered = rx
+            .await
+            .expect("response must be delivered even after pending mutex poison");
+        assert_eq!(delivered["result"]["ok"], true);
+        assert!(
+            pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
     }
 }

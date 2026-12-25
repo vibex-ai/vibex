@@ -766,6 +766,27 @@ impl ServerHomeControlHooks {
     }
 }
 
+fn register_yield_waiter(
+    yield_waiters: &StdMutex<Vec<std::sync::mpsc::Sender<()>>>,
+    tx: std::sync::mpsc::Sender<()>,
+) {
+    yield_waiters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(tx);
+}
+
+fn notify_yield_waiters(yield_waiters: &StdMutex<Vec<std::sync::mpsc::Sender<()>>>) {
+    let waiters: Vec<_> = yield_waiters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .drain(..)
+        .collect();
+    for tx in waiters {
+        let _ = tx.send(());
+    }
+}
+
 impl HomeOwnerControlHooks for ServerHomeControlHooks {
     fn inspect(&self) -> HomeOwnerInspection {
         let activity = self.tokio_handle.block_on(self.runtime.activity_summary());
@@ -780,9 +801,7 @@ impl HomeOwnerControlHooks for ServerHomeControlHooks {
             };
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        if let Ok(mut waiters) = self.yield_waiters.lock() {
-            waiters.push(tx);
-        }
+        register_yield_waiter(&self.yield_waiters, tx);
         self.yield_notify.notify_waiters();
         let _ = rx.recv_timeout(Duration::from_secs(12));
         HomeYieldOutcome::Yielded
@@ -934,10 +953,8 @@ async fn serve(
     runtime.set_home_owner_gateway_publisher(None);
     runtime.shutdown().await?;
     drop(state_guard);
-    if yielded && let Ok(mut waiters) = yield_waiters.lock() {
-        for tx in waiters.drain(..) {
-            let _ = tx.send(());
-        }
+    if yielded {
+        notify_yield_waiters(&yield_waiters);
     }
     // Dropping `owner_control` joins the control worker thread, ensuring any
     // in-flight `yield_home` response flushes cleanly before this process exits.
@@ -2732,6 +2749,31 @@ mod tests {
         assert!(
             !process_is_alive(pid),
             "timed-out probe child {pid} must be killed and reaped"
+        );
+    }
+
+    #[test]
+    fn yield_waiters_mutex_recovers_after_poison() {
+        let waiters = Arc::new(StdMutex::new(Vec::<std::sync::mpsc::Sender<()>>::new()));
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        register_yield_waiter(&waiters, tx1);
+
+        let poisoned_ref = Arc::clone(&waiters);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_ref.lock().unwrap();
+            panic!("intentional yield_waiters poison");
+        })
+        .join();
+        assert!(waiters.is_poisoned());
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        register_yield_waiter(&waiters, tx2);
+        notify_yield_waiters(&waiters);
+
+        assert!(rx1.try_recv().is_ok(), "pre-poison waiter must be notified");
+        assert!(
+            rx2.try_recv().is_ok(),
+            "post-poison waiter must be notified"
         );
     }
 }

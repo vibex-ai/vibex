@@ -33,6 +33,8 @@ const MAX_TOOL_SUMMARY_CHARS: usize = 4_000;
 const MAX_SUMMARY_CACHE_ENTRIES: usize = 16_384;
 const MAX_LOCATOR_CACHE_ENTRIES: usize = 32_768;
 const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DEEPSEEK_EVENTS_BYTES: usize = 64 * 1024 * 1024;
+const DEEPSEEK_ZSTD_WINDOW_LOG_MAX: u32 = 25;
 
 #[derive(Debug, Clone)]
 pub struct LocalHistorySourceRoot {
@@ -3913,35 +3915,143 @@ fn deepseek_user_content_from_event(
     deepseek_user_content(content, attachments)
 }
 
+fn parse_deepseek_event_line(line: &[u8]) -> Option<Value> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.is_empty() {
+        return None;
+    }
+    match std::str::from_utf8(line) {
+        Ok(text) => serde_json::from_str::<Value>(text).ok(),
+        Err(_) => {
+            let text = String::from_utf8_lossy(line);
+            serde_json::from_str::<Value>(&text).ok()
+        }
+    }
+}
+
+fn read_deepseek_events_bounded<R: Read>(
+    mut reader: R,
+    allow_torn_tail: bool,
+    max_total_bytes: usize,
+    max_line_bytes: usize,
+) -> Result<Vec<Value>, String> {
+    const READ_CHUNK_BYTES: usize = 32 * 1024;
+    const RETAINED_BUF_CAP: usize = 64 * 1024;
+
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    let mut line_buf = Vec::new();
+    let mut events = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut discarding = false;
+    let mut hit_budget = false;
+
+    loop {
+        let remaining_budget = max_total_bytes.saturating_sub(total_bytes);
+        if remaining_budget == 0 {
+            hit_budget = true;
+            break;
+        }
+        let to_read = remaining_budget.min(chunk.len());
+        let read = match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                if allow_torn_tail && total_bytes > 0 {
+                    // A torn tail frame corrupts the last partial line it
+                    // touches; keep only the lines the decoder completed
+                    // before the error.
+                    return Ok(events);
+                }
+                return Err(error.to_string());
+            }
+        };
+        total_bytes = total_bytes.saturating_add(read);
+
+        let mut offset = 0usize;
+        while offset < read {
+            let slice = &chunk[offset..read];
+            let (part, found_newline) = match slice.iter().position(|&byte| byte == b'\n') {
+                Some(pos) => (&slice[..pos], true),
+                None => (slice, false),
+            };
+            let advance = if found_newline {
+                part.len() + 1
+            } else {
+                part.len()
+            };
+
+            if !discarding {
+                let content = if found_newline {
+                    part.strip_suffix(b"\r").unwrap_or(part)
+                } else {
+                    part
+                };
+                if line_buf.len().saturating_add(content.len()) > max_line_bytes {
+                    discarding = true;
+                    line_buf.clear();
+                    if line_buf.capacity() > RETAINED_BUF_CAP {
+                        line_buf.shrink_to(RETAINED_BUF_CAP);
+                    }
+                } else {
+                    line_buf.extend_from_slice(content);
+                }
+            }
+
+            if found_newline {
+                if !discarding && let Some(value) = parse_deepseek_event_line(&line_buf) {
+                    events.push(value);
+                }
+                line_buf.clear();
+                if line_buf.capacity() > RETAINED_BUF_CAP {
+                    line_buf.shrink_to(RETAINED_BUF_CAP);
+                }
+                discarding = false;
+            }
+
+            offset += advance;
+        }
+    }
+
+    if !hit_budget
+        && !discarding
+        && let Some(value) = parse_deepseek_event_line(&line_buf)
+    {
+        events.push(value);
+    }
+
+    Ok(events)
+}
+
 fn deepseek_events(path: &Path) -> Result<Vec<Value>, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let text = if path.extension().and_then(|extension| extension.to_str()) == Some("zstd") {
-        let mut decoder = zstd::stream::read::Decoder::with_buffer(bytes.as_slice())
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    if !file
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("deepseek events path is not a regular file".to_string());
+    }
+    if path.extension().and_then(|extension| extension.to_str()) == Some("zstd") {
+        let mut decoder = zstd::stream::read::Decoder::new(BufReader::new(file))
             .map_err(|error| error.to_string())?;
-        let mut decoded = Vec::new();
-        let decode_result = decoder.read_to_end(&mut decoded);
-        if decoded.is_empty() && decode_result.is_err() {
-            return Err(decode_result
-                .expect_err("zstd result is an error")
-                .to_string());
-        }
-        let text = String::from_utf8_lossy(&decoded).into_owned();
-        match decode_result {
-            Ok(_) => text,
-            // A torn tail frame corrupts the last partial line it touches;
-            // keep only the lines the decoder completed before the error.
-            Err(_) => match text.rfind('\n') {
-                Some(index) => text[..=index].to_string(),
-                None => String::new(),
-            },
-        }
+        decoder
+            .window_log_max(DEEPSEEK_ZSTD_WINDOW_LOG_MAX)
+            .map_err(|error| error.to_string())?;
+        read_deepseek_events_bounded(
+            decoder,
+            true,
+            MAX_DEEPSEEK_EVENTS_BYTES,
+            MAX_JSONL_LINE_BYTES,
+        )
     } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    Ok(text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .collect())
+        read_deepseek_events_bounded(
+            BufReader::new(file),
+            false,
+            MAX_DEEPSEEK_EVENTS_BYTES,
+            MAX_JSONL_LINE_BYTES,
+        )
+    }
 }
 
 fn deepseek_image_attachment(
@@ -8148,6 +8258,148 @@ mod tests {
                 .unwrap();
         assert_eq!(parsed.title, "compressed");
         assert_eq!(parsed.workspace_root.as_deref(), Some("/compressed"));
+    }
+
+    #[test]
+    fn deepseek_events_reads_plain_jsonl_including_final_line_without_newline_and_valid_zstd() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain_path = temp.path().join("session.jsonl");
+        let plain_content = "{\"seq\":1}\nnot-json\n{\"seq\":2}";
+        fs::write(&plain_path, plain_content).unwrap();
+
+        let plain_events = deepseek_events(&plain_path).unwrap();
+        assert_eq!(plain_events.len(), 2);
+        assert_eq!(plain_events[0]["seq"], 1);
+        assert_eq!(plain_events[1]["seq"], 2);
+
+        let zstd_path = temp.path().join("session.jsonl.zstd");
+        let encoded = zstd::stream::encode_all(plain_content.as_bytes(), 0).unwrap();
+        fs::write(&zstd_path, encoded).unwrap();
+
+        let zstd_events = deepseek_events(&zstd_path).unwrap();
+        assert_eq!(zstd_events, plain_events);
+
+        // Directories (non-regular files) are rejected cleanly.
+        assert!(deepseek_events(temp.path()).is_err());
+    }
+
+    #[test]
+    fn deepseek_events_zstd_torn_tail_recovery_and_zero_byte_failure() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Valid prefix with completed lines + unterminated partial line + torn second frame:
+        //    must keep completed newline-terminated lines and drop the partial line.
+        let prefix = "{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}";
+        let first = zstd::stream::encode_all(prefix.as_bytes(), 0).unwrap();
+        let second = zstd::stream::encode_all(b"{\"seq\":4}\n".as_slice(), 0).unwrap();
+        let mut torn_with_lines = first;
+        torn_with_lines.extend_from_slice(&second[..second.len() / 2]);
+        let torn_path = temp.path().join("torn-with-lines.jsonl.zstd");
+        fs::write(&torn_path, torn_with_lines).unwrap();
+
+        let recovered = deepseek_events(&torn_path).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0]["seq"], 1);
+        assert_eq!(recovered[1]["seq"], 2);
+
+        // 2. Decoded bytes before torn tail with NO newline at all -> Ok(vec![]).
+        let no_newline_first = zstd::stream::encode_all(b"{\"seq\":1}".as_slice(), 0).unwrap();
+        let mut torn_no_newline = no_newline_first;
+        torn_no_newline.extend_from_slice(&second[..second.len() / 2]);
+        let torn_no_nl_path = temp.path().join("torn-no-nl.jsonl.zstd");
+        fs::write(&torn_no_nl_path, torn_no_newline).unwrap();
+
+        let empty_recovered = deepseek_events(&torn_no_nl_path).unwrap();
+        assert!(empty_recovered.is_empty());
+
+        // 3. First frame itself fails with zero decoded bytes -> Err(...).
+        let corrupt_path = temp.path().join("corrupt.jsonl.zstd");
+        fs::write(&corrupt_path, b"not-a-valid-zstd-frame").unwrap();
+        assert!(deepseek_events(&corrupt_path).is_err());
+    }
+
+    #[test]
+    fn deepseek_events_rejects_zstd_window_log_above_25() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("huge-window.jsonl.zstd");
+
+        // Hand-crafted minimal valid RFC 8878 zstd frame with Window_Descriptor
+        // set to windowLog = 26 (64 MiB > 32 MiB cap at windowLog 25) and one
+        // tiny raw block containing `{"a":1}\n`.
+        let payload = b"{\"a\":1}\n";
+        let block_header = ((payload.len() as u32) << 3) | 1; // Last_Block=1, Raw_Block=0
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes()); // zstd magic
+        frame.push(0x00); // FHD: Single_Segment_Flag=0 (Window_Descriptor follows)
+        frame.push((26 - 10) << 3); // Window_Descriptor: exponent=16 => windowLog=26 (64 MiB)
+        frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+        frame.extend_from_slice(payload);
+        fs::write(&path, &frame).unwrap();
+
+        // Sanity-check that the frame itself is valid zstd when windowLog=26 is permitted.
+        let mut permissive = zstd::stream::read::Decoder::with_buffer(frame.as_slice()).unwrap();
+        permissive.window_log_max(26).unwrap();
+        let mut decoded = Vec::new();
+        permissive.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
+
+        // `deepseek_events` enforces `.window_log_max(25)` and rejects the frame.
+        assert!(deepseek_events(&path).is_err());
+    }
+
+    #[test]
+    fn deepseek_events_enforces_line_and_total_byte_caps_without_oom() {
+        // 1. Small-budget unit check covering oversized line draining, budget
+        //    accounting for discarded bytes, and clean cutoff without parsing
+        //    truncated lines at the cap boundary.
+        let input = format!(
+            "{{\"seq\":1}}\n{{\"pad\":\"{}\"}}\n{{\"seq\":2}}\n{{\"pad\":\"{}\"}}\n{{\"seq\":3}}\n",
+            "x".repeat(80),
+            "y".repeat(200),
+        );
+        let events = read_deepseek_events_bounded(input.as_bytes(), false, 180, 64).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["seq"], 1);
+        assert_eq!(events[1]["seq"], 2);
+
+        // 2. End-to-end streaming check on a real `.jsonl.zstd` file whose
+        //    decompressed stream exceeds both the 16 MiB line cap and the
+        //    64 MiB total cap while compressing down to a few KiB on disk.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("huge.jsonl.zstd");
+        {
+            use std::io::Write as _;
+            let file = File::create(&path).unwrap();
+            let mut encoder = zstd::stream::write::Encoder::new(file, 1).unwrap();
+            let chunk = vec![b'a'; 64 * 1024];
+
+            encoder.write_all(b"{\"seq\":1}\n").unwrap();
+            // One 17 MiB oversized line (> 16 MiB per-line cap) that must be
+            // drained and skipped while still counting toward the 64 MiB cap.
+            encoder.write_all(b"{\"pad\":\"").unwrap();
+            for _ in 0..272 {
+                encoder.write_all(&chunk).unwrap();
+            }
+            encoder.write_all(b"\"}\n").unwrap();
+            // Valid line after the oversized line, still well inside 64 MiB.
+            encoder.write_all(b"{\"seq\":2}\n").unwrap();
+            // Push past the 64 MiB total decompressed budget with 3 more 17 MiB lines.
+            for _ in 0..3 {
+                encoder.write_all(b"{\"pad\":\"").unwrap();
+                for _ in 0..272 {
+                    encoder.write_all(&chunk).unwrap();
+                }
+                encoder.write_all(b"\"}\n").unwrap();
+            }
+            // Sentinel past the 64 MiB cap that must never be reached.
+            encoder.write_all(b"{\"seq\":999}\n").unwrap();
+            encoder.finish().unwrap();
+        }
+
+        let events = deepseek_events(&path).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["seq"], 1);
+        assert_eq!(events[1]["seq"], 2);
     }
 
     #[test]
