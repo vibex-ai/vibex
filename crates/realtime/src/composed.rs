@@ -4,12 +4,13 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use url::Url;
@@ -455,6 +456,77 @@ impl LiveCortexBackend for ComposedStreamingBackend {
     }
 }
 
+const MAX_STT_BRAIN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TTS_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const STREAM_READ_CHUNK_BYTES: usize = 16 * 1024;
+const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn standard_http_client() -> Result<&'static reqwest::Client, &'static str> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(BOT_LIVE_GATEWAY_AGENT)
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(String::as_str)
+}
+
+fn direct_http_client() -> Result<&'static reqwest::Client, &'static str> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(BOT_LIVE_GATEWAY_AGENT)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(String::as_str)
+}
+
+fn composed_http_client(direct: bool) -> Result<&'static reqwest::Client, &'static str> {
+    if direct {
+        direct_http_client()
+    } else {
+        standard_http_client()
+    }
+}
+
+async fn read_response_bytes_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(content_len) = response.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(format!(
+            "response content-length ({content_len} bytes) exceeds {max_bytes}-byte limit"
+        ));
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut bytes = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading response body: {e}"))?
+    {
+        let next_len = bytes.len().checked_add(chunk.len());
+        if next_len.is_none_or(|total| total > max_bytes) {
+            return Err(format!("response body exceeded {max_bytes}-byte limit"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 pub async fn transcribe_utterance(
     cfg: &ComposedSttEndpoint,
     pcm: &[i16],
@@ -466,21 +538,13 @@ pub async fn transcribe_utterance(
     let boundary = format!("vibex-stt-{}", uuid::Uuid::new_v4().simple());
     let body = build_stt_multipart_body(&boundary, &wav, &cfg.model, cfg.language.as_deref());
 
-    let mut builder = reqwest::Client::builder()
-        .timeout(cfg.timeout)
-        .user_agent(BOT_LIVE_GATEWAY_AGENT);
-    if cfg.local_loopback_only {
-        builder = builder
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
-    }
-    let client = builder
-        .build()
+    let client = composed_http_client(cfg.local_loopback_only)
         .map_err(|e| RealtimeError::SttUnavailable(format!("STT client error: {e}")))?;
 
     let url = join_openai_v1_path(&cfg.base_url, "audio/transcriptions");
     let mut req = client
         .post(url)
+        .timeout(cfg.timeout)
         .header(
             "content-type",
             format!("multipart/form-data; boundary={boundary}"),
@@ -505,9 +569,10 @@ pub async fn transcribe_utterance(
             response.status().as_u16()
         )));
     }
-    let payload: Value = response
-        .json()
+    let raw = read_response_bytes_bounded(response, MAX_STT_BRAIN_RESPONSE_BYTES)
         .await
+        .map_err(|e| RealtimeError::SttUnavailable(format!("STT response error: {e}")))?;
+    let payload: Value = serde_json::from_slice(&raw)
         .map_err(|e| RealtimeError::SttUnavailable(format!("invalid STT response JSON: {e}")))?;
     Ok(payload
         .get("text")
@@ -621,20 +686,11 @@ async fn execute_brain_turn(
         body["tools"] = Value::Array(tools_json);
     }
 
-    let mut builder = reqwest::Client::builder()
-        .timeout(brain_cfg.timeout)
-        .user_agent(BOT_LIVE_GATEWAY_AGENT);
-    if brain_cfg.via_model_gateway {
-        builder = builder
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
-    }
-    let client = builder
-        .build()
+    let client = composed_http_client(brain_cfg.via_model_gateway)
         .map_err(|e| RealtimeError::Connection(format!("brain HTTP client error: {e}")))?;
 
     let url = join_openai_v1_path(&brain_cfg.base_url, "chat/completions");
-    let mut req = client.post(url).json(&body);
+    let mut req = client.post(url).timeout(brain_cfg.timeout).json(&body);
     if brain_cfg.via_model_gateway {
         req = req.header("x-vibex-agent", BOT_LIVE_GATEWAY_AGENT);
     }
@@ -657,9 +713,10 @@ async fn execute_brain_turn(
             response.status().as_u16()
         )));
     }
-    let reply: Value = response
-        .json()
+    let raw = read_response_bytes_bounded(response, MAX_STT_BRAIN_RESPONSE_BYTES)
         .await
+        .map_err(|e| RealtimeError::Protocol(format!("brain response error: {e}")))?;
+    let reply: Value = serde_json::from_slice(&raw)
         .map_err(|e| RealtimeError::Protocol(format!("invalid brain JSON response: {e}")))?;
 
     if let Some(usage) = reply.get("usage") {
@@ -774,19 +831,11 @@ async fn maybe_synthesize_tts(
             if *local_loopback_only && validate_loopback_base_url(base_url).is_err() {
                 return;
             }
-            let mut builder = reqwest::Client::builder()
-                .timeout(*timeout)
-                .user_agent(BOT_LIVE_GATEWAY_AGENT);
-            if *local_loopback_only {
-                builder = builder
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none());
-            }
-            let Ok(client) = builder.build() else {
+            let Ok(client) = composed_http_client(*local_loopback_only) else {
                 return;
             };
             let url = join_openai_v1_path(base_url, "audio/speech");
-            let mut req = client.post(url).json(&json!({
+            let mut req = client.post(url).timeout(*timeout).json(&json!({
                 "model": model,
                 "voice": voice,
                 "input": text,
@@ -801,16 +850,22 @@ async fn maybe_synthesize_tts(
             }
             if let Ok(resp) = req.send().await
                 && resp.status().is_success()
-                && let Ok(bytes) = resp.bytes().await
             {
-                let pcm: Vec<i16> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&c| i16::from_le_bytes(c))
-                    .collect();
-                if !pcm.is_empty() {
-                    let _ = event_tx.send(LiveCortexEvent::AudioOut24k(pcm)).await;
+                match read_response_bytes_bounded(resp, MAX_TTS_RESPONSE_BYTES).await {
+                    Ok(bytes) => {
+                        let pcm: Vec<i16> = bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&c| i16::from_le_bytes(c))
+                            .collect();
+                        if !pcm.is_empty() {
+                            let _ = event_tx.send(LiveCortexEvent::AudioOut24k(pcm)).await;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("OpenAI-compatible TTS response rejected: {err}");
+                    }
                 }
             }
         }
@@ -822,20 +877,106 @@ async fn run_wav_stdout_command(
     args: &[String],
     timeout: Duration,
 ) -> Option<Vec<i16>> {
+    run_wav_stdout_command_with_limit(program, args, timeout, MAX_TTS_RESPONSE_BYTES).await
+}
+
+async fn run_wav_stdout_command_with_limit(
+    program: &std::path::Path,
+    args: &[String],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<i16>> {
     let mut cmd = tokio::process::Command::new(program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
+    vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+
+    let read_and_wait = async {
+        let mut buf = Vec::new();
+        let mut chunk = vec![0u8; STREAM_READ_CHUNK_BYTES];
+        loop {
+            match stdout.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf
+                        .len()
+                        .checked_add(n)
+                        .is_none_or(|total| total > max_bytes)
+                    {
+                        return None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => return None,
+            }
+        }
+        drop(stdout);
+        let status = child.wait().await.ok()?;
+        if !status.success() {
+            return None;
+        }
+        Some(buf)
+    };
+
+    let wav = match tokio::time::timeout(timeout, read_and_wait).await {
+        Ok(Some(wav)) => wav,
+        Ok(None) | Err(_) => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+            return None;
+        }
+    };
+    decode_pcm16_wav_to_24k(&wav)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+struct RemoveFileGuard<'a> {
+    path: &'a std::path::Path,
+    armed: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+impl Drop for RemoveFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+async fn read_file_bytes_bounded(path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    if let Ok(meta) = file.metadata().await
+        && meta.len() > max_bytes as u64
+    {
         return None;
     }
-    decode_pcm16_wav_to_24k(&output.stdout)
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; STREAM_READ_CHUNK_BYTES];
+    loop {
+        match file.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf
+                    .len()
+                    .checked_add(n)
+                    .is_none_or(|total| total > max_bytes)
+                {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(buf)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -845,22 +986,45 @@ async fn run_wav_file_command(
     out_path: &std::path::Path,
     timeout: Duration,
 ) -> Option<Vec<i16>> {
+    run_wav_file_command_with_limit(program, args, out_path, timeout, MAX_TTS_RESPONSE_BYTES).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+async fn run_wav_file_command_with_limit(
+    program: &std::path::Path,
+    args: &[String],
+    out_path: &std::path::Path,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<i16>> {
+    let mut cleanup = RemoveFileGuard {
+        path: out_path,
+        armed: true,
+    };
     let mut cmd = tokio::process::Command::new(program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
+    vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let status = tokio::time::timeout(timeout, cmd.status())
-        .await
-        .ok()?
-        .ok()?;
-    let bytes = if status.success() {
-        tokio::fs::read(out_path).await.ok()
-    } else {
-        None
+    let bytes = match cmd.spawn() {
+        Ok(mut child) => match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) if status.success() => {
+                read_file_bytes_bounded(out_path, max_bytes).await
+            }
+            Ok(Ok(_)) => None,
+            Ok(Err(_)) | Err(_) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+                None
+            }
+        },
+        Err(_) => None,
     };
     let _ = tokio::fs::remove_file(out_path).await;
+    cleanup.armed = false;
     bytes.and_then(|wav| decode_pcm16_wav_to_24k(&wav))
 }
 
@@ -976,5 +1140,403 @@ pub async fn synthesize_system_native_tts_24k(
     {
         let _ = (clean_voice, timeout);
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn drain_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = socket.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() >= 64 * 1024 {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body_read = buf.len().saturating_sub(header_end);
+        while body_read < content_length {
+            let to_read = (content_length - body_read).min(tmp.len());
+            let n = socket.read(&mut tmp[..to_read]).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            body_read += n;
+        }
+        headers
+    }
+
+    #[tokio::test]
+    async fn http_client_pools_are_reused_and_direct_disables_redirects() {
+        let std1 = composed_http_client(false).expect("standard client");
+        let std2 = composed_http_client(false).expect("standard client");
+        let dir1 = composed_http_client(true).expect("direct client");
+        let dir2 = composed_http_client(true).expect("direct client");
+
+        assert!(std::ptr::eq(std1, std2));
+        assert!(std::ptr::eq(dir1, dir2));
+        assert!(!std::ptr::eq(std1, dir1));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut socket).await;
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.flush().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), socket.read(&mut [0u8; 32])).await;
+        });
+
+        let response = dir1
+            .get(format!("http://{addr}/start"))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn read_response_bytes_bounded_rejects_oversized_chunked_stream_promptly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chunks_sent = Arc::new(AtomicUsize::new(0));
+        let chunks_sent_server = Arc::clone(&chunks_sent);
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut socket).await;
+            let header =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if socket.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = vec![b'X'; 512];
+            for _ in 0..64 {
+                let frame = format!("{:x}\r\n", chunk.len());
+                if socket.write_all(frame.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+                chunks_sent_server.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+
+        let client = composed_http_client(true).unwrap();
+        let resp = client
+            .get(format!("http://{addr}/stream"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap();
+        let err = read_response_bytes_bounded(resp, 1024)
+            .await
+            .expect_err("chunked stream exceeding limit must fail");
+        assert!(err.contains("exceeded"), "unexpected error: {err}");
+        assert!(
+            chunks_sent.load(Ordering::SeqCst) < 20,
+            "bounded reader should abort promptly instead of draining oversized stream (sent {} chunks)",
+            chunks_sent.load(Ordering::SeqCst)
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn transcribe_utterance_rejects_oversized_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut socket).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_STT_BRAIN_RESPONSE_BYTES + 1
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.flush().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut [0u8; 64])).await;
+        });
+
+        let cfg = ComposedSttEndpoint {
+            base_url: format!("http://{addr}"),
+            model: "whisper-local".to_string(),
+            language: None,
+            bearer_token: None,
+            local_loopback_only: true,
+            timeout: Duration::from_secs(3),
+        };
+        let err = transcribe_utterance(&cfg, &[1_000i16; 320])
+            .await
+            .expect_err("oversized STT response must be rejected");
+        match err {
+            RealtimeError::SttUnavailable(msg) => {
+                assert!(msg.contains("exceeds"), "unexpected STT error: {msg}");
+            }
+            other => panic!("expected RealtimeError::SttUnavailable, got {other:?}"),
+        }
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn execute_brain_turn_rejects_oversized_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut socket).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_STT_BRAIN_RESPONSE_BYTES + 1
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.flush().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut [0u8; 64])).await;
+        });
+
+        let brain_cfg = ComposedBrainEndpoint {
+            base_url: format!("http://{addr}"),
+            model: "test-model".to_string(),
+            bearer_token: None,
+            via_model_gateway: true,
+            timeout: Duration::from_secs(3),
+        };
+        let conversation = Arc::new(Mutex::new(ComposedConversation::default()));
+        let (tx, _rx) = mpsc::channel(8);
+
+        let err = execute_brain_turn(
+            &brain_cfg,
+            &ComposedTtsEndpoint::Off,
+            &conversation,
+            Some("hello".to_string()),
+            &tx,
+        )
+        .await
+        .expect_err("oversized brain response must be rejected");
+        match err {
+            RealtimeError::Protocol(msg) => {
+                assert!(msg.contains("exceeds"), "unexpected brain error: {msg}");
+            }
+            other => panic!("expected RealtimeError::Protocol, got {other:?}"),
+        }
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn maybe_synthesize_tts_rejects_oversized_response_and_accepts_valid_pcm() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Request 1: oversized Content-Length (> 64 MiB).
+            {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = drain_http_request(&mut socket).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_TTS_RESPONSE_BYTES + 1
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.flush().await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), socket.read(&mut [0u8; 64])).await;
+            }
+            // Request 2: valid 4-sample LE PCM16 payload.
+            {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = drain_http_request(&mut socket).await;
+                let mut pcm_bytes = Vec::new();
+                for sample in [100i16, -200, 300, -400] {
+                    pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    pcm_bytes.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&pcm_bytes).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        let tts_cfg = ComposedTtsEndpoint::OpenAiCompat {
+            base_url: format!("http://{addr}"),
+            model: "tts-local".to_string(),
+            voice: "alloy".to_string(),
+            bearer_token: None,
+            local_loopback_only: true,
+            timeout: Duration::from_secs(3),
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+
+        maybe_synthesize_tts(&tts_cfg, "oversized reply", &tx).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "oversized TTS response must not emit AudioOut24k"
+        );
+
+        maybe_synthesize_tts(&tts_cfg, "valid reply", &tx).await;
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .expect("valid TTS response should emit AudioOut24k");
+        assert_eq!(
+            event,
+            LiveCortexEvent::AudioOut24k(vec![100, -200, 300, -400])
+        );
+        let _ = server.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_wav_stdout_command_bounds_output_and_enforces_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-realtime-stdout-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("valid.wav");
+        let wav = encode_pcm16_wav(&vec![2_000i16; 320], 16_000);
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let sh = std::path::Path::new("/bin/sh");
+
+        // 1. Valid WAV within cap succeeds.
+        let valid_args = vec![
+            "-c".to_string(),
+            format!("exec cat '{}'", wav_path.display()),
+        ];
+        let decoded =
+            run_wav_stdout_command_with_limit(sh, &valid_args, Duration::from_secs(3), wav.len())
+                .await
+                .expect("WAV matching cap should decode");
+        assert!(!decoded.is_empty());
+
+        // 2. Oversized stdout is rejected promptly without draining unbounded bytes.
+        let oversize_args = vec![
+            "-c".to_string(),
+            "exec dd if=/dev/zero bs=4096 count=1024 2>/dev/null".to_string(),
+        ];
+        let oversized =
+            run_wav_stdout_command_with_limit(sh, &oversize_args, Duration::from_secs(3), 2048)
+                .await;
+        assert!(oversized.is_none(), "oversized stdout must return None");
+
+        // 3. Timed-out subprocess is killed and returns None promptly.
+        let timeout_args = vec!["-c".to_string(), "exec sleep 10".to_string()];
+        let timed_out = run_wav_stdout_command_with_limit(
+            sh,
+            &timeout_args,
+            Duration::from_millis(120),
+            64 * 1024,
+        )
+        .await;
+        assert!(
+            timed_out.is_none(),
+            "timed-out stdout command must return None"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_wav_file_command_bounds_file_size_and_always_removes_out_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-realtime-wavfile-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_wav = dir.join("src.wav");
+        let wav = encode_pcm16_wav(&vec![1_500i16; 320], 16_000);
+        std::fs::write(&src_wav, &wav).unwrap();
+
+        let sh = std::path::Path::new("/bin/sh");
+
+        // 1. Valid output file within limit decodes and removes out_path.
+        let valid_out = dir.join("out-valid.wav");
+        let valid_args = vec![
+            "-c".to_string(),
+            format!("cp '{}' '{}'", src_wav.display(), valid_out.display()),
+        ];
+        let decoded = run_wav_file_command_with_limit(
+            sh,
+            &valid_args,
+            &valid_out,
+            Duration::from_secs(3),
+            wav.len(),
+        )
+        .await
+        .expect("valid WAV file should decode");
+        assert!(!decoded.is_empty());
+        assert!(!valid_out.exists(), "valid out_path must be removed");
+
+        // 2. Oversized output file returns None and removes out_path.
+        let oversize_out = dir.join("out-oversize.wav");
+        let oversize_args = vec![
+            "-c".to_string(),
+            format!("cp '{}' '{}'", src_wav.display(), oversize_out.display()),
+        ];
+        let oversized = run_wav_file_command_with_limit(
+            sh,
+            &oversize_args,
+            &oversize_out,
+            Duration::from_secs(3),
+            wav.len() - 1,
+        )
+        .await;
+        assert!(oversized.is_none(), "oversized WAV file must return None");
+        assert!(!oversize_out.exists(), "oversized out_path must be removed");
+
+        // 3. Timeout kills process and still removes out_path.
+        let timeout_out = dir.join("out-timeout.wav");
+        std::fs::write(&timeout_out, &wav).unwrap();
+        let timeout_args = vec!["-c".to_string(), "exec sleep 10".to_string()];
+        let timed_out = run_wav_file_command_with_limit(
+            sh,
+            &timeout_args,
+            &timeout_out,
+            Duration::from_millis(120),
+            64 * 1024,
+        )
+        .await;
+        assert!(
+            timed_out.is_none(),
+            "timed-out file command must return None"
+        );
+        assert!(
+            !timeout_out.exists(),
+            "out_path must still be removed after timeout"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

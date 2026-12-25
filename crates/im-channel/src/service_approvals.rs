@@ -792,17 +792,71 @@ struct ForgeDenyActionPayload {
     label: String,
 }
 
+const FORGE_CARD_DEDUP_CAPACITY: usize = 1024;
+
+/// Bounded FIFO deduplication ring for outbound Forge IM cards.
+///
+/// Evicts only the single oldest key once capacity is reached rather than
+/// clearing all entries at once, so recent Forge card keys remain deduplicated
+/// across the capacity boundary.
+pub(super) struct BoundedDedupRing {
+    entries: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+    capacity: usize,
+}
+
+impl BoundedDedupRing {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            entries: std::collections::HashSet::with_capacity(
+                capacity.min(FORGE_CARD_DEDUP_CAPACITY),
+            ),
+            order: std::collections::VecDeque::with_capacity(
+                capacity.min(FORGE_CARD_DEDUP_CAPACITY),
+            ),
+            capacity,
+        }
+    }
+
+    pub(super) fn insert(&mut self, key: String) -> bool {
+        if self.capacity == 0 {
+            return true;
+        }
+        if self.entries.contains(&key) {
+            return false;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key)
+    }
+}
+
+impl Default for BoundedDedupRing {
+    fn default() -> Self {
+        Self::new(FORGE_CARD_DEDUP_CAPACITY)
+    }
+}
+
 impl ImChannelService {
     /// Atomically claims delivery of a Forge IM card for `(binding_id, dedup_key)`
     /// so repeated `record_offer` updates never spam duplicate cards.
-    fn claim_forge_card_delivery(&self, binding_id: &ImBindingId, dedup_key: &str) -> bool {
+    pub(super) fn claim_forge_card_delivery(
+        &self,
+        binding_id: &ImBindingId,
+        dedup_key: &str,
+    ) -> bool {
         let key = format!("{}:{dedup_key}", binding_id.as_str());
-        let Ok(mut guard) = self.inner.sent_forge_cards.lock() else {
-            return true;
-        };
-        if guard.len() > 1024 {
-            guard.clear();
-        }
+        let mut guard = self
+            .inner
+            .sent_forge_cards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.insert(key)
     }
 

@@ -102,7 +102,7 @@ struct Inner {
     noop_sessions: Mutex<std::collections::HashSet<VibexSessionId>>,
     /// Deduplication keys (`"{binding_id}:{dedup_key}"`) for outbound Forge
     /// approval/cleanup cards so repeated offer updates never double-send.
-    sent_forge_cards: Mutex<std::collections::HashSet<String>>,
+    sent_forge_cards: Mutex<approvals::BoundedDedupRing>,
 }
 
 struct ChannelRuntime {
@@ -154,7 +154,7 @@ impl ImChannelService {
                 prompt_targets: Mutex::new(reactions::PromptTargets::default()),
                 lag_recovery: LagRecovery::default(),
                 noop_sessions: Mutex::new(std::collections::HashSet::new()),
-                sent_forge_cards: Mutex::new(std::collections::HashSet::new()),
+                sent_forge_cards: Mutex::new(approvals::BoundedDedupRing::default()),
             }),
         })
     }
@@ -3734,5 +3734,87 @@ mod tests {
         assert!(event_allowed(&record, "permission_request"));
         assert!(event_allowed(&record, "turn_complete"));
         assert!(!event_allowed(&record, "user_prompt_sent"));
+    }
+
+    #[test]
+    fn claim_forge_card_delivery_evicts_fifo_across_1024_boundary_and_recovers_poisoned_mutex() {
+        let dir = tempdir().expect("tempdir");
+        let service = ImChannelService::new(ImChannelServiceConfig {
+            db_path: dir.path().join("im.db"),
+            home_dir: dir.path().to_path_buf(),
+            agent: Arc::new(MockAgent::new()),
+            telegram_api_base: None,
+            lark_api_base: None,
+            locale: None,
+        })
+        .expect("service");
+        let binding_id = ImBindingId::new();
+
+        // Fill all 1024 slots of the dedup ring.
+        for i in 0..1024 {
+            assert!(
+                service.claim_forge_card_delivery(&binding_id, &format!("offer-{i}")),
+                "first claim for offer-{i} must succeed"
+            );
+        }
+        assert!(
+            !service.claim_forge_card_delivery(&binding_id, "offer-0"),
+            "oldest key still within capacity must stay deduplicated"
+        );
+        assert!(
+            !service.claim_forge_card_delivery(&binding_id, "offer-1023"),
+            "newest key must stay deduplicated"
+        );
+
+        // Push 3 more distinct keys past the 1024 boundary: only offer-0, offer-1, offer-2 evict.
+        for i in 1024..1027 {
+            assert!(
+                service.claim_forge_card_delivery(&binding_id, &format!("offer-{i}")),
+                "new key offer-{i} past boundary must succeed"
+            );
+        }
+        for i in 3..1027 {
+            assert!(
+                !service.claim_forge_card_delivery(&binding_id, &format!("offer-{i}")),
+                "recent key offer-{i} must remain deduplicated across the 1024 boundary"
+            );
+        }
+        // Oldest keys were evicted in FIFO order.
+        assert!(
+            service.claim_forge_card_delivery(&binding_id, "offer-0"),
+            "evicted oldest key offer-0 should be claimable again"
+        );
+        // Re-inserting offer-0 evicted offer-3 (the next oldest key), while offer-4..=1026 stay.
+        assert!(
+            !service.claim_forge_card_delivery(&binding_id, "offer-4"),
+            "offer-4 must still remain deduplicated"
+        );
+        assert!(
+            service.claim_forge_card_delivery(&binding_id, "offer-3"),
+            "offer-3 should now have been evicted in FIFO order"
+        );
+
+        // Poison the mutex and confirm claim_forge_card_delivery recovers instead of disabling dedup.
+        let inner = Arc::clone(&service.inner);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = inner.sent_forge_cards.lock().expect("lock before panic");
+            panic!("intentional poison");
+        }));
+        assert!(
+            service.inner.sent_forge_cards.lock().is_err(),
+            "mutex must be poisoned for recovery test"
+        );
+        assert!(
+            !service.claim_forge_card_delivery(&binding_id, "offer-1026"),
+            "existing recent key must remain deduplicated after mutex poisoning"
+        );
+        assert!(
+            service.claim_forge_card_delivery(&binding_id, "after-poison"),
+            "new key after mutex poisoning must be claimed once"
+        );
+        assert!(
+            !service.claim_forge_card_delivery(&binding_id, "after-poison"),
+            "duplicate key after mutex poisoning must still be deduplicated"
+        );
     }
 }

@@ -12,8 +12,9 @@
 //! - Deleting a linked model removes only the link and never touches the source.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
@@ -356,8 +357,11 @@ impl SpeechModelStore {
             return Err(err);
         }
 
-        if let Err(err) =
-            tokio::fs::write(staging_dir.join(RUNTIME_READY_MARKER), expected_sha256).await
+        if let Err(err) = write_marker_atomic_async(
+            staging_dir.join(RUNTIME_READY_MARKER),
+            expected_sha256.as_bytes().to_vec(),
+        )
+        .await
         {
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return Err(SpeechError::Storage(format!(
@@ -514,8 +518,8 @@ impl SpeechModelStore {
                 })?;
             }
         }
-        let _ = fs::write(
-            source_marker_path(dest),
+        let _ = write_marker_atomic(
+            &source_marker_path(dest),
             source.to_string_lossy().as_bytes(),
         );
         self.write_verified_marker(dest, expected_sha256)?;
@@ -560,7 +564,7 @@ impl SpeechModelStore {
         let meta = fs::metadata(path)
             .map_err(|e| SpeechError::Storage(format!("failed to stat verified file: {e}")))?;
         let fingerprint = format_stat_fingerprint(&meta, sha256);
-        fs::write(verified_marker_path(path), fingerprint)
+        write_marker_atomic(&verified_marker_path(path), fingerprint.as_bytes())
             .map_err(|e| SpeechError::Storage(format!("failed to write verified marker: {e}")))
     }
 
@@ -603,7 +607,7 @@ impl SpeechModelStore {
             .await
             .map_err(|e| SpeechError::Storage(format!("failed to stat verified file: {e}")))?;
         let fingerprint = format_stat_fingerprint(&meta, sha256);
-        tokio::fs::write(verified_marker_path(path), fingerprint)
+        write_marker_atomic_async(verified_marker_path(path), fingerprint.into_bytes())
             .await
             .map_err(|e| SpeechError::Storage(format!("failed to write verified marker: {e}")))
     }
@@ -923,6 +927,81 @@ fn source_marker_path(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+static MARKER_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_hidden_temp_marker_name(name: &OsStr) -> bool {
+    let lossy = name.to_string_lossy();
+    lossy.starts_with('.') && lossy.contains(".tmp.")
+}
+
+fn write_marker_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "marker path must have a file name",
+        )
+    })?;
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = MARKER_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err);
+                    }
+                }
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for marker write",
+        ));
+    };
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn write_marker_atomic_async(path: PathBuf, bytes: Vec<u8>) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || write_marker_atomic(&path, &bytes))
+        .await
+        .map_err(|err| io::Error::other(format!("marker write task failed: {err}")))?
+}
+
 fn format_stat_fingerprint(meta: &fs::Metadata, sha256: &str) -> String {
     let (secs, nanos) = meta
         .modified()
@@ -1037,6 +1116,9 @@ fn find_named_file_in_dir(dir: &Path, expected_filename: &str) -> Option<PathBuf
             continue;
         };
         for entry in entries.flatten() {
+            if is_hidden_temp_marker_name(&entry.file_name()) {
+                continue;
+            }
             let path = entry.path();
             if path.is_file()
                 && path
@@ -1587,5 +1669,143 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    fn collect_tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn atomic_verified_source_and_runtime_markers_leave_no_tmp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path().join("home"));
+
+        let source_dir = tmp.path().join("external");
+        fs::create_dir_all(&source_dir).unwrap();
+        let src_file = source_dir.join("atomic-test.gguf");
+        let payload = b"GGUF-atomic-marker-test";
+        fs::write(&src_file, payload).unwrap();
+        let digest = sha256_file(&src_file).unwrap();
+
+        // `.source` and sync `.verified` written via `install_link`.
+        let dest = store.model_path("atomic-test.gguf");
+        store.install_link(&src_file, &dest, &digest).unwrap();
+        assert_eq!(
+            fs::read_to_string(source_marker_path(&dest)).unwrap(),
+            src_file.to_string_lossy()
+        );
+        assert!(store.is_file_verified(&dest, payload.len() as u64, &digest));
+
+        // Async `.verified` overwrite and runtime `.ready` marker write.
+        store
+            .write_verified_marker_async(&dest, &digest)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .is_file_verified_async(&dest, payload.len() as u64, &digest)
+                .await
+        );
+
+        let rt_dir = store
+            .runtime_root_dir()
+            .join("v0.6.0-atomic")
+            .join("test-target");
+        let ready_path = rt_dir.join(RUNTIME_READY_MARKER);
+        write_marker_atomic_async(ready_path.clone(), digest.as_bytes().to_vec())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&ready_path).unwrap(), digest);
+
+        // Overwriting existing `.ready` marker atomically replaces it.
+        let updated_digest = "deadbeef".repeat(8);
+        write_marker_atomic_async(ready_path.clone(), updated_digest.as_bytes().to_vec())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&ready_path).unwrap(), updated_digest);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for marker in [
+                verified_marker_path(&dest),
+                source_marker_path(&dest),
+                ready_path.clone(),
+            ] {
+                let mode = fs::metadata(&marker).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode,
+                    0o600,
+                    "marker {} must be owner-only 0600",
+                    marker.display()
+                );
+            }
+        }
+
+        assert!(
+            collect_tmp_entries(&store.models_dir()).is_empty(),
+            "no .tmp. files may remain in models dir"
+        );
+        assert!(
+            collect_tmp_entries(&rt_dir).is_empty(),
+            "no .tmp. files may remain in runtime dir"
+        );
+
+        // Hidden `.tmp.` files must not confuse directory scans.
+        let fake_tmp_dir = rt_dir.join(".libtranscribe.so.tmp.123.0");
+        fs::create_dir_all(&fake_tmp_dir).unwrap();
+        fs::write(fake_tmp_dir.join("libtranscribe_test.so"), b"fake").unwrap();
+        assert_eq!(
+            find_named_file_in_dir(&rt_dir, "libtranscribe_test.so"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn atomic_marker_write_cleans_up_temp_file_on_rename_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path().join("home"));
+        fs::create_dir_all(store.models_dir()).unwrap();
+
+        let model_path = store.model_path("rename-fail.gguf");
+        fs::write(&model_path, b"payload").unwrap();
+        let digest = sha256_file(&model_path).unwrap();
+
+        // Placing directories at the marker paths forces fs::rename(file, dir) to fail.
+        let verified_dir = verified_marker_path(&model_path);
+        let source_dir = source_marker_path(&model_path);
+        fs::create_dir_all(&verified_dir).unwrap();
+        fs::create_dir_all(&source_dir).unwrap();
+
+        assert!(store.write_verified_marker(&model_path, &digest).is_err());
+        assert!(
+            store
+                .write_verified_marker_async(&model_path, &digest)
+                .await
+                .is_err()
+        );
+        assert!(write_marker_atomic(&source_dir, b"/some/source").is_err());
+        assert!(
+            collect_tmp_entries(&store.models_dir()).is_empty(),
+            "failed marker renames must clean up sibling .tmp. files in models dir"
+        );
+
+        let rt_dir = store.runtime_root_dir().join("v0.6.0-err").join("target");
+        let ready_dir = rt_dir.join(RUNTIME_READY_MARKER);
+        fs::create_dir_all(&ready_dir).unwrap();
+        assert!(
+            write_marker_atomic_async(ready_dir, digest.into_bytes())
+                .await
+                .is_err()
+        );
+        assert!(
+            collect_tmp_entries(&rt_dir).is_empty(),
+            "failed runtime ready marker rename must clean up sibling .tmp. files"
+        );
     }
 }
