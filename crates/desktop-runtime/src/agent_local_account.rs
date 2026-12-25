@@ -11,6 +11,7 @@
 //! stored, returned, persisted, or logged.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -20,6 +21,8 @@ use vibex_core::{AgentAccountKind, AgentId, unix_timestamp_ms};
 use vibex_db::AgentAuthContextMetadataUpdate;
 
 use crate::shell_env::HostShellEnvSnapshot;
+
+const MAX_LOCAL_ACCOUNT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Non-secret result of Tier 0 local credential discovery for one Agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -527,7 +530,7 @@ fn detect_claude(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAcco
 fn detect_codex(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccountDetection {
     let codex_home = env_dir(host_env, "CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
     let auth_json = read_json_file(&codex_home.join("auth.json"));
-    let config_toml = fs::read_to_string(codex_home.join("config.toml")).ok();
+    let config_toml = read_text_file(&codex_home.join("config.toml"));
     let custom_model_provider = config_toml
         .as_deref()
         .and_then(|raw| extract_toml_section_string_key(raw, None, "model_provider"))
@@ -864,7 +867,7 @@ fn detect_copilot(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAcc
         env_dir(host_env, "APPDATA").map(|d| d.join("GitHub CLI").join("hosts.yml")),
     ];
     for path in gh_hosts_candidates.into_iter().flatten() {
-        if let Ok(content) = fs::read_to_string(&path)
+        if let Some(content) = read_text_file(&path)
             && content.contains("github.com")
         {
             let user = extract_yaml_simple_value(&content, "user");
@@ -936,7 +939,7 @@ fn detect_kimi(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccoun
             };
         }
     }
-    if let Ok(config) = fs::read_to_string(kimi_home.join("config.toml"))
+    if let Some(config) = read_text_file(&kimi_home.join("config.toml"))
         && extract_toml_string_key(&config, "api_key").is_some()
     {
         return LocalAgentAccountDetection {
@@ -1143,10 +1146,16 @@ fn detect_codebuddy(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentA
 
     if account_label.is_none() || plan_label.is_none() {
         let storage_dir = dir.join("local_storage");
-        if storage_dir.is_dir()
+        if fs::symlink_metadata(&storage_dir).is_ok_and(|meta| meta.file_type().is_dir())
             && let Ok(entries) = fs::read_dir(&storage_dir)
         {
             for entry in entries.flatten().take(12) {
+                if !entry
+                    .file_type()
+                    .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+                {
+                    continue;
+                }
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
@@ -1517,7 +1526,7 @@ fn detect_deepseek_harness(
     }
 
     let dsh_home = env_dir(host_env, "DSH_HOME").unwrap_or_else(|| home.join(".dsh"));
-    if let Ok(raw) = fs::read_to_string(dsh_home.join(".credentials.yaml")) {
+    if let Some(raw) = read_text_file(&dsh_home.join(".credentials.yaml")) {
         let has_key = raw.lines().any(|line| {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1863,8 +1872,39 @@ fn capitalize_ascii(value: &str) -> String {
     }
 }
 
+fn read_text_file(path: &Path) -> Option<String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        let lstat = fs::symlink_metadata(path).ok()?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+            return None;
+        }
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_LOCAL_ACCOUNT_FILE_BYTES {
+        return None;
+    }
+    let initial_cap = usize::try_from(meta.len().min(64 * 1024)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    file.take(MAX_LOCAL_ACCOUNT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_LOCAL_ACCOUNT_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn read_json_file(path: &Path) -> Option<Value> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = read_text_file(path)?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -2482,5 +2522,65 @@ env_key = "CORP_GATEWAY_TOKEN"
         assert!(q_det.authenticated);
         assert_eq!(q_det.plan_label.as_deref(), Some("DashScope API"));
         assert!(!format!("{q_det:?}").contains("qwen-secret"));
+    }
+
+    #[test]
+    fn local_account_readers_reject_oversized_files_and_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let valid = home.path().join("valid.json");
+        fs::write(&valid, r#"{"email":"ok@example.com"}"#).unwrap();
+        assert_eq!(
+            read_json_file(&valid)
+                .and_then(|v| v.get("email").and_then(Value::as_str).map(str::to_owned)),
+            Some("ok@example.com".to_string())
+        );
+
+        // Oversized (> 4 MiB) credential file is ignored cleanly.
+        let oversized = home.path().join("huge.json");
+        fs::write(
+            &oversized,
+            vec![b' '; (MAX_LOCAL_ACCOUNT_FILE_BYTES as usize) + 1],
+        )
+        .unwrap();
+        assert!(read_text_file(&oversized).is_none());
+        assert!(read_json_file(&oversized).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinked auth.json and config.toml are ignored.
+            let outside_secret = outside.path().join("secret.json");
+            fs::write(
+                &outside_secret,
+                r#"{"email":"leaked@example.com","plan":"pro"}"#,
+            )
+            .unwrap();
+            let outside_toml = outside.path().join("config.toml");
+            fs::write(&outside_toml, "api_key = \"sk-secret\"\n").unwrap();
+
+            let kimi_dir = home.path().join(".kimi");
+            fs::create_dir_all(&kimi_dir).unwrap();
+            symlink(&outside_toml, kimi_dir.join("config.toml")).unwrap();
+            let kimi = AgentId::parse("kimi").unwrap();
+            let kimi_det = detect_local_agent_account(&kimi, home.path(), &env_with(&[]));
+            assert!(
+                !kimi_det.authenticated,
+                "symlinked ~/.kimi/config.toml must be ignored"
+            );
+
+            // Symlinked CodeBuddy local_storage JSON entry is skipped.
+            let cb_storage = home.path().join(".codebuddy").join("local_storage");
+            fs::create_dir_all(&cb_storage).unwrap();
+            symlink(&outside_secret, cb_storage.join("linked.json")).unwrap();
+            let cb = AgentId::parse("codebuddy-code").unwrap();
+            let cb_det = detect_local_agent_account(&cb, home.path(), &env_with(&[]));
+            assert!(
+                !cb_det.authenticated,
+                "symlinked CodeBuddy local_storage json must be skipped"
+            );
+        }
     }
 }

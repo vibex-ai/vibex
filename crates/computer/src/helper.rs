@@ -70,6 +70,12 @@ const HELPER_RESTART_ATTEMPTS: usize = 1;
 /// Maximum size of one newline-delimited JSON-RPC reply line read from the
 /// helper child stdout (32 MiB, matching `driver_mcp`).
 const MAX_HELPER_REPLY_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum size of one NDJSON request frame accepted before the client
+/// completes the `hello` handshake (64 KiB).
+const MAX_PREAUTH_HELPER_FRAME_BYTES: usize = 64 * 1024;
+/// Maximum size of one NDJSON request frame accepted after `hello`
+/// authentication (4 MiB).
+const MAX_HELPER_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Bounded wait while reaping a killed helper child process.
 const HELPER_TEARDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -782,6 +788,126 @@ fn windows_process_is_alive(pid: u32) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HelperFrameRead {
+    Line(String),
+    Oversized { max_bytes: usize },
+    Eof,
+}
+
+/// Cancellation-safe bounded NDJSON frame reader for the helper request stream.
+///
+/// Retains partially buffered line bytes and oversized-drain state across
+/// `tokio::select!` polls so winning watchdog or reply branches never drop
+/// partial frames.
+struct BoundedHelperFrameReader<R> {
+    reader: BufReader<R>,
+    accumulated: Vec<u8>,
+    discarding_oversized: bool,
+    oversized_cap: usize,
+}
+
+impl<R> BoundedHelperFrameReader<R>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    fn new(input: R) -> Self {
+        Self {
+            reader: BufReader::new(input),
+            accumulated: Vec::new(),
+            discarding_oversized: false,
+            oversized_cap: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_capacity(capacity: usize, input: R) -> Self {
+        Self {
+            reader: BufReader::with_capacity(capacity, input),
+            accumulated: Vec::new(),
+            discarding_oversized: false,
+            oversized_cap: 0,
+        }
+    }
+
+    async fn next_frame(&mut self, max_bytes: usize) -> std::io::Result<HelperFrameRead> {
+        loop {
+            let available = match self.reader.fill_buf().await {
+                Ok(available) => available,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            if available.is_empty() {
+                if self.discarding_oversized {
+                    self.discarding_oversized = false;
+                    self.accumulated = Vec::new();
+                    let cap = self.oversized_cap;
+                    self.oversized_cap = 0;
+                    return Ok(HelperFrameRead::Oversized { max_bytes: cap });
+                }
+                if self.accumulated.is_empty() {
+                    return Ok(HelperFrameRead::Eof);
+                }
+                let bytes = std::mem::take(&mut self.accumulated);
+                let line = String::from_utf8(bytes)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                return Ok(HelperFrameRead::Line(line));
+            }
+
+            let newline_pos = available.iter().position(|&byte| byte == b'\n');
+            if self.discarding_oversized {
+                match newline_pos {
+                    Some(pos) => {
+                        self.reader.consume(pos + 1);
+                        self.discarding_oversized = false;
+                        let cap = self.oversized_cap;
+                        self.oversized_cap = 0;
+                        return Ok(HelperFrameRead::Oversized { max_bytes: cap });
+                    }
+                    None => {
+                        let len = available.len();
+                        self.reader.consume(len);
+                        continue;
+                    }
+                }
+            }
+
+            match newline_pos {
+                Some(pos) => {
+                    let remaining = max_bytes.saturating_sub(self.accumulated.len());
+                    if pos > remaining {
+                        self.accumulated = Vec::new();
+                        self.reader.consume(pos + 1);
+                        return Ok(HelperFrameRead::Oversized { max_bytes });
+                    }
+                    self.accumulated.extend_from_slice(&available[..pos]);
+                    self.reader.consume(pos + 1);
+                    if self.accumulated.last() == Some(&b'\r') {
+                        self.accumulated.pop();
+                    }
+                    let bytes = std::mem::take(&mut self.accumulated);
+                    let line = String::from_utf8(bytes).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                    })?;
+                    return Ok(HelperFrameRead::Line(line));
+                }
+                None => {
+                    let remaining = max_bytes.saturating_sub(self.accumulated.len());
+                    if available.len() > remaining {
+                        self.accumulated = Vec::new();
+                        self.discarding_oversized = true;
+                        self.oversized_cap = max_bytes;
+                    } else {
+                        self.accumulated.extend_from_slice(available);
+                    }
+                    let len = available.len();
+                    self.reader.consume(len);
+                }
+            }
+        }
+    }
+}
+
 /// Runs the helper until `shutdown`, stdin EOF or a fatal error.
 ///
 /// The reader, the action worker and the reply writer are separate tasks on
@@ -794,7 +920,35 @@ pub async fn run_helper_with_engine<R, W>(
     owner: Option<HelperOwnerLock>,
     parent_pid: Option<u32>,
     input: R,
+    output: W,
+) -> ComputerResult<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    run_helper_with_engine_and_frame_limits(
+        engine,
+        token,
+        owner,
+        parent_pid,
+        input,
+        output,
+        MAX_PREAUTH_HELPER_FRAME_BYTES,
+        MAX_HELPER_FRAME_BYTES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_helper_with_engine_and_frame_limits<R, W>(
+    engine: Arc<dyn ComputerEngine>,
+    token: String,
+    owner: Option<HelperOwnerLock>,
+    parent_pid: Option<u32>,
+    input: R,
     mut output: W,
+    preauth_max_frame_bytes: usize,
+    postauth_max_frame_bytes: usize,
 ) -> ComputerResult<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -803,7 +957,7 @@ where
     if let Some(owner) = &owner {
         owner.claim()?;
     }
-    let mut reader = BufReader::new(input).lines();
+    let mut reader = BoundedHelperFrameReader::new(input);
     let mut authenticated = false;
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (queue_tx, queue_rx) = tokio::sync::mpsc::channel(vibex_core::COMPUTER_MAX_QUEUED_INPUTS);
@@ -821,11 +975,16 @@ where
     tokio::pin!(auth_deadline);
 
     let outcome: ComputerResult<()> = loop {
+        let max_frame_bytes = if authenticated {
+            postauth_max_frame_bytes
+        } else {
+            preauth_max_frame_bytes
+        };
         tokio::select! {
-            line = reader.next_line() => {
-                match line {
+            frame = reader.next_frame(max_frame_bytes) => {
+                match frame {
                     // The parent closed the pipe: release held input and go.
-                    Ok(None) => break Ok(()),
+                    Ok(HelperFrameRead::Eof) => break Ok(()),
                     Err(error) => {
                         break Err(ComputerError::process(
                             codes::HELPER_FAILED,
@@ -833,7 +992,21 @@ where
                         )
                         .with_diagnostic("error", error.to_string()));
                     }
-                    Ok(Some(line)) => {
+                    Ok(HelperFrameRead::Oversized { max_bytes }) => {
+                        let reply = HelperReply::error(
+                            0,
+                            &ComputerError::validation(
+                                "computer_helper_frame_invalid",
+                                format!("helper request frame exceeded {max_bytes} bytes"),
+                            ),
+                        );
+                        write_reply(&mut output, &reply).await?;
+                        if !authenticated {
+                            break Ok(());
+                        }
+                        continue;
+                    }
+                    Ok(HelperFrameRead::Line(line)) => {
                         let request = match parse_helper_request(&line) {
                             Ok(request) => request,
                             Err(message) => {
@@ -3062,6 +3235,172 @@ mod tests {
                 .as_encoded_bytes()
                 .len()
                 < 100
+        );
+    }
+
+    #[tokio::test]
+    async fn helper_drains_oversized_postauth_frame_and_continues_serving() {
+        assert_eq!(MAX_PREAUTH_HELPER_FRAME_BYTES, 64 * 1024);
+        assert_eq!(MAX_HELPER_FRAME_BYTES, 4 * 1024 * 1024);
+
+        let (client, server) = tokio::io::duplex(4096);
+        let (server_read, server_write) = tokio::io::split(server);
+        let engine = Arc::new(FixtureEngine::default());
+        let token = vibex_core::computer_helper_token("cap_test");
+        let task = tokio::spawn(run_helper_with_engine_and_frame_limits(
+            engine,
+            token.clone(),
+            None,
+            None,
+            server_read,
+            server_write,
+            256,
+            512,
+        ));
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut reader = TokioBufReader::new(client_read).lines();
+
+        let hello = json!({ "id": 1, "method": "hello", "params": { "token": token } });
+        client_write
+            .write_all(format!("{hello}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = reader.next_line().await.unwrap().unwrap();
+        assert!(serde_json::from_str::<HelperReply>(&line).unwrap().ok);
+
+        // Send an oversized post-auth frame (2048 bytes > 512 cap) followed by a valid frame.
+        let mut oversized = vec![b'x'; 2048];
+        oversized.push(b'\n');
+        client_write.write_all(&oversized).await.unwrap();
+        client_write
+            .write_all(b"{\"id\":2,\"method\":\"list_apps\"}\n")
+            .await
+            .unwrap();
+
+        let err_line = reader.next_line().await.unwrap().unwrap();
+        let err_reply: HelperReply = serde_json::from_str(&err_line).unwrap();
+        assert!(!err_reply.ok);
+        assert_eq!(err_reply.id, 0);
+        let err = err_reply.error.as_ref().unwrap();
+        assert_eq!(err.code, "computer_helper_frame_invalid");
+        assert!(err.message.contains("512 bytes"));
+
+        let ok_line = reader.next_line().await.unwrap().unwrap();
+        let ok_reply: HelperReply = serde_json::from_str(&ok_line).unwrap();
+        assert!(ok_reply.ok);
+        assert_eq!(ok_reply.id, 2);
+        let apps: Vec<ComputerApplication> =
+            serde_json::from_value(ok_reply.result.unwrap()).unwrap();
+        assert!(!apps.is_empty());
+
+        drop(reader);
+        drop(client_write);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn helper_rejects_oversized_preauth_frames_on_newline_and_eof_without_oom() {
+        for terminate_with_newline in [true, false] {
+            let (client, server) = tokio::io::duplex(8192);
+            let (server_read, server_write) = tokio::io::split(server);
+            let engine = Arc::new(FixtureEngine::default());
+            let token = vibex_core::computer_helper_token("cap_preauth");
+            let task = tokio::spawn(run_helper_with_engine(
+                engine,
+                token,
+                None,
+                None,
+                server_read,
+                server_write,
+            ));
+            let (client_read, mut client_write) = tokio::io::split(client);
+            let mut reader = TokioBufReader::new(client_read).lines();
+
+            // Write 96 KiB (> 64 KiB pre-auth cap) in chunks on a separate task so duplex
+            // backpressure drains concurrently with the helper reading and discarding.
+            let writer = tokio::spawn(async move {
+                let chunk = vec![b'a'; 4096];
+                for _ in 0..24 {
+                    client_write.write_all(&chunk).await.unwrap();
+                }
+                if terminate_with_newline {
+                    client_write.write_all(b"\n").await.unwrap();
+                }
+                client_write.shutdown().await.unwrap();
+            });
+
+            let reply_line = reader.next_line().await.unwrap().unwrap();
+            let reply: HelperReply = serde_json::from_str(&reply_line).unwrap();
+            assert!(!reply.ok);
+            assert_eq!(reply.id, 0);
+            let err = reply.error.as_ref().unwrap();
+            assert_eq!(err.code, "computer_helper_frame_invalid");
+            assert!(
+                err.message
+                    .contains(&format!("{MAX_PREAUTH_HELPER_FRAME_BYTES} bytes"))
+            );
+
+            writer.await.unwrap();
+            assert!(
+                reader.next_line().await.unwrap().is_none(),
+                "unauthenticated oversized frame must close the helper stream"
+            );
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_helper_frame_reader_is_cancellation_safe_across_select_ticks() {
+        let (mut writer, reader_io) = tokio::io::duplex(256);
+        let mut frame_reader = BoundedHelperFrameReader::with_capacity(8, reader_io);
+
+        let feeder = tokio::spawn(async move {
+            // Split a valid frame across 3 delayed chunks so select! timer ticks cancel mid-frame.
+            writer.write_all(b"{\"id\":1,").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            writer.write_all(b"\"method\":").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            writer.write_all(b"\"probe\"}\n").await.unwrap();
+
+            // Now send an oversized frame (> 32 bytes) in chunks followed immediately by a valid frame.
+            writer.write_all(&[b'z'; 20]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            writer.write_all(&[b'z'; 30]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            writer.write_all(b"zzz\n{\"id\":2}\n").await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        let mut ticks_seen = 0usize;
+        let mut frames = Vec::new();
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    ticks_seen += 1;
+                }
+                res = frame_reader.next_frame(32) => {
+                    let frame = res.expect("frame read should succeed");
+                    if frame == HelperFrameRead::Eof {
+                        break;
+                    }
+                    frames.push(frame);
+                }
+            }
+        }
+
+        feeder.await.unwrap();
+        assert!(
+            ticks_seen > 0,
+            "expected select! timer ticks to interrupt frame reads"
+        );
+        assert_eq!(
+            frames,
+            vec![
+                HelperFrameRead::Line("{\"id\":1,\"method\":\"probe\"}".to_string()),
+                HelperFrameRead::Oversized { max_bytes: 32 },
+                HelperFrameRead::Line("{\"id\":2}".to_string()),
+            ]
         );
     }
 }

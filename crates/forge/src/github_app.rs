@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -35,6 +36,10 @@ const JWT_CACHE_MIN_REMAINING_SECS: i64 = 120;
 const JWT_CACHE_MAX_ENTRIES: usize = 16;
 /// Maximum HTTP response body buffered from GitHub App REST endpoints (1 MiB).
 const MAX_GITHUB_APP_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Maximum size of a `.git` worktree pointer or `commondir` file (8 KiB).
+const MAX_GIT_POINTER_FILE_BYTES: u64 = 8 * 1024;
+/// Maximum size of a `.git/config` file read when resolving remote URLs (1 MiB).
+const MAX_GIT_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 /// Proactively refresh cached 1-hour installation tokens with 5 minutes remaining.
 const TOKEN_REFRESH_MARGIN_MS: i64 = 5 * 60 * 1_000;
 /// Fallback TTL when GitHub omits `expires_at` (55 minutes).
@@ -866,6 +871,36 @@ pub fn parse_github_credential_repo_path(path: &str) -> Option<(String, String)>
     Some((owner.to_string(), repo.to_string()))
 }
 
+/// Reads a regular non-symlink UTF-8 Git metadata file up to `max_bytes`,
+/// verifying `(dev, ino)` identity on Unix and rejecting FIFOs/devices/oversized files.
+fn read_bounded_regular_git_text(path: &Path, max_bytes: u64) -> Option<String> {
+    let lstat = std::fs::symlink_metadata(path).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() || lstat.len() > max_bytes {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let fstat = file.metadata().ok()?;
+    if !fstat.file_type().is_file() || fstat.len() > max_bytes {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return None;
+        }
+    }
+    let initial_cap = usize::try_from(fstat.len().min(64 * 1024)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// Reads the configured URL of `remote_name` directly from a workspace's Git
 /// config file (resolving worktree `.git` pointer files and `commondir` without
 /// spawning a subprocess).
@@ -874,16 +909,24 @@ pub fn read_git_remote_url_from_workspace(
     remote_name: &str,
 ) -> Option<String> {
     let git_dir = resolve_git_common_dir(workspace_root)?;
-    let config_text = std::fs::read_to_string(git_dir.join("config")).ok()?;
+    let config_text =
+        read_bounded_regular_git_text(&git_dir.join("config"), MAX_GIT_CONFIG_FILE_BYTES)?;
     extract_remote_url_from_git_config(&config_text, remote_name)
 }
 
 fn resolve_git_common_dir(workspace_root: &Path) -> Option<PathBuf> {
     let dot_git = workspace_root.join(".git");
-    if dot_git.is_dir() {
+    let dot_git_meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if dot_git_meta.file_type().is_symlink() {
+        return None;
+    }
+    if dot_git_meta.file_type().is_dir() {
         return Some(dot_git);
     }
-    let pointer = std::fs::read_to_string(&dot_git).ok()?;
+    if !dot_git_meta.file_type().is_file() {
+        return None;
+    }
+    let pointer = read_bounded_regular_git_text(&dot_git, MAX_GIT_POINTER_FILE_BYTES)?;
     let raw_dir = pointer
         .lines()
         .find_map(|line| line.trim().strip_prefix("gitdir:"))?
@@ -900,7 +943,9 @@ fn resolve_git_common_dir(workspace_root: &Path) -> Option<PathBuf> {
         }
     };
     let commondir_file = git_dir.join("commondir");
-    if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+    if let Some(common_raw) =
+        read_bounded_regular_git_text(&commondir_file, MAX_GIT_POINTER_FILE_BYTES)
+    {
         let trimmed = common_raw.trim();
         if !trimmed.is_empty() {
             let common = PathBuf::from(trimmed);
@@ -1832,5 +1877,114 @@ mod tests {
             .cached_app_jwt(404, &pem, t0 + 10)
             .expect("cached_app_jwt must keep caching after poison recovery");
         assert_eq!(first, second);
+    }
+
+    struct TempGitDir(PathBuf);
+
+    impl TempGitDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "vibex-forge-ghapp-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp git test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempGitDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_git_remote_url_bounds_pointers_and_config_and_rejects_symlinks() {
+        let valid_cfg = "[remote \"origin\"]\n\turl = https://github.com/vibex-ai/vibex.git\n";
+
+        // 1. Standard `.git/config` workspace works.
+        let standard = TempGitDir::new("standard");
+        std::fs::create_dir_all(standard.path().join(".git")).unwrap();
+        std::fs::write(standard.path().join(".git").join("config"), valid_cfg).unwrap();
+        assert_eq!(
+            read_git_remote_url_from_workspace(standard.path(), "origin").as_deref(),
+            Some("https://github.com/vibex-ai/vibex.git")
+        );
+
+        // 2. Worktree `.git` pointer + `commondir` resolves common `.git/config`.
+        let worktree_root = TempGitDir::new("worktree");
+        let common_git = worktree_root.path().join("common.git");
+        let wt_git = common_git.join("worktrees").join("wt1");
+        let wt_checkout = worktree_root.path().join("checkout");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt_checkout).unwrap();
+        std::fs::write(common_git.join("config"), valid_cfg).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_checkout.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            read_git_remote_url_from_workspace(&wt_checkout, "origin").as_deref(),
+            Some("https://github.com/vibex-ai/vibex.git")
+        );
+
+        // 3. Oversized `.git/config` (> 1 MiB) is rejected cleanly.
+        let huge_cfg = TempGitDir::new("huge-config");
+        std::fs::create_dir_all(huge_cfg.path().join(".git")).unwrap();
+        let mut huge_bytes = valid_cfg.as_bytes().to_vec();
+        huge_bytes.resize((MAX_GIT_CONFIG_FILE_BYTES as usize) + 1, b'\n');
+        std::fs::write(huge_cfg.path().join(".git").join("config"), huge_bytes).unwrap();
+        assert!(read_git_remote_url_from_workspace(huge_cfg.path(), "origin").is_none());
+
+        // 4. Oversized `.git` pointer (> 8 KiB) is rejected cleanly.
+        let huge_ptr = TempGitDir::new("huge-pointer");
+        let mut ptr_bytes = format!("gitdir: {}\n", wt_git.display()).into_bytes();
+        ptr_bytes.resize((MAX_GIT_POINTER_FILE_BYTES as usize) + 1, b' ');
+        std::fs::write(huge_ptr.path().join(".git"), ptr_bytes).unwrap();
+        assert!(read_git_remote_url_from_workspace(huge_ptr.path(), "origin").is_none());
+
+        // 5. Oversized `commondir` (> 8 KiB) is ignored safely.
+        let huge_common = TempGitDir::new("huge-commondir");
+        let hc_git = huge_common.path().join("gitdir");
+        std::fs::create_dir_all(&hc_git).unwrap();
+        let mut common_bytes = b"../..\n".to_vec();
+        common_bytes.resize((MAX_GIT_POINTER_FILE_BYTES as usize) + 1, b' ');
+        std::fs::write(hc_git.join("commondir"), common_bytes).unwrap();
+        std::fs::write(
+            huge_common.path().join(".git"),
+            format!("gitdir: {}\n", hc_git.display()),
+        )
+        .unwrap();
+        assert!(read_git_remote_url_from_workspace(huge_common.path(), "origin").is_none());
+
+        // 6. Symlinked `.git` directory or file inside workspace_root is rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let sym_dir_ws = TempGitDir::new("symlink-dotgit-dir");
+            symlink(standard.path().join(".git"), sym_dir_ws.path().join(".git")).unwrap();
+            assert!(
+                read_git_remote_url_from_workspace(sym_dir_ws.path(), "origin").is_none(),
+                "symlinked .git directory must be rejected"
+            );
+
+            let sym_file_ws = TempGitDir::new("symlink-dotgit-file");
+            symlink(wt_checkout.join(".git"), sym_file_ws.path().join(".git")).unwrap();
+            assert!(
+                read_git_remote_url_from_workspace(sym_file_ws.path(), "origin").is_none(),
+                "symlinked .git pointer file must be rejected"
+            );
+        }
     }
 }

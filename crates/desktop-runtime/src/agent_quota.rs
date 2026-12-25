@@ -10,14 +10,18 @@
 //! unavailable.
 
 use std::collections::HashMap;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
 use tokio::process::Command;
 use vibex_core::{
     AgentId, AgentQuotaBalance, AgentQuotaDetailItem, AgentQuotaStatus, AgentQuotaWindow,
@@ -27,15 +31,26 @@ use vibex_core::{
 
 const CACHE_TTL_MS: i64 = 60_000;
 const COLLECTOR_TIMEOUT: Duration = Duration::from_secs(18);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const CLI_TIMEOUT: Duration = Duration::from_secs(4);
 const CODEX_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(8);
 const ANTIGRAVITY_CLI_TIMEOUT: Duration = Duration::from_secs(15);
 const ANTIGRAVITY_ACP_SERVER_TIMEOUT: Duration = Duration::from_secs(14);
+const QUOTA_CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const KEYCHAIN_DENIAL_BACKOFF_MS: i64 = 10 * 60 * 1_000;
 const BACKOFF_SCHEDULE_MS: [i64; 3] = [60_000, 5 * 60_000, 15 * 60_000];
 const WARMUP_MAX_CONCURRENCY: usize = 4;
 const USER_AGENT: &str = "Vibex-Desktop/0.1";
+const MAX_QUOTA_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_QUOTA_CLI_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_QUOTA_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ANTIGRAVITY_USAGE_MARKDOWN_BYTES: usize = 256 * 1024;
+const MAX_CODEX_SESSION_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CODEX_SESSION_JSONL_FILES: usize = 1_024;
+const MAX_LOCAL_QUOTA_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+static QUOTA_HTTP_CLIENT_CACHE: OnceLock<Mutex<Option<(u64, reqwest::Client)>>> = OnceLock::new();
 
 /// Explicit HTTPS-only origin allowlist for read-only vendor quota/balance probes.
 ///
@@ -118,21 +133,23 @@ pub(crate) struct KeychainBackoffTracker {
 impl KeychainBackoffTracker {
     #[allow(dead_code)]
     pub(crate) fn record_denial(&self, key: &str, now_ms: i64) {
-        if let Ok(mut guard) = self.blocked_until_ms.lock() {
-            guard.insert(
-                key.to_string(),
-                now_ms.saturating_add(KEYCHAIN_DENIAL_BACKOFF_MS),
-            );
-        }
+        let mut guard = self
+            .blocked_until_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(
+            key.to_string(),
+            now_ms.saturating_add(KEYCHAIN_DENIAL_BACKOFF_MS),
+        );
     }
 
     #[allow(dead_code)]
     pub(crate) fn is_blocked(&self, key: &str, now_ms: i64) -> bool {
-        self.blocked_until_ms
+        let guard = self
+            .blocked_until_ms
             .lock()
-            .ok()
-            .and_then(|guard| guard.get(key).copied())
-            .is_some_and(|until| now_ms < until)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(key).copied().is_some_and(|until| now_ms < until)
     }
 }
 
@@ -248,10 +265,11 @@ impl AgentSubscriptionQuotaService {
             );
             merged
         };
-        if merged.status == AgentQuotaStatus::Available
-            && let Ok(mut backoff) = self.backoff.lock()
-        {
-            backoff.remove(&agent_key);
+        if merged.status == AgentQuotaStatus::Available {
+            self.backoff
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&agent_key);
         }
         self.publish_snapshot(&merged);
         merged
@@ -264,49 +282,50 @@ impl AgentSubscriptionQuotaService {
         events: tokio::sync::broadcast::Sender<crate::DesktopEvent>,
         remote_gateway: vibex_remote::RemoteGateway,
     ) {
-        if let Ok(mut guard) = self.publishers.lock() {
-            *guard = Some(QuotaEventPublishers {
-                events,
-                remote_gateway,
-            });
-        }
+        let mut guard = self
+            .publishers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(QuotaEventPublishers {
+            events,
+            remote_gateway,
+        });
     }
 
     /// Returns the currently cached quota snapshot for `agent_id` without I/O.
     pub fn cached_quota(&self, agent_id: &AgentId) -> Option<(AgentSubscriptionQuota, i64)> {
-        self.cache
+        let cache = self
+            .cache
             .lock()
-            .ok()
-            .and_then(|cache| cache.get(agent_id.as_str()).cloned())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(agent_id.as_str())
+            .cloned()
             .map(|entry| (entry.snapshot, entry.cached_at_ms))
     }
 
     /// Lists all Agents that currently hold a cached quota snapshot.
     pub fn cached_agent_ids(&self) -> Vec<AgentId> {
-        self.cache
+        let cache = self
+            .cache
             .lock()
-            .ok()
-            .map(|cache| {
-                cache
-                    .keys()
-                    .filter_map(|raw| AgentId::parse(raw).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .keys()
+            .filter_map(|raw| AgentId::parse(raw).ok())
+            .collect()
     }
 
     /// Clears transient probe-failure backoffs (e.g. after host sleep/wake or
     /// network recovery) while keeping user-denied keychain backoff intact.
     pub fn reset_transient_backoffs(&self) -> usize {
-        self.backoff
+        let mut guard = self
+            .backoff
             .lock()
-            .ok()
-            .map(|mut guard| {
-                let count = guard.len();
-                guard.clear();
-                count
-            })
-            .unwrap_or(0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = guard.len();
+        guard.clear();
+        count
     }
 
     fn lock_for_agent(&self, agent_id: &AgentId) -> Arc<tokio::sync::Mutex<()>> {
@@ -322,7 +341,11 @@ impl AgentSubscriptionQuotaService {
 
     fn publish_snapshot(&self, snapshot: &AgentSubscriptionQuota) {
         let notices = self.limit_notices.observe(snapshot);
-        let publishers = self.publishers.lock().ok().and_then(|guard| guard.clone());
+        let publishers = self
+            .publishers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let Some(publishers) = publishers else {
             return;
         };
@@ -350,21 +373,33 @@ impl AgentSubscriptionQuotaService {
         force_refresh: bool,
     ) -> AgentSubscriptionQuota {
         let now_ms = unix_timestamp_ms();
-        if !force_refresh
-            && let Ok(cache) = self.cache.lock()
-            && let Some(entry) = cache.get(agent_id.as_str())
-            && now_ms.saturating_sub(entry.cached_at_ms) < CACHE_TTL_MS
-        {
-            return entry.snapshot.clone();
-        }
-        if !force_refresh
-            && let Ok(backoff) = self.backoff.lock()
-            && let Some(entry) = backoff.get(agent_id.as_str())
-            && entry.is_cooling_down(now_ms)
-            && let Ok(cache) = self.cache.lock()
-            && let Some(cached) = cache.get(agent_id.as_str())
-        {
-            return cached.snapshot.clone();
+        if !force_refresh {
+            let cached = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(agent_id.as_str())
+                .filter(|entry| now_ms.saturating_sub(entry.cached_at_ms) < CACHE_TTL_MS)
+                .map(|entry| entry.snapshot.clone());
+            if let Some(snapshot) = cached {
+                return snapshot;
+            }
+            let cooling_down = self
+                .backoff
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(agent_id.as_str())
+                .is_some_and(|entry| entry.is_cooling_down(now_ms));
+            if cooling_down
+                && let Some(snapshot) = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(agent_id.as_str())
+                    .map(|cached| cached.snapshot.clone())
+            {
+                return snapshot;
+            }
         }
 
         let agent_lock = self.lock_for_agent(agent_id);
@@ -372,11 +407,15 @@ impl AgentSubscriptionQuotaService {
 
         let recheck_ms = unix_timestamp_ms();
         if !force_refresh
-            && let Ok(cache) = self.cache.lock()
-            && let Some(entry) = cache.get(agent_id.as_str())
-            && recheck_ms.saturating_sub(entry.cached_at_ms) < CACHE_TTL_MS
+            && let Some(snapshot) = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(agent_id.as_str())
+                .filter(|entry| recheck_ms.saturating_sub(entry.cached_at_ms) < CACHE_TTL_MS)
+                .map(|entry| entry.snapshot.clone())
         {
-            return entry.snapshot.clone();
+            return snapshot;
         }
 
         if let Some(acp_runtime) = self.acp_runtime.as_ref()
@@ -388,7 +427,11 @@ impl AgentSubscriptionQuotaService {
 
         let snapshot = collect_for_agent(agent_id, self.managed_installs.as_deref()).await;
         let finished_ms = unix_timestamp_ms();
-        if let Ok(mut backoff) = self.backoff.lock() {
+        {
+            let mut backoff = self
+                .backoff
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if snapshot.status == AgentQuotaStatus::Error {
                 backoff
                     .entry(agent_id.as_str().to_string())
@@ -398,7 +441,11 @@ impl AgentSubscriptionQuotaService {
                 backoff.remove(agent_id.as_str());
             }
         }
-        if let Ok(mut cache) = self.cache.lock() {
+        {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             cache.insert(
                 agent_id.as_str().to_string(),
                 CachedQuota {
@@ -516,14 +563,72 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 fn build_http_client() -> Option<reqwest::Client> {
+    let current_revision = crate::network_proxy::revision();
+    let cache = QUOTA_HTTP_CLIENT_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_revision, client)) = guard.as_ref()
+            && *cached_revision == current_revision
+        {
+            return Some(client.clone());
+        }
+    }
+
     let builder =
         crate::network_proxy::async_client_builder().unwrap_or_else(|_| reqwest::Client::builder());
-    builder
+    let client = builder
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(HTTP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(USER_AGENT)
         .build()
-        .ok()
+        .ok()?;
+
+    if crate::network_proxy::revision() == current_revision {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some((current_revision, client.clone()));
+    }
+    Some(client)
+}
+
+async fn read_bounded_http_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if let Some(content_length) = resp.content_length()
+        && content_length > max_bytes as u64
+    {
+        return Err("quota_http_response_too_large");
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "quota_http_response_read_failed")?
+    {
+        if chunk.len() > max_bytes.saturating_sub(body.len()) {
+            return Err("quota_http_response_too_large");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn read_bounded_json_response(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Value, &'static str> {
+    let body = read_bounded_http_body(resp, max_bytes).await?;
+    serde_json::from_slice::<Value>(&body).map_err(|_| "quota_http_response_invalid_json")
 }
 
 fn empty_snapshot(
@@ -620,13 +725,52 @@ async fn dispatch_agent_collector(
     }
 }
 
+fn open_regular_file_no_follow(path: &Path) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        let lstat = std::fs::symlink_metadata(path).ok()?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+            return None;
+        }
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some((file, meta))
+}
+
+fn read_bounded_regular_text_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let (file, meta) = open_regular_file_no_follow(path)?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    let initial_cap = usize::try_from(meta.len().min(64 * 1024)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn read_json_file(path: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = read_text_file(path)?;
     serde_json::from_str(&raw).ok()
 }
 
 fn read_text_file(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok()
+    read_bounded_regular_text_file(path, MAX_LOCAL_QUOTA_FILE_BYTES)
 }
 
 fn non_empty_str(value: Option<&Value>) -> Option<String> {
@@ -773,6 +917,11 @@ fn hidden_quota_command(program: &str) -> Command {
     vibex_agent_acp::sanitize_inherited_appimage_environment(cmd.as_std_mut());
     vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
     vibex_agent_acp::apply_windows_node_preload_hook_to_command(cmd.as_std_mut());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
     let host_env = crate::shell_env::host_shell_env_snapshot();
     if let Some(host_path) = host_env.vars.get("PATH")
         && !host_path.trim().is_empty()
@@ -782,13 +931,183 @@ fn hidden_quota_command(program: &str) -> Command {
     cmd
 }
 
-fn spawn_quota_command(mut cmd: Command) -> std::io::Result<tokio::process::Child> {
+struct QuotaChildGuard {
+    child: tokio::process::Child,
+}
+
+impl QuotaChildGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        Self { child }
+    }
+
+    fn kill_process_group(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id()
+            && let Ok(pgid) = libc::pid_t::try_from(pid)
+            && pgid > 0
+        {
+            // SAFETY: `hidden_quota_command` isolates every quota subprocess in
+            // its own process group (`process_group(0)`), so `pgid == pid` only
+            // signals this subprocess tree while the child remains unreaped.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    async fn kill_and_reap(&mut self) {
+        self.kill_process_group();
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(QUOTA_CHILD_REAP_TIMEOUT, self.child.wait()).await;
+    }
+}
+
+impl Deref for QuotaChildGuard {
+    type Target = tokio::process::Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
+impl DerefMut for QuotaChildGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+
+impl Drop for QuotaChildGuard {
+    fn drop(&mut self) {
+        self.kill_process_group();
+        let _ = self.child.start_kill();
+    }
+}
+
+fn spawn_quota_command(mut cmd: Command) -> std::io::Result<QuotaChildGuard> {
     let runtime_handle = tokio::runtime::Handle::try_current().ok();
     vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
         let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
         vibex_core::process_environment::attach_parent_death_signal(cmd.as_std_mut());
-        cmd.spawn()
+        cmd.spawn().map(QuotaChildGuard::new)
     })
+}
+
+async fn read_bounded_pipe_draining<R>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 8192];
+    loop {
+        let n = match reader.read(&mut scratch).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            let take = n.min(remaining);
+            out.extend_from_slice(&scratch[..take]);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedRpcLine {
+    Line(String),
+    Oversized,
+    Eof,
+}
+
+async fn read_bounded_draining_rpc_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedRpcLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if oversized {
+                return Ok(BoundedRpcLine::Oversized);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedRpcLine::Eof);
+            }
+            return Ok(BoundedRpcLine::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        if oversized {
+            match newline_pos {
+                Some(pos) => {
+                    reader.consume(pos + 1);
+                    return Ok(BoundedRpcLine::Oversized);
+                }
+                None => {
+                    let len = available.len();
+                    reader.consume(len);
+                    continue;
+                }
+            }
+        }
+
+        match newline_pos {
+            Some(pos) => {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if pos > remaining {
+                    reader.consume(pos + 1);
+                    return Ok(BoundedRpcLine::Oversized);
+                }
+                buf.extend_from_slice(&available[..pos]);
+                reader.consume(pos + 1);
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                return Ok(BoundedRpcLine::Line(
+                    String::from_utf8_lossy(&buf).into_owned(),
+                ));
+            }
+            None => {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if available.len() > remaining {
+                    buf = Vec::new();
+                    oversized = true;
+                } else {
+                    buf.extend_from_slice(available);
+                }
+                let len = available.len();
+                reader.consume(len);
+            }
+        }
+    }
+}
+
+fn push_capped_utf8(dst: &mut String, chunk: &str, max_bytes: usize) {
+    let remaining = max_bytes.saturating_sub(dst.len());
+    if remaining == 0 || chunk.is_empty() {
+        return;
+    }
+    if chunk.len() <= remaining {
+        dst.push_str(chunk);
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !chunk.is_char_boundary(end) {
+        end -= 1;
+    }
+    dst.push_str(&chunk[..end]);
 }
 
 fn push_unique_cli_spec(candidates: &mut Vec<CliLaunchSpec>, candidate: CliLaunchSpec) {
@@ -878,14 +1197,33 @@ async fn run_cli_spec_output(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = spawn_quota_command(cmd).ok()?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    Some((output.status.success(), stdout, stderr))
+    let mut child = spawn_quota_command(cmd).ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+
+    let collected = tokio::time::timeout(timeout, async {
+        let (stdout_res, stderr_res) = tokio::join!(
+            read_bounded_pipe_draining(stdout, MAX_QUOTA_CLI_OUTPUT_BYTES),
+            read_bounded_pipe_draining(stderr, MAX_QUOTA_CLI_OUTPUT_BYTES),
+        );
+        let stdout_bytes = stdout_res.ok()?;
+        let stderr_bytes = stderr_res.ok()?;
+        let status = child.wait().await.ok()?;
+        Some((status.success(), stdout_bytes, stderr_bytes))
+    })
+    .await;
+
+    match collected {
+        Ok(Some((success, stdout_bytes, stderr_bytes))) => Some((
+            success,
+            String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        )),
+        _ => {
+            child.kill_and_reap().await;
+            None
+        }
+    }
 }
 
 async fn run_cli_candidates_output(
@@ -930,9 +1268,12 @@ fn push_detail_str(details: &mut Vec<AgentQuotaDetailItem>, label: &str, value: 
 }
 
 fn is_file_fresh(path: &Path, max_age: Duration) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
     let Ok(modified) = meta.modified() else {
         return false;
     };
@@ -1339,7 +1680,7 @@ async fn query_codex_app_server_quota(candidates: &[CliLaunchSpec]) -> Option<Co
 
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
-        let mut lines = BufReader::new(stdout).lines();
+        let mut stdout_reader = BufReader::new(stdout);
 
         let init_req = serde_json::json!({
             "id": 1,
@@ -1359,7 +1700,14 @@ async fn query_codex_app_server_quota(candidates: &[CliLaunchSpec]) -> Option<Co
 
         // Wait for initialize response (id == 1).
         loop {
-            let line = lines.next_line().await.ok()??;
+            let line =
+                match read_bounded_draining_rpc_line(&mut stdout_reader, MAX_QUOTA_RPC_LINE_BYTES)
+                    .await
+                {
+                    Ok(BoundedRpcLine::Line(line)) => line,
+                    Ok(BoundedRpcLine::Oversized) => continue,
+                    Ok(BoundedRpcLine::Eof) | Err(_) => return None,
+                };
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -1385,9 +1733,15 @@ async fn query_codex_app_server_quota(candidates: &[CliLaunchSpec]) -> Option<Co
         let mut saw_rate_limits_reply = false;
 
         while !(saw_account_reply && saw_rate_limits_reply) {
-            let Some(line) = lines.next_line().await.ok()? else {
-                break;
-            };
+            let line =
+                match read_bounded_draining_rpc_line(&mut stdout_reader, MAX_QUOTA_RPC_LINE_BYTES)
+                    .await
+                {
+                    Ok(BoundedRpcLine::Line(line)) => line,
+                    Ok(BoundedRpcLine::Oversized) => continue,
+                    Ok(BoundedRpcLine::Eof) => break,
+                    Err(_) => return None,
+                };
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -1405,7 +1759,7 @@ async fn query_codex_app_server_quota(candidates: &[CliLaunchSpec]) -> Option<Co
         }
 
         drop(stdin);
-        let _ = child.kill().await;
+        child.kill_and_reap().await;
         Some(CodexAppServerQuota {
             account: account_res,
             rate_limits: rate_limits_res,
@@ -1537,8 +1891,30 @@ fn parse_codex_app_server_rate_limits(result: &Value, snapshot: &mut AgentSubscr
     }
 }
 
+fn read_codex_session_tail(path: &Path, max_tail_bytes: u64) -> Option<String> {
+    let (mut file, meta) = open_regular_file_no_follow(path)?;
+    let file_len = meta.len();
+    let offset = file_len.saturating_sub(max_tail_bytes);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+    }
+    let to_read = file_len.saturating_sub(offset);
+    let initial_cap = usize::try_from(to_read.min(64 * 1024)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    file.take(to_read).read_to_end(&mut buf).ok()?;
+
+    let slice = if offset > 0 {
+        let newline_pos = buf.iter().position(|&byte| byte == b'\n')?;
+        &buf[newline_pos + 1..]
+    } else {
+        buf.as_slice()
+    };
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
 fn find_latest_codex_session_rate_limits(sessions_dir: &Path) -> Option<Value> {
-    if !sessions_dir.is_dir() {
+    let dir_meta = std::fs::symlink_metadata(sessions_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
         return None;
     }
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
@@ -1546,7 +1922,7 @@ fn find_latest_codex_session_rate_limits(sessions_dir: &Path) -> Option<Value> {
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     for (_, path) in files.into_iter().take(5) {
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(content) = read_codex_session_tail(&path, MAX_CODEX_SESSION_TAIL_BYTES) else {
             continue;
         };
         for line in content.lines().rev() {
@@ -1569,18 +1945,30 @@ fn find_latest_codex_session_rate_limits(sessions_dir: &Path) -> Option<Value> {
 }
 
 fn collect_jsonl_files(dir: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
-    if depth == 0 {
+    if depth == 0 || out.len() >= MAX_CODEX_SESSION_JSONL_FILES {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_CODEX_SESSION_JSONL_FILES {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             collect_jsonl_files(&path, depth - 1, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-            && let Ok(meta) = entry.metadata()
+        } else if file_type.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
             && let Ok(modified) = meta.modified()
         {
             out.push((modified, path));
@@ -1968,7 +2356,7 @@ async fn query_antigravity_acp_server_quota(
         let mut child = spawn_quota_command(cmd).ok()?;
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
-        let mut lines = BufReader::new(stdout).lines();
+        let mut stdout_reader = BufReader::new(stdout);
 
         let init_req = serde_json::json!({
             "jsonrpc": "2.0",
@@ -1990,7 +2378,14 @@ async fn query_antigravity_acp_server_quota(
         stdin.flush().await.ok()?;
 
         loop {
-            let line = lines.next_line().await.ok()??;
+            let line =
+                match read_bounded_draining_rpc_line(&mut stdout_reader, MAX_QUOTA_RPC_LINE_BYTES)
+                    .await
+                {
+                    Ok(BoundedRpcLine::Line(line)) => line,
+                    Ok(BoundedRpcLine::Oversized) => continue,
+                    Ok(BoundedRpcLine::Eof) | Err(_) => return None,
+                };
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -2018,7 +2413,14 @@ async fn query_antigravity_acp_server_quota(
         stdin.flush().await.ok()?;
 
         let (session_id, tier_name) = loop {
-            let line = lines.next_line().await.ok()??;
+            let line =
+                match read_bounded_draining_rpc_line(&mut stdout_reader, MAX_QUOTA_RPC_LINE_BYTES)
+                    .await
+                {
+                    Ok(BoundedRpcLine::Line(line)) => line,
+                    Ok(BoundedRpcLine::Oversized) => continue,
+                    Ok(BoundedRpcLine::Eof) | Err(_) => return None,
+                };
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -2039,7 +2441,10 @@ async fn query_antigravity_acp_server_quota(
             }
         };
 
-        if let Ok(mut guard) = session_slot.lock() {
+        {
+            let mut guard = session_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = Some(session_id.clone());
         }
 
@@ -2063,7 +2468,14 @@ async fn query_antigravity_acp_server_quota(
 
         let mut usage_markdown = String::new();
         loop {
-            let line = lines.next_line().await.ok()??;
+            let line =
+                match read_bounded_draining_rpc_line(&mut stdout_reader, MAX_QUOTA_RPC_LINE_BYTES)
+                    .await
+                {
+                    Ok(BoundedRpcLine::Line(line)) => line,
+                    Ok(BoundedRpcLine::Oversized) => continue,
+                    Ok(BoundedRpcLine::Eof) | Err(_) => return None,
+                };
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -2077,7 +2489,11 @@ async fn query_antigravity_acp_server_quota(
                     && content.get("type").and_then(Value::as_str) == Some("text")
                     && let Some(text) = content.get("text").and_then(Value::as_str)
                 {
-                    usage_markdown.push_str(text);
+                    push_capped_utf8(
+                        &mut usage_markdown,
+                        text,
+                        MAX_ANTIGRAVITY_USAGE_MARKDOWN_BYTES,
+                    );
                 }
                 continue;
             }
@@ -2090,8 +2506,7 @@ async fn query_antigravity_acp_server_quota(
         }
 
         drop(stdin);
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        child.kill_and_reap().await;
 
         Some(AntigravityAcpServerQuota {
             tier_name,
@@ -2102,8 +2517,10 @@ async fn query_antigravity_acp_server_quota(
     .ok()
     .flatten();
 
-    if let Ok(mut guard) = probe_session_id.lock()
-        && let Some(sid) = guard.take()
+    if let Some(sid) = probe_session_id
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
     {
         cleanup_antigravity_acp_probe_conversation(home, &sid);
     }
@@ -2309,13 +2726,16 @@ fn read_antigravity_cli_log_account(home: &Path) -> (Option<String>, Option<Stri
     };
     let mut acp_logs = entries
         .flatten()
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+        })
         .map(|entry| entry.path())
         .filter(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("acp-server-") && name.ends_with(".log"))
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("acp-server-") && name.ends_with(".log"))
         })
         .collect::<Vec<_>>();
     acp_logs.sort();
@@ -3002,7 +3422,7 @@ async fn collect_deepseek_harness(agent_id: &AgentId, home: &Path) -> AgentSubsc
             .send()
             .await
         && resp.status().is_success()
-        && let Ok(payload) = resp.json::<Value>().await
+        && let Ok(payload) = read_bounded_json_response(resp, MAX_QUOTA_HTTP_RESPONSE_BYTES).await
     {
         parse_deepseek_balance_payload(&payload, &mut snapshot);
         if !snapshot.balances.is_empty() {
@@ -3438,10 +3858,16 @@ async fn collect_codebuddy(agent_id: &AgentId, home: &Path) -> AgentSubscription
 
     // Inspect CodeBuddy local_storage JSON files for login presence without exposing tokens.
     let storage_dir = dir.join("local_storage");
-    if storage_dir.is_dir()
+    if std::fs::symlink_metadata(&storage_dir).is_ok_and(|meta| meta.file_type().is_dir())
         && let Ok(entries) = std::fs::read_dir(&storage_dir)
     {
         for entry in entries.flatten().take(12) {
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+            {
+                continue;
+            }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -5199,5 +5625,388 @@ exit 1
             .cached_quota(&claude)
             .expect("merged quota should be cached");
         assert_eq!(cached.windows[0].used_percent, Some(92.0));
+    }
+
+    #[test]
+    fn codex_session_tail_window_skips_early_lines_symlinks_and_caps_jsonl_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        // 1. File > 2 MiB with an early rate_limits before the tail window and a fresh one inside the tail window.
+        let large_log = sessions_dir.join("large.jsonl");
+        let early = "{\"payload\":{\"rate_limits\":{\"plan_type\":\"free\",\"primary\":{\"used_percent\":11,\"window_minutes\":300}}}}\n";
+        let latest = "{\"payload\":{\"rate_limits\":{\"plan_type\":\"pro\",\"primary\":{\"used_percent\":77,\"window_minutes\":300}}}}\n";
+        // Pad with multi-byte UTF-8 (`é` = 2 bytes) so offset > 0 can land mid-character and must discard cleanly to next '\n'.
+        let filler_line = format!("{{\"msg\":\"{}\"}}\n", "é".repeat(512));
+        let mut bytes = Vec::with_capacity((MAX_CODEX_SESSION_TAIL_BYTES as usize) + 512 * 1024);
+        bytes.extend_from_slice(early.as_bytes());
+        while bytes.len() < (MAX_CODEX_SESSION_TAIL_BYTES as usize) + 256 * 1024 {
+            bytes.extend_from_slice(filler_line.as_bytes());
+        }
+        bytes.extend_from_slice(latest.as_bytes());
+        std::fs::write(&large_log, &bytes).unwrap();
+
+        let found = find_latest_codex_session_rate_limits(&sessions_dir)
+            .expect("should find rate_limits in tail window");
+        assert_eq!(found.get("plan_type").and_then(Value::as_str), Some("pro"));
+        assert_eq!(
+            found
+                .get("primary")
+                .and_then(|p| p.get("used_percent"))
+                .and_then(Value::as_f64),
+            Some(77.0)
+        );
+
+        // 2. If rate_limits only exists BEFORE the 2 MiB tail window, it must not be read.
+        let early_only_dir = temp.path().join("early_only");
+        std::fs::create_dir_all(&early_only_dir).unwrap();
+        let mut early_only_bytes =
+            Vec::with_capacity((MAX_CODEX_SESSION_TAIL_BYTES as usize) + 512 * 1024);
+        early_only_bytes.extend_from_slice(early.as_bytes());
+        while early_only_bytes.len() < (MAX_CODEX_SESSION_TAIL_BYTES as usize) + 256 * 1024 {
+            early_only_bytes.extend_from_slice(filler_line.as_bytes());
+        }
+        std::fs::write(early_only_dir.join("old.jsonl"), &early_only_bytes).unwrap();
+        assert!(
+            find_latest_codex_session_rate_limits(&early_only_dir).is_none(),
+            "entries outside the 2 MiB tail window must not be scanned"
+        );
+
+        // 3. Symlinked JSONL files and directories are skipped.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = temp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let secret_log = outside.join("secret.jsonl");
+            std::fs::write(&secret_log, latest).unwrap();
+
+            let sym_sessions = temp.path().join("sym_sessions");
+            std::fs::create_dir_all(&sym_sessions).unwrap();
+            symlink(&secret_log, sym_sessions.join("linked.jsonl")).unwrap();
+            symlink(&outside, sym_sessions.join("linked_dir")).unwrap();
+            assert!(
+                find_latest_codex_session_rate_limits(&sym_sessions).is_none(),
+                "symlinked jsonl files and directories must be skipped"
+            );
+        }
+
+        // 4. collect_jsonl_files caps candidate files at MAX_CODEX_SESSION_JSONL_FILES (1024).
+        let many_dir = temp.path().join("many");
+        std::fs::create_dir_all(&many_dir).unwrap();
+        for idx in 0..(MAX_CODEX_SESSION_JSONL_FILES + 32) {
+            std::fs::write(many_dir.join(format!("s-{idx:04}.jsonl")), b"{}\n").unwrap();
+        }
+        let mut collected = Vec::new();
+        collect_jsonl_files(&many_dir, 4, &mut collected);
+        assert_eq!(collected.len(), MAX_CODEX_SESSION_JSONL_FILES);
+    }
+
+    #[tokio::test]
+    async fn bounded_draining_rpc_line_and_usage_markdown_cap_work_cleanly() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"{\"id\":1}\r\n");
+        stream.extend_from_slice(&[b'x'; 256]);
+        stream.push(b'\n');
+        stream.extend_from_slice(b"{\"id\":2}\n");
+        stream.extend_from_slice(&[b'y'; 200]);
+
+        let mut reader = BufReader::with_capacity(16, &stream[..]);
+        assert_eq!(
+            read_bounded_draining_rpc_line(&mut reader, 64)
+                .await
+                .unwrap(),
+            BoundedRpcLine::Line("{\"id\":1}".to_string())
+        );
+        assert_eq!(
+            read_bounded_draining_rpc_line(&mut reader, 64)
+                .await
+                .unwrap(),
+            BoundedRpcLine::Oversized
+        );
+        assert_eq!(
+            read_bounded_draining_rpc_line(&mut reader, 64)
+                .await
+                .unwrap(),
+            BoundedRpcLine::Line("{\"id\":2}".to_string())
+        );
+        assert_eq!(
+            read_bounded_draining_rpc_line(&mut reader, 64)
+                .await
+                .unwrap(),
+            BoundedRpcLine::Oversized
+        );
+        assert_eq!(
+            read_bounded_draining_rpc_line(&mut reader, 64)
+                .await
+                .unwrap(),
+            BoundedRpcLine::Eof
+        );
+
+        // Multi-byte UTF-8 capping must respect char boundaries and never exceed max_bytes.
+        let mut md = String::new();
+        push_capped_utf8(&mut md, "你好世界", 7);
+        assert_eq!(md, "你好");
+        assert!(md.len() <= 7);
+        push_capped_utf8(&mut md, "abc", 7);
+        assert_eq!(md, "你好a");
+        assert_eq!(md.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_json_response_enforces_content_length_and_chunked_caps() {
+        use std::io::{Read as _, Write as _};
+
+        fn spawn_raw_http(raw_response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(&raw_response);
+                let _ = stream.flush();
+            });
+            (format!("http://{addr}/balance"), handle)
+        }
+
+        let current_rev = crate::network_proxy::revision();
+        let client = build_http_client().expect("cached quota http client");
+        {
+            let cache = QUOTA_HTTP_CLIENT_CACHE.get().expect("cache initialized");
+            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(guard.as_ref().map(|(rev, _)| *rev), Some(current_rev));
+        }
+        // Stale cached revision must refresh to current_rev.
+        {
+            let cache = QUOTA_HTTP_CLIENT_CACHE.get().expect("cache initialized");
+            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some((current_rev.wrapping_sub(1), client.clone()));
+        }
+        let client = build_http_client().expect("refreshed quota http client");
+        {
+            let cache = QUOTA_HTTP_CLIENT_CACHE.get().expect("cache initialized");
+            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(guard.as_ref().map(|(rev, _)| *rev), Some(current_rev));
+        }
+
+        // 0. Redirects are disabled so credentials cannot follow cross-origin redirects.
+        let redirect_resp =
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let (url, handle) = spawn_raw_http(redirect_resp);
+        let resp = client.get(&url).send().await.unwrap();
+        let _ = handle.join();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+
+        // 1. Valid JSON within limit succeeds.
+        let ok_body = r#"{"is_available":true,"balance_infos":[]}"#;
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        )
+        .into_bytes();
+        let (url, handle) = spawn_raw_http(ok_resp);
+        let resp = client.get(&url).send().await.unwrap();
+        let parsed = read_bounded_json_response(resp, 1024).await.unwrap();
+        let _ = handle.join();
+        assert_eq!(
+            parsed.get("is_available").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // 2. Oversized Content-Length is rejected upfront.
+        let oversized_cl =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n".to_vec();
+        let (url, handle) = spawn_raw_http(oversized_cl);
+        let resp = client.get(&url).send().await.unwrap();
+        let err = read_bounded_json_response(resp, 1024).await.unwrap_err();
+        let _ = handle.join();
+        assert_eq!(err, "quota_http_response_too_large");
+
+        // 3. Oversized chunked response without Content-Length is rejected while streaming.
+        let mut chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        let payload_chunk = vec![b' '; 512];
+        for _ in 0..3 {
+            chunked.extend_from_slice(b"200\r\n");
+            chunked.extend_from_slice(&payload_chunk);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let (url, handle) = spawn_raw_http(chunked);
+        let resp = client.get(&url).send().await.unwrap();
+        let err = read_bounded_json_response(resp, 1024).await.unwrap_err();
+        let _ = handle.join();
+        assert_eq!(err, "quota_http_response_too_large");
+    }
+
+    #[test]
+    fn read_json_and_text_file_reject_oversized_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let valid_json = temp.path().join("valid.json");
+        std::fs::write(&valid_json, r#"{"ok":true}"#).unwrap();
+        assert_eq!(
+            read_json_file(&valid_json).and_then(|v| v.get("ok").and_then(Value::as_bool)),
+            Some(true)
+        );
+        assert_eq!(
+            read_text_file(&valid_json).as_deref(),
+            Some(r#"{"ok":true}"#)
+        );
+
+        // Oversized (> 4 MiB) file is rejected.
+        let oversized = temp.path().join("oversized.txt");
+        let oversized_len = (MAX_LOCAL_QUOTA_FILE_BYTES as usize) + 1;
+        std::fs::write(&oversized, vec![b'a'; oversized_len]).unwrap();
+        assert!(read_text_file(&oversized).is_none());
+        assert!(read_json_file(&oversized).is_none());
+
+        // Symlinked file is rejected on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = temp.path().join("link.json");
+            symlink(&valid_json, &link).unwrap();
+            assert!(read_text_file(&link).is_none());
+            assert!(read_json_file(&link).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_pipe_draining_and_process_group_timeout_cleanup_work() {
+        let data = vec![b'a'; 32 * 1024];
+        let drained = read_bounded_pipe_draining(&data[..], 1024).await.unwrap();
+        assert_eq!(drained.len(), 1024);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let temp = tempfile::tempdir().unwrap();
+            let grandchild_pid_file = temp.path().join("grandchild.pid");
+            let script = temp.path().join("hang-tree.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+                    grandchild_pid_file.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let spec = CliLaunchSpec::from_path(script);
+            let output = run_cli_spec_output(&spec, &[], Duration::from_millis(250)).await;
+            assert!(output.is_none(), "hanging CLI wrapper must time out");
+
+            if let Ok(raw_pid) = std::fs::read_to_string(&grandchild_pid_file)
+                && let Ok(grandchild_pid) = raw_pid.trim().parse::<libc::pid_t>()
+                && grandchild_pid > 0
+            {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                let mut alive = true;
+                while std::time::Instant::now() < deadline {
+                    // SAFETY: signal 0 only probes process existence.
+                    let rc = unsafe { libc::kill(grandchild_pid, 0) };
+                    if rc != 0 {
+                        alive = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(
+                    !alive,
+                    "timed-out quota subprocess grandchild {grandchild_pid} must be terminated by killpg"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quota_service_and_keychain_backoff_recover_after_mutex_poisoning() {
+        let service = AgentSubscriptionQuotaService::new();
+        let claude = AgentId::parse("claude").unwrap();
+
+        let cache_ref = Arc::clone(&service.cache);
+        let _ = std::thread::spawn(move || {
+            let _g = cache_ref.lock().unwrap();
+            panic!("poison cache");
+        })
+        .join();
+        assert!(service.cache.is_poisoned());
+
+        let backoff_ref = Arc::clone(&service.backoff);
+        let _ = std::thread::spawn(move || {
+            let mut g = backoff_ref.lock().unwrap();
+            let mut entry = ProbeBackoffEntry::default();
+            entry.record_failure(1_000);
+            g.insert("claude".to_string(), entry);
+            panic!("poison backoff");
+        })
+        .join();
+        assert!(service.backoff.is_poisoned());
+
+        let pubs_ref = Arc::clone(&service.publishers);
+        let _ = std::thread::spawn(move || {
+            let _g = pubs_ref.lock().unwrap();
+            panic!("poison publishers");
+        })
+        .join();
+        assert!(service.publishers.is_poisoned());
+
+        let kc_ref = Arc::clone(&service.keychain_backoff);
+        let _ = std::thread::spawn(move || {
+            let mut g = kc_ref.blocked_until_ms.lock().unwrap();
+            g.insert("claude:oauth".to_string(), 10_000);
+            panic!("poison keychain backoff");
+        })
+        .join();
+        assert!(service.keychain_backoff.blocked_until_ms.is_poisoned());
+
+        // All operations must recover cleanly instead of silently failing.
+        assert!(service.keychain_backoff.is_blocked("claude:oauth", 5_000));
+        service.keychain_backoff.record_denial("codex:oauth", 5_000);
+        assert!(service.keychain_backoff.is_blocked("codex:oauth", 6_000));
+        assert_eq!(service.reset_transient_backoffs(), 1);
+
+        let live = AgentSubscriptionQuota {
+            agent_id: claude.clone(),
+            agent_label: "Claude Code".to_string(),
+            status: AgentQuotaStatus::Available,
+            source: "acp_quota_status_update".to_string(),
+            account_label: Some("recovered@example.com".to_string()),
+            plan_label: None,
+            auth_mode: None,
+            windows: Vec::new(),
+            balances: Vec::new(),
+            details: Vec::new(),
+            note: None,
+            fetched_at_ms: 2_000,
+        };
+        let merged = service.ingest_live_acp_quota(live);
+        assert_eq!(
+            merged.account_label.as_deref(),
+            Some("recovered@example.com")
+        );
+        assert_eq!(service.cached_agent_ids(), vec![claude.clone()]);
+        assert_eq!(
+            service
+                .cached_quota(&claude)
+                .and_then(|(s, _)| s.account_label),
+            Some("recovered@example.com".to_string())
+        );
     }
 }
