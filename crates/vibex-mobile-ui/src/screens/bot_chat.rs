@@ -4558,11 +4558,11 @@ pub fn bot_sidebar_full_section(
             view()
                 .w_full()
                 .flex_shrink_0()
-                .min_h(px(36.0))
+                .min_h(px(34.0))
                 .pl(px(theme::SPACING_XL + theme::SPACING_XS))
                 .pr(px(theme::SIDEBAR_LIST_PADDING))
                 .pt(px(theme::SPACING_XS))
-                .pb(px(4.0))
+                .pb(px(2.0))
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -4892,70 +4892,9 @@ pub fn bot_sidebar_full_section(
                     .w_full()
                     .flex_col()
                     .px(px(theme::SIDEBAR_LIST_PADDING))
-                    .pt(px(2.0))
+                    .pt(px(0.0))
                     .pb(px(theme::SPACING_LG))
                     .gap(px(4.0))
-                    .child(when(
-                        move || {
-                            filtered_rooms.with(Vec::is_empty)
-                                && grouped_bots
-                                    .with(|p| p.groups.is_empty() && p.ungrouped.is_empty())
-                                && matching_project_sessions.with(Vec::is_empty)
-                        },
-                        move || {
-                            view()
-                                .w_full()
-                                .py(px(theme::SPACING_XL))
-                                .px(px(theme::SPACING_MD))
-                                .flex_col()
-                                .items_center()
-                                .gap(px(theme::SPACING_SM))
-                                .child(
-                                    text(move || {
-                                        if is_searching.get() {
-                                            copy::text(
-                                                "No matching sessions or Bots",
-                                                "没有匹配的会话或 Bot",
-                                                "沒有符合的工作階段或 Bot",
-                                            )
-                                        } else if filters.with(BotSidebarFilters::has_active_filters)
-                                        {
-                                            copy::text(
-                                                "No matching Bots",
-                                                "没有匹配的 Bot",
-                                                "沒有符合的 Bot",
-                                            )
-                                        } else if overview_loading.get() {
-                                            copy::text(
-                                                "Loading Bots…",
-                                                "正在加载 Bot…",
-                                                "正在載入 Bot…",
-                                            )
-                                        } else {
-                                            copy::text("No Bots yet", "还没有 Bot", "還沒有 Bot")
-                                        }
-                                    })
-                                    .text_size(px(theme::font_caption()))
-                                    .text_color(theme::text_muted),
-                                )
-                                .child(when(
-                                    move || {
-                                        filters.with(BotSidebarFilters::has_active_filters)
-                                            || is_searching.get()
-                                    },
-                                    move || {
-                                        action::tonal(
-                                            copy::text("Show all", "显示全部", "顯示全部"),
-                                            move || {
-                                                filters.update(BotSidebarFilters::reset);
-                                                query.set(String::new());
-                                            },
-                                        )
-                                        .h(px(theme::SEGMENT_HEIGHT))
-                                    },
-                                ))
-                        },
-                    ))
                     // Desktop-aligned Pinned Favorites Showcase at top of Full Bot Mode
                     .child(bot_favorites_showcase(
                         pinned_favorites,
@@ -5229,6 +5168,67 @@ pub fn bot_sidebar_full_section(
                                         },
                                     ))
                             }
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            filtered_rooms.with(Vec::is_empty)
+                                && grouped_bots
+                                    .with(|p| p.groups.is_empty() && p.ungrouped.is_empty())
+                                && matching_project_sessions.with(Vec::is_empty)
+                        },
+                        move || {
+                            view()
+                                .w_full()
+                                .py(px(theme::SPACING_XL))
+                                .px(px(theme::SPACING_MD))
+                                .flex_col()
+                                .items_center()
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    text(move || {
+                                        if is_searching.get() {
+                                            copy::text(
+                                                "No matching sessions or Bots",
+                                                "没有匹配的会话或 Bot",
+                                                "沒有符合的工作階段或 Bot",
+                                            )
+                                        } else if filters.with(BotSidebarFilters::has_active_filters)
+                                        {
+                                            copy::text(
+                                                "No matching Bots",
+                                                "没有匹配的 Bot",
+                                                "沒有符合的 Bot",
+                                            )
+                                        } else if overview_loading.get() {
+                                            copy::text(
+                                                "Loading Bots…",
+                                                "正在加载 Bot…",
+                                                "正在載入 Bot…",
+                                            )
+                                        } else {
+                                            copy::text("No Bots yet", "还没有 Bot", "還沒有 Bot")
+                                        }
+                                    })
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_muted),
+                                )
+                                .child(when(
+                                    move || {
+                                        filters.with(BotSidebarFilters::has_active_filters)
+                                            || is_searching.get()
+                                    },
+                                    move || {
+                                        action::tonal(
+                                            copy::text("Show all", "显示全部", "顯示全部"),
+                                            move || {
+                                                filters.update(BotSidebarFilters::reset);
+                                                query.set(String::new());
+                                            },
+                                        )
+                                        .h(px(theme::SEGMENT_HEIGHT))
+                                    },
+                                ))
                         },
                     )),
             ),
@@ -5943,8 +5943,8 @@ fn bot_favorites_showcase(
                     if count == 1 {
                         return view()
                             .w_full()
-                            .pt(px(2.0))
-                            .pb(px(10.0))
+                            .pt(px(0.0))
+                            .pb(px(0.0))
                             .items_center()
                             .child(render_favorite_showcase_tile(
                                 &entries[0],
@@ -5963,8 +5963,8 @@ fn bot_favorites_showcase(
                     if count <= 3 {
                         let mut row = view()
                             .w_full()
-                            .pt(px(2.0))
-                            .pb(px(10.0))
+                            .pt(px(0.0))
+                            .pb(px(0.0))
                             .flex_row()
                             .items_start()
                             .justify_center()
@@ -5995,8 +5995,8 @@ fn bot_favorites_showcase(
                         .items_start()
                         .gap(px(6.0))
                         .px(px(4.0))
-                        .pt(px(2.0))
-                        .pb(px(8.0));
+                        .pt(px(0.0))
+                        .pb(px(0.0));
                     for entry in &entries {
                         strip = strip.child(render_favorite_showcase_tile(
                             entry,
@@ -6168,7 +6168,7 @@ fn render_favorite_showcase_tile(
         .focusable(true)
         .flex_col()
         .items_center()
-        .gap(px(if compact_strip { 4.0 } else { 5.0 }))
+        .gap(px(if compact_strip { 2.0 } else { 3.0 }))
         .px(px(if single_hero {
             18.0
         } else if compact_strip {
@@ -6176,12 +6176,13 @@ fn render_favorite_showcase_tile(
         } else {
             8.0
         }))
-        .py(px(if single_hero {
-            10.0
+        .pt(px(if single_hero { 2.0 } else { 1.0 }))
+        .pb(px(if single_hero {
+            4.0
         } else if compact_strip {
-            6.0
+            2.0
         } else {
-            8.0
+            3.0
         }))
         .rounded(px(if compact_strip { 12.0 } else { 16.0 }))
         .bg(tile_bg)
