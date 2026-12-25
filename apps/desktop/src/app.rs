@@ -16249,6 +16249,7 @@ pub struct VibexWorkbench {
     elicitation_drafts: BTreeMap<String, ElicitationFormDraft>,
     ui_surface_inputs: BTreeMap<String, ui_surface_card::UiSurfaceInputEntity>,
     ui_surface_forms: BTreeMap<String, vibex_ui::UiSurfaceFormState>,
+    ui_surface_selection_handles: BTreeMap<String, ui_surface_card::UiSurfaceSelectionHandles>,
     ui_surface_snapshots: BTreeMap<String, ui_surface_card::UiSurfaceSnapshotEntry>,
     ui_surface_html_cache: BTreeMap<String, String>,
     ui_surface_measured_heights: BTreeMap<String, u32>,
@@ -19257,6 +19258,7 @@ impl VibexWorkbench {
             elicitation_drafts: BTreeMap::new(),
             ui_surface_inputs: BTreeMap::new(),
             ui_surface_forms: BTreeMap::new(),
+            ui_surface_selection_handles: BTreeMap::new(),
             ui_surface_snapshots: BTreeMap::new(),
             ui_surface_html_cache: BTreeMap::new(),
             ui_surface_measured_heights: BTreeMap::new(),
@@ -107413,7 +107415,9 @@ impl VibexWorkbench {
         let element = if self.rendering_child_agent_timeline()
             || matches!(
                 row.kind,
-                TimelineRowKind::UserMessage | TimelineRowKind::AgentMessage
+                TimelineRowKind::UserMessage
+                    | TimelineRowKind::AgentMessage
+                    | TimelineRowKind::UiSurface
             ) {
             element
         } else {
@@ -108331,6 +108335,9 @@ impl VibexWorkbench {
             ActivityCopyMode::Primary => match payload.as_ref() {
                 Some(TimelinePayload::Command(command)) => command.command.clone(),
                 Some(TimelinePayload::FileOperation(operation)) => operation.path.clone(),
+                Some(TimelinePayload::UiSurface(surface)) => {
+                    ui_surface_card::ui_surface_copy_markdown(surface)
+                }
                 _ => row.body.clone(),
             },
             ActivityCopyMode::Path => match payload.as_ref() {

@@ -1320,6 +1320,8 @@ pub(crate) fn render_bot_ui_surface_card(
         theme.border
     };
 
+    let b_card_sel = bridge.clone();
+    let card_sel_key = format!("form-card:{sid_key}");
     let mut card = view()
         .key(format!("bot-uisurf-card-{sid_key}"))
         .flex_shrink(1.0)
@@ -1332,6 +1334,10 @@ pub(crate) fn render_bot_ui_surface_card(
         .border(px(1.0))
         .border_color(border_col)
         .gap(px(12.0))
+        .selectable(true)
+        .on_text_selection_change(move |ev: &TextSelectionEvent| {
+            b_card_sel.set_active_bubble_selection(&card_sel_key, &ev.text);
+        })
         .child(
             view()
                 .w_full()
@@ -1363,28 +1369,19 @@ pub(crate) fn render_bot_ui_surface_card(
         };
         card = card.child(render_ui_node(&spec.root, &ctx));
     } else if !surface.fallback_markdown.trim().is_empty() {
-        let b_sel = bridge.clone();
-        let sel_key = format!("form-fallback:{sid_key}");
         let normalized_fallback =
             vibex_ui::markdown::normalize_emphasized_autolinks(&surface.fallback_markdown, false);
         card = card.child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .selectable(true)
-                .on_text_selection_change(move |ev: &TextSelectionEvent| {
-                    b_sel.set_active_bubble_selection(&sel_key, &ev.text);
-                })
-                .child(
-                    text_view()
-                        .markdown(Some(SharedString::from(normalized_fallback)))
-                        .options(MarkdownOptions::default())
-                        .selectable(false)
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_size(px(13.0))
-                        .text_color(theme.fg),
-                ),
+            view().w_full().min_w(px(0.0)).child(
+                text_view()
+                    .markdown(Some(SharedString::from(normalized_fallback)))
+                    .options(MarkdownOptions::default())
+                    .selectable(false)
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(13.0))
+                    .text_color(theme.fg),
+            ),
         );
     }
 
@@ -1725,6 +1722,7 @@ fn render_bot_html_ui_surface_card(
                     .child(svg(icons::play()).size(px(11.0)).text_color(fg_act))
                     .child(
                         text(locale.tr("Interactive", "加载交互", "載入互動"))
+                            .selectable(false)
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(fg_act),
@@ -1791,6 +1789,7 @@ fn render_bot_html_ui_surface_card(
             .child(svg(icons::panel_right()).size(px(12.0)).text_color(btn_fg))
             .child(
                 text(open_label)
+                    .selectable(false)
                     .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(btn_fg),
@@ -1807,6 +1806,8 @@ fn render_bot_html_ui_surface_card(
         theme.border
     };
 
+    let b_card_sel = bridge.clone();
+    let card_sel_key = format!("form-html-card:{sid_key}");
     let mut card = view()
         .key(format!("bot-uisurf-card-{sid_key}"))
         .flex_shrink(1.0)
@@ -1819,6 +1820,10 @@ fn render_bot_html_ui_surface_card(
         .border(px(1.0))
         .border_color(border_col)
         .gap(px(10.0))
+        .selectable(true)
+        .on_text_selection_change(move |ev: &TextSelectionEvent| {
+            b_card_sel.set_active_bubble_selection(&card_sel_key, &ev.text);
+        })
         .child(
             view()
                 .w_full()
@@ -2170,28 +2175,19 @@ fn render_bot_html_ui_surface_card(
     }
 
     if !is_inline_live && !summary_excerpt.is_empty() {
-        let b_sel = bridge.clone();
-        let sel_key = format!("form-canvas-summary:{sid_key}");
         let normalized_summary =
             vibex_ui::markdown::normalize_emphasized_autolinks(&summary_excerpt, false);
         card = card.child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .selectable(true)
-                .on_text_selection_change(move |ev: &TextSelectionEvent| {
-                    b_sel.set_active_bubble_selection(&sel_key, &ev.text);
-                })
-                .child(
-                    text_view()
-                        .markdown(Some(SharedString::from(normalized_summary)))
-                        .options(MarkdownOptions::default())
-                        .selectable(false)
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_size(px(12.5))
-                        .text_color(theme.fg_secondary),
-                ),
+            view().w_full().min_w(px(0.0)).child(
+                text_view()
+                    .markdown(Some(SharedString::from(normalized_summary)))
+                    .options(MarkdownOptions::default())
+                    .selectable(false)
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(12.5))
+                    .text_color(theme.fg_secondary),
+            ),
         );
     }
 
@@ -2332,6 +2328,7 @@ fn compact_canvas_action_btn(
         .child(svg(icon).size(px(11.0)).text_color(theme.fg_secondary))
         .child(
             text(label)
+                .selectable(false)
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg_secondary),
@@ -2854,6 +2851,7 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                                 )
                                 .child(
                                     text(ctx.locale.tr("Quote row", "引用此行", "引用此列"))
+                                        .selectable(false)
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.fg_secondary),
@@ -2882,6 +2880,7 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                                 )
                                 .child(
                                     text(ctx.locale.tr("Copy", "复制", "複製"))
+                                        .selectable(false)
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.fg_secondary),
@@ -2907,6 +2906,7 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                                 .hover(move |s| s.bg(theme.surface_hover))
                                 .child(
                                     text(ctx.locale.tr("Collapse", "收起", "收合"))
+                                        .selectable(false)
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.fg_muted),
@@ -2937,7 +2937,6 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                                 )
                                 .child(
                                     text(raw_value.to_string())
-                                        .selectable(true)
                                         .w_full()
                                         .min_w(px(0.0))
                                         .whitespace_normal()
@@ -3702,7 +3701,12 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .child(text("−").text_size(px(13.0)).text_color(theme.fg)),
+                            .child(
+                                text("−")
+                                    .selectable(false)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.fg),
+                            ),
                     )
                     .child(
                         view()
@@ -3742,7 +3746,12 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .child(text("+").text_size(px(13.0)).text_color(theme.fg)),
+                            .child(
+                                text("+")
+                                    .selectable(false)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.fg),
+                            ),
                     )
                     .child(
                         text(formatted)
@@ -4779,6 +4788,175 @@ mod tests {
         assert!(
             !all_text.iter().any(|t| t == "Export PNG"),
             "Export PNG should be hidden when no snapshot artifact exists"
+        );
+    }
+
+    #[test]
+    fn bot_ui_surface_card_enables_selection_and_forwards_selection_events() {
+        use crate::bridge::BotSpaceSnapshot;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+        };
+        use std::cell::RefCell;
+        use vibex_core::{
+            UiGap, UiInteractionMode, UiNode, UiNodeKind, UiSemanticTone, UiSpecDocument,
+            UiStackDirection, UiSurfaceId, UiSurfaceMode, UiSurfacePayload, UiSurfaceStatus,
+        };
+
+        #[derive(Default)]
+        struct FixedTextEngine;
+        impl TextEngine for FixedTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && w > max => Size {
+                        width: Points(max),
+                        height: Points((w / max).ceil().max(1.0) * 18.0),
+                    },
+                    _ => Size {
+                        width: Points(w),
+                        height: Points(18.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let surface = ResolvedUiSurface {
+            payload: UiSurfacePayload {
+                surface_id: UiSurfaceId::new(),
+                revision: 1,
+                mode: UiSurfaceMode::Spec,
+                interaction: UiInteractionMode::Passive,
+                status: UiSurfaceStatus::Active,
+                title: "Selectable Card".to_string(),
+                subtitle: Some("Subtitle copy".to_string()),
+                origin_label: "Agent UI".to_string(),
+                fallback_markdown: "Selectable Card body".to_string(),
+                spec: Some(UiSpecDocument {
+                    version: 1,
+                    root: UiNode {
+                        id: "root".to_string(),
+                        kind: UiNodeKind::Stack {
+                            direction: UiStackDirection::Vertical,
+                            gap: UiGap::Sm,
+                            children: vec![UiNode {
+                                id: "body".to_string(),
+                                kind: UiNodeKind::Text {
+                                    text: "Copyable Agent UI paragraph".to_string(),
+                                    tone: UiSemanticTone::Neutral,
+                                    emphasis: false,
+                                    monospace: false,
+                                },
+                            }],
+                        },
+                    },
+                }),
+                html_meta: None,
+                pinned: false,
+            },
+            effective_status: UiSurfaceStatus::Active,
+            action: None,
+            latest_sequence: 1,
+        };
+
+        thread_local! {
+            static SEL_SETUP: RefCell<Option<(ResolvedUiSurface, Arc<BotSpaceBridge>)>> =
+                const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn SelectableCardHarness() -> impl IntoElement {
+            let (surface, bridge) = SEL_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("selection setup populated");
+            let forms = signal(HashMap::<String, UiSurfaceFormState>::new());
+            let reply_quote = signal(Option::<(String, String)>::None);
+            let snap = BotSpaceSnapshot::default();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let appearance = snap.appearance.clone();
+            let pal = crate::theme::bot_palette(vibex_core::BotAvatarColor::Teal, theme.dark);
+            let bot_id = BotId::new();
+            dynamic(move || {
+                render_bot_ui_surface_card(
+                    &surface,
+                    None,
+                    bot_id.clone(),
+                    pal,
+                    theme,
+                    &appearance,
+                    BotSpaceLocale::En,
+                    px(600.0).into(),
+                    bridge.clone(),
+                    forms,
+                    reply_quote,
+                    None,
+                    None,
+                    false,
+                    false,
+                )
+            })
+        }
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(640.0),
+                height: Points(480.0),
+            },
+        );
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        SEL_SETUP.with(|slot| *slot.borrow_mut() = Some((surface, bridge.clone())));
+        let root = Root::new::<SelectableCardHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut selectable_card_ids: Vec<NodeId> = Vec::new();
+        let mut selection_listener_ids: Vec<NodeId> = Vec::new();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                match item {
+                    MountItem::ViewProps { id, props } if props.selectable_view => {
+                        selectable_card_ids.push(id);
+                    }
+                    MountItem::Events { id, events }
+                        if events.contains(EventKind::SelectionChange) =>
+                    {
+                        selection_listener_ids.push(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            !selectable_card_ids.is_empty(),
+            "Bot Agent UI card must set selectable_view = true"
+        );
+        let listener_id = selectable_card_ids
+            .iter()
+            .copied()
+            .find(|id| selection_listener_ids.contains(id))
+            .expect("selectable Bot Agent UI card must listen to SelectionChange");
+
+        core.component_event(
+            listener_id,
+            EventKind::SelectionChange,
+            &EventPayload::Map(vec![
+                ("text", PayloadValue::Str("Copyable Agent UI".to_string())),
+                ("start", PayloadValue::Number(0.0)),
+                ("dragging", PayloadValue::Bool(false)),
+            ]),
+        );
+        assert_eq!(
+            bridge.active_bubble_selection().as_deref(),
+            Some("Copyable Agent UI")
         );
     }
 }

@@ -5,14 +5,16 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, Image, ImageFormat, ObjectFit, SharedString,
-    WeakEntity, Window, div, img, prelude::*, px, relative,
+    AnyElement, ClipboardItem, Context, ElementId, Entity, Image, ImageFormat, ObjectFit,
+    SharedString, Subscription, WeakEntity, Window, div, img, prelude::*, px, relative,
 };
+use gpui_base::{SelectableText, TextSelection, TextSelectionHandle};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -31,15 +33,93 @@ use vibex_ui::{
 };
 
 use super::{
-    InlineComposerAttachment, VibexWorkbench, inline_composer_attachment_insertion,
-    inline_composer_attachment_marker,
+    InlineComposerAttachment, SelectionMenuContext, VibexWorkbench, format_timeline_hover_time,
+    inline_composer_attachment_insertion, inline_composer_attachment_marker,
 };
 use crate::code_workbench::UiSurfacePreviewMeta;
 use crate::locale;
 
+const MAX_UI_SURFACE_SELECTION_SURFACES: usize = 32;
+
 pub(super) enum UiSurfaceInputEntity {
     Single(Entity<InputState>),
     Multi(Entity<TextareaState>),
+}
+
+pub(super) struct UiSurfaceSelectionEntry {
+    handle: TextSelectionHandle,
+    last_text: SharedString,
+    _refresh: Subscription,
+}
+
+pub(super) struct UiSurfaceSelectionHandles {
+    revision: u32,
+    entries: BTreeMap<String, UiSurfaceSelectionEntry>,
+}
+
+impl UiSurfaceSelectionHandles {
+    fn new(revision: u32) -> Self {
+        Self {
+            revision,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct UiSurfaceMenuContext {
+    resolved: ResolvedUiSurface,
+    timestamp_ms: Option<i64>,
+    row_is_live_view: bool,
+    can_export_png: bool,
+}
+
+/// Authoritative Markdown text for copying an Agent UI surface.
+///
+/// Prefers `surface.fallback_markdown`, falling back to rendering the
+/// declarative spec when `fallback_markdown` is empty, and finally to the
+/// card's title and subtitle.
+pub(super) fn ui_surface_copy_markdown(surface: &UiSurfacePayload) -> String {
+    if !surface.fallback_markdown.trim().is_empty() {
+        return surface.fallback_markdown.clone();
+    }
+    if let Some(spec) = surface.spec.as_ref() {
+        let rendered =
+            vibex_core::render_fallback_markdown(&surface.title, surface.subtitle.as_deref(), spec);
+        if !rendered.trim().is_empty() {
+            return rendered;
+        }
+    }
+    let title = surface.title.trim();
+    match surface
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(subtitle) if !title.is_empty() => format!("{title}\n{subtitle}"),
+        Some(subtitle) => subtitle.to_string(),
+        None => surface.title.clone(),
+    }
+}
+
+fn selectable_text_element(
+    id: impl Into<ElementId>,
+    handle: Option<TextSelectionHandle>,
+    text: impl Into<SharedString>,
+) -> AnyElement {
+    let text = text.into();
+    if text.is_empty() {
+        return div().into_any_element();
+    }
+    match handle {
+        Some(handle) => SelectableText::with_handle(id, handle, text)
+            .in_paint_order()
+            .into_any_element(),
+        None => SelectableText::new(id, text)
+            .in_paint_order()
+            .into_any_element(),
+    }
 }
 
 #[derive(Clone)]
@@ -83,6 +163,429 @@ pub(super) fn should_auto_activate_inline_ui_surface(
 impl VibexWorkbench {
     pub(super) fn ui_surface_input_key(surface_id: &str, state_key: &str) -> String {
         format!("{surface_id}:{state_key}")
+    }
+
+    fn prepare_ui_surface_selection_handles(&mut self, surface_id: &str, revision: u32) {
+        if !self.ui_surface_selection_handles.contains_key(surface_id) {
+            while self.ui_surface_selection_handles.len() >= MAX_UI_SURFACE_SELECTION_SURFACES {
+                if self.ui_surface_selection_handles.pop_first().is_none() {
+                    break;
+                }
+            }
+        }
+        let slot = self
+            .ui_surface_selection_handles
+            .entry(surface_id.to_string())
+            .or_insert_with(|| UiSurfaceSelectionHandles::new(revision));
+        if slot.revision != revision {
+            slot.entries.clear();
+            slot.revision = revision;
+        }
+    }
+
+    fn ui_surface_selection_handle(
+        &mut self,
+        surface_id: &str,
+        revision: u32,
+        slot_key: &str,
+        text: &SharedString,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> TextSelectionHandle {
+        self.prepare_ui_surface_selection_handles(surface_id, revision);
+        let entries = &mut self
+            .ui_surface_selection_handles
+            .entry(surface_id.to_string())
+            .or_insert_with(|| UiSurfaceSelectionHandles::new(revision))
+            .entries;
+        if let Some(entry) = entries.get_mut(slot_key) {
+            if entry.last_text != *text {
+                entry.handle.set_fallback_copy_text(text.as_str(), cx);
+                entry.last_text = text.clone();
+            }
+            return entry.handle.clone();
+        }
+        let handle = TextSelectionHandle::new(text.as_str(), cx);
+        let refresh = handle.refresh_window_on_change(window, cx);
+        entries.insert(
+            slot_key.to_string(),
+            UiSurfaceSelectionEntry {
+                handle: handle.clone(),
+                last_text: text.clone(),
+                _refresh: refresh,
+            },
+        );
+        handle
+    }
+
+    fn ui_surface_selectable_text(
+        &mut self,
+        surface_id: &str,
+        revision: u32,
+        slot_key: impl AsRef<str>,
+        text: impl Into<SharedString>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let text = text.into();
+        if text.is_empty() {
+            return div().into_any_element();
+        }
+        let slot_key = slot_key.as_ref();
+        let handle =
+            self.ui_surface_selection_handle(surface_id, revision, slot_key, &text, window, cx);
+        selectable_text_element(
+            SharedString::from(format!("ui-sel:{surface_id}:{slot_key}")),
+            Some(handle),
+            text,
+        )
+    }
+
+    pub(super) fn ui_surface_has_selection(&self, surface_id: &str, cx: &gpui::App) -> bool {
+        self.ui_surface_selection_handles
+            .get(surface_id)
+            .is_some_and(|surface| {
+                surface.entries.values().any(|entry| {
+                    entry.handle.snapshot(cx).is_some() || entry.handle.has_local_selection(cx)
+                })
+            })
+    }
+
+    fn ui_surface_selected_text(
+        &self,
+        surface_id: &str,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> Option<String> {
+        if !TextSelection::has_selection(window, cx)
+            || !self.ui_surface_has_selection(surface_id, cx)
+        {
+            return None;
+        }
+        let text = TextSelection::selected_text(window, cx);
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    fn build_ui_surface_context_menu(
+        &mut self,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut gpui::App,
+        entity: WeakEntity<Self>,
+        context: UiSurfaceMenuContext,
+    ) -> PopupMenu {
+        let surface = &context.resolved.payload;
+        let surface_id = surface.surface_id.to_string();
+        let full_markdown = ui_surface_copy_markdown(surface);
+
+        if let Some(selected) = self.ui_surface_selected_text(&surface_id, window, cx) {
+            let mut menu = self.build_selection_context_menu(
+                menu,
+                entity,
+                SelectionMenuContext {
+                    text: selected,
+                    markdown: None,
+                },
+            );
+            if !full_markdown.trim().is_empty() {
+                let copy_full = full_markdown;
+                menu = menu.separator().item(
+                    PopupMenuItem::new(locale::text(
+                        "Copy Full Content",
+                        "复制完整内容",
+                        "複製完整內容",
+                    ))
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_full.clone()));
+                    }),
+                );
+            }
+            return menu;
+        }
+
+        let origin_label = if surface.origin_label.trim().is_empty() {
+            match surface.mode {
+                UiSurfaceMode::McpApp => {
+                    locale::text("MCP App", "MCP 应用", "MCP 應用").to_string()
+                }
+                UiSurfaceMode::Html => {
+                    locale::text("Agent Canvas", "Agent 画布", "Agent 畫布").to_string()
+                }
+                UiSurfaceMode::Spec => {
+                    locale::text("Agent UI", "Agent 界面", "Agent 介面").to_string()
+                }
+            }
+        } else {
+            surface.origin_label.clone()
+        };
+        let mut header = origin_label;
+        if let Some(timestamp) = context.timestamp_ms {
+            let formatted = format_timeline_hover_time(timestamp, self.resolved_locale());
+            if !formatted.is_empty() {
+                header.push_str(" · ");
+                header.push_str(&formatted);
+            }
+        }
+
+        let mut menu = menu
+            .min_w(px(220.0))
+            .max_w(px(320.0))
+            .item(PopupMenuItem::label(header))
+            .separator();
+
+        if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
+            if !full_markdown.trim().is_empty() {
+                let copy_summary = full_markdown;
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text("Copy Summary", "复制摘要", "複製摘要"))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_summary.clone()));
+                        }),
+                );
+            }
+            if context.row_is_live_view {
+                let copy_html_entity = entity.clone();
+                let copy_html_surface = surface.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text(
+                        "Copy HTML",
+                        "复制 HTML 源码",
+                        "複製 HTML 原始碼",
+                    ))
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        let surface = copy_html_surface.clone();
+                        let _ = copy_html_entity.update(cx, |this, cx| {
+                            this.copy_ui_surface_html_source(surface, cx);
+                        });
+                    }),
+                );
+
+                let quote_entity = entity.clone();
+                let quote_surface = surface.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text(
+                        "Quote in Composer",
+                        "引用到输入框",
+                        "引用到輸入框",
+                    ))
+                    .on_click(move |_, window, cx| {
+                        let surface = quote_surface.clone();
+                        let _ = quote_entity.update(cx, |this, cx| {
+                            this.quote_ui_surface(&surface, window, cx);
+                        });
+                    }),
+                );
+
+                let preview_entity = entity.clone();
+                let preview_surface = surface.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(locale::text(
+                        "Open in Preview",
+                        "在预览中打开",
+                        "在預覽中開啟",
+                    ))
+                    .icon(IconName::ExternalLink)
+                    .on_click(move |_, window, cx| {
+                        let surface = preview_surface.clone();
+                        let _ = preview_entity.update(cx, |this, cx| {
+                            this.open_ui_surface_in_preview(surface, window, cx);
+                        });
+                    }),
+                );
+
+                let ext_entity = entity.clone();
+                let ext_surface = surface.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text("Open External", "外部打开", "外部開啟"))
+                        .icon(IconName::Globe)
+                        .on_click(move |_, _, cx| {
+                            let surface = ext_surface.clone();
+                            let _ = ext_entity.update(cx, |this, cx| {
+                                this.open_ui_surface_external(surface, cx);
+                            });
+                        }),
+                );
+
+                if context.can_export_png {
+                    let png_entity = entity.clone();
+                    let png_surface = surface.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(locale::text("Export PNG", "导出 PNG", "匯出 PNG"))
+                            .icon(IconName::File)
+                            .on_click(move |_, _, cx| {
+                                let surface = png_surface.clone();
+                                let _ = png_entity.update(cx, |this, cx| {
+                                    this.export_ui_surface_png(surface, cx);
+                                });
+                            }),
+                    );
+                }
+
+                let pin_entity = entity.clone();
+                let pin_surface = surface.clone();
+                let is_pinned = surface.pinned;
+                menu = menu.item(
+                    PopupMenuItem::new(if is_pinned {
+                        locale::text("Unpin", "取消置顶", "取消釘選")
+                    } else {
+                        locale::text("Pin to Top", "置顶到会话顶部", "釘選到會話頂部")
+                    })
+                    .icon(if is_pinned {
+                        IconName::StarFill
+                    } else {
+                        IconName::Star
+                    })
+                    .on_click(move |_, _, cx| {
+                        let surface = pin_surface.clone();
+                        let _ = pin_entity.update(cx, |this, cx| {
+                            this.toggle_ui_surface_pin(surface, !is_pinned, cx);
+                        });
+                    }),
+                );
+            }
+            return menu;
+        }
+
+        if !full_markdown.trim().is_empty() {
+            let copy_md = full_markdown.clone();
+            menu = menu.item(
+                PopupMenuItem::new(locale::text("Copy", "复制", "複製"))
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_md.clone()));
+                    }),
+            );
+
+            let plain_text = crate::markdown::plain_text(&full_markdown);
+            if !plain_text.trim().is_empty() && plain_text.trim() != full_markdown.trim() {
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text(
+                        "Copy as Plain Text",
+                        "复制为纯文本",
+                        "複製為純文字",
+                    ))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(plain_text.clone()));
+                    }),
+                );
+            }
+        }
+
+        if let Some(spec) = surface.spec.as_ref()
+            && let Ok(pretty_json) = serde_json::to_string_pretty(spec)
+        {
+            menu = menu.item(
+                PopupMenuItem::new(locale::text("Copy JSON", "复制 JSON", "複製 JSON")).on_click(
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(pretty_json.clone()));
+                    },
+                ),
+            );
+        }
+
+        if context.row_is_live_view {
+            let quote_entity = entity.clone();
+            let quote_surface = surface.clone();
+            menu = menu.item(
+                PopupMenuItem::new(locale::text(
+                    "Quote in Composer",
+                    "引用到输入框",
+                    "引用到輸入框",
+                ))
+                .on_click(move |_, window, cx| {
+                    let surface = quote_surface.clone();
+                    let _ = quote_entity.update(cx, |this, cx| {
+                        this.quote_ui_surface(&surface, window, cx);
+                    });
+                }),
+            );
+        }
+
+        let is_settled = context.resolved.collapsed_by_default();
+        let expanded = self
+            .ui_surface_forms
+            .get(&surface_id)
+            .is_some_and(|form| form.expanded_after_settled);
+        let show_raw_json = self
+            .ui_surface_forms
+            .get(&surface_id)
+            .is_some_and(|form| form.show_raw_json);
+        let can_toggle_json = surface.spec.is_some() && (!is_settled || expanded);
+
+        if context.row_is_live_view || can_toggle_json || is_settled {
+            menu = menu.separator();
+        }
+
+        if context.row_is_live_view {
+            let pin_entity = entity.clone();
+            let pin_surface = surface.clone();
+            let is_pinned = surface.pinned;
+            menu = menu.item(
+                PopupMenuItem::new(if is_pinned {
+                    locale::text("Unpin", "取消置顶", "取消釘選")
+                } else {
+                    locale::text("Pin to Top", "置顶到会话顶部", "釘選到會話頂部")
+                })
+                .icon(if is_pinned {
+                    IconName::StarFill
+                } else {
+                    IconName::Star
+                })
+                .on_click(move |_, _, cx| {
+                    let surface = pin_surface.clone();
+                    let _ = pin_entity.update(cx, |this, cx| {
+                        this.toggle_ui_surface_pin(surface, !is_pinned, cx);
+                    });
+                }),
+            );
+        }
+
+        if can_toggle_json {
+            let toggle_json_entity = entity.clone();
+            let toggle_json_id = surface_id.clone();
+            menu = menu.item(
+                PopupMenuItem::new(if show_raw_json {
+                    locale::text("Show Card", "查看卡片", "查看卡片")
+                } else {
+                    locale::text("Show Raw JSON", "查看 JSON", "查看 JSON")
+                })
+                .on_click(move |_, _, cx| {
+                    let sid = toggle_json_id.clone();
+                    let _ = toggle_json_entity.update(cx, |this, cx| {
+                        let entry = this.ui_surface_forms.entry(sid.clone()).or_default();
+                        entry.show_raw_json = !entry.show_raw_json;
+                        this.invalidate_ui_surface_turn_measurement(&sid);
+                        cx.notify();
+                    });
+                }),
+            );
+        }
+
+        if is_settled {
+            let toggle_expand_entity = entity.clone();
+            let toggle_expand_id = surface_id;
+            menu = menu.item(
+                PopupMenuItem::new(if expanded {
+                    locale::text("Collapse Card", "收起卡片", "收起卡片")
+                } else {
+                    locale::text("Expand Card", "展开卡片", "展開卡片")
+                })
+                .on_click(move |_, _, cx| {
+                    let sid = toggle_expand_id.clone();
+                    let _ = toggle_expand_entity.update(cx, |this, cx| {
+                        let entry = this.ui_surface_forms.entry(sid.clone()).or_default();
+                        entry.expanded_after_settled = !expanded;
+                        this.invalidate_ui_surface_turn_measurement(&sid);
+                        cx.notify();
+                    });
+                }),
+            );
+        }
+
+        menu
     }
 
     pub(super) fn resolved_ui_surfaces_cached(
@@ -1500,12 +2003,15 @@ impl VibexWorkbench {
     fn render_html_ui_surface_card(
         &mut self,
         row: &TimelineRow,
-        surface: UiSurfacePayload,
+        resolved: ResolvedUiSurface,
         latest_timestamp_ms: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let surface = resolved.payload.clone();
         let surface_id = surface.surface_id.to_string();
+        let revision = surface.revision;
+        self.prepare_ui_surface_selection_handles(&surface_id, revision);
         let inline_browser_capable = self
             .code_workbench
             .read(cx)
@@ -1610,6 +2116,43 @@ impl VibexWorkbench {
             }
         };
 
+        let title_el = self.ui_surface_selectable_text(
+            &surface_id,
+            revision,
+            "html-title",
+            surface.title.clone(),
+            window,
+            cx,
+        );
+        let subtitle_el = surface.subtitle.clone().map(|subtitle| {
+            self.ui_surface_selectable_text(
+                &surface_id,
+                revision,
+                "html-subtitle",
+                subtitle,
+                window,
+                cx,
+            )
+        });
+        let summary_excerpt_el =
+            (!expect_inline_canvas && !summary_excerpt.is_empty()).then(|| {
+                self.ui_surface_selectable_text(
+                    &surface_id,
+                    revision,
+                    "html-summary",
+                    summary_excerpt.clone(),
+                    window,
+                    cx,
+                )
+            });
+        let menu_entity = cx.weak_entity();
+        let menu_context = UiSurfaceMenuContext {
+            resolved,
+            timestamp_ms: self.timeline_row_timestamp(row),
+            row_is_live_view: self.timeline.session_id.as_ref() == self.view_session_id.as_ref(),
+            can_export_png,
+        };
+
         let header = h_flex()
             .w_full()
             .min_w_0()
@@ -1646,7 +2189,8 @@ impl VibexWorkbench {
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
-                                    .child(surface.title.clone()),
+                                    .cursor_text()
+                                    .child(title_el),
                             )
                             .when(surface.revision > 1, |this| {
                                 this.child(
@@ -1658,7 +2202,7 @@ impl VibexWorkbench {
                                 )
                             }),
                     )
-                    .when_some(surface.subtitle.clone(), |this, subtitle| {
+                    .when_some(subtitle_el, |this, subtitle| {
                         this.child(
                             div()
                                 .w_full()
@@ -1666,6 +2210,7 @@ impl VibexWorkbench {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
+                                .cursor_text()
                                 .child(subtitle),
                         )
                     }),
@@ -1901,23 +2446,36 @@ impl VibexWorkbench {
             .gap_2p5()
             .child(header)
             .when_some(canvas_block, |this, block| this.child(block))
-            .when(
-                !expect_inline_canvas && !summary_excerpt.is_empty(),
-                |this| {
-                    this.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .overflow_hidden()
-                            .text_xs()
-                            .line_height(relative(1.45))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(summary_excerpt),
-                    )
-                },
-            )
+            .when_some(summary_excerpt_el, |this, summary| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .overflow_hidden()
+                        .text_xs()
+                        .line_height(relative(1.45))
+                        .text_color(cx.theme().muted_foreground)
+                        .cursor_text()
+                        .child(summary),
+                )
+            })
             .child(footer)
+            .context_menu(move |menu, window, cx| {
+                let Some(entity) = menu_entity.upgrade() else {
+                    return menu;
+                };
+                let context = menu_context.clone();
+                entity.update(cx, |this, cx| {
+                    this.build_ui_surface_context_menu(
+                        menu,
+                        window,
+                        cx,
+                        menu_entity.clone(),
+                        context,
+                    )
+                })
+            })
             .into_any_element()
     }
 
@@ -1933,9 +2491,17 @@ impl VibexWorkbench {
         let surface = resolved.payload.clone();
         if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
             let latest_timestamp_ms = self.ui_surface_latest_timestamp_ms(&resolved);
-            return self.render_html_ui_surface_card(row, surface, latest_timestamp_ms, window, cx);
+            return self.render_html_ui_surface_card(
+                row,
+                resolved,
+                latest_timestamp_ms,
+                window,
+                cx,
+            );
         }
         let surface_id = surface.surface_id.to_string();
+        let revision = surface.revision;
+        self.prepare_ui_surface_selection_handles(&surface_id, revision);
         let is_waiting = resolved.is_waiting();
         let is_settled = resolved.collapsed_by_default();
 
@@ -1957,7 +2523,7 @@ impl VibexWorkbench {
             .and_then(|form| form.submit_error.clone());
 
         if is_settled && !expanded_after_settled {
-            return self.render_collapsed_ui_surface_row(row, &resolved, cx);
+            return self.render_collapsed_ui_surface_row(row, &resolved, window, cx);
         }
 
         let border_color = if is_waiting {
@@ -1985,12 +2551,33 @@ impl VibexWorkbench {
             surface.origin_label.clone()
         };
 
-        let copy_markdown = surface.fallback_markdown.clone();
+        let copy_markdown = ui_surface_copy_markdown(&surface);
         let toggle_json_id = surface_id.clone();
         let collapse_id = surface_id.clone();
         let pin_surface = surface.clone();
         let quote_surface = surface.clone();
         let is_pinned = surface.pinned;
+        let title_el = self.ui_surface_selectable_text(
+            &surface_id,
+            revision,
+            "title",
+            surface.title.clone(),
+            window,
+            cx,
+        );
+        let subtitle_el = surface.subtitle.clone().map(|subtitle| {
+            self.ui_surface_selectable_text(&surface_id, revision, "subtitle", subtitle, window, cx)
+        });
+        let submit_error_el = submit_error.map(|err| {
+            self.ui_surface_selectable_text(&surface_id, revision, "submit-error", err, window, cx)
+        });
+        let menu_entity = cx.weak_entity();
+        let menu_context = UiSurfaceMenuContext {
+            resolved: resolved.clone(),
+            timestamp_ms: self.timeline_row_timestamp(row),
+            row_is_live_view: self.timeline.session_id.as_ref() == self.view_session_id.as_ref(),
+            can_export_png: false,
+        };
 
         let header = h_flex()
             .w_full()
@@ -2023,7 +2610,8 @@ impl VibexWorkbench {
                             .text_sm()
                             .font_semibold()
                             .text_color(cx.theme().foreground)
-                            .child(surface.title.clone()),
+                            .cursor_text()
+                            .child(title_el),
                     )
                     .when(
                         is_waiting
@@ -2144,7 +2732,15 @@ impl VibexWorkbench {
                 .spec
                 .as_ref()
                 .and_then(|spec| serde_json::to_string_pretty(spec).ok())
-                .unwrap_or_else(|| surface.fallback_markdown.clone());
+                .unwrap_or_else(|| ui_surface_copy_markdown(&surface));
+            let pretty_el = self.ui_surface_selectable_text(
+                &surface_id,
+                revision,
+                "raw-json",
+                pretty,
+                window,
+                cx,
+            );
             div()
                 .w_full()
                 .min_w_0()
@@ -2158,7 +2754,8 @@ impl VibexWorkbench {
                 .text_xs()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_color(cx.theme().foreground)
-                .child(pretty)
+                .cursor_text()
+                .child(pretty_el)
                 .into_any_element()
         } else if let Some(spec) = &surface.spec {
             self.render_ui_node(
@@ -2170,6 +2767,14 @@ impl VibexWorkbench {
                 cx,
             )
         } else {
+            let fallback_el = self.ui_surface_selectable_text(
+                &surface_id,
+                revision,
+                "fallback-markdown",
+                surface.fallback_markdown.clone(),
+                window,
+                cx,
+            );
             div()
                 .w_full()
                 .min_w_0()
@@ -2178,7 +2783,8 @@ impl VibexWorkbench {
                 .text_sm()
                 .line_height(relative(1.5))
                 .text_color(cx.theme().foreground)
-                .child(surface.fallback_markdown.clone())
+                .cursor_text()
+                .child(fallback_el)
                 .into_any_element()
         };
 
@@ -2275,7 +2881,7 @@ impl VibexWorkbench {
             .bg(card_bg)
             .p_3()
             .child(header)
-            .when_some(surface.subtitle.clone(), |this, subtitle| {
+            .when_some(subtitle_el, |this, subtitle| {
                 this.child(
                     div()
                         .w_full()
@@ -2285,11 +2891,12 @@ impl VibexWorkbench {
                         .text_xs()
                         .line_height(relative(1.45))
                         .text_color(cx.theme().muted_foreground)
+                        .cursor_text()
                         .child(subtitle),
                 )
             })
             .child(body)
-            .when_some(submit_error, |this, err| {
+            .when_some(submit_error_el, |this, err| {
                 this.child(
                     div()
                         .w_full()
@@ -2304,10 +2911,26 @@ impl VibexWorkbench {
                         .py_1p5()
                         .text_xs()
                         .text_color(cx.theme().danger)
+                        .cursor_text()
                         .child(err),
                 )
             })
             .when_some(footer, |this, footer| this.child(footer))
+            .context_menu(move |menu, window, cx| {
+                let Some(entity) = menu_entity.upgrade() else {
+                    return menu;
+                };
+                let context = menu_context.clone();
+                entity.update(cx, |this, cx| {
+                    this.build_ui_surface_context_menu(
+                        menu,
+                        window,
+                        cx,
+                        menu_entity.clone(),
+                        context,
+                    )
+                })
+            })
             .into_any_element()
     }
 
@@ -2315,9 +2938,12 @@ impl VibexWorkbench {
         &mut self,
         row: &TimelineRow,
         resolved: &ResolvedUiSurface,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let surface_id = resolved.payload.surface_id.to_string();
+        let revision = resolved.payload.revision;
+        self.prepare_ui_surface_selection_handles(&surface_id, revision);
         let status_color = match resolved.effective_status {
             UiSurfaceStatus::Settled => cx.theme().success,
             UiSurfaceStatus::Error => cx.theme().danger,
@@ -2330,6 +2956,31 @@ impl VibexWorkbench {
         };
         let summary = resolved.summary_line();
         let expand_id = surface_id.clone();
+        let title_el = self.ui_surface_selectable_text(
+            &surface_id,
+            revision,
+            "collapsed-title",
+            resolved.payload.title.clone(),
+            window,
+            cx,
+        );
+        let summary_el = (!summary.is_empty()).then(|| {
+            self.ui_surface_selectable_text(
+                &surface_id,
+                revision,
+                "collapsed-summary",
+                format!("· {summary}"),
+                window,
+                cx,
+            )
+        });
+        let menu_entity = cx.weak_entity();
+        let menu_context = UiSurfaceMenuContext {
+            resolved: resolved.clone(),
+            timestamp_ms: self.timeline_row_timestamp(row),
+            row_is_live_view: self.timeline.session_id.as_ref() == self.view_session_id.as_ref(),
+            can_export_png: false,
+        };
 
         h_flex()
             .id(row.id.clone())
@@ -2345,7 +2996,10 @@ impl VibexWorkbench {
             .px_2p5()
             .py_1p5()
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if TextSelection::has_selection(window, cx) {
+                    return;
+                }
                 let entry = this.ui_surface_forms.entry(expand_id.clone()).or_default();
                 entry.expanded_after_settled = true;
                 this.invalidate_ui_surface_turn_measurement(&expand_id);
@@ -2375,9 +3029,10 @@ impl VibexWorkbench {
                     .text_sm()
                     .font_medium()
                     .text_color(cx.theme().foreground)
-                    .child(resolved.payload.title.clone()),
+                    .cursor_text()
+                    .child(title_el),
             )
-            .when(!summary.is_empty(), |this| {
+            .when_some(summary_el, |this, summary| {
                 this.child(
                     div()
                         .min_w_0()
@@ -2385,7 +3040,8 @@ impl VibexWorkbench {
                         .truncate()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("· {summary}")),
+                        .cursor_text()
+                        .child(summary),
                 )
             })
             .child(
@@ -2402,6 +3058,21 @@ impl VibexWorkbench {
                     .flex_none()
                     .text_color(cx.theme().muted_foreground),
             )
+            .context_menu(move |menu, window, cx| {
+                let Some(entity) = menu_entity.upgrade() else {
+                    return menu;
+                };
+                let context = menu_context.clone();
+                entity.update(cx, |this, cx| {
+                    this.build_ui_surface_context_menu(
+                        menu,
+                        window,
+                        cx,
+                        menu_entity.clone(),
+                        context,
+                    )
+                })
+            })
             .into_any_element()
     }
 
@@ -2416,6 +3087,8 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let surface_id = surface.surface_id.as_str();
+        let revision = surface.revision;
+        let node_id = node.id.as_str();
         match &node.kind {
             UiNodeKind::Stack {
                 direction,
@@ -2497,6 +3170,24 @@ impl VibexWorkbench {
                 subtitle,
                 children,
             } => {
+                let title_el = self.ui_surface_selectable_text(
+                    surface_id,
+                    revision,
+                    format!("{node_id}:title"),
+                    title.clone(),
+                    window,
+                    cx,
+                );
+                let subtitle_el = subtitle.clone().map(|sub| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:subtitle"),
+                        sub,
+                        window,
+                        cx,
+                    )
+                });
                 let rendered: Vec<AnyElement> = children
                     .iter()
                     .map(|child| {
@@ -2526,9 +3217,10 @@ impl VibexWorkbench {
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
-                                    .child(title.clone()),
+                                    .cursor_text()
+                                    .child(title_el),
                             )
-                            .when_some(subtitle.clone(), |this, sub| {
+                            .when_some(subtitle_el, |this, sub| {
                                 this.child(
                                     div()
                                         .w_full()
@@ -2536,6 +3228,7 @@ impl VibexWorkbench {
                                         .whitespace_normal()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
+                                        .cursor_text()
                                         .child(sub),
                                 )
                             }),
@@ -2554,6 +3247,14 @@ impl VibexWorkbench {
                 emphasis,
                 monospace,
             } => {
+                let text_el = self.ui_surface_selectable_text(
+                    surface_id,
+                    revision,
+                    format!("{node_id}:text"),
+                    text.clone(),
+                    window,
+                    cx,
+                );
                 let color = ui_tone_color(*tone, cx);
                 let mut el = div()
                     .w_full()
@@ -2562,7 +3263,8 @@ impl VibexWorkbench {
                     .overflow_hidden()
                     .text_sm()
                     .line_height(relative(1.5))
-                    .text_color(color);
+                    .text_color(color)
+                    .cursor_text();
                 if *emphasis {
                     el = el.font_semibold();
                 }
@@ -2575,7 +3277,7 @@ impl VibexWorkbench {
                         .py_1()
                         .text_xs();
                 }
-                el.child(text.clone()).into_any_element()
+                el.child(text_el).into_any_element()
             }
             UiNodeKind::Metric {
                 label,
@@ -2583,11 +3285,67 @@ impl VibexWorkbench {
                 delta,
                 tone,
             } => {
+                let label_text = SharedString::from(label.clone());
+                let value_text = SharedString::from(value.clone());
+                let label_handle = (!label_text.is_empty()).then(|| {
+                    self.ui_surface_selection_handle(
+                        surface_id,
+                        revision,
+                        &format!("{node_id}:label"),
+                        &label_text,
+                        window,
+                        cx,
+                    )
+                });
+                let value_handle = (!value_text.is_empty()).then(|| {
+                    self.ui_surface_selection_handle(
+                        surface_id,
+                        revision,
+                        &format!("{node_id}:value"),
+                        &value_text,
+                        window,
+                        cx,
+                    )
+                });
+                let delta_handle = delta.as_deref().and_then(|d| {
+                    let delta_text = SharedString::from(d.to_string());
+                    (!delta_text.is_empty()).then(|| {
+                        self.ui_surface_selection_handle(
+                            surface_id,
+                            revision,
+                            &format!("{node_id}:delta"),
+                            &delta_text,
+                            window,
+                            cx,
+                        )
+                    })
+                });
                 let tone_color = ui_tone_color(*tone, cx);
-                render_metric_card(label, value, delta.as_deref(), tone_color, cx)
-                    .into_any_element()
+                render_metric_card_with_selection(
+                    label,
+                    value,
+                    delta.as_deref(),
+                    tone_color,
+                    Some(MetricSelectionSlots {
+                        id_prefix: format!("{surface_id}:{node_id}"),
+                        label_handle,
+                        value_handle,
+                        delta_handle,
+                    }),
+                    None,
+                    cx,
+                )
+                .into_any_element()
             }
             UiNodeKind::Badge { label, tone } => {
+                let label_el = self.ui_surface_selectable_text(
+                    surface_id,
+                    revision,
+                    format!("{node_id}:badge"),
+                    label.clone(),
+                    window,
+                    cx,
+                );
                 let tone_color = ui_tone_color(*tone, cx);
                 div()
                     .flex_none()
@@ -2601,62 +3359,89 @@ impl VibexWorkbench {
                     .font_medium()
                     .bg(tone_color.opacity(0.14))
                     .text_color(tone_color)
-                    .child(label.clone())
+                    .cursor_text()
+                    .child(label_el)
                     .into_any_element()
             }
-            UiNodeKind::Kv { items } => v_flex()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.7))
-                .bg(cx.theme().background.opacity(0.5))
-                .children(items.iter().enumerate().map(|(idx, item)| {
-                    let value_color = item
-                        .tone
-                        .map(|tone| ui_tone_color(tone, cx))
-                        .unwrap_or_else(|| cx.theme().foreground);
-                    let align_left =
-                        display_text_width(&item.value) > 40 || item.value.contains('\n');
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_start()
-                        .justify_between()
-                        .gap_3()
-                        .px_2p5()
-                        .py_1p5()
-                        .when(idx > 0, |this| {
-                            this.border_t_1()
-                                .border_color(cx.theme().border.opacity(0.5))
-                        })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .max_w(relative(0.42))
-                                .whitespace_normal()
-                                .overflow_hidden()
-                                .text_xs()
-                                .line_height(relative(1.45))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(item.key.clone()),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .whitespace_normal()
-                                .overflow_hidden()
-                                .when(!align_left, |this| this.text_right())
-                                .text_xs()
-                                .line_height(relative(1.45))
-                                .font_medium()
-                                .text_color(value_color)
-                                .child(item.value.clone()),
-                        )
-                }))
-                .into_any_element(),
+            UiNodeKind::Kv { items } => {
+                let rows: Vec<AnyElement> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        let key_el = self.ui_surface_selectable_text(
+                            surface_id,
+                            revision,
+                            format!("{node_id}:kv:{idx}:k"),
+                            item.key.clone(),
+                            window,
+                            cx,
+                        );
+                        let value_el = self.ui_surface_selectable_text(
+                            surface_id,
+                            revision,
+                            format!("{node_id}:kv:{idx}:v"),
+                            item.value.clone(),
+                            window,
+                            cx,
+                        );
+                        let value_color = item
+                            .tone
+                            .map(|tone| ui_tone_color(tone, cx))
+                            .unwrap_or_else(|| cx.theme().foreground);
+                        let align_left =
+                            display_text_width(&item.value) > 40 || item.value.contains('\n');
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .px_2p5()
+                            .py_1p5()
+                            .when(idx > 0, |this| {
+                                this.border_t_1()
+                                    .border_color(cx.theme().border.opacity(0.5))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .max_w(relative(0.42))
+                                    .whitespace_normal()
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .line_height(relative(1.45))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .cursor_text()
+                                    .child(key_el),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .whitespace_normal()
+                                    .overflow_hidden()
+                                    .when(!align_left, |this| this.text_right())
+                                    .text_xs()
+                                    .line_height(relative(1.45))
+                                    .font_medium()
+                                    .text_color(value_color)
+                                    .cursor_text()
+                                    .child(value_el),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.7))
+                    .bg(cx.theme().background.opacity(0.5))
+                    .children(rows)
+                    .into_any_element()
+            }
             UiNodeKind::Table { columns, rows } => {
                 let surface_id_str = surface.surface_id.to_string();
                 let table_node_id = node.id.clone();
@@ -2665,36 +3450,36 @@ impl VibexWorkbench {
                     .get(&surface_id_str)
                     .and_then(|form| form.selected_table_row(&table_node_id));
                 let col_weights = compute_table_column_weights(columns, rows);
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border.opacity(0.75))
-                    .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_start()
-                            .bg(cx.theme().secondary.opacity(0.75))
-                            .px_2p5()
-                            .py_1p5()
-                            .gap_2()
-                            .children(columns.iter().enumerate().map(|(col_idx, col)| {
-                                let weight = col_weights.get(col_idx).copied().unwrap_or(1.0);
-                                flex_column_cell(weight)
-                                    .whitespace_normal()
-                                    .overflow_hidden()
-                                    .text_xs()
-                                    .line_height(relative(1.4))
-                                    .font_semibold()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(col.label.clone())
-                            }))
-                            .child(div().w(px(16.0)).flex_none()),
-                    )
-                    .children(rows.iter().enumerate().map(|(row_idx, row_cells)| {
+                let header_cells: Vec<AnyElement> = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(col_idx, col)| {
+                        let weight = col_weights.get(col_idx).copied().unwrap_or(1.0);
+                        let label_el = self.ui_surface_selectable_text(
+                            &surface_id_str,
+                            revision,
+                            format!("{table_node_id}:th:{col_idx}"),
+                            col.label.clone(),
+                            window,
+                            cx,
+                        );
+                        flex_column_cell(weight)
+                            .whitespace_normal()
+                            .overflow_hidden()
+                            .text_xs()
+                            .line_height(relative(1.4))
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .cursor_text()
+                            .child(label_el)
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let body_rows: Vec<AnyElement> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(row_idx, row_cells)| {
                         let is_selected = selected_row_idx == Some(row_idx);
                         let sid = surface_id_str.clone();
                         let tid = table_node_id.clone();
@@ -2708,6 +3493,254 @@ impl VibexWorkbench {
                             .find(|cell| !cell.trim().is_empty())
                             .cloned()
                             .unwrap_or_default();
+
+                        let rendered_cells: Vec<AnyElement> = columns
+                            .iter()
+                            .enumerate()
+                            .map(|(col_idx, _)| {
+                                let weight = col_weights.get(col_idx).copied().unwrap_or(1.0);
+                                let cell = row_cells.get(col_idx).cloned().unwrap_or_default();
+                                let cell_el = self.ui_surface_selectable_text(
+                                    &surface_id_str,
+                                    revision,
+                                    format!("{table_node_id}:td:{row_idx}:{col_idx}"),
+                                    cell,
+                                    window,
+                                    cx,
+                                );
+                                flex_column_cell(weight)
+                                    .whitespace_normal()
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .line_height(relative(1.45))
+                                    .text_color(cx.theme().foreground)
+                                    .cursor_text()
+                                    .child(cell_el)
+                                    .into_any_element()
+                            })
+                            .collect();
+
+                        let detail_panel = is_selected.then(|| {
+                            let detail_title_el = (!row_detail_title.is_empty()).then(|| {
+                                self.ui_surface_selectable_text(
+                                    &surface_id_str,
+                                    revision,
+                                    format!("{table_node_id}:detail-title:{row_idx}"),
+                                    row_detail_title.clone(),
+                                    window,
+                                    cx,
+                                )
+                            });
+                            let detail_fields: Vec<AnyElement> = columns
+                                .iter()
+                                .enumerate()
+                                .map(|(col_idx, col)| {
+                                    let value = row_cells
+                                        .get(col_idx)
+                                        .map(|s| s.trim())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("—")
+                                        .to_string();
+                                    let col_label_el = self.ui_surface_selectable_text(
+                                        &surface_id_str,
+                                        revision,
+                                        format!("{table_node_id}:detail-k:{row_idx}:{col_idx}"),
+                                        col.label.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    let col_value_el = self.ui_surface_selectable_text(
+                                        &surface_id_str,
+                                        revision,
+                                        format!("{table_node_id}:detail-v:{row_idx}:{col_idx}"),
+                                        value,
+                                        window,
+                                        cx,
+                                    );
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .when(col_idx > 0, |this| {
+                                            this.pt_1p5()
+                                                .border_t_1()
+                                                .border_color(cx.theme().border.opacity(0.45))
+                                        })
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .cursor_text()
+                                                .child(col_label_el),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .overflow_hidden()
+                                                .text_xs()
+                                                .line_height(relative(1.55))
+                                                .text_color(cx.theme().foreground)
+                                                .cursor_text()
+                                                .child(col_value_el),
+                                        )
+                                        .into_any_element()
+                                })
+                                .collect();
+
+                            v_flex()
+                                .id(format!(
+                                    "ui-table-row-detail:{surface_id_str}:{table_node_id}:{row_idx}"
+                                ))
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .border_t_1()
+                                .border_color(cx.theme().primary.opacity(0.25))
+                                .bg(cx.theme().background.opacity(0.85))
+                                .px_3()
+                                .py_2p5()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .rounded(px(4.0))
+                                                        .bg(cx.theme().primary.opacity(0.14))
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(cx.theme().primary)
+                                                        .child(format!(
+                                                            "{} #{}",
+                                                            locale::text(
+                                                                "Details",
+                                                                "详情",
+                                                                "詳情",
+                                                            ),
+                                                            row_idx + 1
+                                                        )),
+                                                )
+                                                .when_some(detail_title_el, |this, title| {
+                                                    this.child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(
+                                                                cx.theme().muted_foreground,
+                                                            )
+                                                            .cursor_text()
+                                                            .child(title),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(format!(
+                                                        "ui-table-row-quote:{surface_id_str}:{table_node_id}:{row_idx}"
+                                                    ))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(locale::text(
+                                                        "Quote row",
+                                                        "引用此行",
+                                                        "引用此行",
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.quote_ui_surface_reference(
+                                                                quote_ref.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(format!(
+                                                        "ui-table-row-copy:{surface_id_str}:{table_node_id}:{row_idx}"
+                                                    ))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Copy)
+                                                    .label(locale::text(
+                                                        "Copy",
+                                                        "复制",
+                                                        "複製",
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |_, _, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    copy_text.clone(),
+                                                                ),
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(format!(
+                                                        "ui-table-row-close:{surface_id_str}:{table_node_id}:{row_idx}"
+                                                    ))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(locale::text(
+                                                        "Collapse",
+                                                        "收起",
+                                                        "收起",
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            let form = this
+                                                                .ui_surface_forms
+                                                                .entry(collapse_sid.clone())
+                                                                .or_default();
+                                                            form.toggle_table_row(
+                                                                collapse_tid.clone(),
+                                                                row_idx,
+                                                            );
+                                                            this.invalidate_ui_surface_turn_measurement(
+                                                                &collapse_sid,
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .children(detail_fields),
+                                )
+                                .into_any_element()
+                        });
 
                         v_flex()
                             .w_full()
@@ -2734,26 +3767,17 @@ impl VibexWorkbench {
                                             style.bg(cx.theme().secondary.opacity(0.42))
                                         })
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if TextSelection::has_selection(window, cx) {
+                                            return;
+                                        }
                                         let form =
                                             this.ui_surface_forms.entry(sid.clone()).or_default();
                                         form.toggle_table_row(tid.clone(), row_idx);
                                         this.invalidate_ui_surface_turn_measurement(&sid);
                                         cx.notify();
                                     }))
-                                    .children(columns.iter().enumerate().map(|(col_idx, _)| {
-                                        let weight =
-                                            col_weights.get(col_idx).copied().unwrap_or(1.0);
-                                        let cell =
-                                            row_cells.get(col_idx).cloned().unwrap_or_default();
-                                        flex_column_cell(weight)
-                                            .whitespace_normal()
-                                            .overflow_hidden()
-                                            .text_xs()
-                                            .line_height(relative(1.45))
-                                            .text_color(cx.theme().foreground)
-                                            .child(cell)
-                                    }))
+                                    .children(rendered_cells)
                                     .child(
                                         div()
                                             .w(px(16.0))
@@ -2776,210 +3800,52 @@ impl VibexWorkbench {
                                             ),
                                     ),
                             )
-                            .when(is_selected, |this| {
-                                this.child(
-                                    v_flex()
-                                        .id(format!(
-                                            "ui-table-row-detail:{surface_id_str}:{table_node_id}:{row_idx}"
-                                        ))
-                                        .w_full()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .border_t_1()
-                                        .border_color(cx.theme().primary.opacity(0.25))
-                                        .bg(cx.theme().background.opacity(0.85))
-                                        .px_3()
-                                        .py_2p5()
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .min_w_0()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    h_flex()
-                                                        .min_w_0()
-                                                        .flex_1()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .child(
-                                                            div()
-                                                                .flex_none()
-                                                                .rounded(px(4.0))
-                                                                .bg(cx.theme().primary.opacity(0.14))
-                                                                .px_1p5()
-                                                                .py(px(1.0))
-                                                                .text_xs()
-                                                                .font_semibold()
-                                                                .text_color(cx.theme().primary)
-                                                                .child(format!(
-                                                                    "{} #{}",
-                                                                    locale::text(
-                                                                        "Details",
-                                                                        "详情",
-                                                                        "詳情",
-                                                                    ),
-                                                                    row_idx + 1
-                                                                )),
-                                                        )
-                                                        .when(
-                                                            !row_detail_title.is_empty(),
-                                                            |this| {
-                                                                this.child(
-                                                                    div()
-                                                                        .min_w_0()
-                                                                        .flex_1()
-                                                                        .truncate()
-                                                                        .text_xs()
-                                                                        .font_medium()
-                                                                        .text_color(
-                                                                            cx.theme()
-                                                                                .muted_foreground,
-                                                                        )
-                                                                        .child(row_detail_title),
-                                                                )
-                                                            },
-                                                        ),
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .flex_none()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(
-                                                            Button::new(format!(
-                                                                "ui-table-row-quote:{surface_id_str}:{table_node_id}:{row_idx}"
-                                                            ))
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .label(locale::text(
-                                                                "Quote row",
-                                                                "引用此行",
-                                                                "引用此行",
-                                                            ))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.quote_ui_surface_reference(
-                                                                        quote_ref.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                        )
-                                                        .child(
-                                                            Button::new(format!(
-                                                                "ui-table-row-copy:{surface_id_str}:{table_node_id}:{row_idx}"
-                                                            ))
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .icon(IconName::Copy)
-                                                            .label(locale::text(
-                                                                "Copy",
-                                                                "复制",
-                                                                "複製",
-                                                            ))
-                                                            .on_click(cx.listener(
-                                                                move |_, _, _, cx| {
-                                                                    cx.write_to_clipboard(
-                                                                        ClipboardItem::new_string(
-                                                                            copy_text.clone(),
-                                                                        ),
-                                                                    );
-                                                                },
-                                                            )),
-                                                        )
-                                                        .child(
-                                                            Button::new(format!(
-                                                                "ui-table-row-close:{surface_id_str}:{table_node_id}:{row_idx}"
-                                                            ))
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .label(locale::text(
-                                                                "Collapse",
-                                                                "收起",
-                                                                "收起",
-                                                            ))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let form = this
-                                                                        .ui_surface_forms
-                                                                        .entry(collapse_sid.clone())
-                                                                        .or_default();
-                                                                    form.toggle_table_row(
-                                                                        collapse_tid.clone(),
-                                                                        row_idx,
-                                                                    );
-                                                                    this.invalidate_ui_surface_turn_measurement(
-                                                                        &collapse_sid,
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .w_full()
-                                                .min_w_0()
-                                                .gap_2()
-                                                .children(columns.iter().enumerate().map(
-                                                    |(col_idx, col)| {
-                                                        let value = row_cells
-                                                            .get(col_idx)
-                                                            .map(|s| s.trim())
-                                                            .filter(|s| !s.is_empty())
-                                                            .unwrap_or("—")
-                                                            .to_string();
-                                                        v_flex()
-                                                            .w_full()
-                                                            .min_w_0()
-                                                            .gap_0p5()
-                                                            .when(col_idx > 0, |this| {
-                                                                this.pt_1p5()
-                                                                    .border_t_1()
-                                                                    .border_color(
-                                                                        cx.theme()
-                                                                            .border
-                                                                            .opacity(0.45),
-                                                                    )
-                                                            })
-                                                            .child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .min_w_0()
-                                                                    .whitespace_normal()
-                                                                    .text_xs()
-                                                                    .font_semibold()
-                                                                    .text_color(
-                                                                        cx.theme().muted_foreground,
-                                                                    )
-                                                                    .child(col.label.clone()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .min_w_0()
-                                                                    .whitespace_normal()
-                                                                    .overflow_hidden()
-                                                                    .text_xs()
-                                                                    .line_height(relative(1.55))
-                                                                    .text_color(
-                                                                        cx.theme().foreground,
-                                                                    )
-                                                                    .child(value),
-                                                            )
-                                                    },
-                                                )),
-                                        ),
-                                )
-                            })
-                    }))
+                            .when_some(detail_panel, |this, panel| this.child(panel))
+                            .into_any_element()
+                    })
+                    .collect();
+
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.75))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_start()
+                            .bg(cx.theme().secondary.opacity(0.75))
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .children(header_cells)
+                            .child(div().w(px(16.0)).flex_none()),
+                    )
+                    .children(body_rows)
                     .into_any_element()
             }
             UiNodeKind::Callout { title, text, tone } => {
+                let heading_el = title.clone().map(|heading| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:title"),
+                        heading,
+                        window,
+                        cx,
+                    )
+                });
+                let body_el = self.ui_surface_selectable_text(
+                    surface_id,
+                    revision,
+                    format!("{node_id}:text"),
+                    text.clone(),
+                    window,
+                    cx,
+                );
                 let tone_color = ui_tone_color(*tone, cx);
                 v_flex()
                     .w_full()
@@ -2993,7 +3859,7 @@ impl VibexWorkbench {
                     .bg(tone_color.opacity(0.08))
                     .px_3()
                     .py_2()
-                    .when_some(title.clone(), |this, heading| {
+                    .when_some(heading_el, |this, heading| {
                         this.child(
                             div()
                                 .w_full()
@@ -3002,6 +3868,7 @@ impl VibexWorkbench {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(tone_color)
+                                .cursor_text()
                                 .child(heading),
                         )
                     })
@@ -3014,7 +3881,8 @@ impl VibexWorkbench {
                             .text_sm()
                             .line_height(relative(1.45))
                             .text_color(cx.theme().foreground)
-                            .child(text.clone()),
+                            .cursor_text()
+                            .child(body_el),
                     )
                     .into_any_element()
             }
@@ -3062,13 +3930,104 @@ impl VibexWorkbench {
                             .map(|f| f.string_value(state_key))
                     })
                     .unwrap_or_default();
+                let label_el = self.render_ui_field_label(
+                    surface_id,
+                    revision,
+                    &format!("{node_id}:label"),
+                    label,
+                    *required,
+                    window,
+                    cx,
+                );
+                let desc_el = description.clone().map(|desc| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:desc"),
+                        desc,
+                        window,
+                        cx,
+                    )
+                });
+                let err_el = field_error.map(|err| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:err"),
+                        err,
+                        window,
+                        cx,
+                    )
+                });
+                let control_el = if interactive {
+                    if let Some(input_entity) = self.ui_surface_inputs.get(&key) {
+                        match input_entity {
+                            UiSurfaceInputEntity::Single(entity) => {
+                                Input::new(entity).small().into_any_element()
+                            }
+                            UiSurfaceInputEntity::Multi(entity) => Textarea::new(entity)
+                                .small()
+                                .w_full()
+                                .h(px(72.0))
+                                .into_any_element(),
+                        }
+                    } else {
+                        let val_el = self.ui_surface_selectable_text(
+                            surface_id,
+                            revision,
+                            format!("{node_id}:value"),
+                            recorded_value,
+                            window,
+                            cx,
+                        );
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .cursor_text()
+                            .child(val_el)
+                            .into_any_element()
+                    }
+                } else {
+                    let display_value = if recorded_value.is_empty() {
+                        "—".to_string()
+                    } else {
+                        recorded_value
+                    };
+                    let val_el = self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:value"),
+                        display_value,
+                        window,
+                        cx,
+                    );
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .overflow_hidden()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .bg(cx.theme().secondary.opacity(0.4))
+                        .px_2p5()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .cursor_text()
+                        .child(val_el)
+                        .into_any_element()
+                };
 
                 v_flex()
                     .w_full()
                     .min_w_0()
                     .gap_1()
-                    .child(render_field_label(label, *required, cx))
-                    .when_some(description.clone(), |this, desc| {
+                    .child(label_el)
+                    .when_some(desc_el, |this, desc| {
                         this.child(
                             div()
                                 .w_full()
@@ -3076,53 +4035,12 @@ impl VibexWorkbench {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
+                                .cursor_text()
                                 .child(desc),
                         )
                     })
-                    .child(if interactive {
-                        if let Some(input_entity) = self.ui_surface_inputs.get(&key) {
-                            match input_entity {
-                                UiSurfaceInputEntity::Single(entity) => {
-                                    Input::new(entity).small().into_any_element()
-                                }
-                                UiSurfaceInputEntity::Multi(entity) => Textarea::new(entity)
-                                    .small()
-                                    .w_full()
-                                    .h(px(72.0))
-                                    .into_any_element(),
-                            }
-                        } else {
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(recorded_value)
-                                .into_any_element()
-                        }
-                    } else {
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .overflow_hidden()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.6))
-                            .bg(cx.theme().secondary.opacity(0.4))
-                            .px_2p5()
-                            .py_1p5()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(if recorded_value.is_empty() {
-                                "—".to_string()
-                            } else {
-                                recorded_value
-                            })
-                            .into_any_element()
-                    })
-                    .when_some(field_error, |this, err| {
+                    .child(control_el)
+                    .when_some(err_el, |this, err| {
                         this.child(
                             div()
                                 .w_full()
@@ -3130,6 +4048,7 @@ impl VibexWorkbench {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().danger)
+                                .cursor_text()
                                 .child(err),
                         )
                     })
@@ -3160,13 +4079,42 @@ impl VibexWorkbench {
                     .and_then(|form| form.field_errors.get(state_key).cloned());
                 let surface_id_owned = surface_id.to_string();
                 let key_owned = state_key.clone();
+                let label_el = self.render_ui_field_label(
+                    surface_id,
+                    revision,
+                    &format!("{node_id}:label"),
+                    label,
+                    *required,
+                    window,
+                    cx,
+                );
+                let desc_el = description.clone().map(|desc| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:desc"),
+                        desc,
+                        window,
+                        cx,
+                    )
+                });
+                let err_el = field_error.map(|err| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:err"),
+                        err,
+                        window,
+                        cx,
+                    )
+                });
 
                 v_flex()
                     .w_full()
                     .min_w_0()
                     .gap_1p5()
-                    .child(render_field_label(label, *required, cx))
-                    .when_some(description.clone(), |this, desc| {
+                    .child(label_el)
+                    .when_some(desc_el, |this, desc| {
                         this.child(
                             div()
                                 .w_full()
@@ -3174,6 +4122,7 @@ impl VibexWorkbench {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
+                                .cursor_text()
                                 .child(desc),
                         )
                     })
@@ -3202,7 +4151,7 @@ impl VibexWorkbench {
                             }))
                         }),
                     ))
-                    .when_some(field_error, |this, err| {
+                    .when_some(err_el, |this, err| {
                         this.child(
                             div()
                                 .w_full()
@@ -3210,6 +4159,7 @@ impl VibexWorkbench {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().danger)
+                                .cursor_text()
                                 .child(err),
                         )
                     })
@@ -3245,13 +4195,42 @@ impl VibexWorkbench {
                     .and_then(|form| form.field_errors.get(state_key).cloned());
                 let surface_id_owned = surface_id.to_string();
                 let key_owned = state_key.clone();
+                let label_el = self.render_ui_field_label(
+                    surface_id,
+                    revision,
+                    &format!("{node_id}:label"),
+                    label,
+                    *required,
+                    window,
+                    cx,
+                );
+                let desc_el = description.clone().map(|desc| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:desc"),
+                        desc,
+                        window,
+                        cx,
+                    )
+                });
+                let err_el = field_error.map(|err| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:err"),
+                        err,
+                        window,
+                        cx,
+                    )
+                });
 
                 v_flex()
                     .w_full()
                     .min_w_0()
                     .gap_1p5()
-                    .child(render_field_label(label, *required, cx))
-                    .when_some(description.clone(), |this, desc| {
+                    .child(label_el)
+                    .when_some(desc_el, |this, desc| {
                         this.child(
                             div()
                                 .w_full()
@@ -3259,6 +4238,7 @@ impl VibexWorkbench {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
+                                .cursor_text()
                                 .child(desc),
                         )
                     })
@@ -3287,7 +4267,7 @@ impl VibexWorkbench {
                             }))
                         }),
                     ))
-                    .when_some(field_error, |this, err| {
+                    .when_some(err_el, |this, err| {
                         this.child(
                             div()
                                 .w_full()
@@ -3295,6 +4275,7 @@ impl VibexWorkbench {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().danger)
+                                .cursor_text()
                                 .child(err),
                         )
                     })
@@ -3424,6 +4405,22 @@ impl VibexWorkbench {
                     UiChartKind::Pie => locale::text("Pie", "饼图", "圓餅圖"),
                 };
                 let unit_suffix = unit.as_deref().unwrap_or("");
+                let chart_title_text = title.clone().unwrap_or_else(|| {
+                    locale::text_filled(
+                        "{kind} Chart",
+                        "{kind}",
+                        "{kind}",
+                        &[("kind", kind_badge.to_string())],
+                    )
+                });
+                let chart_title_el = self.ui_surface_selectable_text(
+                    surface_id,
+                    revision,
+                    format!("{node_id}:title"),
+                    chart_title_text,
+                    window,
+                    cx,
+                );
                 let mut container = v_flex()
                     .w_full()
                     .min_w_0()
@@ -3449,14 +4446,8 @@ impl VibexWorkbench {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
-                                .child(title.clone().unwrap_or_else(|| {
-                                    locale::text_filled(
-                                        "{kind} Chart",
-                                        "{kind}",
-                                        "{kind}",
-                                        &[("kind", kind_badge.to_string())],
-                                    )
-                                })),
+                                .cursor_text()
+                                .child(chart_title_el),
                         )
                         .child(
                             div()
@@ -3489,26 +4480,45 @@ impl VibexWorkbench {
                 }
 
                 if series.len() > 1 || matches!(kind, UiChartKind::Line | UiChartKind::Area) {
-                    container =
-                        container.child(h_flex().w_full().min_w_0().flex_wrap().gap_3().children(
-                            series.iter().map(|s| {
-                                let color = ui_chart_color(s.color_slot, cx);
-                                h_flex()
-                                    .min_w_0()
-                                    .max_w_full()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(div().flex_none().size(px(8.0)).rounded_full().bg(color))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .whitespace_normal()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(s.name.clone()),
-                                    )
-                            }),
-                        ));
+                    let legends: Vec<AnyElement> = series
+                        .iter()
+                        .enumerate()
+                        .map(|(s_idx, s)| {
+                            let name_el = self.ui_surface_selectable_text(
+                                surface_id,
+                                revision,
+                                format!("{node_id}:legend:{s_idx}"),
+                                s.name.clone(),
+                                window,
+                                cx,
+                            );
+                            let color = ui_chart_color(s.color_slot, cx);
+                            h_flex()
+                                .min_w_0()
+                                .max_w_full()
+                                .items_center()
+                                .gap_1()
+                                .child(div().flex_none().size(px(8.0)).rounded_full().bg(color))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .cursor_text()
+                                        .child(name_el),
+                                )
+                                .into_any_element()
+                        })
+                        .collect();
+                    container = container.child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_3()
+                            .children(legends),
+                    );
                 }
 
                 match kind {
@@ -3529,82 +4539,108 @@ impl VibexWorkbench {
                         } else {
                             max_abs
                         };
-                        container =
-                            container.children(labels.iter().enumerate().map(|(idx, lbl)| {
-                                let bars = series.iter().map(|s| {
-                                    let val = s
-                                        .values
-                                        .get(idx)
-                                        .copied()
-                                        .unwrap_or_else(|| UiNumber::new(0.0).unwrap());
-                                    let frac = (val.get().abs() / scale).clamp(0.0, 1.0) as f32;
-                                    let color = ui_chart_color(s.color_slot, cx);
-                                    let track = if has_negative {
-                                        let neg_frac = if val.get() < 0.0 { frac } else { 0.0 };
-                                        let pos_frac = if val.get() > 0.0 { frac } else { 0.0 };
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h(px(10.0))
-                                            .rounded_sm()
-                                            .bg(cx.theme().secondary.opacity(0.65))
-                                            .overflow_hidden()
-                                            .child(
-                                                h_flex()
-                                                    .w(relative(0.5))
-                                                    .h_full()
-                                                    .justify_end()
-                                                    .border_r_1()
-                                                    .border_color(cx.theme().border)
-                                                    .child(
-                                                        div()
-                                                            .w(relative(neg_frac))
-                                                            .h_full()
-                                                            .bg(color.opacity(0.85)),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .w(relative(0.5))
-                                                    .h_full()
-                                                    .justify_start()
-                                                    .child(
-                                                        div()
-                                                            .w(relative(pos_frac))
-                                                            .h_full()
-                                                            .bg(color),
-                                                    ),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h(px(10.0))
-                                            .rounded_sm()
-                                            .bg(cx.theme().secondary.opacity(0.65))
-                                            .overflow_hidden()
-                                            .child(div().w(relative(frac)).h_full().bg(color))
-                                            .into_any_element()
-                                    };
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(track)
-                                        .child(
+                        let bar_groups: Vec<AnyElement> = labels
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, lbl)| {
+                                let lbl_el = self.ui_surface_selectable_text(
+                                    surface_id,
+                                    revision,
+                                    format!("{node_id}:bar-lbl:{idx}"),
+                                    lbl.clone(),
+                                    window,
+                                    cx,
+                                );
+                                let bars: Vec<AnyElement> = series
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(s_idx, s)| {
+                                        let val = s
+                                            .values
+                                            .get(idx)
+                                            .copied()
+                                            .unwrap_or_else(|| UiNumber::new(0.0).unwrap());
+                                        let val_el = self.ui_surface_selectable_text(
+                                            surface_id,
+                                            revision,
+                                            format!("{node_id}:bar-val:{idx}:{s_idx}"),
+                                            format!("{val}{unit_suffix}"),
+                                            window,
+                                            cx,
+                                        );
+                                        let frac = (val.get().abs() / scale).clamp(0.0, 1.0) as f32;
+                                        let color = ui_chart_color(s.color_slot, cx);
+                                        let track = if has_negative {
+                                            let neg_frac = if val.get() < 0.0 { frac } else { 0.0 };
+                                            let pos_frac = if val.get() > 0.0 { frac } else { 0.0 };
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(10.0))
+                                                .rounded_sm()
+                                                .bg(cx.theme().secondary.opacity(0.65))
+                                                .overflow_hidden()
+                                                .child(
+                                                    h_flex()
+                                                        .w(relative(0.5))
+                                                        .h_full()
+                                                        .justify_end()
+                                                        .border_r_1()
+                                                        .border_color(cx.theme().border)
+                                                        .child(
+                                                            div()
+                                                                .w(relative(neg_frac))
+                                                                .h_full()
+                                                                .bg(color.opacity(0.85)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .w(relative(0.5))
+                                                        .h_full()
+                                                        .justify_start()
+                                                        .child(
+                                                            div()
+                                                                .w(relative(pos_frac))
+                                                                .h_full()
+                                                                .bg(color),
+                                                        ),
+                                                )
+                                                .into_any_element()
+                                        } else {
                                             div()
-                                                .flex_none()
-                                                .w(px(72.0))
-                                                .truncate()
-                                                .text_right()
-                                                .text_xs()
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .text_color(cx.theme().foreground)
-                                                .child(format!("{val}{unit_suffix}")),
-                                        )
-                                });
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(10.0))
+                                                .rounded_sm()
+                                                .bg(cx.theme().secondary.opacity(0.65))
+                                                .overflow_hidden()
+                                                .child(div().w(relative(frac)).h_full().bg(color))
+                                                .into_any_element()
+                                        };
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(track)
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .w(px(72.0))
+                                                    .truncate()
+                                                    .text_right()
+                                                    .text_xs()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_color(cx.theme().foreground)
+                                                    .cursor_text()
+                                                    .child(val_el),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .collect();
                                 v_flex()
                                     .w_full()
                                     .min_w_0()
@@ -3616,10 +4652,14 @@ impl VibexWorkbench {
                                             .whitespace_normal()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(lbl.clone()),
+                                            .cursor_text()
+                                            .child(lbl_el),
                                     )
                                     .children(bars)
-                            }));
+                                    .into_any_element()
+                            })
+                            .collect();
+                        container = container.children(bar_groups);
                     }
                     UiChartKind::Line | UiChartKind::Area => {
                         let mut min_v = f64::INFINITY;
@@ -3643,55 +4683,108 @@ impl VibexWorkbench {
                         let primary = &series[0];
                         let primary_color = ui_chart_color(primary.color_slot, cx);
                         let plot_h = 84.0_f32;
-                        let columns = labels.iter().enumerate().map(|(idx, lbl)| {
-                            let val = primary
-                                .values
-                                .get(idx)
-                                .copied()
-                                .unwrap_or_else(|| UiNumber::new(min_v).unwrap());
-                            let norm = ((val.get() - min_v) / span).clamp(0.0, 1.0) as f32;
-                            let bar_h = (norm * (plot_h - 10.0)).max(2.0);
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(plot_h))
-                                        .flex()
-                                        .flex_col()
-                                        .justify_end()
-                                        .items_center()
-                                        .border_b_1()
-                                        .border_color(cx.theme().border.opacity(0.6))
-                                        .child(div().size(px(6.0)).rounded_full().bg(primary_color))
-                                        .child(
-                                            div()
-                                                .w(if is_area {
-                                                    relative(0.75)
-                                                } else {
-                                                    relative(0.16)
-                                                })
-                                                .h(px(bar_h))
-                                                .bg(if is_area {
-                                                    primary_color.opacity(0.28)
-                                                } else {
-                                                    primary_color.opacity(0.55)
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .truncate()
-                                        .text_center()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(lbl.clone()),
-                                )
-                        });
+                        let min_text = locale::text_filled(
+                            "Min: {value}",
+                            "最小值：{value}",
+                            "最小值：{value}",
+                            &[(
+                                "value",
+                                format!("{}{unit_suffix}", UiNumber::new(min_v).unwrap()),
+                            )],
+                        );
+                        let max_text = locale::text_filled(
+                            "Max: {value}",
+                            "最大值：{value}",
+                            "最大值：{value}",
+                            &[(
+                                "value",
+                                format!("{}{unit_suffix}", UiNumber::new(max_v).unwrap()),
+                            )],
+                        );
+                        let min_el = self.ui_surface_selectable_text(
+                            surface_id,
+                            revision,
+                            format!("{node_id}:min"),
+                            min_text,
+                            window,
+                            cx,
+                        );
+                        let max_el = self.ui_surface_selectable_text(
+                            surface_id,
+                            revision,
+                            format!("{node_id}:max"),
+                            max_text,
+                            window,
+                            cx,
+                        );
+                        let columns: Vec<AnyElement> = labels
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, lbl)| {
+                                let lbl_el = self.ui_surface_selectable_text(
+                                    surface_id,
+                                    revision,
+                                    format!("{node_id}:x:{idx}"),
+                                    lbl.clone(),
+                                    window,
+                                    cx,
+                                );
+                                let val = primary
+                                    .values
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or_else(|| UiNumber::new(min_v).unwrap());
+                                let norm = ((val.get() - min_v) / span).clamp(0.0, 1.0) as f32;
+                                let bar_h = (norm * (plot_h - 10.0)).max(2.0);
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(plot_h))
+                                            .flex()
+                                            .flex_col()
+                                            .justify_end()
+                                            .items_center()
+                                            .border_b_1()
+                                            .border_color(cx.theme().border.opacity(0.6))
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(primary_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(if is_area {
+                                                        relative(0.75)
+                                                    } else {
+                                                        relative(0.16)
+                                                    })
+                                                    .h(px(bar_h))
+                                                    .bg(if is_area {
+                                                        primary_color.opacity(0.28)
+                                                    } else {
+                                                        primary_color.opacity(0.55)
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .cursor_text()
+                                            .child(lbl_el),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
                         container = container
                             .child(
                                 h_flex()
@@ -3702,30 +4795,8 @@ impl VibexWorkbench {
                                     .gap_2()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(locale::text_filled(
-                                        "Min: {value}",
-                                        "最小值：{value}",
-                                        "最小值：{value}",
-                                        &[(
-                                            "value",
-                                            format!(
-                                                "{}{unit_suffix}",
-                                                UiNumber::new(min_v).unwrap()
-                                            ),
-                                        )],
-                                    ))
-                                    .child(locale::text_filled(
-                                        "Max: {value}",
-                                        "最大值：{value}",
-                                        "最大值：{value}",
-                                        &[(
-                                            "value",
-                                            format!(
-                                                "{}{unit_suffix}",
-                                                UiNumber::new(max_v).unwrap()
-                                            ),
-                                        )],
-                                    )),
+                                    .child(div().cursor_text().child(min_el))
+                                    .child(div().cursor_text().child(max_el)),
                             )
                             .child(h_flex().w_full().min_w_0().gap_1().children(columns));
                     }
@@ -3761,8 +4832,10 @@ impl VibexWorkbench {
                                     div().w(relative(frac)).h_full().bg(color)
                                 })),
                         );
-                        container =
-                            container.children(labels.iter().enumerate().map(|(idx, lbl)| {
+                        let pie_rows: Vec<AnyElement> = labels
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, lbl)| {
                                 let val = primary
                                     .values
                                     .get(idx)
@@ -3773,6 +4846,22 @@ impl VibexWorkbench {
                                 } else {
                                     (val.get().max(0.0) / total) * 100.0
                                 };
+                                let lbl_el = self.ui_surface_selectable_text(
+                                    surface_id,
+                                    revision,
+                                    format!("{node_id}:pie-lbl:{idx}"),
+                                    lbl.clone(),
+                                    window,
+                                    cx,
+                                );
+                                let val_el = self.ui_surface_selectable_text(
+                                    surface_id,
+                                    revision,
+                                    format!("{node_id}:pie-val:{idx}"),
+                                    format!("{val}{unit_suffix} ({pct:.1}%)"),
+                                    window,
+                                    cx,
+                                );
                                 let color = ui_chart_color(((idx % 6) + 1) as u8, cx);
                                 h_flex()
                                     .w_full()
@@ -3800,7 +4889,8 @@ impl VibexWorkbench {
                                                     .whitespace_normal()
                                                     .text_xs()
                                                     .text_color(cx.theme().foreground)
-                                                    .child(lbl.clone()),
+                                                    .cursor_text()
+                                                    .child(lbl_el),
                                             ),
                                     )
                                     .child(
@@ -3809,9 +4899,13 @@ impl VibexWorkbench {
                                             .text_xs()
                                             .font_family(cx.theme().mono_font_family.clone())
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(format!("{val}{unit_suffix} ({pct:.1}%)")),
+                                            .cursor_text()
+                                            .child(val_el),
                                     )
-                            }));
+                                    .into_any_element()
+                            })
+                            .collect();
+                        container = container.children(pie_rows);
                     }
                 }
                 container.into_any_element()
@@ -3826,6 +4920,25 @@ impl VibexWorkbench {
                 let frac = (value.get() / max.get()).clamp(0.0, 1.0) as f32;
                 let pct = (frac * 100.0).round() as u32;
                 let readout = display_value.clone().unwrap_or_else(|| format!("{pct}%"));
+                let label_text = label
+                    .clone()
+                    .unwrap_or_else(|| locale::text("Progress", "进度", "進度").to_string());
+                let label_el = self.ui_surface_selectable_text(
+                    surface_id,
+                    revision,
+                    format!("{node_id}:label"),
+                    label_text,
+                    window,
+                    cx,
+                );
+                let readout_el = self.ui_surface_selectable_text(
+                    surface_id,
+                    revision,
+                    format!("{node_id}:readout"),
+                    readout,
+                    window,
+                    cx,
+                );
                 let fill_color = ui_tone_color(*tone, cx);
                 v_flex()
                     .w_full()
@@ -3846,9 +4959,8 @@ impl VibexWorkbench {
                                     .text_xs()
                                     .font_medium()
                                     .text_color(cx.theme().foreground)
-                                    .child(label.clone().unwrap_or_else(|| {
-                                        locale::text("Progress", "进度", "進度").to_string()
-                                    })),
+                                    .cursor_text()
+                                    .child(label_el),
                             )
                             .child(
                                 div()
@@ -3856,7 +4968,8 @@ impl VibexWorkbench {
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(readout),
+                                    .cursor_text()
+                                    .child(readout_el),
                             ),
                     )
                     .child(
@@ -3875,6 +4988,16 @@ impl VibexWorkbench {
             } => {
                 let header_text = title.clone().or_else(|| path.clone());
                 let open_path = path.clone();
+                let header_el = header_text.map(|header| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:header"),
+                        header,
+                        window,
+                        cx,
+                    )
+                });
                 let mut container = v_flex()
                     .w_full()
                     .min_w_0()
@@ -3883,7 +5006,7 @@ impl VibexWorkbench {
                     .border_color(cx.theme().border.opacity(0.75))
                     .bg(cx.theme().background.opacity(0.7))
                     .overflow_hidden();
-                if let Some(header) = header_text {
+                if let Some(header) = header_el {
                     let mut bar = h_flex()
                         .w_full()
                         .min_w_0()
@@ -3904,6 +5027,7 @@ impl VibexWorkbench {
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .font_medium()
                                 .text_color(cx.theme().foreground)
+                                .cursor_text()
                                 .child(header),
                         );
                     if let Some(target_path) = open_path {
@@ -3920,28 +5044,47 @@ impl VibexWorkbench {
                     }
                     container = container.child(bar);
                 }
-                let lines = diff.lines().take(120).map(|line| {
-                    let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
-                        (cx.theme().success.opacity(0.14), cx.theme().success)
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        (cx.theme().danger.opacity(0.14), cx.theme().danger)
-                    } else if line.starts_with("@@") {
-                        (cx.theme().info.opacity(0.12), cx.theme().info)
-                    } else {
-                        (gpui::transparent_black(), cx.theme().foreground)
-                    };
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .px_2p5()
-                        .py(px(1.0))
-                        .bg(bg)
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .text_color(fg)
-                        .child(line.to_string())
-                });
+                let lines: Vec<AnyElement> = diff
+                    .lines()
+                    .take(120)
+                    .enumerate()
+                    .map(|(line_idx, line)| {
+                        let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+                            (cx.theme().success.opacity(0.14), cx.theme().success)
+                        } else if line.starts_with('-') && !line.starts_with("---") {
+                            (cx.theme().danger.opacity(0.14), cx.theme().danger)
+                        } else if line.starts_with("@@") {
+                            (cx.theme().info.opacity(0.12), cx.theme().info)
+                        } else {
+                            (gpui::transparent_black(), cx.theme().foreground)
+                        };
+                        let line_child: AnyElement = if line.is_empty() {
+                            div().child(" ").into_any_element()
+                        } else {
+                            self.ui_surface_selectable_text(
+                                surface_id,
+                                revision,
+                                format!("{node_id}:line:{line_idx}"),
+                                line.to_string(),
+                                window,
+                                cx,
+                            )
+                        };
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .px_2p5()
+                            .py(px(1.0))
+                            .bg(bg)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(fg)
+                            .cursor_text()
+                            .child(line_child)
+                            .into_any_element()
+                    })
+                    .collect();
                 container.children(lines).into_any_element()
             }
             UiNodeKind::Slider {
@@ -3971,6 +5114,33 @@ impl VibexWorkbench {
                 let current_display = UiNumber::new(current)
                     .map(|n| format!("{n}{suffix}"))
                     .unwrap_or_else(|| format!("{current}{suffix}"));
+                let label_el = self.render_ui_field_label(
+                    surface_id,
+                    revision,
+                    &format!("{node_id}:label"),
+                    label,
+                    false,
+                    window,
+                    cx,
+                );
+                let val_el = self.ui_surface_selectable_text(
+                    surface_id,
+                    revision,
+                    format!("{node_id}:val"),
+                    current_display,
+                    window,
+                    cx,
+                );
+                let desc_el = description.clone().map(|desc| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:desc"),
+                        desc,
+                        window,
+                        cx,
+                    )
+                });
                 let min_v = min.get();
                 let max_v = max.get();
                 let step_v = step.get();
@@ -3995,12 +5165,7 @@ impl VibexWorkbench {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(render_field_label(label, false, cx)),
-                            )
+                            .child(div().min_w_0().flex_1().child(label_el))
                             .child(
                                 div()
                                     .flex_none()
@@ -4008,10 +5173,11 @@ impl VibexWorkbench {
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .font_semibold()
                                     .text_color(cx.theme().info)
-                                    .child(current_display),
+                                    .cursor_text()
+                                    .child(val_el),
                             ),
                     )
-                    .when_some(description.clone(), |this, desc| {
+                    .when_some(desc_el, |this, desc| {
                         this.child(
                             div()
                                 .w_full()
@@ -4019,6 +5185,7 @@ impl VibexWorkbench {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
+                                .cursor_text()
                                 .child(desc),
                         )
                     })
@@ -4138,6 +5305,25 @@ impl VibexWorkbench {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(*default)
                 };
+                let label_el = self.render_ui_field_label(
+                    surface_id,
+                    revision,
+                    &format!("{node_id}:label"),
+                    label,
+                    false,
+                    window,
+                    cx,
+                );
+                let desc_el = description.clone().map(|desc| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:desc"),
+                        desc,
+                        window,
+                        cx,
+                    )
+                });
                 let sid = surface_id.to_string();
                 let sk = state_key.clone();
                 let next_val = !checked;
@@ -4173,8 +5359,8 @@ impl VibexWorkbench {
                             .min_w_0()
                             .flex_1()
                             .gap_0p5()
-                            .child(render_field_label(label, false, cx))
-                            .when_some(description.clone(), |this, desc| {
+                            .child(label_el)
+                            .when_some(desc_el, |this, desc| {
                                 this.child(
                                     div()
                                         .w_full()
@@ -4182,6 +5368,7 @@ impl VibexWorkbench {
                                         .whitespace_normal()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
+                                        .cursor_text()
                                         .child(desc),
                                 )
                             }),
@@ -4233,13 +5420,190 @@ impl VibexWorkbench {
                 let sid_inc = surface_id.to_string();
                 let sk_inc = state_key.clone();
                 let key_inc = key.clone();
+                let label_el = self.render_ui_field_label(
+                    surface_id,
+                    revision,
+                    &format!("{node_id}:label"),
+                    label,
+                    *required,
+                    window,
+                    cx,
+                );
+                let desc_el = description.clone().map(|desc| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:desc"),
+                        desc,
+                        window,
+                        cx,
+                    )
+                });
+                let err_el = field_error.map(|err| {
+                    self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:err"),
+                        err,
+                        window,
+                        cx,
+                    )
+                });
+                let control_el = if interactive {
+                    let input_slot = if let Some(UiSurfaceInputEntity::Single(entity)) =
+                        self.ui_surface_inputs.get(&key)
+                    {
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(Input::new(entity).small())
+                            .into_any_element()
+                    } else {
+                        let fallback_el = self.ui_surface_selectable_text(
+                            surface_id,
+                            revision,
+                            format!("{node_id}:value"),
+                            recorded_value.clone(),
+                            window,
+                            cx,
+                        );
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .cursor_text()
+                            .child(fallback_el)
+                            .into_any_element()
+                    };
+                    let unit_el = suffix.map(|unit_lbl| {
+                        self.ui_surface_selectable_text(
+                            surface_id,
+                            revision,
+                            format!("{node_id}:unit"),
+                            unit_lbl,
+                            window,
+                            cx,
+                        )
+                    });
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new(format!("ui-surface-num-dec:{surface_id}:{state_key}"))
+                                .small()
+                                .secondary()
+                                .label("-")
+                                .disabled(self.agent_action_pending)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let mut next = current_num - step_v;
+                                    if let Some(lo) = min_v {
+                                        next = next.max(lo);
+                                    }
+                                    if let Some(hi) = max_v {
+                                        next = next.min(hi);
+                                    }
+                                    let formatted = UiNumber::new(next)
+                                        .map(|n| n.to_string())
+                                        .unwrap_or_default();
+                                    let form =
+                                        this.ui_surface_forms.entry(sid_dec.clone()).or_default();
+                                    form.set_number(sk_dec.clone(), next);
+                                    if let Some(UiSurfaceInputEntity::Single(entity)) =
+                                        this.ui_surface_inputs.get(&key_dec)
+                                    {
+                                        entity.update(cx, |state, cx| {
+                                            state.set_value(formatted, window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(input_slot)
+                        .child(
+                            Button::new(format!("ui-surface-num-inc:{surface_id}:{state_key}"))
+                                .small()
+                                .secondary()
+                                .label("+")
+                                .disabled(self.agent_action_pending)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let mut next = current_num + step_v;
+                                    if let Some(lo) = min_v {
+                                        next = next.max(lo);
+                                    }
+                                    if let Some(hi) = max_v {
+                                        next = next.min(hi);
+                                    }
+                                    let formatted = UiNumber::new(next)
+                                        .map(|n| n.to_string())
+                                        .unwrap_or_default();
+                                    let form =
+                                        this.ui_surface_forms.entry(sid_inc.clone()).or_default();
+                                    form.set_number(sk_inc.clone(), next);
+                                    if let Some(UiSurfaceInputEntity::Single(entity)) =
+                                        this.ui_surface_inputs.get(&key_inc)
+                                    {
+                                        entity.update(cx, |state, cx| {
+                                            state.set_value(formatted, window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when_some(unit_el, |this, unit_lbl| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .cursor_text()
+                                    .child(unit_lbl),
+                            )
+                        })
+                        .into_any_element()
+                } else {
+                    let display_value = if recorded_value.is_empty() {
+                        "—".to_string()
+                    } else if let Some(unit_lbl) = suffix {
+                        format!("{recorded_value} {unit_lbl}")
+                    } else {
+                        recorded_value
+                    };
+                    let val_el = self.ui_surface_selectable_text(
+                        surface_id,
+                        revision,
+                        format!("{node_id}:value"),
+                        display_value,
+                        window,
+                        cx,
+                    );
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .overflow_hidden()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .bg(cx.theme().secondary.opacity(0.4))
+                        .px_2p5()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .cursor_text()
+                        .child(val_el)
+                        .into_any_element()
+                };
 
                 v_flex()
                     .w_full()
                     .min_w_0()
                     .gap_1()
-                    .child(render_field_label(label, *required, cx))
-                    .when_some(description.clone(), |this, desc| {
+                    .child(label_el)
+                    .when_some(desc_el, |this, desc| {
                         this.child(
                             div()
                                 .w_full()
@@ -4247,133 +5611,12 @@ impl VibexWorkbench {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
+                                .cursor_text()
                                 .child(desc),
                         )
                     })
-                    .child(if interactive {
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                Button::new(format!("ui-surface-num-dec:{surface_id}:{state_key}"))
-                                    .small()
-                                    .secondary()
-                                    .label("-")
-                                    .disabled(self.agent_action_pending)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let mut next = current_num - step_v;
-                                        if let Some(lo) = min_v {
-                                            next = next.max(lo);
-                                        }
-                                        if let Some(hi) = max_v {
-                                            next = next.min(hi);
-                                        }
-                                        let formatted = UiNumber::new(next)
-                                            .map(|n| n.to_string())
-                                            .unwrap_or_default();
-                                        let form = this
-                                            .ui_surface_forms
-                                            .entry(sid_dec.clone())
-                                            .or_default();
-                                        form.set_number(sk_dec.clone(), next);
-                                        if let Some(UiSurfaceInputEntity::Single(entity)) =
-                                            this.ui_surface_inputs.get(&key_dec)
-                                        {
-                                            entity.update(cx, |state, cx| {
-                                                state.set_value(formatted, window, cx);
-                                            });
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                if let Some(UiSurfaceInputEntity::Single(entity)) =
-                                    self.ui_surface_inputs.get(&key)
-                                {
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(Input::new(entity).small())
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .whitespace_normal()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(recorded_value.clone())
-                                        .into_any_element()
-                                },
-                            )
-                            .child(
-                                Button::new(format!("ui-surface-num-inc:{surface_id}:{state_key}"))
-                                    .small()
-                                    .secondary()
-                                    .label("+")
-                                    .disabled(self.agent_action_pending)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let mut next = current_num + step_v;
-                                        if let Some(lo) = min_v {
-                                            next = next.max(lo);
-                                        }
-                                        if let Some(hi) = max_v {
-                                            next = next.min(hi);
-                                        }
-                                        let formatted = UiNumber::new(next)
-                                            .map(|n| n.to_string())
-                                            .unwrap_or_default();
-                                        let form = this
-                                            .ui_surface_forms
-                                            .entry(sid_inc.clone())
-                                            .or_default();
-                                        form.set_number(sk_inc.clone(), next);
-                                        if let Some(UiSurfaceInputEntity::Single(entity)) =
-                                            this.ui_surface_inputs.get(&key_inc)
-                                        {
-                                            entity.update(cx, |state, cx| {
-                                                state.set_value(formatted, window, cx);
-                                            });
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .when_some(suffix, |this, unit_lbl| {
-                                this.child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(unit_lbl),
-                                )
-                            })
-                            .into_any_element()
-                    } else {
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .overflow_hidden()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.6))
-                            .bg(cx.theme().secondary.opacity(0.4))
-                            .px_2p5()
-                            .py_1p5()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(if recorded_value.is_empty() {
-                                "—".to_string()
-                            } else if let Some(unit_lbl) = suffix {
-                                format!("{recorded_value} {unit_lbl}")
-                            } else {
-                                recorded_value
-                            })
-                            .into_any_element()
-                    })
-                    .when_some(field_error, |this, err| {
+                    .child(control_el)
+                    .when_some(err_el, |this, err| {
                         this.child(
                             div()
                                 .w_full()
@@ -4381,6 +5624,7 @@ impl VibexWorkbench {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().danger)
+                                .cursor_text()
                                 .child(err),
                         )
                     })
@@ -4388,6 +5632,59 @@ impl VibexWorkbench {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_ui_field_label(
+        &mut self,
+        surface_id: &str,
+        revision: u32,
+        slot_key: &str,
+        label: &str,
+        required: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label_el = self.ui_surface_selectable_text(
+            surface_id,
+            revision,
+            slot_key,
+            label.to_string(),
+            window,
+            cx,
+        );
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(cx.theme().foreground)
+                    .cursor_text()
+                    .child(label_el),
+            )
+            .when(required, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child("*"),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+struct MetricSelectionSlots {
+    id_prefix: String,
+    label_handle: Option<TextSelectionHandle>,
+    value_handle: Option<TextSelectionHandle>,
+    delta_handle: Option<TextSelectionHandle>,
 }
 
 fn effective_grid_columns(requested: u8, available_width_px: Option<f32>) -> usize {
@@ -4399,16 +5696,7 @@ fn effective_grid_columns(requested: u8, available_width_px: Option<f32>) -> usi
     requested.min(max_fit)
 }
 
-fn render_metric_card(
-    label: &str,
-    value: &str,
-    delta: Option<&str>,
-    tone_color: gpui::Hsla,
-    cx: &gpui::App,
-) -> gpui::Div {
-    render_metric_card_with_debug_prefix(label, value, delta, tone_color, None, cx)
-}
-
+#[cfg(test)]
 fn render_metric_card_with_debug_prefix(
     label: &str,
     value: &str,
@@ -4417,6 +5705,42 @@ fn render_metric_card_with_debug_prefix(
     debug_prefix: Option<&str>,
     cx: &gpui::App,
 ) -> gpui::Div {
+    render_metric_card_with_selection(label, value, delta, tone_color, None, debug_prefix, cx)
+}
+
+fn render_metric_card_with_selection(
+    label: &str,
+    value: &str,
+    delta: Option<&str>,
+    tone_color: gpui::Hsla,
+    selection: Option<MetricSelectionSlots>,
+    debug_prefix: Option<&str>,
+    cx: &gpui::App,
+) -> gpui::Div {
+    let (id_prefix, label_handle, value_handle, delta_handle) = match selection {
+        Some(slots) => (
+            slots.id_prefix,
+            slots.label_handle,
+            slots.value_handle,
+            slots.delta_handle,
+        ),
+        None => (
+            format!("metric-test:{}", debug_prefix.unwrap_or("metric")),
+            None,
+            None,
+            None,
+        ),
+    };
+    let label_text = selectable_text_element(
+        SharedString::from(format!("ui-sel:{id_prefix}:label")),
+        label_handle,
+        SharedString::from(label.to_string()),
+    );
+    let value_text = selectable_text_element(
+        SharedString::from(format!("ui-sel:{id_prefix}:value")),
+        value_handle,
+        SharedString::from(value.to_string()),
+    );
     let label_el = {
         let el = div()
             .w_full()
@@ -4425,7 +5749,8 @@ fn render_metric_card_with_debug_prefix(
             .text_xs()
             .line_height(relative(1.4))
             .text_color(cx.theme().muted_foreground)
-            .child(SharedString::from(label.to_string()));
+            .cursor_text()
+            .child(label_text);
         if let Some(prefix) = debug_prefix {
             let selector = format!("{prefix}-label");
             el.debug_selector(move || selector.clone())
@@ -4442,7 +5767,8 @@ fn render_metric_card_with_debug_prefix(
             .line_height(relative(1.25))
             .font_semibold()
             .text_color(cx.theme().foreground)
-            .child(SharedString::from(value.to_string()));
+            .cursor_text()
+            .child(value_text);
         if let Some(prefix) = debug_prefix {
             let selector = format!("{prefix}-value");
             el.debug_selector(move || selector.clone())
@@ -4473,6 +5799,11 @@ fn render_metric_card_with_debug_prefix(
                 .gap_y_0p5()
                 .child(value_el)
                 .when_some(delta, |this, delta_text| {
+                    let delta_child = selectable_text_element(
+                        SharedString::from(format!("ui-sel:{id_prefix}:delta")),
+                        delta_handle,
+                        SharedString::from(delta_text.to_string()),
+                    );
                     let delta_el = div()
                         .min_w_0()
                         .max_w_full()
@@ -4481,7 +5812,8 @@ fn render_metric_card_with_debug_prefix(
                         .line_height(relative(1.4))
                         .font_medium()
                         .text_color(tone_color)
-                        .child(SharedString::from(delta_text.to_string()));
+                        .cursor_text()
+                        .child(delta_child);
                     let delta_el = if let Some(prefix) = debug_prefix {
                         let selector = format!("{prefix}-delta");
                         delta_el.debug_selector(move || selector.clone())
@@ -4562,33 +5894,6 @@ fn ui_tone_color(tone: UiSemanticTone, cx: &Context<VibexWorkbench>) -> gpui::Hs
         UiSemanticTone::Warning => cx.theme().warning,
         UiSemanticTone::Danger => cx.theme().danger,
     }
-}
-
-fn render_field_label(label: &str, required: bool, cx: &Context<VibexWorkbench>) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_1()
-        .child(
-            div()
-                .min_w_0()
-                .whitespace_normal()
-                .text_xs()
-                .font_medium()
-                .text_color(cx.theme().foreground)
-                .child(SharedString::from(label.to_string())),
-        )
-        .when(required, |this| {
-            this.child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child("*"),
-            )
-        })
-        .into_any_element()
 }
 
 fn format_json_value(value: &serde_json::Value) -> String {
@@ -4980,5 +6285,404 @@ mod tests {
             standalone_delta.left() >= standalone_val.right() - px(0.5),
             "short value + delta should stay on the same row: val={standalone_val:?}, delta={standalone_delta:?}"
         );
+    }
+
+    #[test]
+    fn ui_surface_copy_markdown_falls_back_to_spec_and_title() {
+        let surface_id = vibex_core::UiSurfaceId::new();
+        let spec = UiSpecDocument {
+            version: 1,
+            root: UiNode {
+                id: "body".to_string(),
+                kind: UiNodeKind::Text {
+                    text: "Rendered body content".to_string(),
+                    tone: UiSemanticTone::Neutral,
+                    emphasis: false,
+                    monospace: false,
+                },
+            },
+        };
+        let with_markdown = UiSurfacePayload {
+            surface_id: surface_id.clone(),
+            revision: 1,
+            mode: UiSurfaceMode::Spec,
+            interaction: UiInteractionMode::Passive,
+            status: UiSurfaceStatus::Active,
+            title: "Card Title".to_string(),
+            subtitle: Some("Card Subtitle".to_string()),
+            origin_label: "Agent UI".to_string(),
+            fallback_markdown: "Explicit markdown".to_string(),
+            spec: Some(spec.clone()),
+            html_meta: None,
+            pinned: false,
+        };
+        assert_eq!(
+            ui_surface_copy_markdown(&with_markdown),
+            "Explicit markdown"
+        );
+
+        let mut from_spec = with_markdown.clone();
+        from_spec.fallback_markdown.clear();
+        let rendered = ui_surface_copy_markdown(&from_spec);
+        assert!(
+            rendered.contains("Card Title") && rendered.contains("Rendered body content"),
+            "empty fallback_markdown should render from spec, got: {rendered:?}"
+        );
+
+        let mut title_only = from_spec;
+        title_only.spec = None;
+        assert_eq!(
+            ui_surface_copy_markdown(&title_only),
+            "Card Title\nCard Subtitle"
+        );
+    }
+
+    #[gpui::test]
+    fn agent_ui_card_supports_pointer_selection_table_drag_guard_and_context_menu(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Modifiers, MouseButton, point};
+        use gpui_base::Root;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use vibex_core::{
+            TimelineItem, TimelineItemId, TimelineItemKind, TimelinePayloadDepth,
+            TimelineRedactionState, TimelineSource, UiSurfaceId, VibexSessionId,
+        };
+        use vibex_desktop_model::{DesktopUiStateV1, LocaleMode, timeline_rows};
+
+        struct AgentUiCardHost {
+            workbench: Entity<VibexWorkbench>,
+            primary_row: TimelineRow,
+            secondary_row: TimelineRow,
+        }
+
+        impl gpui::Render for AgentUiCardHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let primary_card = self.workbench.update(cx, |this, cx| {
+                    this.render_ui_surface_card(&self.primary_row, window, cx)
+                });
+                let secondary_card = self.workbench.update(cx, |this, cx| {
+                    this.render_ui_surface_card(&self.secondary_row, window, cx)
+                });
+                v_flex()
+                    .w(px(720.0))
+                    .gap_4()
+                    .p_4()
+                    .child(
+                        div()
+                            .id("primary-agent-ui-host")
+                            .debug_selector(|| "primary-agent-ui-host".into())
+                            .w_full()
+                            .child(primary_card),
+                    )
+                    .child(
+                        div()
+                            .id("secondary-agent-ui-host")
+                            .debug_selector(|| "secondary-agent-ui-host".into())
+                            .w_full()
+                            .child(secondary_card),
+                    )
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let session_id = VibexSessionId::parse("session_agent_ui_selection_test").unwrap();
+        let primary_id = UiSurfaceId::new();
+        let secondary_id = UiSurfaceId::new();
+
+        let primary_spec = UiSpecDocument {
+            version: 1,
+            root: UiNode {
+                id: "root".to_string(),
+                kind: UiNodeKind::Stack {
+                    direction: UiStackDirection::Vertical,
+                    gap: UiGap::Sm,
+                    children: vec![
+                        UiNode {
+                            id: "summary".to_string(),
+                            kind: UiNodeKind::Text {
+                                text: "alpha beta gamma delta epsilon".to_string(),
+                                tone: UiSemanticTone::Neutral,
+                                emphasis: false,
+                                monospace: false,
+                            },
+                        },
+                        UiNode {
+                            id: "tbl".to_string(),
+                            kind: UiNodeKind::Table {
+                                columns: vec![
+                                    UiTableColumn {
+                                        key: "service".to_string(),
+                                        label: "Service".to_string(),
+                                    },
+                                    UiTableColumn {
+                                        key: "detail".to_string(),
+                                        label: "Detail".to_string(),
+                                    },
+                                ],
+                                rows: vec![vec![
+                                    "gateway".to_string(),
+                                    "selectable table cell content".to_string(),
+                                ]],
+                            },
+                        },
+                    ],
+                },
+            },
+        };
+        let primary_payload = UiSurfacePayload {
+            surface_id: primary_id.clone(),
+            revision: 1,
+            mode: UiSurfaceMode::Spec,
+            interaction: UiInteractionMode::Passive,
+            status: UiSurfaceStatus::Active,
+            title: "Deployment Report".to_string(),
+            subtitle: None,
+            origin_label: "Agent UI".to_string(),
+            fallback_markdown: "Deployment Report\nalpha beta gamma delta epsilon".to_string(),
+            spec: Some(primary_spec),
+            html_meta: None,
+            pinned: false,
+        };
+        let secondary_payload = UiSurfacePayload {
+            surface_id: secondary_id.clone(),
+            revision: 1,
+            mode: UiSurfaceMode::Spec,
+            interaction: UiInteractionMode::Passive,
+            status: UiSurfaceStatus::Active,
+            title: "Other Card".to_string(),
+            subtitle: None,
+            origin_label: "Agent UI".to_string(),
+            fallback_markdown: "Other Card body".to_string(),
+            spec: Some(UiSpecDocument {
+                version: 1,
+                root: UiNode {
+                    id: "other_body".to_string(),
+                    kind: UiNodeKind::Text {
+                        text: "other card content".to_string(),
+                        tone: UiSemanticTone::Neutral,
+                        emphasis: false,
+                        monospace: false,
+                    },
+                },
+            }),
+            html_meta: None,
+            pinned: false,
+        };
+
+        let items = vec![
+            TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: session_id.clone(),
+                sequence: 1,
+                timestamp_ms: 1_700_000_001_000,
+                kind: TimelineItemKind::UiSurface,
+                source: TimelineSource::Agent,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: TimelinePayloadDepth::Detail,
+                payload: TimelinePayload::UiSurface(primary_payload.clone()),
+            },
+            TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: session_id.clone(),
+                sequence: 2,
+                timestamp_ms: 1_700_000_002_000,
+                kind: TimelineItemKind::UiSurface,
+                source: TimelineSource::Agent,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: TimelinePayloadDepth::Detail,
+                payload: TimelinePayload::UiSurface(secondary_payload),
+            },
+        ];
+        let rows = timeline_rows(&items);
+        let primary_row = rows
+            .iter()
+            .find(|r| r.id == format!("ui-surface:{primary_id}"))
+            .expect("primary ui surface row")
+            .clone();
+        let secondary_row = rows
+            .iter()
+            .find(|r| r.id == format!("ui-surface:{secondary_id}"))
+            .expect("secondary ui surface row")
+            .clone();
+
+        let workbench_slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> =
+            Rc::new(RefCell::new(None));
+        let stored_slot = workbench_slot.clone();
+        let init_items = items.clone();
+        let init_session = session_id.clone();
+        let init_primary = primary_row.clone();
+        let init_secondary = secondary_row.clone();
+
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench = cx.new(|cx| {
+                let mut wb = VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+                wb.selected_session_id = Some(init_session.clone());
+                wb.view_session_id = Some(init_session.clone());
+                wb.timeline.session_id = Some(init_session);
+                wb.timeline.items = init_items;
+                wb.timeline.revision = 1;
+                wb
+            });
+            *stored_slot.borrow_mut() = Some(workbench.clone());
+            let host = cx.new(|_| AgentUiCardHost {
+                workbench,
+                primary_row: init_primary,
+                secondary_row: init_secondary,
+            });
+            Root::new(host, window, cx)
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let workbench = workbench_slot.borrow().clone().expect("workbench created");
+        let card_bounds = cx
+            .debug_bounds("primary-agent-ui-host")
+            .expect("primary card bounds");
+
+        // 1. Drag across the primary card body into the second table cell to select text.
+        let drag_start = point(card_bounds.left() + px(14.0), card_bounds.top() + px(48.0));
+        let drag_end = point(
+            card_bounds.right() - px(52.0),
+            card_bounds.bottom() - px(28.0),
+        );
+        cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let selected = cx.update(TextSelection::selected_text);
+        assert!(
+            selected.contains("alpha") && selected.contains("selectable table cell content"),
+            "dragging across Agent UI card must select text across nodes and table cells, got {selected:?}"
+        );
+
+        // 2. Selection ownership is isolated to the selected card.
+        cx.update(|window, cx| {
+            assert!(
+                workbench
+                    .read(cx)
+                    .ui_surface_has_selection(primary_id.as_str(), cx),
+                "primary card must report active selection"
+            );
+            assert!(
+                !workbench
+                    .read(cx)
+                    .ui_surface_has_selection(secondary_id.as_str(), cx),
+                "unrelated card must not report active selection"
+            );
+            assert!(
+                workbench
+                    .update(cx, |wb, cx| {
+                        wb.ui_surface_selected_text(primary_id.as_str(), window, cx)
+                    })
+                    .is_some(),
+                "primary card selected_text should be available for context menu"
+            );
+            assert!(
+                workbench
+                    .update(cx, |wb, cx| {
+                        wb.ui_surface_selected_text(secondary_id.as_str(), window, cx)
+                    })
+                    .is_none(),
+                "unrelated card selected_text must be None"
+            );
+            // Dragging across the table row must not have toggled row expansion.
+            let expanded_row = workbench
+                .read(cx)
+                .ui_surface_forms
+                .get(primary_id.as_str())
+                .and_then(|form| form.selected_table_row("tbl"));
+            assert_eq!(
+                expanded_row, None,
+                "drag-selecting across a table row must not toggle row expansion"
+            );
+        });
+
+        // 3. Right-click keeps selection intact and builds non-empty context menus both with and without selection.
+        cx.simulate_mouse_down(drag_end, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(drag_end, MouseButton::Right, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                TextSelection::has_selection(window, cx),
+                "right-clicking an Agent UI card must preserve the active selection"
+            );
+            let resolved = ResolvedUiSurface {
+                payload: primary_payload.clone(),
+                effective_status: UiSurfaceStatus::Active,
+                action: None,
+                latest_sequence: 1,
+            };
+            let menu_ctx = UiSurfaceMenuContext {
+                resolved,
+                timestamp_ms: Some(1_700_000_001_000),
+                row_is_live_view: true,
+                can_export_png: false,
+            };
+            let weak = workbench.downgrade();
+            let menu_with_sel = PopupMenu::build(window, cx, |menu, window, cx| {
+                workbench.update(cx, |this, cx| {
+                    this.build_ui_surface_context_menu(
+                        menu,
+                        window,
+                        cx,
+                        weak.clone(),
+                        menu_ctx.clone(),
+                    )
+                })
+            });
+            assert!(
+                !menu_with_sel.read(cx).is_empty(),
+                "selection context menu on Agent UI card must have items"
+            );
+
+            TextSelection::clear(window, cx);
+            let menu_without_sel = PopupMenu::build(window, cx, |menu, window, cx| {
+                workbench.update(cx, |this, cx| {
+                    this.build_ui_surface_context_menu(menu, window, cx, weak, menu_ctx)
+                })
+            });
+            assert!(
+                !menu_without_sel.read(cx).is_empty(),
+                "card context menu on Agent UI card must have items"
+            );
+        });
+
+        // 4. Plain click on the table row (with no drag) still toggles row expansion.
+        let table_row_click = point(
+            card_bounds.left() + px(28.0),
+            card_bounds.bottom() - px(24.0),
+        );
+        cx.simulate_mouse_down(table_row_click, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(table_row_click, MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let expanded_row = workbench
+                .read(cx)
+                .ui_surface_forms
+                .get(primary_id.as_str())
+                .and_then(|form| form.selected_table_row("tbl"));
+            assert_eq!(
+                expanded_row,
+                Some(0),
+                "plain click on an Agent UI table row must still expand row details"
+            );
+        });
     }
 }
