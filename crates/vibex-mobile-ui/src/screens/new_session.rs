@@ -1155,7 +1155,7 @@ pub fn creation_mode_switcher(
         .child(when(room_available, move || {
             mode_segment(
                 "new-creation-mode-group",
-                icon!("boxes"),
+                icon!("group"),
                 move || SharedString::from(copy::text("Group", "群聊", "群聊")),
                 room_available,
                 move || effective_mode() == NewSessionMode::Group,

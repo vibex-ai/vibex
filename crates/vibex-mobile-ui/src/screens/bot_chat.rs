@@ -957,7 +957,7 @@ pub fn bot_sidebar_filter_sheet(
                                         .child(scope_row(
                                             "mobile-bot-filter-scope-rooms",
                                             BotSidebarScopeFilter::RoomsOnly,
-                                            icon!("boxes"),
+                                            icon!("group"),
                                             copy::text(
                                                 "Group chats only",
                                                 "仅 Bot 群聊",
@@ -4655,7 +4655,7 @@ pub fn bot_sidebar_full_section(
                                             on_new_room();
                                         })
                                         .child(
-                                            svg(icon!("boxes"))
+                                            svg(icon!("group"))
                                                 .size(px(14.0))
                                                 .text_color(theme::text_secondary),
                                         )

@@ -1779,7 +1779,7 @@ fn details_tab(host: BotActivityHost, items_expanded: Signal<bool>) -> impl Into
                 let on_open_room = on_open_room.clone();
                 detail_card()
                     .child(card_header_row(
-                        icon!("boxes"),
+                        icon!("group"),
                         copy::text("Rooms", "群聊与协同", "群聊與協同"),
                         None,
                     ))

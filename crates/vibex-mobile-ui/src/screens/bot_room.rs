@@ -250,7 +250,7 @@ pub(crate) fn render_bot_room_avatar(
             .justify_center()
             .bg(theme::tint(theme::primary()))
             .child(
-                svg(icon!("boxes"))
+                svg(icon!("group"))
                     .size(px(icon_size))
                     .text_color(theme::primary),
             )
@@ -1042,7 +1042,7 @@ pub fn bot_room_page(
                                                 .items_center()
                                                 .justify_center()
                                                 .child(
-                                                    svg(icon!("boxes"))
+                                                    svg(icon!("group"))
                                                         .size(px(12.0))
                                                         .text_color(theme::primary),
                                                 )
