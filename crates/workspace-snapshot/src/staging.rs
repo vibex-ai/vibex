@@ -42,11 +42,9 @@ impl StagingRepo {
         // Record the live owning PID before initializing the bare repo so a
         // concurrent sweep with `Duration::ZERO` never deletes an in-flight
         // staging repository.
-        fs::create_dir_all(&repo.path)
-            .map_err(|error| io_error("snapshot_staging_failed", &repo.path, &error))?;
+        create_private_dir(&repo.path)?;
         let owner_pid = repo.path.join(STAGING_OWNER_PID_FILE);
-        fs::write(&owner_pid, format!("{}\n", std::process::id()))
-            .map_err(|error| io_error("snapshot_staging_failed", &owner_pid, &error))?;
+        write_private_new_file(&owner_pid, format!("{}\n", std::process::id()).as_bytes())?;
         // The alternates only resolve when both stores use one object format.
         let mut init: Vec<std::ffi::OsString> = vec!["init".into(), "--bare".into(), "-q".into()];
         if let Some(flag) = object_format.init_flag() {
@@ -59,8 +57,7 @@ impl StagingRepo {
             .map_err(|error| io_error("snapshot_staging_failed", &info, &error))?;
         let alternates = info.join("alternates");
         let source = source_objects.to_string_lossy().replace('\\', "/");
-        fs::write(&alternates, format!("{source}\n"))
-            .map_err(|error| io_error("snapshot_staging_failed", &alternates, &error))?;
+        write_private_new_file(&alternates, format!("{source}\n").as_bytes())?;
         Ok(repo)
     }
 
@@ -81,6 +78,56 @@ impl Drop for StagingRepo {
     fn drop(&mut self) {
         let _ = remove_tree(&self.path);
     }
+}
+
+fn create_private_dir(path: &Path) -> VibexResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(path)
+            .map_err(|error| io_error("snapshot_staging_failed", path, &error))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|error| io_error("snapshot_staging_failed", path, &error))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path).map_err(|error| io_error("snapshot_staging_failed", path, &error))?;
+    }
+    Ok(())
+}
+
+fn write_private_new_file(path: &Path, bytes: &[u8]) -> VibexResult<()> {
+    use std::io::Write as _;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| io_error("snapshot_staging_failed", path, &error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(io_error("snapshot_staging_failed", path, &error));
+        }
+    }
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(io_error("snapshot_staging_failed", path, &error));
+    }
+    Ok(())
 }
 
 /// Deletes leftover staging repositories (from a crash) under
@@ -296,5 +343,47 @@ mod tests {
 
         drop(active);
         assert!(!active_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_repo_enforces_0700_dir_and_0600_create_new_metadata_files() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_objects = temp.path().join("source-objects");
+        fs::create_dir_all(&source_objects).unwrap();
+
+        let staging =
+            StagingRepo::create(temp.path(), "priv-1", &source_objects, ObjectFormat::Sha1)
+                .expect("create private staging repo");
+
+        let dir_mode = fs::metadata(staging.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "staging repo directory must be 0700");
+
+        let owner_pid = staging.path().join(STAGING_OWNER_PID_FILE);
+        let owner_mode = fs::metadata(&owner_pid).unwrap().permissions().mode() & 0o777;
+        assert_eq!(owner_mode, 0o600, "vibex-owner.pid must be 0600");
+
+        let alternates = staging
+            .path()
+            .join("objects")
+            .join("info")
+            .join("alternates");
+        let alternates_mode = fs::metadata(&alternates).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            alternates_mode, 0o600,
+            "objects/info/alternates must be 0600"
+        );
+
+        // `write_private_new_file` must refuse to overwrite an existing file or follow a symlink.
+        let victim = temp.path().join("victim.txt");
+        fs::write(&victim, "untouched").unwrap();
+        let link = temp.path().join("symlink-target");
+        symlink(&victim, &link).unwrap();
+        let err = write_private_new_file(&link, b"overwritten")
+            .expect_err("create_new(true) must reject existing symlinks");
+        assert_eq!(err.code, "snapshot_staging_failed");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
     }
 }

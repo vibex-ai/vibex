@@ -1399,6 +1399,7 @@ fn storage_io(code: &'static str) -> impl Fn(std::io::Error) -> VibexError {
 
 pub(crate) fn hidden_git_command() -> Command {
     let mut command = Command::new("git");
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
     command.stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -1668,6 +1669,27 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hidden_git_command_sanitizes_inherited_appimage_environment() {
+        let source = include_str!("lib.rs");
+        let body = source
+            .split("pub(crate) fn hidden_git_command()")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn run_git_command").next())
+            .expect("hidden_git_command body");
+        assert!(
+            body.contains(
+                "vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command)"
+            ),
+            "hidden_git_command must sanitize inherited AppImage environment"
+        );
+        let output = hidden_git_command()
+            .arg("--version")
+            .output()
+            .expect("spawn git --version");
+        assert!(output.status.success());
     }
 
     fn temp_db_path(name: &str) -> PathBuf {

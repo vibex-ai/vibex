@@ -270,6 +270,10 @@ pub fn detect_installations() -> Vec<BrowserInstallation> {
 #[cfg(not(windows))]
 const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Maximum stdout bytes retained in memory from a browser `--version` probe.
+#[cfg(not(windows))]
+const MAX_VERSION_PROBE_STDOUT_BYTES: usize = 64 * 1024;
+
 /// Reads the browser's reported version, tolerating every failure mode.
 ///
 /// A version probe must never block startup or fail detection, so a browser
@@ -296,45 +300,98 @@ fn parse_cli_version_output(text: &str) -> Option<String> {
     (!fallback.is_empty()).then(|| fallback.to_string())
 }
 
-/// The probe itself, with the deadline injectable so a test can prove that a
-/// browser which never exits is killed and reported as unknown rather than
-/// waited on.
 #[cfg(not(windows))]
-fn probe_version_within(executable: &Path, timeout: std::time::Duration) -> Option<String> {
-    use std::io::Read;
-
+fn build_version_probe_command(executable: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(executable);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
     command
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Place the probe child in its own process group (`pgid == child.id()`)
+        // so timeout termination kills shell-wrapper grandchildren as well.
+        command.process_group(0);
+    }
     crate::process::detach_from_controlling_terminal(&mut command);
+    command
+}
+
+#[cfg(not(windows))]
+fn kill_and_reap_probe_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = libc::pid_t::try_from(child.id())
+            && pgid > 1
+        {
+            // SAFETY: `child` was placed in its own process group
+            // (`pgid == child.id()`) via `CommandExt::process_group(0)` and has
+            // not been reaped yet, so `-pgid` targets only this probe group and
+            // `pgid > 1` guarantees we never signal our own group (`0`) or all
+            // processes (`-1`).
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The probe itself, with the deadline injectable so a test can prove that a
+/// browser which never exits is killed and reported as unknown rather than
+/// waited on.
+#[cfg(not(windows))]
+fn probe_version_within(executable: &Path, timeout: std::time::Duration) -> Option<String> {
+    use std::io::Read as _;
+
+    let mut command = build_version_probe_command(executable);
     let mut child = command.spawn().ok()?;
+    let stdout_reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let _ = (&mut stdout)
+                .take(MAX_VERSION_PROBE_STDOUT_BYTES as u64)
+                .read_to_end(&mut captured);
+            // Drain any remaining bytes so verbose browser wrappers writing
+            // >64 KiB never deadlock on a full pipe or exit with SIGPIPE.
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+            captured
+        })
+    });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_reap_probe_child(&mut child);
+                    if let Some(reader) = stdout_reader {
+                        let _ = reader.join();
+                    }
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap_probe_child(&mut child);
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
                 return None;
             }
         }
     };
+    let bytes = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
     if !status.success() {
         return None;
     }
-    let mut text = String::new();
-    child.stdout.take()?.read_to_string(&mut text).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
     parse_cli_version_output(&text)
 }
 
@@ -517,6 +574,139 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
             "the probe waited for the browser instead of killing it"
+        );
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_is_dead_or_zombie(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks process existence without delivering a signal.
+        if unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+                Ok(stat) => {
+                    if stat
+                        .rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.chars().next())
+                        .is_some_and(|state| matches!(state, 'Z' | 'X'))
+                    {
+                        return true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_version_within_drains_large_stdout_without_deadlocking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let executable = directory.path().join("verbose-browser");
+        // Emits the version banner followed by >150 KiB (>128 KiB and larger
+        // than the default 64 KiB Linux pipe buffer).
+        let script = "\
+#!/bin/sh
+printf 'Google Chrome 136.0.7103.92\\n'
+chunk='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+chunk=\"$chunk$chunk$chunk$chunk$chunk$chunk$chunk$chunk\"
+i=0
+while [ \"$i\" -lt 300 ]; do
+    printf '%s\\n' \"$chunk\"
+    i=$((i + 1))
+done
+";
+        std::fs::write(&executable, script).expect("write");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+
+        let started = std::time::Instant::now();
+        let version = probe_version_within(&executable, std::time::Duration::from_secs(5));
+        assert_eq!(version.as_deref(), Some("136.0.7103.92"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "probe_version_within stalled on >128 KiB stdout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_version_within_kills_wrapper_grandchildren_on_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let executable = directory.path().join("wrapper-browser");
+        let pid_file = directory.path().join("grandchild.pid");
+        let pid_tmp = directory.path().join("grandchild.pid.tmp");
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\nprintf '%s\\n' \"$!\" > '{}'\nmv '{}' '{}'\nwait\n",
+            pid_tmp.display(),
+            pid_tmp.display(),
+            pid_file.display()
+        );
+        std::fs::write(&executable, script).expect("write");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            probe_version_within(&executable, std::time::Duration::from_millis(350)),
+            None
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "probe_version_within waited for hanging wrapper/grandchild"
+        );
+
+        let raw_pid = std::fs::read_to_string(&pid_file)
+            .expect("wrapper script should have recorded grandchild pid before timeout");
+        let grandchild_pid: libc::pid_t = raw_pid
+            .trim()
+            .parse()
+            .expect("valid numeric grandchild pid");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut dead = false;
+        while std::time::Instant::now() < deadline {
+            if unix_pid_is_dead_or_zombie(grandchild_pid) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !dead {
+            // SAFETY: clean up leaked test grandchild before failing the assertion.
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            dead,
+            "wrapper grandchild pid {grandchild_pid} survived probe_version_within timeout"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn probe_version_within_sanitizes_inherited_appimage_environment() {
+        let source = include_str!("discovery.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("discovery.rs test module boundary");
+        assert!(
+            production.contains(
+                "vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command)"
+            ),
+            "probe_version_within must sanitize inherited AppImage environment"
         );
     }
 

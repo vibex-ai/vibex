@@ -4,8 +4,11 @@
 //! fingerprint (Git HEAD, PR state, overdue open items). When the fingerprint
 //! is unchanged since the previous run, the routine is skipped at zero token cost.
 
+use std::ffi::OsStr;
+use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vibex_core::{BotItem, BotItemStatus};
@@ -112,8 +115,24 @@ pub fn evaluate_precheck(
     }
 }
 
+const GIT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_GIT_HEAD_STDOUT_BYTES: usize = 4 * 1024;
+
 fn read_git_head(repo_path: &Path) -> Option<String> {
-    let mut command = Command::new("git");
+    read_git_head_within(repo_path, GIT_HEAD_TIMEOUT)
+}
+
+fn read_git_head_within(repo_path: &Path, timeout: Duration) -> Option<String> {
+    read_git_head_with_program_within(OsStr::new("git"), repo_path, timeout)
+}
+
+fn read_git_head_with_program_within(
+    program: &OsStr,
+    repo_path: &Path,
+    timeout: Duration,
+) -> Option<String> {
+    let mut command = Command::new(program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
     command
         .arg("-C")
         .arg(repo_path)
@@ -122,14 +141,53 @@ fn read_git_head(repo_path: &Path) -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     vibex_core::process_environment::apply_windows_no_window(&mut command);
-    let child =
+    let mut child =
         vibex_core::process_environment::spawn_std_command_with_parent_death_signal(command)
             .ok()?;
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
+    let stdout_reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let _ = (&mut stdout)
+                .take(MAX_GIT_HEAD_STDOUT_BYTES as u64)
+                .read_to_end(&mut captured);
+            // Drain any remaining bytes so unexpected verbose output never
+            // deadlocks on a full pipe before the child exits.
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+            captured
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = stdout_reader {
+                        let _ = reader.join();
+                    }
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
+                return None;
+            }
+        }
+    };
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
         return None;
     }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let sha = String::from_utf8_lossy(&stdout).trim().to_string();
     if sha.is_empty() { None } else { Some(sha) }
 }
 
@@ -191,8 +249,129 @@ mod tests {
             .split("#[cfg(test)]\nmod tests")
             .next()
             .expect("precheck.rs test module boundary");
+        assert!(production.contains("sanitize_inherited_appimage_environment"));
         assert!(production.contains("apply_windows_no_window"));
         assert!(production.contains("spawn_std_command_with_parent_death_signal"));
         assert!(!production.contains(".output()"));
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "vibex-bot-precheck-{label}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_git_head_reads_real_temporary_git_repo_head() {
+        let dir = TempDirGuard::new("real-head");
+        let run_git = |args: &[&str]| {
+            let mut command = Command::new("git");
+            vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+            let status = command
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed with {status:?}");
+        };
+
+        run_git(&["init", "-q"]);
+        std::fs::write(dir.path().join("README.md"), "hello\n").expect("write fixture file");
+        run_git(&["add", "README.md"]);
+        run_git(&[
+            "-c",
+            "user.name=Vibex Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "initial commit",
+        ]);
+
+        let head = read_git_head(dir.path()).expect("read_git_head should return commit SHA");
+        assert!(
+            (head.len() == 40 || head.len() == 64)
+                && head.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "expected hex commit SHA, got {head:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_git_head_within_returns_none_promptly_on_timeout() {
+        let dir = TempDirGuard::new("timeout");
+        std::fs::create_dir_all(dir.path().join(".git/objects")).expect("mkdir objects");
+        std::fs::create_dir_all(dir.path().join(".git/refs")).expect("mkdir refs");
+        // A FIFO at `.git/HEAD` with no writer blocks `git rev-parse HEAD` in
+        // `open()` until killed, testing the real `git` invocation path cleanly.
+        let fifo_status = Command::new("mkfifo")
+            .arg(dir.path().join(".git/HEAD"))
+            .status()
+            .expect("spawn mkfifo");
+        assert!(fifo_status.success(), "mkfifo failed: {fifo_status:?}");
+
+        let started = Instant::now();
+        assert_eq!(
+            read_git_head_within(dir.path(), Duration::from_millis(150)),
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "read_git_head_within did not abort promptly on timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_git_head_caps_stdout_at_4_kib_without_deadlocking() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDirGuard::new("cap-stdout");
+        let script = dir.path().join("noisy-git.sh");
+        let body = "\
+#!/bin/sh
+chunk='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+chunk=\"$chunk$chunk$chunk$chunk\"
+i=0
+while [ \"$i\" -lt 320 ]; do
+    printf '%s' \"$chunk\"
+    i=$((i + 1))
+done
+";
+        std::fs::write(&script, body).expect("write noisy script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+
+        let output = read_git_head_with_program_within(
+            script.as_os_str(),
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .expect("bounded stdout read should succeed");
+        assert_eq!(output.len(), MAX_GIT_HEAD_STDOUT_BYTES);
     }
 }

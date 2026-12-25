@@ -59,6 +59,7 @@ impl Git {
 
     fn command<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> Command {
         let mut command = Command::new("git");
+        vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
@@ -350,5 +351,38 @@ mod tests {
         assert!(!ObjectFormat::Sha1.is_oid(&"a".repeat(64)));
         assert!(ObjectFormat::Sha256.is_oid(&"a".repeat(64)));
         assert!(!ObjectFormat::Sha256.is_oid(&"a".repeat(40)));
+    }
+
+    #[test]
+    fn git_command_sanitizes_appimage_env_before_caller_overrides() {
+        let source = include_str!("git.rs");
+        let body = source
+            .split("fn command<S: AsRef<std::ffi::OsStr>>")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    /// Runs git").next())
+            .expect("Git::command body");
+        let sanitize_pos = body
+            .find("sanitize_inherited_appimage_environment(&mut command)")
+            .expect("Git::command must sanitize AppImage env");
+        let envs_pos = body
+            .find("for (key, value) in &self.envs")
+            .expect("Git::command must apply self.envs");
+        assert!(
+            sanitize_pos < envs_pos,
+            "AppImage sanitization must run before caller env overrides"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let command = Git::new(temp.path(), "test_error")
+            .env("APPDIR", "/custom/override")
+            .command(&["--version"]);
+        let envs: Vec<_> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+        assert!(envs.contains(&(
+            OsString::from("APPDIR"),
+            Some(OsString::from("/custom/override"))
+        )));
     }
 }
