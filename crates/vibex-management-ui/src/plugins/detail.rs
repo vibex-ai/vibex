@@ -411,8 +411,8 @@ fn render_identity_plate(
             } else {
                 icons::trash()
             }),
-            any_busy,
             false,
+            any_busy,
             30.0,
             theme,
             move || {
@@ -465,11 +465,10 @@ fn render_identity_plate(
             30.0,
             theme,
             move || {
-                bridge.send(ManagementCommand::InstallPlugin {
+                bridge.send(ManagementCommand::RequestPluginInstall {
                     plugin_id: Some(pid.clone()),
                     version: None,
                     source_uri: None,
-                    approved_permissions: Vec::new(),
                     apply_theme: false,
                 })
             },
@@ -1467,11 +1466,10 @@ fn render_versions_tab(
                     26.0,
                     theme,
                     move || {
-                        b.send(ManagementCommand::InstallPlugin {
+                        b.send(ManagementCommand::RequestPluginInstall {
                             plugin_id: Some(pid.clone()),
                             version: Some(target.clone()),
                             source_uri: None,
-                            approved_permissions: Vec::new(),
                             apply_theme: false,
                         })
                     },

@@ -26,8 +26,9 @@ use vibex_nsh_ui::{
 
 use crate::{
     bridge::{
-        ManagementBridge, ManagementCommand, ManagementSnapshot, PluginCreateStarterTemplate,
-        PluginDetailTab, PluginMarketSort, PluginsSubView, group_installed_plugins,
+        ManagementBridge, ManagementCommand, ManagementSnapshot, PendingPluginInstallReview,
+        PluginCreateStarterTemplate, PluginDetailTab, PluginMarketSort, PluginPermissionRiskTier,
+        PluginsSubView, classify_plugin_permission_tier, group_installed_plugins,
         parse_safe_external_link_host,
     },
     i18n,
@@ -94,6 +95,8 @@ pub struct PluginsLocalState {
     pub detail_tab: Signal<PluginDetailTab>,
     pub import_path_nonce: Signal<u64>,
     pub import_path_input: Signal<String>,
+    pub install_review_nonce: Signal<u64>,
+    pub install_approved_perms: Signal<BTreeSet<String>>,
     pub idle_review_open: Signal<bool>,
     pub idle_selected_ids: Signal<BTreeSet<String>>,
     pub external_link_confirm: Signal<Option<String>>,
@@ -123,6 +126,8 @@ impl PluginsLocalState {
             detail_tab: signal(PluginDetailTab::Overview),
             import_path_nonce: signal(0),
             import_path_input: signal(String::new()),
+            install_review_nonce: signal(0),
+            install_approved_perms: signal(BTreeSet::new()),
             idle_review_open: signal(false),
             idle_selected_ids: signal(BTreeSet::new()),
             external_link_confirm: signal(None),
@@ -151,6 +156,13 @@ impl PluginsLocalState {
         if self.import_path_nonce.get_untracked() != plugins.import_path_nonce {
             self.import_path_nonce.set(plugins.import_path_nonce);
             self.import_path_input.set(plugins.import_path_seed.clone());
+        }
+        if let Some(review) = plugins.pending_install_review.as_ref()
+            && self.install_review_nonce.get_untracked() != review.review_nonce
+        {
+            self.install_review_nonce.set(review.review_nonce);
+            self.install_approved_perms
+                .set(review.plan.requested_permissions.iter().cloned().collect());
         }
         if let Some(pub_modal) = plugins.publish_modal.as_ref()
             && self.publish_dir_nonce.get_untracked() != pub_modal.source_dir_nonce
@@ -228,6 +240,14 @@ pub fn render_plugins_workbench_live(
             ));
         } else if snap.plugins.create_ai_modal_open {
             root = root.child(publish::render_create_with_ai_modal(
+                local,
+                locale,
+                theme,
+                b_body.clone(),
+            ));
+        } else if let Some(review) = snap.plugins.pending_install_review.as_ref() {
+            root = root.child(render_install_permission_modal(
+                review,
                 local,
                 locale,
                 theme,
@@ -557,6 +577,7 @@ fn render_discover_view(
         ("mcp_bundle", PluginCategory::McpBundle),
         ("bot_extension", PluginCategory::BotExtension),
         ("development", PluginCategory::Development),
+        ("data", PluginCategory::Data),
         ("productivity", PluginCategory::Productivity),
     ];
     let active_cat_id = match cur_category.unwrap_or(PluginCategory::All) {
@@ -566,7 +587,7 @@ fn render_discover_view(
         PluginCategory::McpBundle => "mcp_bundle",
         PluginCategory::BotExtension => "bot_extension",
         PluginCategory::Development => "development",
-        PluginCategory::Data => "all",
+        PluginCategory::Data => "data",
         PluginCategory::Productivity => "productivity",
     };
     let chips: Vec<FilterChipItem> = categories
@@ -580,6 +601,7 @@ fn render_discover_view(
             "mcp_bundle" => Some(PluginCategory::McpBundle),
             "bot_extension" => Some(PluginCategory::BotExtension),
             "development" => Some(PluginCategory::Development),
+            "data" => Some(PluginCategory::Data),
             "productivity" => Some(PluginCategory::Productivity),
             _ => None,
         };
@@ -885,11 +907,10 @@ fn render_discover_card(
             26.0,
             theme,
             move || {
-                b_action.send(ManagementCommand::InstallPlugin {
+                b_action.send(ManagementCommand::RequestPluginInstall {
                     plugin_id: Some(id_action.clone()),
                     version: None,
                     source_uri: None,
-                    approved_permissions: Vec::new(),
                     apply_theme: false,
                 })
             },
@@ -1569,11 +1590,10 @@ fn render_theme_preview_pill(
             26.0,
             theme,
             move || {
-                b_primary.send(ManagementCommand::InstallPlugin {
+                b_primary.send(ManagementCommand::RequestPluginInstall {
                     plugin_id: Some(pid.clone()),
                     version: None,
                     source_uri: None,
-                    approved_permissions: Vec::new(),
                     apply_theme: true,
                 })
             },
@@ -1829,11 +1849,10 @@ fn render_import_modal(
                     move || {
                         let source = local.import_path_input.get_untracked().trim().to_string();
                         if !source.is_empty() {
-                            b_install.send(ManagementCommand::InstallPlugin {
+                            b_install.send(ManagementCommand::RequestPluginInstall {
                                 plugin_id: None,
                                 version: None,
                                 source_uri: Some(source),
-                                approved_permissions: Vec::new(),
                                 apply_theme: false,
                             });
                         }
@@ -1853,6 +1872,229 @@ fn render_import_modal(
         Some(footer),
         theme,
         move || b_close.send(ManagementCommand::ClosePluginImportModal),
+    )
+}
+
+fn render_install_permission_modal(
+    review: &PendingPluginInstallReview,
+    local: PluginsLocalState,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let plan = &review.plan;
+    let manifest = &plan.manifest;
+    let selected = local.install_approved_perms.get();
+
+    let trust_color = match plan.trust_tier {
+        PluginTrustTier::Official => theme.info,
+        PluginTrustTier::Verified => theme.success,
+        PluginTrustTier::Community => theme.fg_muted,
+        PluginTrustTier::LocalDev => theme.warning,
+    };
+
+    let mut body = view().w_full().flex_col().gap(px(12.0)).child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                text(format!(
+                    "{} v{}",
+                    localized_plugin_text(&manifest.name, &manifest.name_locales, locale),
+                    manifest.version
+                ))
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
+            )
+            .child(status_badge(
+                i18n::plugin_trust_label(plan.trust_tier, locale),
+                trust_color,
+            ))
+            .child(muted_pill(format!("@{}", manifest.publisher), false, theme)),
+    );
+
+    let has_advisories = !plan.advisories.is_empty();
+    if has_advisories {
+        for adv in &plan.advisories {
+            body = body.child(callout_banner(
+                icons::shield_alert(),
+                format!("{}: {}", adv.advisory_id, adv.reason),
+                theme.danger,
+                None,
+                theme,
+            ));
+        }
+    } else if !plan.compatible {
+        body = body.child(callout_banner(
+            icons::alert_triangle(),
+            locale.tr_fmt(
+                "Requires Vibex >= {v}",
+                "需要 Vibex >= {v} 才能安装",
+                "需要 Vibex >= {v} 才能安裝",
+                &[("v", manifest.min_vibex_version.clone())],
+            ),
+            theme.warning,
+            None,
+            theme,
+        ));
+    } else {
+        body = body.child(
+            text(locale.tr(
+                "Review the capabilities requested by this plugin before installing. Unchecked permissions stay denied closed.",
+                "安装前请确认该插件申请的权限，取消勾选的权限将保持拒绝状态。",
+                "安裝前請確認該外掛申請的權限，取消勾選的權限將保持拒絕狀態。",
+            ))
+            .text_size(px(12.0))
+            .text_color(theme.fg_secondary),
+        );
+    }
+
+    let mut read_rows: Vec<AnyElement> = Vec::new();
+    let mut modify_rows: Vec<AnyElement> = Vec::new();
+    let mut operate_rows: Vec<AnyElement> = Vec::new();
+
+    for perm in &plan.requested_permissions {
+        let checked = selected.contains(perm);
+        let perm_key = perm.clone();
+        let row = view()
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(theme.tile_surface)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                text(perm.clone())
+                    .text_size(px(12.0))
+                    .font_family(SharedString::from("monospace"))
+                    .text_color(theme.fg)
+                    .truncate(),
+            )
+            .child(toggle_switch(checked, has_advisories, theme, move || {
+                let mut next = local.install_approved_perms.get_untracked();
+                if next.contains(&perm_key) {
+                    next.remove(&perm_key);
+                } else {
+                    next.insert(perm_key.clone());
+                }
+                local.install_approved_perms.set(next);
+            }))
+            .into_element();
+        match classify_plugin_permission_tier(perm) {
+            PluginPermissionRiskTier::Read => read_rows.push(row),
+            PluginPermissionRiskTier::Modify => modify_rows.push(row),
+            PluginPermissionRiskTier::Operate => operate_rows.push(row),
+        }
+    }
+
+    let push_group =
+        |mut parent: View, title: &'static str, title_color: Hsla, rows: Vec<AnyElement>| {
+            if rows.is_empty() {
+                return parent;
+            }
+            let mut group = view().w_full().flex_col().gap(px(6.0)).child(
+                text(title)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(title_color),
+            );
+            for row in rows {
+                group = group.child(row);
+            }
+            parent = parent.child(group);
+            parent
+        };
+
+    body = push_group(
+        body,
+        locale.tr("Read", "只读权限", "唯讀權限"),
+        theme.fg_muted,
+        read_rows,
+    );
+    body = push_group(
+        body,
+        locale.tr("Modify", "可修改权限", "可修改權限"),
+        theme.warning,
+        modify_rows,
+    );
+    body = push_group(
+        body,
+        locale.tr("Operate & network", "可操作与网络权限", "可操作與網路權限"),
+        theme.danger,
+        operate_rows,
+    );
+
+    let b_close = bridge.clone();
+    let b_cancel = bridge.clone();
+    let b_confirm = bridge;
+    let plugin_id = review.plugin_id.clone();
+    let version = review.version.clone();
+    let source_uri = review.source_uri.clone();
+    let apply_theme = review.apply_theme;
+    let blocked = has_advisories || !plan.compatible;
+
+    let footer = view()
+        .w_full()
+        .flex_row()
+        .justify_end()
+        .gap(px(8.0))
+        .child(ghost_btn(
+            locale.tr("Cancel", "取消", "取消"),
+            None,
+            false,
+            false,
+            30.0,
+            theme,
+            move || b_cancel.send(ManagementCommand::ClosePluginInstallReview),
+        ))
+        .child(accent_cta_btn(
+            if apply_theme {
+                locale.tr("Approve & apply", "同意并安装应用", "同意並安裝套用")
+            } else {
+                locale.tr("Approve & install", "同意并安装", "同意並安裝")
+            },
+            Some(icons::shield_check()),
+            blocked,
+            30.0,
+            theme,
+            move || {
+                let approved: Vec<String> = local
+                    .install_approved_perms
+                    .get_untracked()
+                    .into_iter()
+                    .collect();
+                b_confirm.send(ManagementCommand::InstallPlugin {
+                    plugin_id: plugin_id.clone(),
+                    version: version.clone(),
+                    source_uri: source_uri.clone(),
+                    approved_permissions: approved,
+                    apply_theme,
+                });
+            },
+        ))
+        .into_element();
+
+    modal_dialog_custom(
+        text(locale.tr(
+            "Review plugin permissions",
+            "安装前权限确认",
+            "安裝前權限確認",
+        ))
+        .text_size(px(15.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.fg)
+        .into_element(),
+        520.0,
+        body.into_element(),
+        Some(footer),
+        theme,
+        move || b_close.send(ManagementCommand::ClosePluginInstallReview),
     )
 }
 

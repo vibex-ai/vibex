@@ -612,7 +612,7 @@ impl Drop for PluginViewMount {
 
 impl Render for PluginViewMount {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.env.sync(&self.nsh_view, self.reduced_motion, cx);
+        self.sync_environment(self.reduced_motion, cx);
         match &self.state {
             PluginViewMountState::Loading => div()
                 .size_full()

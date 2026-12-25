@@ -14,8 +14,9 @@ use vibex_backend::MutationRequest;
 use vibex_core::{
     InstalledPlugin, PluginAdvisory, PluginAutoUpdateRequest, PluginBatchIdsRequest,
     PluginCategory, PluginCheckReport, PluginDetailRequest, PluginDetailResponse, PluginId,
-    PluginInstallRequest, PluginLifecycleState, PluginLocalAttachRequest, PluginLocalCheckRequest,
-    PluginMarketDetail, PluginMarketDetailRequest, PluginMarketEntry, PluginMarketSearchRequest,
+    PluginInstallInspectRequest, PluginInstallRequest, PluginLifecycleState,
+    PluginLocalAttachRequest, PluginLocalCheckRequest, PluginMarketDetail,
+    PluginMarketDetailRequest, PluginMarketEntry, PluginMarketSearchRequest, PluginMarketSortOrder,
     PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginPublishRequest,
     PluginPublisherDeviceAuthPollRequest, PluginPublisherDeviceAuthState, PluginSecretSetRequest,
     PluginSetEnabledRequest, PluginSettingsUpdateRequest, PluginSwitchVersionRequest,
@@ -24,8 +25,8 @@ use vibex_core::{
     PluginWithdrawVersionRequest, PublishedPluginsResponse,
 };
 use vibex_management_ui::bridge::{
-    PluginCreateStarterTemplate, PluginDeviceAuthView, PluginDiagnosticLogItem,
-    PluginPublishModalState, PluginRuntimeDiagnosticsView,
+    PendingPluginInstallReview, PluginCreateStarterTemplate, PluginDeviceAuthView,
+    PluginDiagnosticLogItem, PluginPublishModalState, PluginRuntimeDiagnosticsView,
 };
 use vibex_management_ui::{
     ManagementCommand, PluginMarketSort, PluginThemePreviewBannerView, PluginsSlice, PluginsSubView,
@@ -67,6 +68,8 @@ pub(super) struct PluginCenterHostState {
     pub installed_detail: Option<PluginDetailResponse>,
     pub market_detail: Option<PluginMarketDetail>,
     pub detail_loading: bool,
+    pub install_review_nonce: u64,
+    pub pending_install_review: Option<PendingPluginInstallReview>,
     pub pending_update_review: Option<PluginUpdateCandidate>,
     pub import_modal_open: bool,
     pub import_path_nonce: u64,
@@ -145,6 +148,7 @@ impl ManagementCenter {
             installed_detail: p.installed_detail.clone(),
             market_detail: p.market_detail.clone(),
             detail_loading: p.detail_loading,
+            pending_install_review: p.pending_install_review.clone(),
             pending_update_review: p.pending_update_review.clone(),
             import_modal_open: p.import_modal_open,
             import_path_nonce: p.import_path_nonce,
@@ -289,6 +293,20 @@ impl ManagementCenter {
                 self.run_attach_local_plugin(directory, cx);
                 None
             }
+            ManagementCommand::RequestPluginInstall {
+                plugin_id,
+                version,
+                source_uri,
+                apply_theme,
+            } => {
+                self.run_inspect_plugin_install(plugin_id, version, source_uri, apply_theme, cx);
+                None
+            }
+            ManagementCommand::ClosePluginInstallReview => {
+                self.plugins.pending_install_review = None;
+                cx.notify();
+                None
+            }
             ManagementCommand::InstallPlugin {
                 plugin_id,
                 version,
@@ -296,6 +314,7 @@ impl ManagementCenter {
                 approved_permissions,
                 apply_theme,
             } => {
+                self.plugins.pending_install_review = None;
                 self.run_install_plugin(
                     plugin_id,
                     version,
@@ -631,11 +650,18 @@ impl ManagementCenter {
         let request = PluginMarketSearchRequest {
             query: self.plugins.market_query.clone(),
             category: self.plugins.market_category,
-            trust_tier: self
-                .plugins
-                .market_official_only
-                .then_some(PluginTrustTier::Verified),
+            trust_tier: None,
+            trust_tiers: if self.plugins.market_official_only {
+                vec![PluginTrustTier::Official, PluginTrustTier::Verified]
+            } else {
+                Vec::new()
+            },
             publisher: None,
+            sort: match self.plugins.market_sort {
+                PluginMarketSort::Popular => PluginMarketSortOrder::Popular,
+                PluginMarketSort::RecentlyUpdated => PluginMarketSortOrder::RecentlyUpdated,
+                PluginMarketSort::Newest => PluginMarketSortOrder::Newest,
+            },
             limit: 24,
             offset: 0,
             cursor: if append {
@@ -644,7 +670,6 @@ impl ManagementCenter {
                 None
             },
         };
-        let sort = self.plugins.market_sort;
         cx.notify();
         self.plugins.market_task = Some(cx.spawn(async move |this, cx| {
             let result = management_off_thread(cx, async move {
@@ -658,15 +683,7 @@ impl ManagementCenter {
                 this.plugins.market_loading = false;
                 this.plugins.market_loading_more = false;
                 match result {
-                    Ok(mut resp) => {
-                        match sort {
-                            PluginMarketSort::Popular => resp.entries.sort_by(|a, b| {
-                                b.stars.cmp(&a.stars).then(b.downloads.cmp(&a.downloads))
-                            }),
-                            PluginMarketSort::RecentlyUpdated | PluginMarketSort::Newest => resp
-                                .entries
-                                .sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms)),
-                        }
+                    Ok(resp) => {
                         let ids_to_fetch: Vec<PluginId> =
                             resp.entries.iter().map(|e| e.plugin_id.clone()).collect();
                         if append {
@@ -895,6 +912,108 @@ impl ManagementCenter {
                         this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
                         this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_inspect_plugin_install(
+        &mut self,
+        plugin_id: Option<String>,
+        version: Option<String>,
+        source_uri: Option<String>,
+        apply_theme: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let parsed_id = match plugin_id.as_deref() {
+            Some(id) => match PluginId::parse(id) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    self.plugins.error = Some(err.message);
+                    cx.notify();
+                    return;
+                }
+            },
+            None => None,
+        };
+        let display_name = plugin_id
+            .as_deref()
+            .map(|id| self.resolve_plugin_display_name(id));
+        let busy_msg = match display_name {
+            Some(name) => format!(
+                "{} “{name}”...",
+                management_locale_text(
+                    "Inspecting permissions for",
+                    "正在检查插件权限",
+                    "正在檢查外掛權限",
+                )
+            ),
+            None => management_locale_text(
+                "Inspecting plugin permissions...",
+                "正在检查插件权限...",
+                "正在檢查外掛權限...",
+            )
+            .to_owned(),
+        };
+        self.set_plugin_busy("inspect", plugin_id.clone(), busy_msg);
+        cx.notify();
+
+        let inspect_req = PluginInstallInspectRequest {
+            plugin_id: parsed_id,
+            version: version.clone(),
+            source_uri: source_uri.clone(),
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend.plugin().inspect_plugin_install(inspect_req).await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok(plan) => {
+                        if !plan.advisories.is_empty() {
+                            let adv = &plan.advisories[0];
+                            this.plugins.error =
+                                Some(format!("{}: {}", adv.advisory_id, adv.reason));
+                        } else if !plan.compatible {
+                            this.plugins.error = Some(
+                                management_locale_text(
+                                    "Plugin requires Vibex >= {v}",
+                                    "该插件需要 Vibex >= {v} 才能安装",
+                                    "該外掛需要 Vibex >= {v} 才能安裝",
+                                )
+                                .replace("{v}", &plan.manifest.min_vibex_version),
+                            );
+                        } else if plan.requested_permissions.is_empty() {
+                            this.run_install_plugin(
+                                plugin_id,
+                                version,
+                                source_uri,
+                                Vec::new(),
+                                apply_theme,
+                                cx,
+                            );
+                            return;
+                        } else {
+                            this.plugins.install_review_nonce =
+                                this.plugins.install_review_nonce.wrapping_add(1);
+                            this.plugins.pending_install_review =
+                                Some(PendingPluginInstallReview {
+                                    review_nonce: this.plugins.install_review_nonce,
+                                    plugin_id,
+                                    version,
+                                    source_uri,
+                                    apply_theme,
+                                    plan,
+                                });
+                        }
                     }
                     Err(err) => this.plugins.error = Some(err.message),
                 }
@@ -1281,7 +1400,11 @@ impl ManagementCenter {
             .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(_) => this.open_plugin_detail(plugin_id, false, cx),
+                    Ok(_) => {
+                        this.refresh_plugins_installed(cx);
+                        this.open_plugin_detail(plugin_id, false, cx);
+                        cx.emit(ManagementEvent::PluginsCatalogChanged);
+                    }
                     Err(err) => this.plugins.error = Some(err.message),
                 }
                 cx.notify();
@@ -1901,11 +2024,17 @@ impl ManagementCenter {
                         target_parent_dir: None,
                     })
                     .map_err(vibex_backend::BackendError::from)?;
+                let approved_permissions: Vec<String> = scaffolded
+                    .manifest
+                    .capabilities
+                    .canonical_keys()
+                    .into_iter()
+                    .collect();
                 let installed = svc
                     .attach_local_plugin(PluginLocalAttachRequest {
                         directory: scaffolded.directory.clone(),
                         created_by_session_id: None,
-                        approved_permissions: Vec::new(),
+                        approved_permissions,
                     })
                     .map_err(vibex_backend::BackendError::from)?;
                 Ok((scaffolded, installed))

@@ -190,6 +190,17 @@ impl PluginSlotManager {
     }
 
     pub fn set_active_workspace(&self, ws: Option<PluginWorkspaceSnapshot>, cx: &App) {
+        {
+            let current = self
+                .host
+                .shared
+                .active_workspace
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if *current == ws {
+                return;
+            }
+        }
         let payload = ws.as_ref().map(|w| {
             json!({
                 "workspaceId": w.workspace_id.as_str(),
@@ -206,6 +217,17 @@ impl PluginSlotManager {
     }
 
     pub fn set_active_session(&self, session: Option<PluginSessionSnapshot>, cx: &App) {
+        {
+            let current = self
+                .host
+                .shared
+                .active_session
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if *current == session {
+                return;
+            }
+        }
         let payload = session.as_ref().map(|s| {
             json!({
                 "sessionId": s.session_id,
@@ -223,6 +245,17 @@ impl PluginSlotManager {
     }
 
     pub fn set_current_theme(&self, theme: Option<PluginThemeSnapshot>, cx: &App) {
+        {
+            let current = self
+                .host
+                .shared
+                .current_theme
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if *current == theme {
+                return;
+            }
+        }
         let payload = theme.as_ref().map(|t| {
             json!({
                 "themeId": t.theme_id,
@@ -244,12 +277,16 @@ impl PluginSlotManager {
     /// Replaces the cached installed plugin inventory, updates local dev
     /// watchers, and disposes any mounted views for plugins that were disabled,
     /// uninstalled, or blocked by a security advisory.
+    ///
+    /// Returns the list of still-mounted plugin IDs whose effective permission
+    /// grants or active version changed so callers can hot-reload them in place
+    /// immediately (ensuring permission revocations take effect right away).
     pub fn sync_installed(
         &mut self,
         installed: Vec<InstalledPlugin>,
         grants: HashMap<String, BTreeMap<String, bool>>,
         cx: &mut App,
-    ) {
+    ) -> Vec<PluginId> {
         let enabled_ids: HashMap<String, &InstalledPlugin> = installed
             .iter()
             .filter(|p| p.lifecycle_state == PluginLifecycleState::Enabled)
@@ -266,9 +303,43 @@ impl PluginSlotManager {
             self.dispose_slot_mount(&key, cx);
         }
 
+        let prev_versions: HashMap<&str, (&str, &str)> = self
+            .installed
+            .iter()
+            .map(|p| {
+                (
+                    p.plugin_id.as_str(),
+                    (
+                        p.installed_version.as_str(),
+                        p.active_content_sha256.as_str(),
+                    ),
+                )
+            })
+            .collect();
+
+        let mut reload_plugin_ids: Vec<PluginId> = Vec::new();
+        for key in self.mounts.keys() {
+            let pid_str = key.plugin_id.as_str();
+            if reload_plugin_ids.contains(&key.plugin_id) {
+                continue;
+            }
+            let grants_changed = self.grants_by_plugin.get(pid_str) != grants.get(pid_str);
+            let version_changed = enabled_ids.get(pid_str).is_some_and(|next| {
+                prev_versions.get(pid_str)
+                    != Some(&(
+                        next.installed_version.as_str(),
+                        next.active_content_sha256.as_str(),
+                    ))
+            });
+            if grants_changed || version_changed {
+                reload_plugin_ids.push(key.plugin_id.clone());
+            }
+        }
+
         self.host.sync_dev_watchers(&installed);
         self.installed = installed;
         self.grants_by_plugin = grants;
+        reload_plugin_ids
     }
 
     /// Returns all enabled plugin view contributions targeting `slot`.
@@ -388,22 +459,15 @@ impl PluginSlotManager {
         Some((plugin, view))
     }
 
-    /// Computes effective grants for an installed plugin using its approved
-    /// grant map (defaulting to declared keys when not yet loaded from detail).
+    /// Computes effective grants for an installed plugin using its explicitly
+    /// approved grant map. Fails closed (denies all declared capabilities)
+    /// when no persisted grants have been loaded for this plugin.
     pub fn effective_grants_for(&self, plugin: &InstalledPlugin) -> EffectivePluginGrants {
         let grants_map = self
             .grants_by_plugin
             .get(plugin.plugin_id.as_str())
             .cloned()
-            .unwrap_or_else(|| {
-                plugin
-                    .manifest
-                    .capabilities
-                    .canonical_keys()
-                    .into_iter()
-                    .map(|k| (k, true))
-                    .collect()
-            });
+            .unwrap_or_default();
         EffectivePluginGrants::compute(
             &plugin.manifest,
             &grants_map,
@@ -491,15 +555,7 @@ impl PluginSlotManager {
             .grants_by_plugin
             .get(plugin.plugin_id.as_str())
             .cloned()
-            .unwrap_or_else(|| {
-                plugin
-                    .manifest
-                    .capabilities
-                    .canonical_keys()
-                    .into_iter()
-                    .map(|k| (k, true))
-                    .collect()
-            });
+            .unwrap_or_default();
         let (grants, host_ctx) = self.host.build_context(
             &plugin,
             &user_grants,
@@ -562,24 +618,16 @@ impl PluginSlotManager {
         let Some(mount) = self.mounts.get(key).cloned() else {
             return;
         };
-        let Some((plugin, view)) = self.find_enabled_view(&key.plugin_id, &key.view_id) else {
+        let Some((plugin, view)) = self.find_enabled_view_or_editor(&key.plugin_id, &key.view_id)
+        else {
             return;
         };
         let plugin = plugin.clone();
-        let view = view.clone();
         let user_grants = self
             .grants_by_plugin
             .get(plugin.plugin_id.as_str())
             .cloned()
-            .unwrap_or_else(|| {
-                plugin
-                    .manifest
-                    .capabilities
-                    .canonical_keys()
-                    .into_iter()
-                    .map(|k| (k, true))
-                    .collect()
-            });
+            .unwrap_or_default();
         let (grants, host_ctx) = self.host.build_context(
             &plugin,
             &user_grants,
@@ -666,15 +714,7 @@ impl PluginSlotManager {
             .grants_by_plugin
             .get(plugin.plugin_id.as_str())
             .cloned()
-            .unwrap_or_else(|| {
-                plugin
-                    .manifest
-                    .capabilities
-                    .canonical_keys()
-                    .into_iter()
-                    .map(|k| (k, true))
-                    .collect()
-            });
+            .unwrap_or_default();
         let (effective, host_ctx) = self.host.build_context(
             &plugin,
             &user_grants,
@@ -1111,7 +1151,19 @@ impl VibexWorkbench {
 
             if let Ok(Ok((plugins, grants))) = fetched {
                 let _ = this.update(cx, |this, cx| {
-                    this.plugin_slots.sync_installed(plugins, grants, cx);
+                    let changed_plugins = this.plugin_slots.sync_installed(plugins, grants, cx);
+                    if !changed_plugins.is_empty() {
+                        let keys_to_reload: Vec<PluginSlotKey> = this
+                            .plugin_slots
+                            .mounts
+                            .keys()
+                            .filter(|k| changed_plugins.contains(&k.plugin_id))
+                            .cloned()
+                            .collect();
+                        for key in keys_to_reload {
+                            this.reload_plugin_slot(&key, cx);
+                        }
+                    }
                     cx.notify();
                 });
             }
@@ -1129,6 +1181,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_plugin_shared_runtime_state(cx);
         let Ok(plugin_id) = PluginId::parse(plugin_id_str) else {
             return;
         };
@@ -1259,6 +1312,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_plugin_shared_runtime_state(cx);
         let backend = self.plugin_backend();
         let tokio_handle = self.plugin_tokio_handle(cx);
         let reduced_motion = self.plugin_reduced_motion();
@@ -1291,6 +1345,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_plugin_shared_runtime_state(cx);
         let key = PluginSlotKey::new(plugin_id, editor_id);
         let backend = self.plugin_backend();
         let tokio_handle = self.plugin_tokio_handle(cx);

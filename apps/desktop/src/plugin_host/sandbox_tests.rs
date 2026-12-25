@@ -568,3 +568,50 @@ fn custom_editor_glob_matching_prioritizes_default_over_option() {
             .is_empty()
     );
 }
+
+#[test]
+fn slot_manager_effective_grants_fail_closed_when_grants_unloaded() {
+    use vibex_core::{
+        InstalledPlugin, PluginAutoUpdatePolicy, PluginLifecycleState, PluginTrustTier,
+    };
+
+    let (slots, _ui_rx, _watch_rx) = crate::plugin_slots::PluginSlotManager::new(None);
+    let manifest = sample_manifest(PluginCapabilities {
+        workspace: vec!["read".to_owned(), "write".to_owned()],
+        git: vec!["read".to_owned(), "write".to_owned()],
+        storage: true,
+        ..Default::default()
+    });
+    let installed = InstalledPlugin {
+        plugin_id: manifest.id.clone(),
+        slug: manifest.slug.clone(),
+        display_name: manifest.name.clone(),
+        source_kind: PluginSourceKind::Marketplace,
+        trust_tier: PluginTrustTier::Community,
+        category: PluginCategory::NativeUi,
+        lifecycle_state: PluginLifecycleState::Enabled,
+        installed_version: manifest.version.clone(),
+        pinned_version: None,
+        auto_update_policy: PluginAutoUpdatePolicy::Default,
+        expose_tools_to_agents: false,
+        idle_keep_forever: false,
+        source_uri: None,
+        created_by_session_id: None,
+        active_content_sha256: "0".repeat(64),
+        manifest,
+        last_used_at_ms: None,
+        last_error_code: None,
+        last_error_message: None,
+        installed_at_ms: 0,
+        updated_at_ms: 0,
+    };
+
+    let grants = slots.effective_grants_for(&installed);
+    assert!(
+        grants.granted_keys.is_empty(),
+        "unloaded grants map must fail closed with zero granted capabilities"
+    );
+    assert!(!grants.has_rpc("vibex.workspace.writeFile"));
+    assert!(!grants.has_rpc("vibex.git.commit"));
+    assert!(!grants.has_rpc("vibex.storage.kv.set"));
+}

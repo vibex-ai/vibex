@@ -509,6 +509,20 @@ impl PluginConfigService {
 
         let mut conn = self.open_migrated_db()?;
         assert_not_blocked_by_advisory(&conn, &manifest.id, &manifest.version)?;
+        if let Some(existing) = PluginRepository::get_plugin(&conn, &manifest.id)?
+            && !matches!(
+                existing.source_kind,
+                PluginSourceKind::LocalDirectory | PluginSourceKind::AiAuthored
+            )
+        {
+            return Err(VibexError::permission(
+                "plugin_id_conflict",
+                format!(
+                    "plugin `{}` is already installed from {:?}; uninstall it before attaching a local folder with the same ID",
+                    manifest.id, existing.source_kind
+                ),
+            ));
+        }
 
         let content_sha256 = hash_directory_deterministic(&canonical_dir)?;
         let now_ms = unix_timestamp_ms();
@@ -1419,6 +1433,10 @@ pub(crate) fn default_expose_tools(manifest: &PluginManifest) -> bool {
         .any(|s| s.expose_to_agents_by_default)
 }
 
+/// Builds fail-closed permission grants for a newly installed/attached plugin.
+///
+/// Only capability keys explicitly present in `approved` are granted (`true`);
+/// every other declared capability is persisted as `false` (denied closed).
 pub(crate) fn build_permission_grants(
     manifest: &PluginManifest,
     approved: &[String],
@@ -1426,7 +1444,37 @@ pub(crate) fn build_permission_grants(
     let approved_set: BTreeSet<&str> = approved.iter().map(String::as_str).collect();
     let mut grants = BTreeMap::new();
     for key in manifest.capabilities.canonical_keys() {
-        let granted = approved.is_empty() || approved_set.contains(key.as_str());
+        let granted = approved_set.contains(key.as_str());
+        grants.insert(key, granted);
+    }
+    grants
+}
+
+/// Computes persisted permission grants after an upgrade or version switch,
+/// strictly preserving any prior user revocations (`false`) and approvals
+/// (`true`), while granting newly added capabilities only when
+/// `approved_new_permissions` is `true`.
+pub(crate) fn merge_permission_grants_for_upgrade(
+    existing: &[vibex_core::PluginPermissionGrant],
+    next_manifest: &PluginManifest,
+    delta: &vibex_core::PluginUpdateDelta,
+    approved_new_permissions: bool,
+) -> BTreeMap<String, bool> {
+    let existing_map: BTreeMap<&str, bool> = existing
+        .iter()
+        .map(|grant| (grant.capability_key.as_str(), grant.granted))
+        .collect();
+    let added_set: BTreeSet<&str> = delta.added_permissions.iter().map(String::as_str).collect();
+
+    let mut grants = BTreeMap::new();
+    for key in next_manifest.capabilities.canonical_keys() {
+        let granted = if let Some(&prev) = existing_map.get(key.as_str()) {
+            prev
+        } else if added_set.contains(key.as_str()) {
+            approved_new_permissions
+        } else {
+            false
+        };
         grants.insert(key, granted);
     }
     grants

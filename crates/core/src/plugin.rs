@@ -1556,6 +1556,16 @@ pub struct PluginMarketDetail {
     pub screenshots: Vec<PluginResolvedScreenshot>,
 }
 
+/// Authoritative sort order for marketplace catalog discovery results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginMarketSortOrder {
+    #[default]
+    Popular,
+    RecentlyUpdated,
+    Newest,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginMarketSearchRequest {
@@ -1565,8 +1575,16 @@ pub struct PluginMarketSearchRequest {
     pub category: Option<PluginCategory>,
     #[serde(default)]
     pub trust_tier: Option<PluginTrustTier>,
+    /// Optional multi-tier trust filter (e.g. `[Official, Verified]`).
+    /// When non-empty, entries match if their `trust_tier` is in `trust_tiers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_tiers: Vec<PluginTrustTier>,
     #[serde(default)]
     pub publisher: Option<String>,
+    /// Server-side sort order applied across all matching entries before
+    /// pagination slicing.
+    #[serde(default)]
+    pub sort: PluginMarketSortOrder,
     #[serde(default)]
     pub limit: usize,
     #[serde(default)]

@@ -2,11 +2,12 @@
 //! security advisory kill-switch, icon proxy, permission-delta upgrade planner,
 //! and version-switching engine for [`PluginConfigService`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -24,12 +25,12 @@ use vibex_core::{
     PluginAutoUpdatePolicy, PluginCategory, PluginId, PluginInstallInspectRequest,
     PluginInstallPlan, PluginInstallRequest, PluginLifecycleState, PluginLocalAttachRequest,
     PluginManifest, PluginMarketDetail, PluginMarketDetailRequest, PluginMarketEntry,
-    PluginMarketSearchRequest, PluginMarketSearchResponse, PluginMarketVersionInfo,
-    PluginResolvedScreenshot, PluginSourceKind, PluginSwitchVersionRequest,
-    PluginThemePreviewPayload, PluginThemePreviewRequest, PluginTrustTier, PluginUpdateCandidate,
-    PluginUpdateCheckResponse, PluginUpdateRequest, PluginVersionRecord, VibexError, VibexResult,
-    compute_plugin_update_delta, is_safe_plugin_relative_path, is_valid_plugin_public_https_url,
-    unix_timestamp_ms,
+    PluginMarketSearchRequest, PluginMarketSearchResponse, PluginMarketSortOrder,
+    PluginMarketVersionInfo, PluginResolvedScreenshot, PluginSourceKind,
+    PluginSwitchVersionRequest, PluginThemePreviewPayload, PluginThemePreviewRequest,
+    PluginTrustTier, PluginUpdateCandidate, PluginUpdateCheckResponse, PluginUpdateRequest,
+    PluginVersionRecord, VibexError, VibexResult, compute_plugin_update_delta,
+    is_safe_plugin_relative_path, is_valid_plugin_public_https_url, unix_timestamp_ms,
 };
 use vibex_db::PluginRepository;
 
@@ -37,8 +38,9 @@ use crate::plugin::{
     PluginConfigService, advisory_matches_version, assert_not_blocked_by_advisory,
     build_permission_grants, copy_dir_recursive, default_expose_tools, ensure_vibex_compatible,
     first_theme_slug_in_json, is_manifest_compatible_with_vibex, is_version_compatible_with_vibex,
-    resolve_theme_preview_from_dir, rewrite_markdown_relative_images, sha256_hex,
-    sync_plugin_layer1_resources, theme_json_contains_slug, validate_plugin_theme_json,
+    merge_permission_grants_for_upgrade, resolve_theme_preview_from_dir,
+    rewrite_markdown_relative_images, sha256_hex, sync_plugin_layer1_resources,
+    theme_json_contains_slug, validate_plugin_theme_json,
 };
 
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
@@ -49,6 +51,49 @@ const MAX_REDIRECT_HOPS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const ARCHIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SEARCH_LIMIT: usize = 50;
+const CATALOG_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
+const ADVISORY_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MarketCacheKey {
+    cache_root: PathBuf,
+    endpoints: Vec<String>,
+    public_key_b64: String,
+}
+
+#[derive(Clone)]
+struct CachedCatalogEntry {
+    doc: SignedCatalogDocument,
+    stale: bool,
+    fetched_at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedAdvisoriesEntry {
+    advisories: Vec<PluginAdvisory>,
+    fetched_at: Instant,
+}
+
+struct MarketCacheSlot {
+    catalog: Option<CachedCatalogEntry>,
+    advisories: Option<CachedAdvisoriesEntry>,
+}
+
+fn market_cache_slot(key: &MarketCacheKey) -> Arc<Mutex<MarketCacheSlot>> {
+    static SLOTS: OnceLock<Mutex<HashMap<MarketCacheKey, Arc<Mutex<MarketCacheSlot>>>>> =
+        OnceLock::new();
+    let map = SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key.clone())
+        .or_insert_with(|| {
+            Arc::new(Mutex::new(MarketCacheSlot {
+                catalog: None,
+                advisories: None,
+            }))
+        })
+        .clone()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,8 +152,8 @@ impl PluginConfigService {
         &self,
         req: PluginMarketSearchRequest,
     ) -> VibexResult<PluginMarketSearchResponse> {
-        let loaded = self.load_verified_catalog()?;
-        let _ = self.refresh_advisories_and_quarantine();
+        let loaded = self.load_verified_catalog_cached(false)?;
+        let _ = self.refresh_advisories_and_quarantine_cached(false);
 
         let query_lower = req.query.trim().to_ascii_lowercase();
         let publisher_filter = req
@@ -117,7 +162,7 @@ impl PluginConfigService {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let mut matched: Vec<PluginMarketEntry> = loaded
+        let mut matched: Vec<(i64, PluginMarketEntry)> = loaded
             .doc
             .entries
             .into_iter()
@@ -128,7 +173,11 @@ impl PluginConfigService {
                 {
                     return false;
                 }
-                if let Some(tier) = req.trust_tier
+                if !req.trust_tiers.is_empty() {
+                    if !req.trust_tiers.contains(&item.entry.trust_tier) {
+                        return false;
+                    }
+                } else if let Some(tier) = req.trust_tier
                     && item.entry.trust_tier != tier
                 {
                     return false;
@@ -139,12 +188,28 @@ impl PluginConfigService {
                     return false;
                 }
                 if !query_lower.is_empty() {
+                    let localized_names = item
+                        .entry
+                        .name_locales
+                        .values()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let localized_descs = item
+                        .entry
+                        .description_locales
+                        .values()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     let hay = format!(
-                        "{} {} {} {} {} {}",
+                        "{} {} {} {} {} {} {} {}",
                         item.entry.name,
+                        localized_names,
                         item.entry.slug,
                         item.entry.publisher,
                         item.entry.description,
+                        localized_descs,
                         item.manifest.tags.join(" "),
                         item.entry.plugin_id.as_str(),
                     )
@@ -156,10 +221,39 @@ impl PluginConfigService {
                 true
             })
             .map(|mut item| {
+                let first_published_at_ms = item
+                    .versions
+                    .iter()
+                    .map(|v| v.published_at_ms)
+                    .filter(|&ts| ts > 0)
+                    .min()
+                    .unwrap_or(item.entry.updated_at_ms);
                 item.entry.compatible_version = highest_compatible_version(&item.versions);
-                item.entry
+                (first_published_at_ms, item.entry)
             })
             .collect();
+
+        match req.sort {
+            PluginMarketSortOrder::Popular => matched.sort_by(|(_, a), (_, b)| {
+                b.stars
+                    .cmp(&a.stars)
+                    .then_with(|| b.downloads.cmp(&a.downloads))
+                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                    .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+            }),
+            PluginMarketSortOrder::RecentlyUpdated => matched.sort_by(|(_, a), (_, b)| {
+                b.updated_at_ms
+                    .cmp(&a.updated_at_ms)
+                    .then_with(|| b.stars.cmp(&a.stars))
+                    .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+            }),
+            PluginMarketSortOrder::Newest => matched.sort_by(|(a_first, a), (b_first, b)| {
+                b_first
+                    .cmp(a_first)
+                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                    .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+            }),
+        }
 
         let total_matches = matched.len();
         let limit = if req.limit == 0 {
@@ -174,7 +268,11 @@ impl PluginConfigService {
             .unwrap_or(req.offset)
             .min(total_matches);
 
-        let page: Vec<PluginMarketEntry> = matched.drain(offset..).take(limit).collect();
+        let page: Vec<PluginMarketEntry> = matched
+            .drain(offset..)
+            .take(limit)
+            .map(|(_, entry)| entry)
+            .collect();
         let next_offset = offset + page.len();
         let has_more = next_offset < total_matches;
 
@@ -192,8 +290,8 @@ impl PluginConfigService {
         &self,
         req: PluginMarketDetailRequest,
     ) -> VibexResult<PluginMarketDetail> {
-        let loaded = self.load_verified_catalog()?;
-        let _ = self.refresh_advisories_and_quarantine();
+        let loaded = self.load_verified_catalog_cached(false)?;
+        let _ = self.refresh_advisories_and_quarantine_cached(false);
 
         let item = loaded
             .doc
@@ -683,7 +781,7 @@ impl PluginConfigService {
         &self,
         req: PluginInstallInspectRequest,
     ) -> VibexResult<PluginInstallPlan> {
-        let _ = self.refresh_advisories_and_quarantine();
+        let _ = self.refresh_advisories_and_quarantine_cached(false);
         let conn = self.open_migrated_db()?;
 
         if let Some(source_uri) = req.source_uri.as_deref() {
@@ -696,7 +794,7 @@ impl PluginConfigService {
                 "either pluginId or sourceUri must be provided",
             )
         })?;
-        let loaded = self.load_verified_catalog()?;
+        let loaded = self.load_verified_catalog_cached(false)?;
         let item = loaded
             .doc
             .entries
@@ -809,7 +907,7 @@ impl PluginConfigService {
         req: PluginInstallRequest,
         idempotency_key: Option<&str>,
     ) -> VibexResult<InstalledPlugin> {
-        let _ = self.refresh_advisories_and_quarantine();
+        let _ = self.refresh_advisories_and_quarantine_cached(false);
 
         if let Some(source_uri) = req.source_uri.as_deref() {
             let trimmed = source_uri.trim();
@@ -848,6 +946,8 @@ impl PluginConfigService {
             return self.install_from_verified_archive(
                 &archive_bytes,
                 None,
+                None,
+                None,
                 source_kind,
                 trust_tier,
                 Some(trimmed.to_owned()),
@@ -863,7 +963,7 @@ impl PluginConfigService {
                 "either pluginId or sourceUri must be provided",
             )
         })?;
-        let loaded = self.load_verified_catalog()?;
+        let loaded = self.load_verified_catalog_cached(false)?;
         let item = loaded
             .doc
             .entries
@@ -915,6 +1015,8 @@ impl PluginConfigService {
         self.install_from_verified_archive(
             &archive_bytes,
             Some(&version_info.sha256),
+            Some(&plugin_id),
+            Some(&version_info.version),
             PluginSourceKind::Marketplace,
             item.entry.trust_tier,
             item.entry.repository_url.clone(),
@@ -929,6 +1031,8 @@ impl PluginConfigService {
         &self,
         archive_bytes: &[u8],
         expected_sha256: Option<&str>,
+        expected_plugin_id: Option<&PluginId>,
+        expected_version: Option<&str>,
         source_kind: PluginSourceKind,
         trust_tier: PluginTrustTier,
         source_uri: Option<String>,
@@ -937,10 +1041,47 @@ impl PluginConfigService {
         idempotency_key: Option<&str>,
     ) -> VibexResult<InstalledPlugin> {
         let staged = self.stage_archive_bytes(archive_bytes, expected_sha256)?;
+        if let Some(expected_id) = expected_plugin_id
+            && staged.manifest.id != *expected_id
+        {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!(
+                    "archive manifest id `{}` does not match expected plugin `{expected_id}`",
+                    staged.manifest.id
+                ),
+            ));
+        }
+        if let Some(expected_ver) = expected_version
+            && staged.manifest.version != expected_ver
+        {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!(
+                    "archive manifest version `{}` does not match expected version `{expected_ver}`",
+                    staged.manifest.version
+                ),
+            ));
+        }
         ensure_vibex_compatible(&staged.manifest)?;
 
         let mut conn = self.open_migrated_db()?;
         assert_not_blocked_by_advisory(&conn, &staged.manifest.id, &staged.manifest.version)?;
+        if !signature_verified
+            && let Some(existing) = PluginRepository::get_plugin(&conn, &staged.manifest.id)?
+            && matches!(
+                existing.source_kind,
+                PluginSourceKind::BuiltIn | PluginSourceKind::Marketplace
+            )
+        {
+            return Err(VibexError::permission(
+                "plugin_id_conflict",
+                format!(
+                    "unsigned archive cannot overwrite existing {:?} plugin `{}`; uninstall it first",
+                    existing.source_kind, staged.manifest.id
+                ),
+            ));
+        }
         Self::claim_ledger_action(
             &mut conn,
             idempotency_key,
@@ -1022,8 +1163,8 @@ impl PluginConfigService {
     }
 
     pub fn check_plugin_updates(&self) -> VibexResult<PluginUpdateCheckResponse> {
-        let blocked_by_advisory = self.refresh_advisories_and_quarantine()?;
-        let loaded = self.load_verified_catalog()?;
+        let blocked_by_advisory = self.refresh_advisories_and_quarantine_cached(true)?;
+        let loaded = self.load_verified_catalog_cached(true)?;
         let conn = self.open_migrated_db()?;
         let installed_list = PluginRepository::list_plugins(&conn)?;
         let advisories = PluginRepository::list_advisories(&conn)?;
@@ -1105,8 +1246,8 @@ impl PluginConfigService {
         req: PluginUpdateRequest,
         idempotency_key: Option<&str>,
     ) -> VibexResult<InstalledPlugin> {
-        let _ = self.refresh_advisories_and_quarantine();
-        let loaded = self.load_verified_catalog()?;
+        let _ = self.refresh_advisories_and_quarantine_cached(false);
+        let loaded = self.load_verified_catalog_cached(false)?;
         let mut conn = self.open_migrated_db()?;
         let installed = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
             VibexError::validation(
@@ -1114,6 +1255,7 @@ impl PluginConfigService {
                 format!("plugin `{}` is not installed", req.plugin_id),
             )
         })?;
+        let existing_permissions = PluginRepository::list_permissions(&conn, &req.plugin_id)?;
         let item = loaded
             .doc
             .entries
@@ -1142,8 +1284,23 @@ impl PluginConfigService {
         } else {
             PLUGIN_MAX_ARCHIVE_BYTES
         } as usize;
-        let archive_bytes = self.fetch_public_bytes(&target.download_url, max_bytes)?;
+        let archive_bytes = self.load_or_fetch_verified_marketplace_archive(
+            &req.plugin_id,
+            &target.version,
+            &target.download_url,
+            &target.sha256,
+            max_bytes,
+        )?;
         let staged = self.stage_archive_bytes(&archive_bytes, Some(&target.sha256))?;
+        if staged.manifest.id != req.plugin_id || staged.manifest.version != target.version {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!(
+                    "update archive manifest `{}@{}` does not match target `{}@{}`",
+                    staged.manifest.id, staged.manifest.version, req.plugin_id, target.version
+                ),
+            ));
+        }
         ensure_vibex_compatible(&staged.manifest)?;
 
         let delta = compute_plugin_update_delta(&installed.manifest, &staged.manifest);
@@ -1183,7 +1340,12 @@ impl PluginConfigService {
                 installed.pinned_version.as_deref(),
                 now_ms,
             )?;
-            let grants = build_permission_grants(&manifest, &[]);
+            let grants = merge_permission_grants_for_upgrade(
+                &existing_permissions,
+                &manifest,
+                &delta,
+                req.approved_new_permissions,
+            );
             if !grants.is_empty() {
                 PluginRepository::set_permissions(
                     &mut conn,
@@ -1224,7 +1386,7 @@ impl PluginConfigService {
         req: PluginSwitchVersionRequest,
         idempotency_key: Option<&str>,
     ) -> VibexResult<InstalledPlugin> {
-        let _ = self.refresh_advisories_and_quarantine();
+        let _ = self.refresh_advisories_and_quarantine_cached(false);
         let mut conn = self.open_migrated_db()?;
         let installed = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
             VibexError::validation(
@@ -1235,6 +1397,7 @@ impl PluginConfigService {
         assert_not_blocked_by_advisory(&conn, &req.plugin_id, &req.target_version)?;
 
         let existing_settings = PluginRepository::list_settings(&conn, &req.plugin_id)?;
+        let existing_permissions = PluginRepository::list_permissions(&conn, &req.plugin_id)?;
         let local_versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
 
         // Prefer already-staged local version record if its install_dir still exists.
@@ -1257,12 +1420,28 @@ impl PluginConfigService {
                 &req.plugin_id,
                 PluginActionKind::SwitchVersion,
             )?;
+            let now_ms = unix_timestamp_ms();
             let updated = PluginRepository::atomic_switch_active_version(
                 &mut conn,
                 &existing_ver,
                 Some(req.target_version.as_str()),
-                unix_timestamp_ms(),
+                now_ms,
             )?;
+            let grants = merge_permission_grants_for_upgrade(
+                &existing_permissions,
+                &existing_ver.manifest,
+                &delta,
+                req.approved_new_permissions,
+            );
+            if !grants.is_empty() {
+                PluginRepository::set_permissions(
+                    &mut conn,
+                    &existing_ver.manifest.id,
+                    &grants,
+                    &existing_ver.manifest.version,
+                    now_ms,
+                )?;
+            }
             sync_plugin_layer1_resources(
                 &conn,
                 &updated,
@@ -1273,7 +1452,7 @@ impl PluginConfigService {
         }
 
         // Otherwise download the historical release from the verified marketplace catalog.
-        let loaded = self.load_verified_catalog()?;
+        let loaded = self.load_verified_catalog_cached(false)?;
         let item = loaded
             .doc
             .entries
@@ -1300,8 +1479,23 @@ impl PluginConfigService {
         } else {
             PLUGIN_MAX_ARCHIVE_BYTES
         } as usize;
-        let archive_bytes = self.fetch_public_bytes(&target.download_url, max_bytes)?;
+        let archive_bytes = self.load_or_fetch_verified_marketplace_archive(
+            &req.plugin_id,
+            &target.version,
+            &target.download_url,
+            &target.sha256,
+            max_bytes,
+        )?;
         let staged = self.stage_archive_bytes(&archive_bytes, Some(&target.sha256))?;
+        if staged.manifest.id != req.plugin_id || staged.manifest.version != target.version {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!(
+                    "target archive manifest `{}@{}` does not match requested `{}@{}`",
+                    staged.manifest.id, staged.manifest.version, req.plugin_id, target.version
+                ),
+            ));
+        }
         ensure_vibex_compatible(&staged.manifest)?;
         validate_settings_compatible_with_manifest(&existing_settings, &staged.manifest)?;
 
@@ -1327,7 +1521,7 @@ impl PluginConfigService {
             content_sha256: archive_sha256,
             install_dir: dest_dir.to_string_lossy().into_owned(),
             signature_verified: true,
-            manifest,
+            manifest: manifest.clone(),
             installed_at_ms: now_ms,
         };
         let updated = PluginRepository::atomic_switch_active_version(
@@ -1336,6 +1530,21 @@ impl PluginConfigService {
             Some(req.target_version.as_str()),
             now_ms,
         )?;
+        let grants = merge_permission_grants_for_upgrade(
+            &existing_permissions,
+            &manifest,
+            &delta,
+            req.approved_new_permissions,
+        );
+        if !grants.is_empty() {
+            PluginRepository::set_permissions(
+                &mut conn,
+                &manifest.id,
+                &grants,
+                &manifest.version,
+                now_ms,
+            )?;
+        }
         sync_plugin_layer1_resources(&conn, &updated, Some(&dest_dir))?;
         Self::settle_ledger_action(&conn, idempotency_key, PluginActionStatus::Succeeded, None);
         Ok(updated)
@@ -1345,7 +1554,31 @@ impl PluginConfigService {
     // Signed Static Catalog & Advisory Fetch + Verification + Quarantine
     // -----------------------------------------------------------------------
 
+    fn market_cache_key(&self) -> MarketCacheKey {
+        MarketCacheKey {
+            cache_root: self.cache_root(),
+            endpoints: self.catalog_endpoints.clone(),
+            public_key_b64: self.catalog_public_key_b64.clone(),
+        }
+    }
+
     fn load_verified_catalog(&self) -> VibexResult<LoadedCatalog> {
+        self.load_verified_catalog_cached(false)
+    }
+
+    fn load_verified_catalog_cached(&self, force_refresh: bool) -> VibexResult<LoadedCatalog> {
+        let slot = market_cache_slot(&self.market_cache_key());
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if !force_refresh
+            && let Some(cached) = &guard.catalog
+            && cached.fetched_at.elapsed() < CATALOG_MEMORY_CACHE_TTL
+        {
+            return Ok(LoadedCatalog {
+                doc: cached.doc.clone(),
+                stale: cached.stale,
+            });
+        }
+
         let mut last_error: Option<VibexError> = None;
         for base in &self.catalog_endpoints {
             let trimmed = base.trim_end_matches('/');
@@ -1367,6 +1600,11 @@ impl PluginConfigService {
                     let _ = self.write_verified_cache("catalog.v1.json", &raw_json, &raw_sig);
                     let stale = unix_timestamp_ms().saturating_sub(doc.generated_at_ms)
                         > PLUGIN_CATALOG_MAX_AGE_MS;
+                    guard.catalog = Some(CachedCatalogEntry {
+                        doc: doc.clone(),
+                        stale,
+                        fetched_at: Instant::now(),
+                    });
                     return Ok(LoadedCatalog { doc, stale });
                 }
                 Err(err) => {
@@ -1375,10 +1613,21 @@ impl PluginConfigService {
             }
         }
 
-        // Fall back to the last verified on-disk cache if mirrors are unreachable.
+        // Fall back to the last verified in-memory or on-disk cache if mirrors are unreachable.
+        if let Some(cached) = &guard.catalog {
+            return Ok(LoadedCatalog {
+                doc: cached.doc.clone(),
+                stale: true,
+            });
+        }
         if let Ok(doc) = self.read_verified_cache::<SignedCatalogDocument>("catalog.v1.json")
             && doc.schema_version == PLUGIN_CATALOG_SCHEMA_VERSION
         {
+            guard.catalog = Some(CachedCatalogEntry {
+                doc: doc.clone(),
+                stale: true,
+                fetched_at: Instant::now(),
+            });
             return Ok(LoadedCatalog { doc, stale: true });
         }
 
@@ -1391,32 +1640,55 @@ impl PluginConfigService {
     }
 
     pub fn refresh_advisories_and_quarantine(&self) -> VibexResult<Vec<PluginAdvisory>> {
-        let mut fetched_doc: Option<SignedAdvisoriesDocument> = None;
-        for base in &self.catalog_endpoints {
-            let trimmed = base.trim_end_matches('/');
-            let json_url = format!("{trimmed}/advisories.v1.json");
-            let sig_url = format!("{trimmed}/advisories.v1.json.sig");
-            if let Ok((raw_json, raw_sig, doc)) = self
-                .fetch_signed_json::<SignedAdvisoriesDocument>(
-                    &json_url,
-                    &sig_url,
-                    MAX_ADVISORIES_BYTES,
-                )
-                && doc.schema_version == PLUGIN_ADVISORIES_SCHEMA_VERSION
-            {
-                let _ = self.write_verified_cache("advisories.v1.json", &raw_json, &raw_sig);
-                fetched_doc = Some(doc);
-                break;
-            }
-        }
+        self.refresh_advisories_and_quarantine_cached(true)
+    }
 
-        let advisories = if let Some(doc) = fetched_doc {
-            let mut conn = self.open_migrated_db()?;
-            PluginRepository::replace_advisories(&mut conn, &doc.advisories)?;
-            doc.advisories
-        } else {
-            let conn = self.open_migrated_db()?;
-            PluginRepository::list_advisories(&conn)?
+    fn refresh_advisories_and_quarantine_cached(
+        &self,
+        force_refresh: bool,
+    ) -> VibexResult<Vec<PluginAdvisory>> {
+        let slot = market_cache_slot(&self.market_cache_key());
+        let advisories = {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if !force_refresh
+                && let Some(cached) = &guard.advisories
+                && cached.fetched_at.elapsed() < ADVISORY_MEMORY_CACHE_TTL
+            {
+                cached.advisories.clone()
+            } else {
+                let mut fetched_doc: Option<SignedAdvisoriesDocument> = None;
+                for base in &self.catalog_endpoints {
+                    let trimmed = base.trim_end_matches('/');
+                    let json_url = format!("{trimmed}/advisories.v1.json");
+                    let sig_url = format!("{trimmed}/advisories.v1.json.sig");
+                    if let Ok((raw_json, raw_sig, doc)) = self
+                        .fetch_signed_json::<SignedAdvisoriesDocument>(
+                            &json_url,
+                            &sig_url,
+                            MAX_ADVISORIES_BYTES,
+                        )
+                        && doc.schema_version == PLUGIN_ADVISORIES_SCHEMA_VERSION
+                    {
+                        let _ =
+                            self.write_verified_cache("advisories.v1.json", &raw_json, &raw_sig);
+                        fetched_doc = Some(doc);
+                        break;
+                    }
+                }
+
+                if let Some(doc) = fetched_doc {
+                    let mut conn = self.open_migrated_db()?;
+                    PluginRepository::replace_advisories(&mut conn, &doc.advisories)?;
+                    guard.advisories = Some(CachedAdvisoriesEntry {
+                        advisories: doc.advisories.clone(),
+                        fetched_at: Instant::now(),
+                    });
+                    doc.advisories
+                } else {
+                    let conn = self.open_migrated_db()?;
+                    PluginRepository::list_advisories(&conn)?
+                }
+            }
         };
 
         let conn = self.open_migrated_db()?;
@@ -2871,5 +3143,374 @@ mod tests {
         assert!(asset_dir.join("assets/wallpaper-light.jpg").is_file());
         assert!(asset_dir.join("assets/hat.png").is_file());
         assert!(asset_dir.join("assets/icons/send.svg").is_file());
+    }
+
+    #[test]
+    fn market_catalog_cache_trust_tiers_server_sort_and_fail_closed_permissions() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vibex_core::PluginPermissionsUpdateRequest;
+
+        let home = tempfile::tempdir().unwrap();
+        let dir_official = home.path().join("src-official");
+        let dir_verified_v1 = home.path().join("src-verified-v1");
+        let dir_verified_v2 = home.path().join("src-verified-v2");
+        let dir_community = home.path().join("src-community");
+
+        let mut m_off = write_sample_plugin_dir(&dir_official, "1.0.0", false);
+        m_off.id = PluginId::parse("vibex-ai.official-pack").unwrap();
+        m_off.slug = "official-pack".to_owned();
+        m_off.name = "Official Pack".to_owned();
+        m_off.publisher = "vibex-ai".to_owned();
+        fs::write(
+            dir_official.join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&m_off).unwrap(),
+        )
+        .unwrap();
+
+        let m_ver_v1 = write_sample_plugin_dir(&dir_verified_v1, "1.0.0", false);
+        let m_ver_v2 = write_sample_plugin_dir(&dir_verified_v2, "1.1.0", true);
+
+        let mut m_com = write_sample_plugin_dir(&dir_community, "1.0.0", false);
+        m_com.id = PluginId::parse("community.fresh-plugin").unwrap();
+        m_com.slug = "fresh-plugin".to_owned();
+        m_com.name = "Fresh Plugin".to_owned();
+        m_com.publisher = "community".to_owned();
+        fs::write(
+            dir_community.join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&m_com).unwrap(),
+        )
+        .unwrap();
+
+        let zip_off = build_zip_vbxpkg(&dir_official);
+        let zip_ver_v1 = build_zip_vbxpkg(&dir_verified_v1);
+        let zip_ver_v2 = build_zip_vbxpkg(&dir_verified_v2);
+        let zip_com = build_zip_vbxpkg(&dir_community);
+        let svg_icon =
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"></svg>".to_vec();
+
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let now_ms = unix_timestamp_ms();
+
+        let mk_entry = |m: &PluginManifest,
+                        tier: PluginTrustTier,
+                        stars: u64,
+                        downloads: u64,
+                        updated_at_ms: i64| PluginMarketEntry {
+            plugin_id: m.id.clone(),
+            slug: m.slug.clone(),
+            name: m.name.clone(),
+            name_locales: BTreeMap::new(),
+            publisher: m.publisher.clone(),
+            trust_tier: tier,
+            category: PluginCategory::Theme,
+            description: m.description.clone(),
+            description_locales: BTreeMap::new(),
+            latest_version: m.version.clone(),
+            compatible_version: Some(m.version.clone()),
+            min_vibex_version: "0.2.0".to_owned(),
+            repository_url: m.repository.clone(),
+            homepage_url: m.homepage.clone(),
+            license: Some("MIT".to_owned()),
+            stars,
+            downloads,
+            has_native_ui: false,
+            has_themes: true,
+            has_mcp_servers: true,
+            updated_at_ms,
+        };
+
+        // Intentionally unsorted order in catalog.v1.json:
+        // - community: stars=10, updated=now-1000, first_published=now-1000 (NEWEST)
+        // - official:  stars=50, updated=now-500,  first_published=now-50000 (RECENTLY UPDATED)
+        // - verified:  stars=90, updated=now-2000, first_published=now-80000 (MOST POPULAR)
+        let catalog = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            entries: vec![
+                SignedCatalogItem {
+                    entry: mk_entry(&m_com, PluginTrustTier::Community, 10, 5, now_ms - 1_000),
+                    manifest: m_com.clone(),
+                    icon_url: Some(format!("{base_url}/icon.svg")),
+                    readme_url: None,
+                    readme_locales: BTreeMap::new(),
+                    screenshots: Vec::new(),
+                    versions: vec![PluginMarketVersionInfo {
+                        version: "1.0.0".to_owned(),
+                        min_vibex_version: "0.2.0".to_owned(),
+                        download_url: format!("{base_url}/com-1.0.0.vbxpkg"),
+                        sha256: sha256_hex(&zip_com),
+                        size_bytes: zip_com.len() as u64,
+                        published_at_ms: now_ms - 1_000,
+                        compatible: true,
+                        withdrawn: false,
+                        release_notes: None,
+                    }],
+                },
+                SignedCatalogItem {
+                    entry: mk_entry(&m_off, PluginTrustTier::Official, 50, 200, now_ms - 500),
+                    manifest: m_off.clone(),
+                    icon_url: Some(format!("{base_url}/icon.svg")),
+                    readme_url: None,
+                    readme_locales: BTreeMap::new(),
+                    screenshots: Vec::new(),
+                    versions: vec![PluginMarketVersionInfo {
+                        version: "1.0.0".to_owned(),
+                        min_vibex_version: "0.2.0".to_owned(),
+                        download_url: format!("{base_url}/off-1.0.0.vbxpkg"),
+                        sha256: sha256_hex(&zip_off),
+                        size_bytes: zip_off.len() as u64,
+                        published_at_ms: now_ms - 50_000,
+                        compatible: true,
+                        withdrawn: false,
+                        release_notes: None,
+                    }],
+                },
+                SignedCatalogItem {
+                    entry: mk_entry(
+                        &m_ver_v2,
+                        PluginTrustTier::Verified,
+                        90,
+                        500,
+                        now_ms - 2_000,
+                    ),
+                    manifest: m_ver_v2.clone(),
+                    icon_url: Some(format!("{base_url}/icon.svg")),
+                    readme_url: None,
+                    readme_locales: BTreeMap::new(),
+                    screenshots: Vec::new(),
+                    versions: vec![
+                        PluginMarketVersionInfo {
+                            version: "1.1.0".to_owned(),
+                            min_vibex_version: "0.2.0".to_owned(),
+                            download_url: format!("{base_url}/ver-1.1.0.vbxpkg"),
+                            sha256: sha256_hex(&zip_ver_v2),
+                            size_bytes: zip_ver_v2.len() as u64,
+                            published_at_ms: now_ms - 2_000,
+                            compatible: true,
+                            withdrawn: false,
+                            release_notes: None,
+                        },
+                        PluginMarketVersionInfo {
+                            version: "1.0.0".to_owned(),
+                            min_vibex_version: "0.2.0".to_owned(),
+                            download_url: format!("{base_url}/ver-1.0.0.vbxpkg"),
+                            sha256: sha256_hex(&zip_ver_v1),
+                            size_bytes: zip_ver_v1.len() as u64,
+                            published_at_ms: now_ms - 80_000,
+                            compatible: true,
+                            withdrawn: false,
+                            release_notes: None,
+                        },
+                    ],
+                },
+            ],
+        };
+        let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
+        let catalog_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&catalog_bytes).to_bytes())
+            .into_bytes();
+        let adv = SignedAdvisoriesDocument {
+            schema_version: PLUGIN_ADVISORIES_SCHEMA_VERSION.to_owned(),
+            generated_at_ms: now_ms,
+            advisories: Vec::new(),
+        };
+        let adv_bytes = serde_json::to_vec(&adv).unwrap();
+        let adv_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&adv_bytes).to_bytes())
+            .into_bytes();
+
+        let routes: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(BTreeMap::from([
+            ("/catalog.v1.json".to_owned(), catalog_bytes),
+            ("/catalog.v1.json.sig".to_owned(), catalog_sig),
+            ("/advisories.v1.json".to_owned(), adv_bytes),
+            ("/advisories.v1.json.sig".to_owned(), adv_sig),
+            ("/off-1.0.0.vbxpkg".to_owned(), zip_off),
+            ("/ver-1.0.0.vbxpkg".to_owned(), zip_ver_v1),
+            ("/ver-1.1.0.vbxpkg".to_owned(), zip_ver_v2),
+            ("/com-1.0.0.vbxpkg".to_owned(), zip_com),
+            ("/icon.svg".to_owned(), svg_icon),
+        ]));
+        let catalog_hits = Arc::new(AtomicUsize::new(0));
+        let advisory_hits = Arc::new(AtomicUsize::new(0));
+        let routes_bg = routes.clone();
+        let catalog_hits_bg = catalog_hits.clone();
+        let advisory_hits_bg = advisory_hits.clone();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/catalog.v1.json" {
+                    catalog_hits_bg.fetch_add(1, Ordering::SeqCst);
+                } else if path == "/advisories.v1.json" {
+                    advisory_hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(body) = routes_bg.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_url], pub_b64);
+
+        // 1. Official & Verified multi-tier filter returns BOTH Official and Verified, excluding Community.
+        let official_and_verified = svc
+            .search_plugin_market(PluginMarketSearchRequest {
+                trust_tiers: vec![PluginTrustTier::Official, PluginTrustTier::Verified],
+                sort: PluginMarketSortOrder::Popular,
+                ..Default::default()
+            })
+            .unwrap();
+        let ids: Vec<&str> = official_and_verified
+            .entries
+            .iter()
+            .map(|e| e.plugin_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["acme.ink-mountain", "vibex-ai.official-pack"]);
+
+        // 2. Server-side sort is global across pages and distinguishes RecentlyUpdated vs Newest.
+        let pop_page1 = svc
+            .search_plugin_market(PluginMarketSearchRequest {
+                sort: PluginMarketSortOrder::Popular,
+                limit: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pop_page1.entries[0].plugin_id.as_str(), "acme.ink-mountain");
+        assert_eq!(
+            pop_page1.entries[1].plugin_id.as_str(),
+            "vibex-ai.official-pack"
+        );
+        let recent = svc
+            .search_plugin_market(PluginMarketSearchRequest {
+                sort: PluginMarketSortOrder::RecentlyUpdated,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            recent.entries[0].plugin_id.as_str(),
+            "vibex-ai.official-pack"
+        );
+        let newest = svc
+            .search_plugin_market(PluginMarketSearchRequest {
+                sort: PluginMarketSortOrder::Newest,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            newest.entries[0].plugin_id.as_str(),
+            "community.fresh-plugin"
+        );
+
+        // 3. Fetching icons for all 3 plugins reuses the in-memory catalog cache (still only 1 network fetch!).
+        let _ = svc.get_plugin_market_icon(&m_off.id).unwrap();
+        let _ = svc.get_plugin_market_icon(&m_ver_v1.id).unwrap();
+        let _ = svc.get_plugin_market_icon(&m_com.id).unwrap();
+        assert_eq!(
+            catalog_hits.load(Ordering::SeqCst),
+            1,
+            "catalog must be fetched once and served from TTL cache across searches and icon lookups"
+        );
+        assert_eq!(advisory_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Fail-closed install: empty `approved_permissions` denies all capabilities.
+        svc.install_plugin(
+            PluginInstallRequest {
+                plugin_id: Some(m_off.id.clone()),
+                version: Some("1.0.0".to_owned()),
+                source_uri: None,
+                approved_permissions: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let off_detail = svc.get_plugin_detail(&m_off.id).unwrap();
+        assert!(!off_detail.permissions.is_empty());
+        assert!(
+            off_detail.permissions.iter().all(|p| !p.granted),
+            "empty approved_permissions must deny all declared capabilities closed"
+        );
+
+        // 5. Updating a plugin preserves revoked permissions (`storage = false`) while granting newly approved `workspace.write`.
+        svc.install_plugin(
+            PluginInstallRequest {
+                plugin_id: Some(m_ver_v1.id.clone()),
+                version: Some("1.0.0".to_owned()),
+                source_uri: None,
+                approved_permissions: vec!["workspace.read".to_owned(), "storage".to_owned()],
+            },
+            None,
+        )
+        .unwrap();
+        svc.set_plugin_permissions(PluginPermissionsUpdateRequest {
+            plugin_id: m_ver_v1.id.clone(),
+            grants: BTreeMap::from([("storage".to_owned(), false)]),
+        })
+        .unwrap();
+        svc.update_plugin(
+            PluginUpdateRequest {
+                plugin_id: m_ver_v1.id.clone(),
+                target_version: Some("1.1.0".to_owned()),
+                approved_new_permissions: true,
+            },
+            None,
+        )
+        .unwrap();
+        let ver_detail = svc.get_plugin_detail(&m_ver_v1.id).unwrap();
+        let perms: BTreeMap<&str, bool> = ver_detail
+            .permissions
+            .iter()
+            .map(|p| (p.capability_key.as_str(), p.granted))
+            .collect();
+        assert_eq!(perms.get("workspace.read"), Some(&true));
+        assert_eq!(
+            perms.get("storage"),
+            Some(&false),
+            "user-revoked permission must NOT be re-granted during plugin update"
+        );
+        assert_eq!(perms.get("workspace.write"), Some(&true));
+
+        // 6. Unsigned local archive spoofing an existing marketplace plugin ID is rejected.
+        let spoof_zip_path = home.path().join("spoof-official.vbxpkg");
+        fs::write(&spoof_zip_path, build_zip_vbxpkg(&dir_official)).unwrap();
+        let spoof_err = svc
+            .install_plugin(
+                PluginInstallRequest {
+                    plugin_id: None,
+                    version: None,
+                    source_uri: Some(spoof_zip_path.to_string_lossy().into_owned()),
+                    approved_permissions: Vec::new(),
+                },
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(spoof_err.code, "plugin_id_conflict");
+
+        // 7. Explicit `check_plugin_updates()` forces a fresh catalog & advisory check.
+        let _ = svc.check_plugin_updates().unwrap();
+        assert_eq!(catalog_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(advisory_hits.load(Ordering::SeqCst), 2);
     }
 }

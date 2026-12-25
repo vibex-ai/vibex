@@ -352,6 +352,18 @@ pub struct PluginPublishModalState {
     pub published_result: Option<vibex_core::PublishedPluginVersion>,
 }
 
+/// Active pre-install permission review modal state populated from
+/// `PluginBackend::inspect_plugin_install`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingPluginInstallReview {
+    pub review_nonce: u64,
+    pub plugin_id: Option<String>,
+    pub version: Option<String>,
+    pub source_uri: Option<String>,
+    pub apply_theme: bool,
+    pub plan: vibex_core::PluginInstallPlan,
+}
+
 /// Sharded Plugins & Marketplace state pushed from the desktop runtime host.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginsSlice {
@@ -383,6 +395,7 @@ pub struct PluginsSlice {
     pub installed_detail: Option<PluginDetailResponse>,
     pub market_detail: Option<PluginMarketDetail>,
     pub detail_loading: bool,
+    pub pending_install_review: Option<PendingPluginInstallReview>,
     pub pending_update_review: Option<PluginUpdateCandidate>,
     pub import_modal_open: bool,
     pub import_path_nonce: u64,
@@ -2391,6 +2404,13 @@ pub enum ManagementCommand {
         from_market: bool,
     },
     ClosePluginDetail,
+    RequestPluginInstall {
+        plugin_id: Option<String>,
+        version: Option<String>,
+        source_uri: Option<String>,
+        apply_theme: bool,
+    },
+    ClosePluginInstallReview,
     InstallPlugin {
         plugin_id: Option<String>,
         version: Option<String>,

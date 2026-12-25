@@ -19921,6 +19921,98 @@ impl VibexWorkbench {
         self.right_rail_panel_open()
     }
 
+    /// Synchronizes live workspace, session, and theme snapshots into
+    /// `PluginSlotManager` so `@vibex/api` HostChannel RPCs and change events
+    /// always reflect the active workbench context.
+    pub(crate) fn sync_plugin_shared_runtime_state(&self, cx: &App) {
+        let bot_active_session = if self.bot_shell.bot_mode
+            && let Some(bot_wiring::BotSpaceTarget::Bot(bot_id)) =
+                self.bot_shell.space_target.as_ref()
+            && let Some(active_sid) = self.bot_shell.active_session_id_for_bot(bot_id)
+        {
+            Some((
+                active_sid.clone(),
+                self.registered_session(active_sid.as_str()),
+            ))
+        } else {
+            None
+        };
+
+        let active_session = if let Some((active_sid, reg)) = &bot_active_session {
+            Some(crate::plugin_host::PluginSessionSnapshot {
+                session_id: active_sid.as_str().to_owned(),
+                mode: "bot".to_owned(),
+                title: reg.map(|s| s.title.clone()).unwrap_or_default(),
+                workspace_id: reg.map(|s| s.workspace_id.as_str().to_owned()),
+            })
+        } else {
+            self.selected_session()
+                .map(|s| crate::plugin_host::PluginSessionSnapshot {
+                    session_id: s.id.as_str().to_owned(),
+                    mode: "agent".to_owned(),
+                    title: s.title.clone(),
+                    workspace_id: Some(s.workspace_id.as_str().to_owned()),
+                })
+        };
+
+        let workspace_source_session = bot_active_session
+            .as_ref()
+            .and_then(|(_, reg)| *reg)
+            .or_else(|| self.selected_session());
+
+        let active_workspace = workspace_source_session
+            .map(|session| {
+                let project_name = self
+                    .workspaces
+                    .iter()
+                    .find(|(_, ws)| ws.id == session.workspace_id)
+                    .map(|(proj, _)| proj.name.clone())
+                    .unwrap_or_else(|| {
+                        std::path::Path::new(&session.workspace_root)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default()
+                            .to_owned()
+                    });
+                crate::plugin_host::PluginWorkspaceSnapshot {
+                    workspace_id: session.workspace_id.clone(),
+                    project_name,
+                    root_path: std::path::PathBuf::from(&session.workspace_root),
+                }
+            })
+            .or_else(|| {
+                let selected_id = self.ui_state.workbench.selected_workspace_id.as_deref()?;
+                self.workspaces
+                    .iter()
+                    .find(|(_, ws)| ws.id.as_str() == selected_id)
+                    .map(|(proj, ws)| crate::plugin_host::PluginWorkspaceSnapshot {
+                        workspace_id: ws.id.clone(),
+                        project_name: proj.name.clone(),
+                        root_path: std::path::PathBuf::from(&ws.root_path),
+                    })
+            });
+
+        let is_dark = cx.theme().is_dark();
+        let mode = if is_dark {
+            GpuiThemeMode::Dark
+        } else {
+            GpuiThemeMode::Light
+        };
+        let active_theme = theme::active_theme(mode);
+        let theme_snapshot = crate::plugin_host::PluginThemeSnapshot {
+            theme_id: active_theme.id.to_owned(),
+            mode: if is_dark { "dark" } else { "light" }.to_owned(),
+            is_dark,
+            catalog_generation: vibex_ui::catalog_generation(),
+            reduced_motion: self.ui_state.appearance.reduced_motion,
+        };
+
+        self.plugin_slots.set_active_workspace(active_workspace, cx);
+        self.plugin_slots.set_active_session(active_session, cx);
+        self.plugin_slots
+            .set_current_theme(Some(theme_snapshot), cx);
+    }
+
     pub(crate) fn open_right_rail_for_plugin(&mut self, cx: &mut Context<Self>) {
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
@@ -141630,6 +141722,7 @@ impl Render for VibexWorkbench {
         self.present_agent_failure_hints(window, cx);
         self.present_runtime_mode_notices(window, cx);
         self.present_new_session_error(window, cx);
+        self.sync_plugin_shared_runtime_state(cx);
         if self.initial_new_session_setup_pending {
             self.initial_new_session_setup_pending = false;
             let workbench = cx.weak_entity();
