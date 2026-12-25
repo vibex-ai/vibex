@@ -47,7 +47,7 @@ use vibex_core::{
     BrowserTab, BrowserTabId, BrowserTabOwner, ComputerSessionId, ComputerSessionState,
     VibexSessionId,
 };
-use vibex_desktop_model::ComputerPanelMode;
+use vibex_desktop_model::{BrowserLinkOpenMode, ComputerPanelMode};
 use vibex_phone::{PhoneControlState, PhoneHandoffDirection};
 
 use super::super::VibexWorkbench;
@@ -411,6 +411,20 @@ pub(super) fn should_force_narrow_fullscreen(
             modality,
             BotStageModality::Browser | BotStageModality::Canvas
         )
+}
+
+/// Whether a web link clicked inside Bot Space should open in `Bot Live Stage`'s
+/// embedded browser rather than going directly to the local default application.
+pub(super) fn should_open_bot_web_link_in_stage(
+    link_open_mode: BrowserLinkOpenMode,
+    has_direct_bot_session: bool,
+    has_local_browser_runtime: bool,
+    has_window_handle: bool,
+) -> bool {
+    link_open_mode.uses_embedded_browser()
+        && has_direct_bot_session
+        && has_local_browser_runtime
+        && has_window_handle
 }
 
 /// Extracts a concise user-facing label from a [`BrowserTab`] (host or title).
@@ -1937,6 +1951,167 @@ impl VibexWorkbench {
             }
         })
         .detach();
+    }
+
+    /// Opens a web address clicked inside Bot Space according to the configured
+    /// Browser preference.
+    ///
+    /// In embedded-browser mode, direct Bot sessions open the link in `Bot Live
+    /// Stage`'s embedded browser and fall back to the local default application
+    /// when no stage browser can host it (such as Room chats or remote
+    /// runtimes). In system-default mode, links go straight to the local
+    /// default application.
+    pub(in super::super) fn open_bot_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let validated = match vibex_desktop_runtime::validate_external_open_url(url) {
+            Ok(validated) => validated.url,
+            Err(error) => {
+                tracing::warn!(
+                    "rejected unsafe Bot Space web link ({}): {}",
+                    error.code,
+                    error.message
+                );
+                return;
+            }
+        };
+        if self.try_open_bot_web_link_in_stage(validated.clone(), cx) {
+            return;
+        }
+        if let Err(error) = crate::platform::open_external_url(&validated) {
+            tracing::warn!(
+                "failed to open Bot Space web link in local default app ({}): {}",
+                error.code,
+                error.message
+            );
+        }
+    }
+
+    fn try_open_bot_web_link_in_stage(&mut self, url: String, cx: &mut Context<Self>) -> bool {
+        let direct = self
+            .current_direct_bot_and_session()
+            .and_then(|(bot_id, sid)| sid.map(|sid| (bot_id, sid)));
+        let runtime = self.local_authority();
+        let handle = self.window_handle;
+        if !should_open_bot_web_link_in_stage(
+            self.ui_state.browser.link_open_mode,
+            direct.is_some(),
+            runtime.is_some(),
+            handle.is_some(),
+        ) {
+            return false;
+        }
+        let (Some((bot_id, agent_sid)), Some(runtime), Some(handle)) = (direct, runtime, handle)
+        else {
+            return false;
+        };
+
+        // Switching away from Phone stops phone video streaming immediately.
+        self.drop_bot_docked_phone(true);
+        self.bot_shell.stage_manager.open = true;
+        self.bot_shell.stage_manager.resize_drag = None;
+        self.bot_shell.stage_manager.active_modality = Some(BotStageModality::Browser);
+        self.bot_shell
+            .stage_manager
+            .active_modality_by_bot
+            .insert(bot_id.clone(), BotStageModality::Browser);
+
+        if self
+            .bot_shell
+            .stage_manager
+            .browser_sessions
+            .get(&agent_sid)
+            .is_none_or(|state| state.tabs.is_empty())
+        {
+            self.bot_shell
+                .stage_manager
+                .browser_opening_sessions
+                .insert(agent_sid.clone());
+        }
+        cx.notify();
+
+        let workspace_id = self
+            .bot_shell
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .map(|b| b.home_workspace_id.clone());
+        let service = runtime.browser().service().clone();
+        let entity = cx.weak_entity();
+        let spawn_sid = agent_sid.clone();
+        let target_url = url.clone();
+        let open_task = gpui_tokio::Tokio::spawn(cx, async move {
+            let bsid = service
+                .ensure_session(BrowserSessionKey::Agent(spawn_sid), workspace_id)
+                .await
+                .map_err(|err| format!("failed to start browser session: {err}"))?;
+            let tab_id = service
+                .create_tab(&bsid, Some(target_url.as_str()), BrowserTabOwner::User)
+                .await
+                .map_err(|err| format!("failed to open web link in browser tab: {err}"))?;
+            let snapshot = service
+                .session_snapshot(&bsid)
+                .await
+                .map_err(|err| format!("failed to snapshot browser session: {err}"))?;
+            Ok::<_, String>((tab_id, snapshot))
+        });
+
+        cx.spawn(async move |_, cx| {
+            let outcome = match open_task.await {
+                Ok(res) => res,
+                Err(err) => Err(format!("browser link task aborted: {err}")),
+            };
+            match outcome {
+                Ok((tab_id, snapshot)) => {
+                    let _ = cx.update_window(handle, move |_, window, cx| {
+                        let _ = entity.update(cx, |wb, cx| {
+                            wb.bot_shell
+                                .stage_manager
+                                .browser_opening_sessions
+                                .remove(&agent_sid);
+                            wb.apply_bot_browser_snapshot(agent_sid.clone(), snapshot, window, cx);
+                            if let Some(state) = wb
+                                .bot_shell
+                                .stage_manager
+                                .browser_sessions
+                                .get_mut(&agent_sid)
+                            {
+                                state.active_tab_id = Some(tab_id);
+                            }
+                            wb.sync_bot_browser_surface_activity(cx);
+                            cx.notify();
+                        });
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!("bot browser stage link open failed: {err}");
+                    let _ = cx.update_window(handle, move |_, _, cx| {
+                        let _ = entity.update(cx, |wb, cx| {
+                            wb.bot_shell
+                                .stage_manager
+                                .browser_opening_sessions
+                                .remove(&agent_sid);
+                            let still_empty_browser = wb.bot_shell.stage_manager.active_modality
+                                == Some(BotStageModality::Browser)
+                                && wb.active_bot_direct_session_id().as_ref() == Some(&agent_sid)
+                                && wb
+                                    .bot_shell
+                                    .stage_manager
+                                    .browser_sessions
+                                    .get(&agent_sid)
+                                    .is_none_or(|s| s.tabs.is_empty());
+                            if still_empty_browser {
+                                wb.bot_shell.stage_manager.open = false;
+                                wb.bot_shell.stage_manager.fullscreen = false;
+                                wb.bot_shell.stage_manager.active_modality = None;
+                            }
+                            let _ = crate::platform::open_external_url(&url);
+                            cx.notify();
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+        true
     }
 
     pub(super) fn create_bot_browser_tab_from_stage(&mut self, cx: &mut Context<Self>) {
@@ -3567,6 +3742,70 @@ mod tests {
         assert_eq!(
             resized_bot_stage_width(540.0, 700.0, 100.0, 360.0, 780.0),
             780.0
+        );
+    }
+
+    #[test]
+    fn bot_web_links_open_in_stage_only_when_embedded_mode_and_stage_host_are_ready() {
+        assert!(should_open_bot_web_link_in_stage(
+            BrowserLinkOpenMode::EmbeddedBrowser,
+            true,
+            true,
+            true,
+        ));
+        assert!(!should_open_bot_web_link_in_stage(
+            BrowserLinkOpenMode::SystemDefault,
+            true,
+            true,
+            true,
+        ));
+        assert!(!should_open_bot_web_link_in_stage(
+            BrowserLinkOpenMode::EmbeddedBrowser,
+            false,
+            true,
+            true,
+        ));
+        assert!(!should_open_bot_web_link_in_stage(
+            BrowserLinkOpenMode::EmbeddedBrowser,
+            true,
+            false,
+            true,
+        ));
+        assert!(!should_open_bot_web_link_in_stage(
+            BrowserLinkOpenMode::EmbeddedBrowser,
+            true,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn bot_space_web_link_handlers_route_through_browser_link_preference() {
+        let host_src = include_str!("bot_nsh_host.rs");
+        let open_ext_arm = host_src
+            .split_once("BotSpaceCommand::OpenExternalUrl(url) => {")
+            .and_then(|(_, tail)| tail.split_once("BotSpaceCommand::OpenPathExternal(path) => {"))
+            .map(|(body, _)| body)
+            .expect("BotSpaceCommand::OpenExternalUrl arm should remain inspectable");
+        assert!(
+            open_ext_arm.contains("self.open_bot_web_link(trimmed, cx);"),
+            "Bot Space web links must route through open_bot_web_link"
+        );
+
+        let inline_web = host_src
+            .split_once(
+                "if target_trimmed.starts_with(\"http://\") || target_trimmed.starts_with(\"https://\") {",
+            )
+            .and_then(|(_, tail)| tail.split_once("if matches!(kind.as_str(), \"file\" | \"image\")"))
+            .map(|(body, _)| body)
+            .expect("inline web token branch should remain inspectable");
+        assert!(
+            inline_web.contains("self.open_bot_web_link(target_trimmed, cx);"),
+            "Bot Space inline http(s) tokens must route through open_bot_web_link"
+        );
+        assert!(
+            !inline_web.contains("cx.open_url("),
+            "Bot Space inline http(s) tokens must not bypass open_bot_web_link"
         );
     }
 }

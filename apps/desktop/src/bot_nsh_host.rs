@@ -2122,13 +2122,18 @@ impl VibexWorkbench {
             BotSpaceCommand::OpenExternalUrl(url) => {
                 let trimmed = url.trim();
                 if !trimmed.is_empty() {
-                    if matches!(
-                        vibex_ui::markdown::markdown_link_kind(trimmed),
-                        vibex_ui::markdown::MarkdownLinkKind::Local
-                    ) {
-                        self.open_bot_local_link(trimmed, cx);
-                    } else {
-                        cx.open_url(trimmed);
+                    match vibex_ui::markdown::markdown_link_kind(trimmed) {
+                        vibex_ui::markdown::MarkdownLinkKind::Local => {
+                            self.open_bot_local_link(trimmed, cx);
+                        }
+                        vibex_ui::markdown::MarkdownLinkKind::Web => {
+                            self.open_bot_web_link(trimmed, cx);
+                        }
+                        vibex_ui::markdown::MarkdownLinkKind::Unsupported => {
+                            if trimmed.to_ascii_lowercase().starts_with("mailto:") {
+                                cx.open_url(trimmed);
+                            }
+                        }
                     }
                 }
             }
@@ -4321,7 +4326,7 @@ impl VibexWorkbench {
         }
 
         if target_trimmed.starts_with("http://") || target_trimmed.starts_with("https://") {
-            cx.open_url(target_trimmed);
+            self.open_bot_web_link(target_trimmed, cx);
             return;
         }
 
