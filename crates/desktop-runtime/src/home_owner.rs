@@ -318,13 +318,15 @@ pub struct HomeOwnerGatewayPublisher {
 
 impl HomeOwnerGatewayPublisher {
     pub fn update_local_gateway(&self, gateway: Option<HomeLocalGatewayRecord>) {
-        if let Ok(mut guard) = self.record.lock() {
-            if guard.local_gateway == gateway {
-                return;
-            }
-            guard.local_gateway = gateway;
-            let _ = write_owner_record(&self.record_path, &guard);
+        let mut guard = self
+            .record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.local_gateway == gateway {
+            return;
         }
+        guard.local_gateway = gateway;
+        let _ = write_owner_record(&self.record_path, &guard);
     }
 }
 
@@ -448,7 +450,12 @@ impl HomeOwnerControlHandle {
     }
 
     pub fn snapshot(&self) -> Option<HomeOwnerRecord> {
-        self.record.lock().ok().map(|guard| guard.clone())
+        Some(
+            self.record
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        )
     }
 }
 
@@ -479,8 +486,14 @@ pub fn read_home_owner(home: &Path) -> Option<HomeOwnerRecord> {
     read_home_owner_path(&home.join(RUNTIME_OWNER_FILE))
 }
 
+const MAX_HOME_OWNER_STATE_FILE_BYTES: usize = 64 * 1024;
+
 fn read_home_owner_path(path: &Path) -> Option<HomeOwnerRecord> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+        path,
+        MAX_HOME_OWNER_STATE_FILE_BYTES,
+    )
+    .ok()?;
     let record: HomeOwnerRecord = serde_json::from_str(&raw).ok()?;
     if record.schema_version != RUNTIME_OWNER_SCHEMA_VERSION || record.instance_id.trim().is_empty()
     {
@@ -697,6 +710,15 @@ pub struct LegacyServerState {
     pub started_at_ms: i64,
 }
 
+fn read_legacy_server_state_path(path: &Path) -> Option<LegacyServerState> {
+    let raw = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        path,
+        MAX_HOME_OWNER_STATE_FILE_BYTES,
+    )
+    .ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
 /// Returns the legacy `server-state.json` metadata only when the home lock is
 /// currently held and `pid` is verified to be a live `vibex-server serve`
 /// process.
@@ -704,8 +726,7 @@ pub fn read_verified_legacy_server(home: &Path) -> Option<LegacyServerState> {
     if home_lock_is_free(home) {
         return None;
     }
-    let raw = fs::read(home.join("server-state.json")).ok()?;
-    let state: LegacyServerState = serde_json::from_slice(&raw).ok()?;
+    let state = read_legacy_server_state_path(&home.join("server-state.json"))?;
     if legacy_server_process_matches(state.pid) {
         Some(state)
     } else {
@@ -1099,9 +1120,10 @@ fn serve_control_connection(
     match request.action {
         HomeControlAction::Inspect => {
             let mut inspection = hooks.inspect();
-            if inspection.instance_id.is_empty()
-                && let Ok(guard) = record.lock()
-            {
+            if inspection.instance_id.is_empty() {
+                let guard = record
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 inspection.instance_id = guard.instance_id.clone();
             }
             let _ =
@@ -1110,7 +1132,10 @@ fn serve_control_connection(
         }
         HomeControlAction::EnsureLocalGateway => match hooks.ensure_local_gateway() {
             Ok(gateway) => {
-                if let Ok(mut guard) = record.lock() {
+                {
+                    let mut guard = record
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.local_gateway = Some(gateway.clone());
                     let _ = write_owner_record(record_path, &guard);
                 }
@@ -1131,9 +1156,10 @@ fn serve_control_connection(
                     false
                 }
                 HomeYieldOutcome::Busy { mut inspection } => {
-                    if inspection.instance_id.is_empty()
-                        && let Ok(guard) = record.lock()
-                    {
+                    if inspection.instance_id.is_empty() {
+                        let guard = record
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         inspection.instance_id = guard.instance_id.clone();
                     }
                     let _ =
@@ -1683,5 +1709,125 @@ mod tests {
             !has_tmp_after_error,
             "failed write_owner_record must clean up its unique .tmp file"
         );
+    }
+
+    #[test]
+    fn owner_and_legacy_server_readers_reject_symlinks_directories_and_oversize_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner_path = dir.path().join(RUNTIME_OWNER_FILE);
+        let legacy_path = dir.path().join("server-state.json");
+
+        // Directories rejected.
+        fs::create_dir_all(&owner_path).unwrap();
+        fs::create_dir_all(&legacy_path).unwrap();
+        assert!(read_home_owner_path(&owner_path).is_none());
+        assert!(read_legacy_server_state_path(&legacy_path).is_none());
+        fs::remove_dir_all(&owner_path).unwrap();
+        fs::remove_dir_all(&legacy_path).unwrap();
+
+        // Oversize files (> MAX_HOME_OWNER_STATE_FILE_BYTES) rejected.
+        let valid_owner = HomeOwnerRecord {
+            schema_version: RUNTIME_OWNER_SCHEMA_VERSION.to_string(),
+            instance_id: "inst-ok".to_string(),
+            owner_kind: HomeOwnerKind::Desktop,
+            application_id: "dev.vibex.desktop.test".to_string(),
+            version: "0.2.0".to_string(),
+            process_id: std::process::id(),
+            started_at_ms: 1,
+            local_gateway: None,
+            control_endpoint: None,
+            supervisor: None,
+        };
+        let mut huge_owner = serde_json::to_string(&valid_owner).unwrap();
+        huge_owner.push_str(&" ".repeat(MAX_HOME_OWNER_STATE_FILE_BYTES + 16));
+        fs::write(&owner_path, huge_owner).unwrap();
+        assert!(read_home_owner_path(&owner_path).is_none());
+        fs::remove_file(&owner_path).unwrap();
+
+        let valid_legacy = LegacyServerState {
+            pid: std::process::id(),
+            port: 1234,
+            version: "0.2.0".to_string(),
+            started_at_ms: 1,
+        };
+        let mut huge_legacy = serde_json::to_string(&valid_legacy).unwrap();
+        huge_legacy.push_str(&" ".repeat(MAX_HOME_OWNER_STATE_FILE_BYTES + 16));
+        fs::write(&legacy_path, huge_legacy).unwrap();
+        assert!(read_legacy_server_state_path(&legacy_path).is_none());
+        fs::remove_file(&legacy_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_owner = dir.path().join("real-owner.json");
+            fs::write(&real_owner, serde_json::to_vec(&valid_owner).unwrap()).unwrap();
+            symlink(&real_owner, &owner_path).unwrap();
+            assert!(
+                read_home_owner_path(&owner_path).is_none(),
+                "symlinked owner record must be rejected via O_NOFOLLOW"
+            );
+
+            let real_legacy = dir.path().join("real-server-state.json");
+            fs::write(&real_legacy, serde_json::to_vec(&valid_legacy).unwrap()).unwrap();
+            symlink(&real_legacy, &legacy_path).unwrap();
+            assert!(
+                read_legacy_server_state_path(&legacy_path).is_none(),
+                "symlinked server-state.json must be rejected via O_NOFOLLOW"
+            );
+        }
+    }
+
+    #[test]
+    fn home_owner_recovers_from_poisoned_record_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = DesktopHomeLock::acquire(dir.path(), "dev.vibex.desktop.test").unwrap();
+        let hooks = Arc::new(FakeHooks::new(lock, false));
+        let handle = HomeOwnerControlHandle::install(
+            HomeOwnerControlConfig {
+                home_dir: dir.path().to_path_buf(),
+                owner_kind: HomeOwnerKind::Desktop,
+                application_id: "dev.vibex.desktop.test".to_string(),
+                version: "0.2.0".to_string(),
+                local_gateway: None,
+                supervisor: None,
+            },
+            hooks,
+        )
+        .unwrap();
+
+        let _ = std::thread::spawn({
+            let record = Arc::clone(&handle.record);
+            move || {
+                let _guard = record.lock().unwrap();
+                panic!("intentional home_owner record poison");
+            }
+        })
+        .join();
+        assert!(handle.record.is_poisoned());
+
+        let snapshot = handle
+            .snapshot()
+            .expect("snapshot must recover from poisoned record mutex");
+        assert_eq!(snapshot.instance_id, handle.instance_id());
+
+        let updated_gw = HomeLocalGatewayRecord {
+            endpoint: "https://127.0.0.1:45678".to_string(),
+            port: 45678,
+            tls_mode: "pinned_certificate".to_string(),
+            pinned_certificate: true,
+        };
+        handle
+            .gateway_publisher()
+            .update_local_gateway(Some(updated_gw.clone()));
+        assert_eq!(
+            handle.snapshot().and_then(|rec| rec.local_gateway),
+            Some(updated_gw.clone())
+        );
+        assert_eq!(
+            read_live_home_owner(dir.path()).and_then(|rec| rec.local_gateway),
+            Some(updated_gw)
+        );
+        drop(handle);
     }
 }

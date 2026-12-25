@@ -1070,9 +1070,7 @@ impl ComputerRuntime {
     }
 
     fn read_saved_rollback_version(&self) -> Option<String> {
-        let bytes = std::fs::read(self.driver_rollback_record_path()).ok()?;
-        let record: DriverRollbackRecord = serde_json::from_slice(&bytes).ok()?;
-        is_valid_driver_version(&record.previous_version).then_some(record.previous_version)
+        read_saved_rollback_version_at(&self.driver_rollback_record_path())
     }
 
     fn write_saved_rollback_version(&self, version: &str) {
@@ -1368,6 +1366,18 @@ fn write_saved_rollback_version_at(path: &Path, version: &str) -> std::io::Resul
         let _ = std::fs::remove_file(&temp_path);
     }
     write_and_rename
+}
+
+const MAX_DRIVER_ROLLBACK_RECORD_BYTES: usize = 64 * 1024;
+
+fn read_saved_rollback_version_at(path: &Path) -> Option<String> {
+    let bytes = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        path,
+        MAX_DRIVER_ROLLBACK_RECORD_BYTES,
+    )
+    .ok()?;
+    let record: DriverRollbackRecord = serde_json::from_slice(&bytes).ok()?;
+    is_valid_driver_version(&record.previous_version).then_some(record.previous_version)
 }
 
 struct DriverProcessGroupGuard {
@@ -2599,5 +2609,44 @@ mod tests {
             !has_tmp,
             "failed rollback write must remove sibling temp file"
         );
+    }
+
+    #[test]
+    fn read_saved_rollback_version_rejects_symlinks_directories_and_oversize_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("computer-driver-rollback.json");
+
+        // Regular valid file loads cleanly.
+        write_saved_rollback_version_at(&path, "0.4.2").unwrap();
+        assert_eq!(
+            read_saved_rollback_version_at(&path).as_deref(),
+            Some("0.4.2")
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        // Directory rejected.
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(read_saved_rollback_version_at(&path).is_none());
+        std::fs::remove_dir_all(&path).unwrap();
+
+        // Oversize file (> MAX_DRIVER_ROLLBACK_RECORD_BYTES) rejected.
+        let mut huge = String::from(r#"{"previousVersion":"0.4.2"}"#);
+        huge.push_str(&" ".repeat(MAX_DRIVER_ROLLBACK_RECORD_BYTES + 16));
+        std::fs::write(&path, huge).unwrap();
+        assert!(read_saved_rollback_version_at(&path).is_none());
+        std::fs::remove_file(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let external = dir.path().join("external-rollback.json");
+            write_saved_rollback_version_at(&external, "0.4.9").unwrap();
+            symlink(&external, &path).unwrap();
+            assert!(
+                read_saved_rollback_version_at(&path).is_none(),
+                "symlinked rollback record must be rejected via O_NOFOLLOW"
+            );
+        }
     }
 }

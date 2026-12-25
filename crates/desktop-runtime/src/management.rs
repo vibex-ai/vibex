@@ -1052,12 +1052,10 @@ pub struct ManagementMutationGuard {
 impl ManagementMutationGuard {
     pub fn claim(&self, key: impl Into<String>) -> VibexResult<ManagementMutationClaim> {
         let key = key.into();
-        let mut active = self.active.lock().map_err(|_| {
-            VibexError::process(
-                "management_mutation_guard_unavailable",
-                "management mutation guard is unavailable",
-            )
-        })?;
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !active.insert(key.clone()) {
             return Err(VibexError::conflict(
                 "management_mutation_in_progress",
@@ -1079,9 +1077,10 @@ pub struct ManagementMutationClaim {
 
 impl Drop for ManagementMutationClaim {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&self.key);
-        }
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -1817,5 +1816,33 @@ mod tests {
             !leftover_tmp,
             "failed diagnostics export must leave zero .tmp. files behind"
         );
+    }
+
+    #[test]
+    fn management_mutation_guard_recovers_from_poisoned_active_mutex() {
+        let guard = ManagementMutationGuard::default();
+        let _ = std::thread::spawn({
+            let active = Arc::clone(&guard.active);
+            move || {
+                let mut set = active.lock().unwrap();
+                set.insert("stale-key".to_string());
+                panic!("intentional active mutex poison");
+            }
+        })
+        .join();
+        assert!(guard.active.is_poisoned());
+
+        let claim = guard
+            .claim("fresh-key")
+            .expect("claim must recover from poisoned mutex");
+        let conflict = guard
+            .claim("fresh-key")
+            .expect_err("duplicate claim must still report conflict");
+        assert_eq!(conflict.code, "management_mutation_in_progress");
+
+        drop(claim);
+        guard
+            .claim("fresh-key")
+            .expect("drop must release key even after poison recovery");
     }
 }

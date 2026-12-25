@@ -271,9 +271,10 @@ fn shared_bucket_in_map(
             )))
         })
         .clone();
-    if let Ok(mut locked) = bucket.lock() {
-        locked.reconfigure(pacing.rate_bytes_per_sec, pacing.burst_bytes, now);
-    }
+    bucket
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .reconfigure(pacing.rate_bytes_per_sec, pacing.burst_bytes, now);
     bucket
 }
 
@@ -2338,5 +2339,36 @@ mod tests {
             &trigger_1,
             &shared_bucket_in_map(&mut buckets, "relay-trigger-1", &pacing, now)
         ));
+    }
+
+    #[test]
+    fn shared_bucket_in_map_recovers_from_poisoned_bucket_mutex() {
+        let mut buckets: HashMap<String, Arc<Mutex<TokenBucket>>> = HashMap::new();
+        let initial_pacing = RelayPacing::default();
+        let now = Instant::now();
+
+        let bucket = shared_bucket_in_map(&mut buckets, "relay-poison", &initial_pacing, now);
+        let _ = std::thread::spawn({
+            let bucket = Arc::clone(&bucket);
+            move || {
+                let _guard = bucket.lock().unwrap();
+                panic!("intentional bucket poison");
+            }
+        })
+        .join();
+        assert!(bucket.is_poisoned());
+
+        let updated_pacing = RelayPacing {
+            rate_bytes_per_sec: 123_456,
+            burst_bytes: 246_912,
+            ..RelayPacing::default()
+        };
+        let recovered = shared_bucket_in_map(&mut buckets, "relay-poison", &updated_pacing, now);
+        assert!(Arc::ptr_eq(&bucket, &recovered));
+        let locked = recovered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(locked.rate, 123_456.0);
+        assert_eq!(locked.burst, 246_912.0);
     }
 }

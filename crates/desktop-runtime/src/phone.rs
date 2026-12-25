@@ -146,8 +146,16 @@ impl RemotePhoneDriver {
             .into_iter()
             .map(|c| (c.device_id.as_str().to_string(), c))
             .collect();
-        let allowed = self.allowlist.lock().map(|g| g.clone()).unwrap_or_default();
-        let readiness = self.readiness.lock().map(|g| g.clone()).unwrap_or_default();
+        let allowed = self
+            .allowlist
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let readiness = self
+            .readiness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
 
         let stored = vibex_db::open_database(&self.db_path)
             .ok()
@@ -261,7 +269,11 @@ impl PhoneDriver for RemotePhoneDriver {
             .await?;
         let snapshot: PhoneStatusSnapshot = serde_json::from_value(result)
             .map_err(|err| PhoneError::internal(format!("invalid status response: {err}")))?;
-        if let Ok(mut map) = self.readiness.lock() {
+        {
+            let mut map = self
+                .readiness
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = map.entry(device_id.to_string()).or_default();
             entry.ready = snapshot.ready;
             entry.enabled_on_phone = snapshot.enabled_by_user;
@@ -305,7 +317,11 @@ impl PhoneDriver for RemotePhoneDriver {
             .await?;
         let launched: PhoneLaunchAppResult = serde_json::from_value(result)
             .map_err(|err| PhoneError::internal(format!("invalid launch_app response: {err}")))?;
-        if let Ok(mut map) = self.readiness.lock() {
+        {
+            let mut map = self
+                .readiness
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = map.entry(device_id.to_string()).or_default();
             entry.control_state = PhoneControlState::AiActive;
             entry.foreground_package = Some(launched.foreground_package.clone());
@@ -333,7 +349,11 @@ impl PhoneDriver for RemotePhoneDriver {
         let taken: PhoneTakeUserAppResult = serde_json::from_value(result).map_err(|err| {
             PhoneError::internal(format!("invalid take_user_app response: {err}"))
         })?;
-        if let Ok(mut map) = self.readiness.lock() {
+        {
+            let mut map = self
+                .readiness
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = map.entry(device_id.to_string()).or_default();
             entry.control_state = PhoneControlState::AiActive;
             entry.foreground_package = Some(taken.foreground_package.clone());
@@ -363,7 +383,11 @@ impl PhoneDriver for RemotePhoneDriver {
             serde_json::from_value(result).map_err(|err| {
                 PhoneError::internal(format!("invalid present_to_user response: {err}"))
             })?;
-        if let Ok(mut map) = self.readiness.lock() {
+        {
+            let mut map = self
+                .readiness
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = map.entry(device_id.to_string()).or_default();
             entry.control_state = presented.control_state;
             if presented.epoch > 0 {
@@ -470,11 +494,14 @@ impl PhoneDriver for RemotePhoneDriver {
             .await?;
         let act_res: PhoneActResult = serde_json::from_value(result)
             .map_err(|err| PhoneError::internal(format!("invalid act response: {err}")))?;
-        if act_res.opened_elsewhere
-            && let Ok(mut map) = self.readiness.lock()
-            && let Some(entry) = map.get_mut(device_id)
-        {
-            entry.control_state = PhoneControlState::UserTakeover;
+        if act_res.opened_elsewhere {
+            let mut map = self
+                .readiness
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = map.get_mut(device_id) {
+                entry.control_state = PhoneControlState::UserTakeover;
+            }
         }
         Ok(act_res)
     }
@@ -497,7 +524,11 @@ impl PhoneDriver for RemotePhoneDriver {
             .await?;
         let handoff: PhoneHandoffResult = serde_json::from_value(result)
             .map_err(|err| PhoneError::internal(format!("invalid handoff response: {err}")))?;
-        if let Ok(mut map) = self.readiness.lock() {
+        {
+            let mut map = self
+                .readiness
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = map.entry(device_id.to_string()).or_default();
             entry.control_state = handoff.control_state;
             if handoff.epoch > 0 {
@@ -568,12 +599,16 @@ impl PhoneDriver for RemotePhoneDriver {
                 session_id,
             )
             .await?;
-        if let Ok(mut map) = self.readiness.lock()
-            && let Some(entry) = map.get_mut(device_id)
         {
-            entry.control_state = PhoneControlState::Idle;
-            entry.foreground_package = None;
-            entry.foreground_app_label = None;
+            let mut map = self
+                .readiness
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = map.get_mut(device_id) {
+                entry.control_state = PhoneControlState::Idle;
+                entry.foreground_package = None;
+                entry.foreground_app_label = None;
+            }
         }
         serde_json::from_value(result)
             .map_err(|err| PhoneError::internal(format!("invalid session_end response: {err}")))
@@ -685,19 +720,21 @@ impl PhoneRuntime {
         let payload = inbound.event.payload.unwrap_or(Value::Null);
         match kind {
             "phone.readiness_changed" => {
-                if let Ok(mut map) = self.readiness.lock() {
-                    let entry = map.entry(device_id).or_default();
-                    if let Some(enabled) = payload.get("enabled_by_user").and_then(Value::as_bool) {
-                        entry.enabled_on_phone = enabled;
-                    }
-                    if let Some(ready) = payload.get("ready").and_then(Value::as_bool) {
-                        entry.ready = ready;
-                    }
-                    if let Some(priv_val) = payload.get("privilege").cloned()
-                        && let Ok(priv_mode) = serde_json::from_value(priv_val)
-                    {
-                        entry.privilege = priv_mode;
-                    }
+                let mut map = self
+                    .readiness
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let entry = map.entry(device_id).or_default();
+                if let Some(enabled) = payload.get("enabled_by_user").and_then(Value::as_bool) {
+                    entry.enabled_on_phone = enabled;
+                }
+                if let Some(ready) = payload.get("ready").and_then(Value::as_bool) {
+                    entry.ready = ready;
+                }
+                if let Some(priv_val) = payload.get("privilege").cloned()
+                    && let Ok(priv_mode) = serde_json::from_value(priv_val)
+                {
+                    entry.privilege = priv_mode;
                 }
             }
             "phone.control_state_changed" => {
@@ -709,7 +746,11 @@ impl PhoneRuntime {
                 let epoch = payload.get("epoch").and_then(Value::as_u64);
                 self.policy
                     .update_control_state_from_event(&device_id, state, epoch);
-                if let Ok(mut map) = self.readiness.lock() {
+                {
+                    let mut map = self
+                        .readiness
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let entry = map.entry(device_id.clone()).or_default();
                     entry.control_state = state;
                     if let Some(e) = epoch {
@@ -745,9 +786,11 @@ impl PhoneRuntime {
     }
 
     fn clear_cached_control_state(&self, device_id: &str) {
-        if let Ok(mut map) = self.readiness.lock()
-            && let Some(entry) = map.get_mut(device_id)
-        {
+        let mut map = self
+            .readiness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = map.get_mut(device_id) {
             entry.control_state = PhoneControlState::Idle;
             entry.foreground_package = None;
             entry.foreground_app_label = None;
@@ -761,15 +804,16 @@ impl PhoneRuntime {
     pub fn is_device_allowed(&self, device_id: &str) -> bool {
         self.allowlist
             .lock()
-            .map(|g| g.contains(device_id))
-            .unwrap_or(false)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(device_id)
     }
 
     pub fn set_device_allowed(&self, device_id: &str, allowed: bool) -> VibexResult<()> {
         let snapshot = {
-            let mut guard = self.allowlist.lock().map_err(|_| {
-                VibexError::process("phone_allowlist_lock_failed", "phone allowlist lock failed")
-            })?;
+            let mut guard = self
+                .allowlist
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if allowed {
                 guard.insert(device_id.to_string());
             } else {
@@ -781,10 +825,12 @@ impl PhoneRuntime {
         };
         if !allowed {
             let had_active_control = self.policy.active_owner(device_id).is_some()
-                || self.readiness.lock().ok().is_some_and(|map| {
-                    map.get(device_id)
-                        .is_some_and(|entry| entry.control_state != PhoneControlState::Idle)
-                });
+                || self
+                    .readiness
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(device_id)
+                    .is_some_and(|entry| entry.control_state != PhoneControlState::Idle);
             self.policy.release_lease(device_id, None);
             self.clear_cached_control_state(device_id);
             if had_active_control && let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -843,8 +889,8 @@ impl PhoneRuntime {
     pub fn recent_steps(&self) -> Vec<PhoneStepSummary> {
         self.recent_steps
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Writes one observed frame to disk and returns the path the timeline reads.
@@ -926,7 +972,11 @@ impl PhoneRuntime {
             result.control_state,
             Some(result.epoch),
         );
-        if let Ok(mut map) = self.readiness.lock() {
+        {
+            let mut map = self
+                .readiness
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = map.entry(device_id.to_string()).or_default();
             entry.control_state = result.control_state;
             if result.epoch > 0 {
@@ -989,8 +1039,9 @@ impl PhoneRuntime {
         let cached_epoch = self
             .readiness
             .lock()
-            .ok()
-            .and_then(|map| map.get(device_id).map(|entry| entry.epoch))
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(device_id)
+            .map(|entry| entry.epoch)
             .unwrap_or(0);
         let expected_epoch = if cached_epoch > 0 {
             cached_epoch
@@ -1283,7 +1334,12 @@ impl PhoneMcpHost for PhoneRuntimeHost {
             "phone.session_ended" => "Released phone virtual screen".to_string(),
             other => other.to_string(),
         };
-        if let Ok(mut steps) = self.runtime.recent_steps.lock() {
+        {
+            let mut steps = self
+                .runtime
+                .recent_steps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             steps.push(PhoneStepSummary {
                 at_ms: unix_timestamp_ms(),
                 device_id,
@@ -1415,14 +1471,37 @@ fn sanitize_frame_segment(value: &str) -> String {
         .collect()
 }
 
+/// Maximum number of directory entries inspected in one phone-frame retention pass.
+const MAX_PHONE_FRAME_PRUNE_SCAN_ENTRIES: usize = 4_096;
+
+/// Maximum byte size accepted when reading `phone-control-devices.json`.
+const MAX_PHONE_ALLOWLIST_BYTES: usize = 256 * 1024;
+
 /// Drops the oldest frames once a session holds more than the retention limit.
 async fn prune_frames(session_dir: &Path) {
+    prune_frames_with_scan_limit(session_dir, MAX_PHONE_FRAME_PRUNE_SCAN_ENTRIES).await;
+}
+
+async fn prune_frames_with_scan_limit(session_dir: &Path, max_scan_entries: usize) {
     let Ok(mut entries) = tokio::fs::read_dir(session_dir).await else {
         return;
     };
     let mut paths = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
+    let mut scanned = 0usize;
+    while scanned < max_scan_entries {
+        let Ok(Some(entry)) = entries.next_entry().await else {
+            break;
+        };
+        scanned += 1;
         if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if !entry
+            .file_type()
+            .await
+            .ok()
+            .is_some_and(|ft| !ft.is_symlink() && ft.is_file())
+        {
             continue;
         }
         paths.push(entry.path());
@@ -1439,11 +1518,14 @@ async fn prune_frames(session_dir: &Path) {
 
 fn load_allowlist(home_dir: &Path) -> HashSet<String> {
     let path = home_dir.join(PHONE_ALLOWLIST_FILE);
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<PersistedPhoneAllowlist>(&raw).ok())
-        .map(|parsed| parsed.allowed_device_ids.into_iter().collect())
-        .unwrap_or_default()
+    crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+        &path,
+        MAX_PHONE_ALLOWLIST_BYTES,
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<PersistedPhoneAllowlist>(&raw).ok())
+    .map(|parsed| parsed.allowed_device_ids.into_iter().collect())
+    .unwrap_or_default()
 }
 
 fn save_allowlist(home_dir: &Path, ids: &[String]) -> VibexResult<()> {
@@ -1723,5 +1805,177 @@ mod frame_tests {
         visible.sort();
         assert_eq!(visible.len(), PHONE_FRAME_RETENTION);
         assert!(visible[0].starts_with("0000000000003"));
+    }
+
+    #[test]
+    fn load_allowlist_rejects_symlinks_directories_and_oversize_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowlist_path = dir.path().join(PHONE_ALLOWLIST_FILE);
+
+        // Directory at allowlist path returns empty set.
+        std::fs::create_dir_all(&allowlist_path).unwrap();
+        assert!(load_allowlist(dir.path()).is_empty());
+        std::fs::remove_dir_all(&allowlist_path).unwrap();
+
+        // Oversize regular file (> MAX_PHONE_ALLOWLIST_BYTES) returns empty set.
+        let mut huge = String::from(r#"{"allowedDeviceIds":["dev-1"]}"#);
+        huge.push_str(&" ".repeat(MAX_PHONE_ALLOWLIST_BYTES + 16));
+        std::fs::write(&allowlist_path, huge).unwrap();
+        assert!(load_allowlist(dir.path()).is_empty());
+        std::fs::remove_file(&allowlist_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let external = dir.path().join("external.json");
+            std::fs::write(&external, r#"{"allowedDeviceIds":["dev-secret"]}"#).unwrap();
+            symlink(&external, &allowlist_path).unwrap();
+            assert!(
+                load_allowlist(dir.path()).is_empty(),
+                "load_allowlist must reject symlinks via O_NOFOLLOW"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_frames_skips_symlinks_and_subdirectories() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("frames");
+        tokio::fs::create_dir_all(&session_dir).await.unwrap();
+
+        let subdir = session_dir.join("0000000000000-subdir");
+        tokio::fs::create_dir_all(&subdir).await.unwrap();
+
+        #[cfg(unix)]
+        let (target_file, link_path) = {
+            let target = dir.path().join("outside-target.jpg");
+            tokio::fs::write(&target, b"keep").await.unwrap();
+            let link = session_dir.join("0000000000000-link-720x1600.jpg");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (target, link)
+        };
+
+        for index in 1..=(PHONE_FRAME_RETENTION + 4) {
+            let path = session_dir.join(format!("{index:013}-snap-720x1600.jpg"));
+            tokio::fs::write(&path, b"x").await.unwrap();
+        }
+
+        prune_frames(&session_dir).await;
+
+        assert!(
+            subdir.is_dir(),
+            "prune_frames must never remove directories"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                std::fs::symlink_metadata(&link_path).is_ok(),
+                "prune_frames must never unlink symlinks"
+            );
+            assert_eq!(tokio::fs::read(&target_file).await.unwrap(), b"keep");
+        }
+
+        let mut regular_frames = Vec::new();
+        let mut entries = tokio::fs::read_dir(&session_dir).await.unwrap();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry
+                .file_type()
+                .await
+                .ok()
+                .is_some_and(|ft| !ft.is_symlink() && ft.is_file())
+            {
+                regular_frames.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        regular_frames.sort();
+        assert_eq!(regular_frames.len(), PHONE_FRAME_RETENTION);
+        assert!(regular_frames[0].starts_with("0000000000005"));
+
+        // Verify scan cap bounds how many entries are inspected in one pass.
+        let capped_dir = dir.path().join("capped-frames");
+        tokio::fs::create_dir_all(&capped_dir).await.unwrap();
+        let total = PHONE_FRAME_RETENTION + 10;
+        let scan_cap = PHONE_FRAME_RETENTION + 2;
+        for index in 0..total {
+            let path = capped_dir.join(format!("{index:013}-snap-720x1600.jpg"));
+            tokio::fs::write(&path, b"x").await.unwrap();
+        }
+        prune_frames_with_scan_limit(&capped_dir, scan_cap).await;
+        let mut remaining = 0usize;
+        let mut entries = tokio::fs::read_dir(&capped_dir).await.unwrap();
+        while let Ok(Some(_)) = entries.next_entry().await {
+            remaining += 1;
+        }
+        assert_eq!(
+            remaining,
+            total - (scan_cap - PHONE_FRAME_RETENTION),
+            "prune_frames_with_scan_limit must stop scanning after max_scan_entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn phone_runtime_recovers_from_poisoned_readiness_allowlist_and_recent_steps_mutexes() {
+        use crate::DesktopRuntimeFacade as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            crate::DesktopRuntime::start(crate::DesktopRuntimeConfig::isolated_test(dir.path()))
+                .await
+                .expect("start runtime");
+        let phone = runtime.phone();
+
+        // Poison allowlist, readiness, and recent_steps mutexes.
+        let allowlist = Arc::clone(&phone.allowlist);
+        let _ = std::thread::spawn(move || {
+            let mut guard = allowlist.lock().unwrap();
+            guard.insert("dev-before-poison".to_string());
+            panic!("intentional allowlist poison");
+        })
+        .join();
+        assert!(phone.allowlist.is_poisoned());
+
+        let readiness = Arc::clone(&phone.readiness);
+        let _ = std::thread::spawn(move || {
+            let mut guard = readiness.lock().unwrap();
+            guard.insert(
+                "dev-1".to_string(),
+                CachedPhoneReadiness {
+                    ready: true,
+                    epoch: 42,
+                    ..CachedPhoneReadiness::default()
+                },
+            );
+            panic!("intentional readiness poison");
+        })
+        .join();
+        assert!(phone.readiness.is_poisoned());
+
+        let recent_steps = Arc::clone(&phone.recent_steps);
+        let _ = std::thread::spawn(move || {
+            let mut guard = recent_steps.lock().unwrap();
+            guard.push(PhoneStepSummary {
+                at_ms: 1,
+                device_id: "dev-1".to_string(),
+                kind: "phone.observed".to_string(),
+                summary: "before poison".to_string(),
+            });
+            panic!("intentional recent_steps poison");
+        })
+        .join();
+        assert!(phone.recent_steps.is_poisoned());
+
+        assert!(phone.is_device_allowed("dev-before-poison"));
+        phone
+            .set_device_allowed("dev-after-poison", true)
+            .expect("set_device_allowed should recover from poisoned allowlist mutex");
+        assert!(phone.is_device_allowed("dev-after-poison"));
+
+        phone.clear_cached_control_state("dev-1");
+        assert_eq!(phone.recent_steps().len(), 1);
+        assert_eq!(phone.recent_steps()[0].summary, "before poison");
+
+        let _ = phone.device_summaries();
+        runtime.shutdown().await.expect("shutdown runtime");
     }
 }

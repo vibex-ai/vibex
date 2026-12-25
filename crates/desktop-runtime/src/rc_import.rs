@@ -46,6 +46,7 @@ const RC_IMPORT_STAGED_DIRECTORY: &str = "staged";
 const RC_IMPORT_DATABASE_FILE: &str = "vibex.db";
 const RC_IMPORT_PENDING_SCHEMA_VERSION: &str = "rc-import.v1";
 const RC_IMPORT_PROMPT_SCHEMA_VERSION: &str = "rc-import-prompt.v1";
+const MAX_RC_IMPORT_MARKER_BYTES: usize = 256 * 1024;
 
 /// Small artifacts that live next to the database and belong to the same user
 /// data. Managed Agent installations and worktrees are deliberately excluded:
@@ -169,17 +170,41 @@ pub fn record_rc_import_prompt_decision(
 }
 
 fn read_prompt_record(target_home: &Path) -> Option<RcImportPromptRecord> {
-    let bytes = fs::read(prompt_record_path(target_home)).ok()?;
+    let bytes = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &prompt_record_path(target_home),
+        MAX_RC_IMPORT_MARKER_BYTES,
+    )
+    .ok()?;
     let record: RcImportPromptRecord = serde_json::from_slice(&bytes).ok()?;
     (record.schema_version == RC_IMPORT_PROMPT_SCHEMA_VERSION).then_some(record)
 }
 
 fn read_pending_import(target_home: &Path) -> VibexResult<Option<PendingRcImport>> {
     let path = pending_marker_path(target_home);
-    let bytes = match fs::read(&path) {
+    let bytes = match crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &path,
+        MAX_RC_IMPORT_MARKER_BYTES,
+    ) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
+        Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => return Ok(None),
+        Err(crate::bounded_fs::BoundedReadError::TooLarge { max_bytes }) => {
+            return Err(VibexError::storage(
+                "rc_import_marker_invalid",
+                format!("the pending RC import marker exceeds the {max_bytes}-byte limit"),
+            )
+            .with_diagnostic("path", path.display().to_string()));
+        }
+        Err(crate::bounded_fs::BoundedReadError::NotRegularOrSymlink) => {
+            return Err(storage_error(
+                "rc_import_marker_read_failed",
+                "failed to read the pending RC import marker",
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "pending RC import marker is a symlink or not a regular file",
+                ),
+            ));
+        }
+        Err(crate::bounded_fs::BoundedReadError::Io(error)) => {
             return Err(storage_error(
                 "rc_import_marker_read_failed",
                 "failed to read the pending RC import marker",
@@ -972,5 +997,76 @@ mod tests {
             !has_tmp_after_error,
             "failed write_json_atomically must clean up its unique .tmp. file"
         );
+    }
+
+    #[test]
+    fn rc_import_readers_reject_symlinks_directories_and_oversize_markers() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = stable_home(directory.path());
+        fs::create_dir_all(import_root(&target)).unwrap();
+
+        // Missing files.
+        assert!(read_prompt_record(&target).is_none());
+        assert!(read_pending_import(&target).unwrap().is_none());
+
+        let prompt_path = prompt_record_path(&target);
+        let pending_path = pending_marker_path(&target);
+
+        // Directories rejected with exact error codes.
+        fs::create_dir_all(&prompt_path).unwrap();
+        fs::create_dir_all(&pending_path).unwrap();
+        assert!(read_prompt_record(&target).is_none());
+        let err = read_pending_import(&target).unwrap_err();
+        assert_eq!(err.code, "rc_import_marker_read_failed");
+        fs::remove_dir_all(&prompt_path).unwrap();
+        fs::remove_dir_all(&pending_path).unwrap();
+
+        // Oversize markers rejected with exact error codes.
+        let valid_prompt = serde_json::to_string(&RcImportPromptRecord {
+            schema_version: RC_IMPORT_PROMPT_SCHEMA_VERSION.to_string(),
+            decision: RcImportPromptDecision::Declined,
+            source_home: "/rc".to_string(),
+            decided_at_ms: 1,
+        })
+        .unwrap();
+        let mut huge_prompt = valid_prompt.clone();
+        huge_prompt.push_str(&" ".repeat(MAX_RC_IMPORT_MARKER_BYTES + 16));
+        fs::write(&prompt_path, huge_prompt).unwrap();
+        assert!(read_prompt_record(&target).is_none());
+        fs::remove_file(&prompt_path).unwrap();
+
+        let valid_pending = serde_json::to_string(&PendingRcImport {
+            schema_version: RC_IMPORT_PENDING_SCHEMA_VERSION.to_string(),
+            source_home: "/rc".to_string(),
+            source_schema_version: 1,
+            staged_schema_version: 1,
+            staged_at_ms: 1,
+        })
+        .unwrap();
+        let mut huge_pending = valid_pending.clone();
+        huge_pending.push_str(&" ".repeat(MAX_RC_IMPORT_MARKER_BYTES + 16));
+        fs::write(&pending_path, huge_pending).unwrap();
+        let err = read_pending_import(&target).unwrap_err();
+        assert_eq!(err.code, "rc_import_marker_invalid");
+        fs::remove_file(&pending_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_prompt = directory.path().join("real-prompt.json");
+            fs::write(&real_prompt, &valid_prompt).unwrap();
+            symlink(&real_prompt, &prompt_path).unwrap();
+            assert!(
+                read_prompt_record(&target).is_none(),
+                "symlinked prompt.json must be rejected"
+            );
+
+            let real_pending = directory.path().join("real-pending.json");
+            fs::write(&real_pending, &valid_pending).unwrap();
+            symlink(&real_pending, &pending_path).unwrap();
+            let err = read_pending_import(&target).unwrap_err();
+            assert_eq!(err.code, "rc_import_marker_read_failed");
+        }
     }
 }

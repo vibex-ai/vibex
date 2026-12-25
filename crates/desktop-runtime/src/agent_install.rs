@@ -271,25 +271,27 @@ impl InstallProgressReporter {
         force: bool,
     ) {
         let now_instant = Instant::now();
-        if !force
-            && let Ok(guard) = self.last_emit.lock()
-            && let Some(prev) = *guard
         {
-            let same_phase = prev.stage == stage && prev.activity == activity;
-            let same_pct = prev.percent == percent;
-            let bytes_delta = match (downloaded_bytes, prev.downloaded_bytes) {
-                (Some(curr), Some(prev_bytes)) => curr.saturating_sub(prev_bytes),
-                _ => 0,
-            };
-            if same_phase
-                && same_pct
-                && bytes_delta < DOWNLOAD_PROGRESS_EMIT_MIN_BYTES
-                && now_instant.duration_since(prev.emitted_at) < DOWNLOAD_PROGRESS_EMIT_MIN_INTERVAL
-            {
-                return;
+            let mut guard = self
+                .last_emit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !force && let Some(prev) = *guard {
+                let same_phase = prev.stage == stage && prev.activity == activity;
+                let same_pct = prev.percent == percent;
+                let bytes_delta = match (downloaded_bytes, prev.downloaded_bytes) {
+                    (Some(curr), Some(prev_bytes)) => curr.saturating_sub(prev_bytes),
+                    _ => 0,
+                };
+                if same_phase
+                    && same_pct
+                    && bytes_delta < DOWNLOAD_PROGRESS_EMIT_MIN_BYTES
+                    && now_instant.duration_since(prev.emitted_at)
+                        < DOWNLOAD_PROGRESS_EMIT_MIN_INTERVAL
+                {
+                    return;
+                }
             }
-        }
-        if let Ok(mut guard) = self.last_emit.lock() {
             *guard = Some(LastProgressEmit {
                 stage,
                 activity,
@@ -2405,7 +2407,7 @@ impl AgentInstallService {
         let _guard = self.acquire_operation("shared:registry".into()).await;
         let cache_path = self.root.join("registry/registry.json");
         let metadata_path = self.root.join("registry/metadata.json");
-        let cached = fs::read(&cache_path).ok();
+        let cached = read_registry_cache_bytes(&cache_path);
         let refreshed_while_waiting = force
             && cached.is_some()
             && registry_cache_fetched_at_ms(&metadata_path)
@@ -7414,6 +7416,13 @@ fn sha256_file(path: &Path) -> VibexResult<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+const MAX_REGISTRY_CACHE_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REGISTRY_METADATA_FILE_BYTES: usize = 64 * 1024;
+
+fn read_registry_cache_bytes(path: &Path) -> Option<Vec<u8>> {
+    crate::bounded_fs::read_regular_file_nofollow_bounded(path, MAX_REGISTRY_CACHE_FILE_BYTES).ok()
+}
+
 fn registry_cache_is_fresh(path: &Path, now: i64) -> bool {
     registry_cache_fetched_at_ms(path)
         .and_then(|fetched_at_ms| now.checked_sub(fetched_at_ms))
@@ -7421,7 +7430,7 @@ fn registry_cache_is_fresh(path: &Path, now: i64) -> bool {
 }
 
 fn registry_cache_fetched_at_ms(path: &Path) -> Option<i64> {
-    fs::read(path)
+    crate::bounded_fs::read_regular_file_nofollow_bounded(path, MAX_REGISTRY_METADATA_FILE_BYTES)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<RegistryCacheMetadata>(&bytes).ok())
         .map(|metadata| metadata.fetched_at_ms)
@@ -10111,6 +10120,101 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[test]
+    fn install_progress_reporter_recovers_from_poisoned_last_emit_mutex() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("vibex.db");
+        let config_service = ProviderConfigService::new(&db_path);
+        let agent_id = AgentId::parse("codex").unwrap();
+        let reporter = InstallProgressReporter::new(config_service.clone(), agent_id.clone());
+
+        let _ = std::thread::spawn({
+            let last_emit = Arc::clone(&reporter.last_emit);
+            move || {
+                let _guard = last_emit.lock().unwrap();
+                panic!("intentional last_emit poison");
+            }
+        })
+        .join();
+        assert!(reporter.last_emit.is_poisoned());
+
+        reporter.set_download(
+            AgentManagedInstallStage::DownloadingPackage,
+            AgentManagedInstallActivity::DownloadingPackage,
+            512,
+            Some(1024),
+            false,
+        );
+        let stored = config_service
+            .managed_install_progress(&agent_id)
+            .expect("progress should still be recorded after mutex poison recovery");
+        assert_eq!(stored.percent, Some(50));
+        assert_eq!(stored.downloaded_bytes, Some(512));
+    }
+
+    #[test]
+    fn registry_cache_readers_reject_symlinks_directories_and_oversize_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_path = temp.path().join("registry.json");
+        let meta_path = temp.path().join("metadata.json");
+
+        // Regular valid files succeed.
+        fs::write(&cache_path, br#"{"agents":[]}"#).unwrap();
+        assert_eq!(
+            read_registry_cache_bytes(&cache_path).as_deref(),
+            Some(br#"{"agents":[]}"#.as_slice())
+        );
+        fs::write(&meta_path, br#"{"fetchedAtMs":12345}"#).unwrap();
+        assert_eq!(registry_cache_fetched_at_ms(&meta_path), Some(12345));
+        fs::remove_file(&cache_path).unwrap();
+        fs::remove_file(&meta_path).unwrap();
+
+        // Directories rejected.
+        fs::create_dir_all(&cache_path).unwrap();
+        fs::create_dir_all(&meta_path).unwrap();
+        assert!(read_registry_cache_bytes(&cache_path).is_none());
+        assert!(registry_cache_fetched_at_ms(&meta_path).is_none());
+        fs::remove_dir_all(&cache_path).unwrap();
+        fs::remove_dir_all(&meta_path).unwrap();
+
+        // Oversize metadata file (> MAX_REGISTRY_METADATA_FILE_BYTES) rejected, and oversize cache
+        // file (> MAX_REGISTRY_CACHE_FILE_BYTES) rejected via metadata length cap without huge allocs.
+        let mut huge_meta = String::from(r#"{"fetchedAtMs":12345}"#);
+        huge_meta.push_str(&" ".repeat(MAX_REGISTRY_METADATA_FILE_BYTES + 16));
+        fs::write(&meta_path, huge_meta).unwrap();
+        assert!(registry_cache_fetched_at_ms(&meta_path).is_none());
+        fs::remove_file(&meta_path).unwrap();
+
+        let oversize_cache = fs::File::create(&cache_path).unwrap();
+        oversize_cache
+            .set_len((MAX_REGISTRY_CACHE_FILE_BYTES + 1) as u64)
+            .unwrap();
+        drop(oversize_cache);
+        assert!(read_registry_cache_bytes(&cache_path).is_none());
+        fs::remove_file(&cache_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let external_cache = temp.path().join("external-registry.json");
+            fs::write(&external_cache, br#"{"agents":[]}"#).unwrap();
+            symlink(&external_cache, &cache_path).unwrap();
+            assert!(
+                read_registry_cache_bytes(&cache_path).is_none(),
+                "symlinked registry cache must be rejected via O_NOFOLLOW"
+            );
+
+            let external_meta = temp.path().join("external-metadata.json");
+            fs::write(&external_meta, br#"{"fetchedAtMs":99999}"#).unwrap();
+            symlink(&external_meta, &meta_path).unwrap();
+            assert!(
+                registry_cache_fetched_at_ms(&meta_path).is_none(),
+                "symlinked registry metadata must be rejected via O_NOFOLLOW"
+            );
         }
     }
 }

@@ -90,8 +90,11 @@ impl AgentUsageService {
                 let changed =
                     AgentUsageRepository::apply_observation(&mut connection, &observation)?
                         .changed();
-                if changed && let Ok(mut cache) = self.token_usage_cache.lock() {
-                    cache.remove(&cache_key);
+                if changed {
+                    self.token_usage_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&cache_key);
                 }
                 Ok(changed)
             }
@@ -125,10 +128,14 @@ impl AgentUsageService {
             session_id.as_str().to_string(),
             binding_id.as_str().to_string(),
         );
-        if let Ok(cache) = self.token_usage_cache.lock()
-            && let Some(usage) = cache.get(&cache_key)
         {
-            return Ok(usage.clone());
+            let cache = self
+                .token_usage_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(usage) = cache.get(&cache_key) {
+                return Ok(usage.clone());
+            }
         }
         let connection = match connection {
             Some(connection) => connection,
@@ -140,9 +147,10 @@ impl AgentUsageService {
             &binding_id,
         )
         .map(|fact| fact.map(token_usage_from_fact))?;
-        if let Ok(mut cache) = self.token_usage_cache.lock() {
-            cache.insert(cache_key, usage.clone());
-        }
+        self.token_usage_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(cache_key, usage.clone());
         Ok(usage)
     }
 
@@ -2622,5 +2630,59 @@ mod tests {
         assert_eq!(statistics.totals.api_requests, Some(2));
         assert_eq!(statistics.totals.api_requests_reported_turns, 1);
         assert!(!statistics.totals.api_requests_are_complete());
+    }
+
+    #[test]
+    fn agent_usage_service_recovers_from_poisoned_token_usage_cache_mutex() {
+        let (_directory, service, session) = seeded_service();
+        let stream = stream(
+            &service,
+            &session,
+            session.agent_id.as_str(),
+            ProviderProfileId::new(),
+            "poison-test-model",
+        );
+        let exec = execution(&service, &session, &stream, 1);
+        service
+            .apply_telemetry_event(dispatched_event(exec.clone()))
+            .unwrap();
+        service
+            .apply_telemetry_event(AgentUsageTelemetryEvent::Observation(observation(
+                exec.clone(),
+                1,
+                100,
+                50,
+                0,
+                150,
+            )))
+            .unwrap();
+
+        let _ = std::thread::spawn({
+            let cache = Arc::clone(&service.token_usage_cache);
+            move || {
+                let _guard = cache.lock().unwrap();
+                panic!("intentional token_usage_cache poison");
+            }
+        })
+        .join();
+        assert!(service.token_usage_cache.is_poisoned());
+
+        let first = service
+            .latest_token_usage(&session.id, Some(&stream.binding_id))
+            .expect("latest_token_usage must recover from poisoned cache mutex")
+            .expect("usage fact should be present");
+        assert_eq!(first.total_tokens, Some(150));
+
+        // Subsequent observation invalidates the recovered cache entry cleanly.
+        service
+            .apply_telemetry_event(AgentUsageTelemetryEvent::Observation(observation(
+                exec, 2, 200, 100, 0, 300,
+            )))
+            .unwrap();
+        let second = service
+            .latest_token_usage(&session.id, Some(&stream.binding_id))
+            .expect("latest_token_usage should refresh after invalidation")
+            .expect("updated usage fact should be present");
+        assert_eq!(second.total_tokens, Some(300));
     }
 }

@@ -93,15 +93,18 @@ impl BrowserHandoffRegistry {
     }
 
     pub fn register_operation(&self, operation_id: &AgentAuthenticationOperationId) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.entry(operation_id.clone()).or_default();
-        }
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(operation_id.clone())
+            .or_default();
     }
 
     pub fn remove_operation(&self, operation_id: &AgentAuthenticationOperationId) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(operation_id);
-        }
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(operation_id);
     }
 
     pub fn latest(
@@ -110,8 +113,10 @@ impl BrowserHandoffRegistry {
     ) -> Option<AgentAuthBrowserHandoff> {
         self.entries
             .lock()
-            .ok()
-            .and_then(|entries| entries.get(operation_id)?.latest.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(operation_id)?
+            .latest
+            .clone()
     }
 
     pub fn record_captured_url(
@@ -129,7 +134,10 @@ impl BrowserHandoffRegistry {
         }
         let normalized = parsed.to_string();
         let callback = extract_loopback_callback_target(&parsed);
-        let mut entries = self.entries.lock().ok()?;
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = entries.get_mut(operation_id)?;
         // Multiple interception layers (PATH shim, DYLD interposer, stderr/PTY
         // scraper) may observe the same OAuth URL for one operation; deduplicate
@@ -161,12 +169,10 @@ impl BrowserHandoffRegistry {
         request: AgentAuthCallbackForwardRequest,
     ) -> VibexResult<AgentAuthCallbackForwardResponse> {
         let (allowed_ports, default_port) = {
-            let entries = self.entries.lock().map_err(|_| {
-                VibexError::process(
-                    "agent_auth_browser_bridge_poisoned",
-                    "Browser authentication handoff registry lock was poisoned",
-                )
-            })?;
+            let entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(entry) = entries.get(&request.operation_id) else {
                 return Err(VibexError::conflict(
                     "agent_auth_callback_operation_inactive",
@@ -938,6 +944,16 @@ fn prepend_to_current_path(bin_dir: &Path) -> String {
         .unwrap_or_else(|_| bin_dir.to_string_lossy().into_owned())
 }
 
+const MAX_OAUTH_CAPTURE_FILE_BYTES: usize = 64 * 1024;
+
+fn read_oauth_capture_file(path: &Path) -> Option<String> {
+    crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+        path,
+        MAX_OAUTH_CAPTURE_FILE_BYTES,
+    )
+    .ok()
+}
+
 async fn drain_capture_dir(
     capture_dir: &Path,
     operation_id: &AgentAuthenticationOperationId,
@@ -962,7 +978,7 @@ async fn drain_capture_dir(
         .collect::<Vec<_>>();
     files.sort();
     for path in files {
-        let content = fs::read_to_string(&path).ok();
+        let content = read_oauth_capture_file(&path);
         let _ = fs::remove_file(&path);
         if let Some(raw_url) = content {
             let effective_url = if antigravity_1_5_32_workaround {
@@ -2009,5 +2025,99 @@ mod tests {
         fs::write(&file_path, b"data").unwrap();
         let err = create_private_subdir(&file_path).expect_err("regular file must be rejected");
         assert_eq!(err.code, "agent_auth_browser_bridge_dir_failed");
+    }
+
+    #[tokio::test]
+    async fn browser_handoff_registry_recovers_from_poisoned_entries_mutex() {
+        let registry = Arc::new(BrowserHandoffRegistry::new());
+        let op_id = AgentAuthenticationOperationId::new();
+        registry.register_operation(&op_id);
+
+        let _ = std::thread::spawn({
+            let registry = Arc::clone(&registry);
+            move || {
+                let _guard = registry.entries.lock().unwrap();
+                panic!("intentional entries poison");
+            }
+        })
+        .join();
+        assert!(registry.entries.is_poisoned());
+
+        let captured = registry
+            .record_captured_url(
+                &op_id,
+                "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcallback",
+            )
+            .expect("record_captured_url must recover from poisoned entries mutex");
+        assert_eq!(captured.callback_port, Some(43210));
+        assert_eq!(
+            registry.latest(&op_id).map(|h| h.sequence),
+            Some(captured.sequence)
+        );
+
+        let op2 = AgentAuthenticationOperationId::new();
+        registry.register_operation(&op2);
+        registry.remove_operation(&op_id);
+        assert!(registry.latest(&op_id).is_none());
+
+        // forward_callback on inactive operation returns operation_inactive rather than poisoned error.
+        let err = registry
+            .forward_callback(AgentAuthCallbackForwardRequest {
+                operation_id: op_id,
+                path_and_query: "/callback?code=ok".to_string(),
+                method: "GET".to_string(),
+                headers: Vec::new(),
+                body_base64: None,
+            })
+            .await
+            .expect_err("removed op should be inactive");
+        assert_eq!(err.code, "agent_auth_callback_operation_inactive");
+    }
+
+    #[tokio::test]
+    async fn oauth_capture_reader_rejects_symlinks_directories_and_oversize_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture_dir = dir.path().join("capture");
+        fs::create_dir_all(&capture_dir).unwrap();
+
+        // Valid regular capture file.
+        let valid_file = capture_dir.join("01_valid.url");
+        fs::write(&valid_file, "https://auth.example.com/ok\n").unwrap();
+
+        // Directory with .url extension.
+        let dir_entry = capture_dir.join("02_dir.url");
+        fs::create_dir_all(&dir_entry).unwrap();
+
+        // Oversize capture file (> MAX_OAUTH_CAPTURE_FILE_BYTES).
+        let oversize_file = capture_dir.join("03_oversize.url");
+        let mut huge = String::from("https://auth.example.com/huge?");
+        huge.push_str(&"a".repeat(MAX_OAUTH_CAPTURE_FILE_BYTES + 32));
+        fs::write(&oversize_file, huge).unwrap();
+        assert!(read_oauth_capture_file(&oversize_file).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.path().join("secret.url");
+            fs::write(&outside, "https://auth.example.com/symlink-secret\n").unwrap();
+            let link = capture_dir.join("04_link.url");
+            symlink(&outside, &link).unwrap();
+            assert!(
+                read_oauth_capture_file(&link).is_none(),
+                "symlinked OAuth capture file must be rejected via O_NOFOLLOW"
+            );
+        }
+
+        let registry = BrowserHandoffRegistry::new();
+        let op_id = AgentAuthenticationOperationId::new();
+        registry.register_operation(&op_id);
+        drain_capture_dir(&capture_dir, &op_id, &registry).await;
+
+        let latest = registry
+            .latest(&op_id)
+            .expect("valid regular capture file should be ingested");
+        assert_eq!(latest.url, "https://auth.example.com/ok");
+        assert_eq!(latest.sequence, 1);
     }
 }

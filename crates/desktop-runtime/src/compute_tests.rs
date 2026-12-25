@@ -1211,3 +1211,156 @@ async fn set_worker_enabled_persists_compute_workers_atomically_with_0600() {
 
     harness.stop().await;
 }
+
+#[test]
+fn load_enabled_compute_workers_rejects_symlinks_directories_and_oversize_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workers_path = dir.path().join(COMPUTE_WORKERS_FILE);
+
+    // Valid regular file loads cleanly.
+    std::fs::write(&workers_path, r#"{"enabledDeviceIds":["worker-1"]}"#).unwrap();
+    let loaded = load_enabled_compute_workers(dir.path());
+    assert!(loaded.contains("worker-1"));
+    std::fs::remove_file(&workers_path).unwrap();
+
+    // Directory is rejected.
+    std::fs::create_dir_all(&workers_path).unwrap();
+    assert!(load_enabled_compute_workers(dir.path()).is_empty());
+    std::fs::remove_dir_all(&workers_path).unwrap();
+
+    // Oversize file (> MAX_COMPUTE_WORKERS_FILE_BYTES) is rejected.
+    let mut oversize = String::from(r#"{"enabledDeviceIds":["worker-big"]}"#);
+    oversize.push_str(&" ".repeat(MAX_COMPUTE_WORKERS_FILE_BYTES + 16));
+    std::fs::write(&workers_path, oversize).unwrap();
+    assert!(load_enabled_compute_workers(dir.path()).is_empty());
+    std::fs::remove_file(&workers_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let external = dir.path().join("external-workers.json");
+        std::fs::write(&external, r#"{"enabledDeviceIds":["worker-symlink"]}"#).unwrap();
+        symlink(&external, &workers_path).unwrap();
+        assert!(
+            load_enabled_compute_workers(dir.path()).is_empty(),
+            "symlinked compute-workers.json must be rejected via O_NOFOLLOW"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compute_runtime_recovers_from_poisoned_mutexes() {
+    let harness = Harness::start().await;
+    let compute = Arc::clone(&harness.compute);
+    let device_id = harness.device_id.clone();
+
+    // Poison enabled, statuses, session_grants, and jobs mutexes.
+    let _ = std::thread::spawn({
+        let compute = Arc::clone(&compute);
+        let device_id = device_id.clone();
+        move || {
+            let mut enabled = compute.enabled.lock().unwrap();
+            enabled.insert(device_id);
+            panic!("poison enabled");
+        }
+    })
+    .join();
+    assert!(compute.enabled.is_poisoned());
+
+    let _ = std::thread::spawn({
+        let compute = Arc::clone(&compute);
+        move || {
+            let _statuses = compute.statuses.lock().unwrap();
+            panic!("poison statuses");
+        }
+    })
+    .join();
+    assert!(compute.statuses.is_poisoned());
+
+    let _ = std::thread::spawn({
+        let compute = Arc::clone(&compute);
+        let device_id = device_id.clone();
+        move || {
+            let mut grants = compute.session_grants.lock().unwrap();
+            grants.insert(("session_1".to_string(), device_id));
+            panic!("poison session_grants");
+        }
+    })
+    .join();
+    assert!(compute.session_grants.is_poisoned());
+
+    let (cancel, _) = watch::channel(false);
+    let live = Arc::new(LiveJob {
+        state: StdMutex::new(LiveState {
+            record: ComputeJobLedgerRecord {
+                job_id: "job_poison_1".to_string(),
+                session_id: "session_1".to_string(),
+                device_id: device_id.clone(),
+                worker_job_id: None,
+                idempotency_key: "idem-1".to_string(),
+                spec_fingerprint: "fp-1".to_string(),
+                command_summary: "echo hi".to_string(),
+                state: "running".to_string(),
+                exit_code: None,
+                error_code: None,
+                receipt_json: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                finished_at_ms: None,
+            },
+            worker_name: "worker-box".to_string(),
+            view: None,
+            output: OutputMirror::default(),
+            disconnected: false,
+            error_message: None,
+        }),
+        cancel,
+    });
+    let _ = std::thread::spawn({
+        let live = Arc::clone(&live);
+        move || {
+            let mut state = live.state.lock().unwrap();
+            state.output.push(0, 5, "hello".to_string());
+            panic!("poison live.state");
+        }
+    })
+    .join();
+    assert!(live.state.is_poisoned());
+
+    let _ = std::thread::spawn({
+        let compute = Arc::clone(&compute);
+        let live = Arc::clone(&live);
+        move || {
+            let mut jobs = compute.jobs.lock().unwrap();
+            jobs.insert("job_poison_1".to_string(), live);
+            panic!("poison jobs");
+        }
+    })
+    .join();
+    assert!(compute.jobs.is_poisoned());
+
+    // All operations recover cleanly across every poisoned mutex.
+    let parsed_device = DeviceId::parse(&device_id).unwrap();
+    assert!(compute.worker_still_enabled(&parsed_device));
+    let (_, enabled_set, _) = compute.cached_inputs();
+    assert!(enabled_set.contains(&device_id));
+
+    let summary = compute
+        .summary("job_poison_1")
+        .expect("summary should recover from poisoned jobs and live.state");
+    assert_eq!(summary.job_id, "job_poison_1");
+    assert_eq!(summary.worker_name, "worker-box");
+
+    let view = compute
+        .view_json("job_poison_1", 0, 100, false)
+        .expect("view_json should recover from poisoned jobs and live.state");
+    assert_eq!(view["output"], "hello");
+
+    compute
+        .set_worker_enabled(&device_id, false)
+        .expect("set_worker_enabled should recover from poisoned enabled and session_grants");
+    assert!(!compute.worker_still_enabled(&parsed_device));
+
+    harness.stop().await;
+}

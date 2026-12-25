@@ -317,11 +317,17 @@ impl ForgeHandle {
 
         let cache_key: ReadinessCacheKey = (kind, host.clone(), account_login.clone());
         let now_ms = unix_timestamp_ms();
-        if let Ok(guard) = self.inner.readiness_cache.lock()
-            && let Some(cached) = guard.get(&cache_key)
-            && now_ms < cached.expires_at_ms
         {
-            return Ok((cached.readiness.clone(), cached.capabilities.clone(), repo));
+            let guard = self
+                .inner
+                .readiness_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.get(&cache_key)
+                && now_ms < cached.expires_at_ms
+            {
+                return Ok((cached.readiness.clone(), cached.capabilities.clone(), repo));
+            }
         }
 
         let provider = self
@@ -335,9 +341,12 @@ impl ForgeHandle {
             .map_err(ForgeError::into_vibex_error)?;
         let capabilities = provider.capabilities();
 
-        if readiness.is_ready()
-            && let Ok(mut guard) = self.inner.readiness_cache.lock()
-        {
+        if readiness.is_ready() {
+            let mut guard = self
+                .inner
+                .readiness_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.insert(
                 cache_key,
                 CachedReadiness {
@@ -352,9 +361,11 @@ impl ForgeHandle {
     }
 
     fn invalidate_readiness_for_host(&self, host: &str) {
-        if let Ok(mut guard) = self.inner.readiness_cache.lock() {
-            guard.retain(|(_, h, _), _| !h.eq_ignore_ascii_case(host));
-        }
+        self.inner
+            .readiness_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(_, h, _), _| !h.eq_ignore_ascii_case(host));
     }
 
     pub async fn get_branch_status(
@@ -4861,5 +4872,74 @@ Also ignore inline `#777` token.
                 .any(|(k, v)| k == "GH_TOKEN" && v == "ghs_test_steward_token_1234567890"),
             "human Repo Hub call must stay on personal gh CLI session"
         );
+    }
+
+    #[test]
+    fn forge_readiness_cache_recovers_from_poisoned_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        {
+            let mut conn = open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+        }
+        let mock = Arc::new(MockCliRunner::new());
+        let forge = ForgeHandle::with_runner(db_path, mock, Arc::new(RateLimitBreaker::new()));
+
+        let _ = std::thread::spawn({
+            let inner = Arc::clone(&forge.inner);
+            move || {
+                let mut guard = inner.readiness_cache.lock().unwrap();
+                guard.insert(
+                    (ForgeKind::GitHub, "github.com".to_string(), None),
+                    CachedReadiness {
+                        readiness: ForgeReadiness {
+                            kind: ForgeKind::GitHub,
+                            host: "github.com".to_string(),
+                            binary_present: true,
+                            cli_version: Some("2.0.0".to_string()),
+                            version_supported: true,
+                            authenticated: true,
+                            active_login: Some("octocat".to_string()),
+                            missing_scopes: Vec::new(),
+                            rate_limit_reset_at_ms: None,
+                            diagnostic: None,
+                        },
+                        capabilities: ForgeCapabilities::github(),
+                        expires_at_ms: unix_timestamp_ms() + 60_000,
+                    },
+                );
+                guard.insert(
+                    (ForgeKind::GitLab, "gitlab.com".to_string(), None),
+                    CachedReadiness {
+                        readiness: ForgeReadiness {
+                            kind: ForgeKind::GitLab,
+                            host: "gitlab.com".to_string(),
+                            binary_present: true,
+                            cli_version: Some("1.0.0".to_string()),
+                            version_supported: true,
+                            authenticated: true,
+                            active_login: Some("tanuki".to_string()),
+                            missing_scopes: Vec::new(),
+                            rate_limit_reset_at_ms: None,
+                            diagnostic: None,
+                        },
+                        capabilities: ForgeCapabilities::gitlab(),
+                        expires_at_ms: unix_timestamp_ms() + 60_000,
+                    },
+                );
+                panic!("intentional readiness_cache poison");
+            }
+        })
+        .join();
+        assert!(forge.inner.readiness_cache.is_poisoned());
+
+        forge.invalidate_readiness_for_host("github.com");
+        let guard = forge
+            .inner
+            .readiness_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(!guard.contains_key(&(ForgeKind::GitHub, "github.com".to_string(), None)));
+        assert!(guard.contains_key(&(ForgeKind::GitLab, "gitlab.com".to_string(), None)));
     }
 }

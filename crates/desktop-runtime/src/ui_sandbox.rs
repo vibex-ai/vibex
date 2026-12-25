@@ -124,13 +124,13 @@ pub fn inline_workspace_html_assets(
             reject_hidden_segments(rel)?;
         }
 
-        let metadata = std::fs::metadata(&canonical).map_err(|_| {
+        let canonical_meta = std::fs::metadata(&canonical).map_err(|_| {
             VibexError::validation(
                 "ui_html_asset_unreadable",
                 format!("asset `{name}` metadata could not be read"),
             )
         })?;
-        if !metadata.is_file() {
+        if !canonical_meta.is_file() {
             return Err(VibexError::validation(
                 "ui_html_asset_not_file",
                 format!("asset `{name}` must be a regular file"),
@@ -146,8 +146,43 @@ pub fn inline_workspace_html_assets(
             )
         })?;
 
-        let size = metadata.len() as usize;
-        if size > UI_SURFACE_MAX_HTML_ASSET_BYTES {
+        let mut open_options = std::fs::OpenOptions::new();
+        open_options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open_options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = open_options.open(&canonical).map_err(|_| {
+            VibexError::validation(
+                "ui_html_asset_read_failed",
+                format!("failed to read asset `{name}`"),
+            )
+        })?;
+        let file_meta = file.metadata().map_err(|_| {
+            VibexError::validation(
+                "ui_html_asset_unreadable",
+                format!("asset `{name}` metadata could not be read"),
+            )
+        })?;
+        if !file_meta.is_file() {
+            return Err(VibexError::validation(
+                "ui_html_asset_not_file",
+                format!("asset `{name}` must be a regular file"),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (file_meta.dev(), file_meta.ino()) != (canonical_meta.dev(), canonical_meta.ino()) {
+                return Err(VibexError::validation(
+                    "ui_html_asset_read_failed",
+                    format!("asset `{name}` changed on disk while being opened"),
+                ));
+            }
+        }
+
+        if file_meta.len() > UI_SURFACE_MAX_HTML_ASSET_BYTES as u64 {
             return Err(VibexError::validation(
                 "ui_html_asset_too_large",
                 format!(
@@ -155,8 +190,8 @@ pub fn inline_workspace_html_assets(
                 ),
             ));
         }
-        total_bytes = total_bytes.saturating_add(size);
-        if total_bytes > UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES {
+        let remaining_budget = UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES.saturating_sub(total_bytes);
+        if file_meta.len() > remaining_budget as u64 {
             return Err(VibexError::validation(
                 "ui_html_assets_total_too_large",
                 format!(
@@ -165,16 +200,37 @@ pub fn inline_workspace_html_assets(
             ));
         }
 
-        let bytes = std::fs::read(&canonical).map_err(|_| {
-            VibexError::validation(
-                "ui_html_asset_read_failed",
-                format!("failed to read asset `{name}`"),
-            )
-        })?;
+        let initial_cap = usize::try_from(
+            file_meta
+                .len()
+                .min(UI_SURFACE_MAX_HTML_ASSET_BYTES as u64)
+                .min(64 * 1024),
+        )
+        .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        {
+            use std::io::Read as _;
+            let read_limit = (UI_SURFACE_MAX_HTML_ASSET_BYTES as u64).saturating_add(1);
+            file.take(read_limit).read_to_end(&mut bytes).map_err(|_| {
+                VibexError::validation(
+                    "ui_html_asset_read_failed",
+                    format!("failed to read asset `{name}`"),
+                )
+            })?;
+        }
         if bytes.len() > UI_SURFACE_MAX_HTML_ASSET_BYTES {
             return Err(VibexError::validation(
                 "ui_html_asset_too_large",
                 format!("asset `{name}` exceeds size limit"),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES {
+            return Err(VibexError::validation(
+                "ui_html_assets_total_too_large",
+                format!(
+                    "combined local assets exceed the {UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES}-byte total limit"
+                ),
             ));
         }
         if mime == "image/svg+xml" {
@@ -825,10 +881,8 @@ async fn capture_html_snapshot_png_with_executable(
             match timeout(snapshot_timeout, guard.child.wait()).await {
                 Ok(Ok(status)) if status.success() => {
                     guard.disarm();
-                    tokio::fs::read(&png_path)
+                    read_bounded_snapshot_png(&png_path, MAX_SNAPSHOT_PNG_BYTES)
                         .await
-                        .ok()
-                        .filter(|bytes| bytes.len() <= MAX_SNAPSHOT_PNG_BYTES)
                         .and_then(|png_bytes| {
                             let (w, h) = parse_png_dimensions(&png_bytes)?;
                             Some(CapturedHtmlSnapshot {
@@ -849,6 +903,40 @@ async fn capture_html_snapshot_png_with_executable(
 
     let _ = tokio::fs::remove_dir_all(&run_dir).await;
     result
+}
+
+async fn read_bounded_snapshot_png(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
+    #[cfg(not(unix))]
+    {
+        let lstat = tokio::fs::symlink_metadata(path).await.ok()?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+            return None;
+        }
+    }
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = options.open(path).await.ok()?;
+    let meta = file.metadata().await.ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+
+    let initial_cap = usize::try_from(meta.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).await.ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
 }
 
 fn uuid_like_token() -> String {
@@ -1807,6 +1895,152 @@ mod tests {
             assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
             assert!(external_dir.is_dir());
             assert!(!external_dir.join("index.html").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_snapshot_png_streams_regular_files_and_rejects_oversize_dirs_symlinks_and_fifos()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+
+        let valid = temp.path().join("valid.png");
+        std::fs::write(&valid, png_bytes).unwrap();
+        assert_eq!(
+            read_bounded_snapshot_png(&valid, png_bytes.len()).await,
+            Some(png_bytes.to_vec())
+        );
+
+        let empty = temp.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_bounded_snapshot_png(&empty, 128).await.is_none());
+
+        let oversize = temp.path().join("oversize.png");
+        std::fs::write(&oversize, vec![b'P'; 129]).unwrap();
+        assert!(read_bounded_snapshot_png(&oversize, 128).await.is_none());
+
+        let dir_path = temp.path().join("dir.png");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        assert!(read_bounded_snapshot_png(&dir_path, 128).await.is_none());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let link = temp.path().join("link.png");
+            symlink(&valid, &link).unwrap();
+            assert!(read_bounded_snapshot_png(&link, 128).await.is_none());
+
+            let fifo = temp.path().join("pipe.png");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(read_bounded_snapshot_png(&fifo, 128).await.is_none());
+
+            // End-to-end check: a browser executable that replaces snapshot.png with a symlink
+            // must be rejected cleanly by capture_html_snapshot_png_with_executable.
+            let scratch_root = temp.path().join("scratch");
+            std::fs::create_dir_all(&scratch_root).unwrap();
+            let symlink_writer = temp.path().join("fake-symlink-chromium.sh");
+            let script = format!(
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do\n\
+                   case \"$arg\" in\n\
+                     --screenshot=*) ln -s \"{}\" \"${{arg#--screenshot=}}\" ;;\n\
+                   esac\n\
+                 done\n\
+                 exit 0\n",
+                valid.display()
+            );
+            std::fs::write(&symlink_writer, script).unwrap();
+            std::fs::set_permissions(&symlink_writer, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let captured = capture_html_snapshot_png_with_executable(
+                &symlink_writer,
+                "<!DOCTYPE html><html><body>hi</body></html>",
+                640,
+                480,
+                &scratch_root,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(
+                captured.is_none(),
+                "symlinked snapshot.png must be rejected by O_NOFOLLOW"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_html_assets_rejects_oversize_total_limit_directories_and_fifos() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let html = r#"<img src="vibex-asset://a"><img src="vibex-asset://b">"#;
+
+        let oversize = workspace.join("huge.png");
+        std::fs::write(&oversize, vec![0u8; UI_SURFACE_MAX_HTML_ASSET_BYTES + 1]).unwrap();
+        let err = inline_workspace_html_assets(
+            html,
+            &[UiHtmlAssetInput {
+                name: "a".to_string(),
+                path: "huge.png".to_string(),
+            }],
+            std::slice::from_ref(&workspace),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ui_html_asset_too_large");
+
+        // Cumulative total budget enforcement across multiple valid-sized assets.
+        let chunk_size = UI_SURFACE_MAX_HTML_ASSET_BYTES;
+        let count_to_exceed = (UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES / chunk_size) + 1;
+        let mut many_assets = Vec::new();
+        for idx in 0..count_to_exceed {
+            let filename = format!("part_{idx}.png");
+            std::fs::write(workspace.join(&filename), vec![0u8; chunk_size]).unwrap();
+            many_assets.push(UiHtmlAssetInput {
+                name: format!("p{idx}"),
+                path: filename,
+            });
+        }
+        let err =
+            inline_workspace_html_assets(html, &many_assets, std::slice::from_ref(&workspace))
+                .unwrap_err();
+        assert_eq!(err.code, "ui_html_assets_total_too_large");
+
+        // Directory with image extension must be rejected as not a regular file.
+        let dir_asset = workspace.join("folder.png");
+        std::fs::create_dir_all(&dir_asset).unwrap();
+        let err = inline_workspace_html_assets(
+            html,
+            &[UiHtmlAssetInput {
+                name: "a".to_string(),
+                path: "folder.png".to_string(),
+            }],
+            std::slice::from_ref(&workspace),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ui_html_asset_not_file");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let fifo = workspace.join("pipe.png");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let err = inline_workspace_html_assets(
+                html,
+                &[UiHtmlAssetInput {
+                    name: "a".to_string(),
+                    path: "pipe.png".to_string(),
+                }],
+                std::slice::from_ref(&workspace),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "ui_html_asset_not_file");
         }
     }
 }

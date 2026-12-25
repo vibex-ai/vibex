@@ -414,7 +414,7 @@ impl McpAppBridgeService {
     ) -> Option<String> {
         self.model_contexts
             .lock()
-            .ok()?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&(
                 session_id.as_str().to_string(),
                 surface_id.as_str().to_string(),
@@ -908,15 +908,16 @@ impl McpAppBridgeService {
             }
             text.truncate(end);
         }
-        if let Ok(mut guard) = self.model_contexts.lock() {
-            guard.insert(
+        self.model_contexts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
                 (
                     request.session_id.as_str().to_string(),
                     request.surface_id.as_str().to_string(),
                 ),
                 text.clone(),
             );
-        }
         Ok(McpAppBridgeResponse::ok(json!({
             "accepted": true,
             "bytes": text.len(),
@@ -933,9 +934,10 @@ impl McpAppBridgeService {
             session_id.as_str().to_string(),
             surface_id.as_str().to_string(),
         );
-        let Ok(mut guard) = self.rate_buckets.lock() else {
-            return false;
-        };
+        let mut guard = self
+            .rate_buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let bucket = guard.entry(key).or_default();
         while let Some(&front) = bucket.front() {
             if now.duration_since(front) >= self.config.rate_limit_window {
@@ -1683,5 +1685,62 @@ mod tests {
 
         redirect_server.abort();
         target_server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_app_bridge_recovers_from_poisoned_model_contexts_and_rate_buckets_mutexes() {
+        let (_dir, _manager, bridge, _transport, session_id, surface_id) =
+            build_bridge_fixture(5).await;
+
+        let _ = std::thread::spawn({
+            let bridge = Arc::clone(&bridge);
+            let sid = session_id.as_str().to_string();
+            let surf = surface_id.as_str().to_string();
+            move || {
+                let mut guard = bridge.model_contexts.lock().unwrap();
+                guard.insert((sid, surf), "before poison".to_string());
+                panic!("intentional model_contexts poison");
+            }
+        })
+        .join();
+        assert!(bridge.model_contexts.is_poisoned());
+
+        let _ = std::thread::spawn({
+            let bridge = Arc::clone(&bridge);
+            move || {
+                let _guard = bridge.rate_buckets.lock().unwrap();
+                panic!("intentional rate_buckets poison");
+            }
+        })
+        .join();
+        assert!(bridge.rate_buckets.is_poisoned());
+
+        assert_eq!(
+            bridge
+                .model_context_for_surface(&session_id, &surface_id)
+                .as_deref(),
+            Some("before poison")
+        );
+        assert!(bridge.check_and_record_rate_limit(&session_id, &surface_id));
+
+        let resp = bridge
+            .proxy_bridge(McpAppBridgeRequest {
+                session_id: session_id.clone(),
+                surface_id: surface_id.clone(),
+                revision: 1,
+                method: McpAppBridgeMethod::UiUpdateModelContext,
+                params: json!({ "text": "after poison" }),
+                user_gesture: false,
+                actor_device_id: None,
+            })
+            .await
+            .expect("update-model-context must recover from poisoned mutexes");
+        assert!(resp.ok);
+        assert_eq!(
+            bridge
+                .model_context_for_surface(&session_id, &surface_id)
+                .as_deref(),
+            Some("after poison")
+        );
     }
 }

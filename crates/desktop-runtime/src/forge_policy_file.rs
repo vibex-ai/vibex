@@ -18,6 +18,7 @@ use vibex_core::{AutomationRuleMode, RepoAutomationPolicy, ReviewStrictness};
 
 /// Candidate filenames searched inside a repository's local checkout.
 pub const STEWARD_POLICY_CANDIDATES: &[&str] = &[".vibex/steward.yml", ".vibex/steward.yaml"];
+const MAX_STEWARD_POLICY_FILE_BYTES: usize = 256 * 1024;
 
 /// Result of loading and applying a `.vibex/steward.yml` policy overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,15 +39,16 @@ pub fn load_workspace_steward_policy_overlay(
 ) -> StewardPolicyOverlayResult {
     for rel in STEWARD_POLICY_CANDIDATES {
         let candidate = workspace_root.join(rel);
-        if !candidate.is_file() {
-            continue;
-        }
-        match std::fs::read_to_string(&candidate) {
+        match crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+            &candidate,
+            MAX_STEWARD_POLICY_FILE_BYTES,
+        ) {
             Ok(content) => {
                 let mut res = apply_steward_yaml_overlay(&content, base);
                 res.source_path = Some(candidate);
                 return res;
             }
+            Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => continue,
             Err(err) => {
                 return StewardPolicyOverlayResult {
                     policy: base.clone(),
@@ -645,5 +647,66 @@ trusted_collaborators: [alice, bob]
             AutomationRuleMode::Auto
         );
         assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn workspace_steward_policy_loader_rejects_symlinks_directories_and_oversize_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = RepoAutomationPolicy::default();
+        let vibex_dir = dir.path().join(".vibex");
+        std::fs::create_dir_all(&vibex_dir).expect("mkdir .vibex");
+        let cfg_path = vibex_dir.join("steward.yml");
+
+        // Directory at steward.yml returns base with a warning.
+        std::fs::create_dir_all(&cfg_path).unwrap();
+        let res = load_workspace_steward_policy_overlay(dir.path(), &base);
+        assert_eq!(res.policy, base);
+        assert_eq!(res.source_path.as_deref(), Some(cfg_path.as_path()));
+        assert!(!res.warnings.is_empty());
+        std::fs::remove_dir_all(&cfg_path).unwrap();
+
+        // Oversize policy file (> MAX_STEWARD_POLICY_FILE_BYTES) returns base with a warning.
+        let mut huge = String::from("rules:\n  pr_ai_review: auto\n# ");
+        huge.push_str(&"x".repeat(MAX_STEWARD_POLICY_FILE_BYTES + 32));
+        std::fs::write(&cfg_path, huge).unwrap();
+        let res = load_workspace_steward_policy_overlay(dir.path(), &base);
+        assert_eq!(res.policy, base);
+        assert_eq!(res.source_path.as_deref(), Some(cfg_path.as_path()));
+        assert!(!res.warnings.is_empty());
+        std::fs::remove_file(&cfg_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            // Symlink is rejected via O_NOFOLLOW.
+            let external = dir.path().join("external-steward.yml");
+            std::fs::write(&external, "rules:\n  pr_ai_review: auto\n").unwrap();
+            symlink(&external, &cfg_path).unwrap();
+            let res = load_workspace_steward_policy_overlay(dir.path(), &base);
+            assert_eq!(res.policy, base);
+            assert_eq!(res.source_path.as_deref(), Some(cfg_path.as_path()));
+            assert!(!res.warnings.is_empty());
+            std::fs::remove_file(&cfg_path).unwrap();
+
+            // FIFO is rejected without blocking via O_NONBLOCK.
+            let c_fifo = CString::new(cfg_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let res = load_workspace_steward_policy_overlay(dir.path(), &base);
+            assert_eq!(res.policy, base);
+            assert_eq!(res.source_path.as_deref(), Some(cfg_path.as_path()));
+            assert!(!res.warnings.is_empty());
+            std::fs::remove_file(&cfg_path).unwrap();
+        }
+
+        // Falling through to `.yaml` still works when `.yml` is absent.
+        let yaml_path = vibex_dir.join("steward.yaml");
+        std::fs::write(&yaml_path, "rules:\n  pr_ai_review: auto\n").unwrap();
+        let res = load_workspace_steward_policy_overlay(dir.path(), &base);
+        assert_eq!(res.source_path.as_deref(), Some(yaml_path.as_path()));
+        assert_eq!(res.policy.pr_ai_review, AutomationRuleMode::Auto);
+        assert!(res.warnings.is_empty());
     }
 }

@@ -372,9 +372,9 @@ pub fn watch_session_terminal(
     cols: u16,
 ) {
     {
-        let Ok(mut observations) = observations.lock() else {
-            return;
-        };
+        let mut observations = observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         observations.watch(
             terminal_id.clone(),
             session_id,
@@ -388,9 +388,10 @@ pub fn watch_session_terminal(
     manager.set_output_tap(
         terminal_id,
         std::sync::Arc::new(move |_, bytes: &[u8]| {
-            if let Ok(mut observations) = observations.lock() {
-                observations.observe(&watched, bytes, vibex_core::unix_timestamp_ms());
-            }
+            observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .observe(&watched, bytes, vibex_core::unix_timestamp_ms());
         }),
     );
 }
@@ -435,9 +436,10 @@ impl SessionTerminalLauncher for TerminalManagerSessionLauncher {
 
     fn unwatch_session(&self, terminal_id: &TerminalId) {
         self.manager.clear_output_tap(terminal_id);
-        if let Ok(mut observations) = self.observations.lock() {
-            observations.unwatch(terminal_id);
-        }
+        self.observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwatch(terminal_id);
     }
 
     fn is_running(&self, terminal_id: &TerminalId) -> bool {
@@ -815,5 +817,52 @@ mod tests {
         let resolved =
             resolve_user_bin_executable(&agent, "agy", Some(temp.path()), Some("/nonexistent"));
         assert_eq!(resolved, Some(agy_bin));
+    }
+
+    #[test]
+    fn session_terminal_recovers_from_poisoned_observations_mutex() {
+        let observations = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::terminal_observation::TerminalObservations::new(),
+        ));
+        let _ = std::thread::spawn({
+            let observations = std::sync::Arc::clone(&observations);
+            move || {
+                let _guard = observations.lock().unwrap();
+                panic!("intentional observations poison");
+            }
+        })
+        .join();
+        assert!(observations.is_poisoned());
+
+        let manager = TerminalManager::new();
+        let launcher = TerminalManagerSessionLauncher {
+            manager: manager.clone(),
+            observations: std::sync::Arc::clone(&observations),
+            managed_clis: None,
+        };
+        let terminal_id = TerminalId::new();
+        let agent_id = AgentId::parse("codex").unwrap();
+
+        launcher.watch_session(&terminal_id, "session_poison_1", &agent_id, 24, 80);
+        assert!(
+            observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .watched_terminals()
+                .iter()
+                .any(|(id, _)| id == &terminal_id),
+            "watch_session must recover from poisoned observations mutex"
+        );
+
+        launcher.unwatch_session(&terminal_id);
+        assert!(
+            !observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .watched_terminals()
+                .iter()
+                .any(|(id, _)| id == &terminal_id),
+            "unwatch_session must recover from poisoned observations mutex"
+        );
     }
 }

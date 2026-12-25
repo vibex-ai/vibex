@@ -178,10 +178,15 @@ pub struct PeerPoolHandle {
         Arc<Mutex<HashMap<(String, VibexSessionId), RemoteIdleSuppressionState>>>,
 }
 
+const MAX_SUPPRESSED_IDLE_SESSIONS: usize = 1_024;
+static SUPPRESSED_IDLE_TOUCH_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug, Default)]
 struct RemoteIdleSuppressionState {
     in_flight: usize,
     verify_next_idle: bool,
+    last_touched_seq: u64,
 }
 
 /// RAII guard suppressing transient remote `Idle` completion/wake events while
@@ -203,11 +208,16 @@ impl RemoteIdleSuppressionGuard {
 
 impl Drop for RemoteIdleSuppressionGuard {
     fn drop(&mut self) {
-        let mut guard = self.suppressed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .suppressed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = guard.get_mut(&self.key) {
             entry.in_flight = entry.in_flight.saturating_sub(1);
             if self.verify_after_drop {
                 entry.verify_next_idle = true;
+                entry.last_touched_seq =
+                    SUPPRESSED_IDLE_TOUCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if entry.in_flight == 0 && !entry.verify_next_idle {
                 guard.remove(&self.key);
@@ -234,11 +244,30 @@ impl PeerPoolHandle {
         session_id: VibexSessionId,
     ) -> RemoteIdleSuppressionGuard {
         let key = (instance_id, session_id);
+        let seq = SUPPRESSED_IDLE_TOUCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut guard = self
             .suppressed_idle_sessions
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.entry(key.clone()).or_default().in_flight += 1;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.contains_key(&key) {
+            while guard.len() >= MAX_SUPPRESSED_IDLE_SESSIONS {
+                let victim = guard
+                    .iter()
+                    .filter(|(_, state)| state.in_flight == 0)
+                    .min_by_key(|(_, state)| state.last_touched_seq)
+                    .or_else(|| guard.iter().min_by_key(|(_, state)| state.last_touched_seq))
+                    .map(|(victim_key, _)| victim_key.clone());
+                match victim {
+                    Some(victim_key) => {
+                        guard.remove(&victim_key);
+                    }
+                    None => break,
+                }
+            }
+        }
+        let entry = guard.entry(key.clone()).or_default();
+        entry.in_flight += 1;
+        entry.last_touched_seq = seq;
         drop(guard);
         RemoteIdleSuppressionGuard {
             suppressed: Arc::clone(&self.suppressed_idle_sessions),
@@ -251,27 +280,34 @@ impl PeerPoolHandle {
     /// connects its `RuntimePool` or `apps/server` boots its headless peer
     /// manager) and immediately resumes pumps for any active remote delegations.
     pub fn attach_pool(&self, pool: Arc<dyn PeerRuntimePool>) {
-        if let Ok(mut guard) = self.pool.write() {
-            *guard = pool;
-        }
+        *self
+            .pool
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = pool;
         self.ensure_pumps_for_active_delegations();
     }
 
     pub fn attach_callbacks(&self, callbacks: PeerPumpCallbacks) {
-        if let Ok(mut guard) = self.callbacks.write() {
-            *guard = Some(callbacks);
-        }
+        *self
+            .callbacks
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(callbacks);
     }
 
     fn current_pool(&self) -> Arc<dyn PeerRuntimePool> {
-        self.pool
-            .read()
-            .map(|guard| Arc::clone(&guard))
-            .unwrap_or_else(|_| Arc::new(NoopPeerRuntimePool))
+        Arc::clone(
+            &self
+                .pool
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     fn current_callbacks(&self) -> Option<PeerPumpCallbacks> {
-        self.callbacks.read().ok().and_then(|guard| guard.clone())
+        self.callbacks
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn progress_notify(&self) -> Arc<Notify> {
@@ -512,9 +548,10 @@ impl PeerPoolHandle {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let Ok(mut pumps) = self.pumps.lock() else {
-            return;
-        };
+        let mut pumps = self
+            .pumps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = pumps.get(&normalized)
             && !existing.is_finished()
         {
@@ -546,10 +583,12 @@ impl PeerPoolHandle {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut pumps) = self.pumps.lock() {
-            for (_, task) in pumps.drain() {
-                task.abort();
-            }
+        let mut pumps = self
+            .pumps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (_, task) in pumps.drain() {
+            task.abort();
         }
     }
 
@@ -583,9 +622,10 @@ impl PeerPoolHandle {
     }
 
     fn try_exit_pump_if_idle(&self, instance_id: &str) -> bool {
-        let Ok(mut pumps) = self.pumps.lock() else {
-            return true;
-        };
+        let mut pumps = self
+            .pumps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let still_active = open_database(&self.db_path)
             .ok()
             .and_then(|conn| {
@@ -1116,8 +1156,9 @@ async fn apply_remote_session_state(
     if state == AgentSessionState::Idle {
         let (in_flight, verify_next_idle) = suppressed_idle_sessions
             .lock()
-            .ok()
-            .and_then(|map| map.get(&key).map(|e| (e.in_flight, e.verify_next_idle)))
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .map(|e| (e.in_flight, e.verify_next_idle))
             .unwrap_or((0, false));
         if in_flight > 0 {
             return;
@@ -1135,22 +1176,25 @@ async fn apply_remote_session_state(
                 // replacement turn is actively running on the remote peer.
                 return;
             }
-            if let Ok(mut map) = suppressed_idle_sessions.lock()
-                && let Some(entry) = map.get_mut(&key)
-            {
+            let mut map = suppressed_idle_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = map.get_mut(&key) {
                 entry.verify_next_idle = false;
                 if entry.in_flight == 0 {
                     map.remove(&key);
                 }
             }
         }
-    } else if state == AgentSessionState::Error
-        && let Ok(mut map) = suppressed_idle_sessions.lock()
-        && let Some(entry) = map.get_mut(&key)
-    {
-        entry.verify_next_idle = false;
-        if entry.in_flight == 0 {
-            map.remove(&key);
+    } else if state == AgentSessionState::Error {
+        let mut map = suppressed_idle_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = map.get_mut(&key) {
+            entry.verify_next_idle = false;
+            if entry.in_flight == 0 {
+                map.remove(&key);
+            }
         }
     }
     let delegation = match open_database(db_path).and_then(|conn| {
@@ -6726,5 +6770,81 @@ mod tests {
 
         let _ = runtime_a.shutdown().await;
         let _ = runtime_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn peer_pool_recovers_from_poisoned_mutexes_and_caps_suppressed_idle_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        {
+            let mut conn = open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+        }
+        let handle = PeerPoolHandle::new(db_path);
+
+        // Poison pumps and suppressed_idle_sessions mutexes.
+        let _ = std::thread::spawn({
+            let pumps = Arc::clone(&handle.pumps);
+            move || {
+                let _guard = pumps.lock().unwrap();
+                panic!("intentional pumps poison");
+            }
+        })
+        .join();
+        assert!(handle.pumps.is_poisoned());
+
+        let _ = std::thread::spawn({
+            let suppressed = Arc::clone(&handle.suppressed_idle_sessions);
+            move || {
+                let _guard = suppressed.lock().unwrap();
+                panic!("intentional suppressed_idle_sessions poison");
+            }
+        })
+        .join();
+        assert!(handle.suppressed_idle_sessions.is_poisoned());
+
+        // Shutdown and try_exit_pump_if_idle recover cleanly from poisoned pumps.
+        assert!(handle.try_exit_pump_if_idle("peer-alpha"));
+        handle.shutdown();
+
+        // Keep one active in-flight guard and insert > MAX_SUPPRESSED_IDLE_SESSIONS armed entries;
+        // the map stays capped at MAX_SUPPRESSED_IDLE_SESSIONS and preserves the active in-flight entry.
+        let active_session = VibexSessionId::new();
+        let active_guard =
+            handle.begin_remote_idle_suppression("peer-alpha".to_string(), active_session.clone());
+
+        let mut stale_sessions = Vec::new();
+        for _ in 0..(MAX_SUPPRESSED_IDLE_SESSIONS + 64) {
+            let sid = VibexSessionId::new();
+            let mut g = handle.begin_remote_idle_suppression("peer-alpha".to_string(), sid.clone());
+            g.arm_post_send_verification();
+            drop(g);
+            stale_sessions.push(sid);
+        }
+
+        {
+            let guard = handle
+                .suppressed_idle_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(guard.len(), MAX_SUPPRESSED_IDLE_SESSIONS);
+            assert!(
+                guard.contains_key(&("peer-alpha".to_string(), active_session.clone())),
+                "active in-flight suppression entry must be preserved over stale verification entries"
+            );
+            assert!(
+                !guard.contains_key(&("peer-alpha".to_string(), stale_sessions[0].clone())),
+                "oldest stale verification entry should have been evicted"
+            );
+            assert!(
+                guard.contains_key(&(
+                    "peer-alpha".to_string(),
+                    stale_sessions.last().unwrap().clone()
+                )),
+                "newest verification entry should be retained"
+            );
+        }
+
+        drop(active_guard);
     }
 }
