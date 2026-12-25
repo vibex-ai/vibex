@@ -36,9 +36,110 @@ use super::sandbox::{
 
 const MAX_KV_KEYS_PER_PLUGIN: usize = 500;
 const MAX_KV_BYTES_PER_PLUGIN: usize = 1024 * 1024;
+const MAX_KV_FILE_READ_BYTES: usize = 4 * 1024 * 1024;
 const THEME_PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const AGENT_SEND_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const AGENT_SEND_MAX_CHARS: usize = 8_000;
+
+/// Error returned by [`read_regular_file_bounded`].
+#[derive(Debug)]
+pub(super) enum BoundedPluginReadError {
+    TooLarge,
+    NotRegularFile,
+    Io(std::io::Error),
+}
+
+/// Error returned by [`read_regular_file_utf8_bounded`].
+#[derive(Debug)]
+pub(super) enum BoundedPluginUtf8ReadError {
+    TooLarge,
+    NotRegularFile,
+    InvalidUtf8(std::string::FromUtf8Error),
+    Io(std::io::Error),
+}
+
+/// Opens a regular non-symlink file once (with `O_NOFOLLOW` on Linux/macOS),
+/// verifies `lstat`/`fstat` identity and size on the open descriptor, and reads
+/// at most `max_bytes` bytes.
+pub(super) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedPluginReadError> {
+    use std::io::Read as _;
+
+    let lstat = fs::symlink_metadata(path).map_err(BoundedPluginReadError::Io)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(BoundedPluginReadError::NotRegularFile);
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100` (stable Darwin ABI).
+        options.custom_flags(0x0100);
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(target_os = "linux")]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(BoundedPluginReadError::NotRegularFile);
+        }
+        #[cfg(target_os = "macos")]
+        Err(err) if err.raw_os_error() == Some(62) => {
+            return Err(BoundedPluginReadError::NotRegularFile);
+        }
+        Err(err) => return Err(BoundedPluginReadError::Io(err)),
+    };
+
+    let fstat = file.metadata().map_err(BoundedPluginReadError::Io)?;
+    if !fstat.is_file() {
+        return Err(BoundedPluginReadError::NotRegularFile);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(BoundedPluginReadError::Io(std::io::Error::other(
+                "file changed concurrently while opening",
+            )));
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(BoundedPluginReadError::TooLarge);
+    }
+
+    let initial_cap = (fstat.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(BoundedPluginReadError::Io)?;
+    if buf.len() > max_bytes {
+        return Err(BoundedPluginReadError::TooLarge);
+    }
+    Ok(buf)
+}
+
+/// Reads a regular non-symlink UTF-8 file once up to `max_bytes` bytes.
+pub(super) fn read_regular_file_utf8_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, BoundedPluginUtf8ReadError> {
+    let bytes = read_regular_file_bounded(path, max_bytes).map_err(|err| match err {
+        BoundedPluginReadError::TooLarge => BoundedPluginUtf8ReadError::TooLarge,
+        BoundedPluginReadError::NotRegularFile => BoundedPluginUtf8ReadError::NotRegularFile,
+        BoundedPluginReadError::Io(io_err) => BoundedPluginUtf8ReadError::Io(io_err),
+    })?;
+    String::from_utf8(bytes).map_err(BoundedPluginUtf8ReadError::InvalidUtf8)
+}
 
 /// Active desktop workspace metadata projected into plugin RPCs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,7 +499,7 @@ impl PluginKvStore {
         });
         let initial = storage_path
             .as_ref()
-            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|path| read_regular_file_utf8_bounded(path, MAX_KV_FILE_READ_BYTES).ok())
             .and_then(|raw| serde_json::from_str::<BTreeMap<String, Value>>(&raw).ok())
             .unwrap_or_default();
         Self {
@@ -1875,18 +1976,19 @@ fn validate_workspace_relative_path(
 }
 
 fn read_confined_utf8(path: &std::path::Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|err| format!("storage/read_failed: {err}"))?;
-    if !meta.is_file() {
-        return Err("validation/not_a_file: requested path is not a regular file".to_owned());
-    }
-    if meta.len() as usize > PLUGIN_WORKSPACE_FILE_MAX_BYTES {
-        return Err(format!(
+    match read_regular_file_utf8_bounded(path, PLUGIN_WORKSPACE_FILE_MAX_BYTES) {
+        Ok(text) => Ok(text),
+        Err(BoundedPluginUtf8ReadError::NotRegularFile) => {
+            Err("validation/not_a_file: requested path is not a regular file".to_owned())
+        }
+        Err(BoundedPluginUtf8ReadError::TooLarge) => Err(format!(
             "validation/file_too_large: readFile exceeds {PLUGIN_WORKSPACE_FILE_MAX_BYTES} bytes"
-        ));
+        )),
+        Err(BoundedPluginUtf8ReadError::InvalidUtf8(err)) => Err(format!(
+            "validation/not_utf8: file is not valid UTF-8: {err}"
+        )),
+        Err(BoundedPluginUtf8ReadError::Io(err)) => Err(format!("storage/read_failed: {err}")),
     }
-    let bytes = fs::read(path).map_err(|err| format!("storage/read_failed: {err}"))?;
-    String::from_utf8(bytes)
-        .map_err(|err| format!("validation/not_utf8: file is not valid UTF-8: {err}"))
 }
 
 #[cfg(test)]
@@ -2141,6 +2243,113 @@ mod tests {
             assert!(
                 !name.contains(".tmp."),
                 "failed workspace write must not leave sibling temp file: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_confined_utf8_preserves_error_prefixes_and_rejects_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        let valid = root.join("hello.txt");
+        fs::write(&valid, "hello utf8").expect("write valid file");
+        assert_eq!(read_confined_utf8(&valid), Ok("hello utf8".to_owned()));
+
+        let missing = root.join("missing.txt");
+        let missing_err = read_confined_utf8(&missing).expect_err("missing must fail");
+        assert!(
+            missing_err.starts_with("storage/read_failed:"),
+            "unexpected missing error: {missing_err}"
+        );
+
+        let subdir = root.join("subdir");
+        fs::create_dir(&subdir).expect("create subdir");
+        let dir_err = read_confined_utf8(&subdir).expect_err("directory must fail");
+        assert!(
+            dir_err.starts_with("validation/not_a_file:"),
+            "unexpected dir error: {dir_err}"
+        );
+
+        let invalid_utf8 = root.join("binary.bin");
+        fs::write(&invalid_utf8, [0xff, 0xfe, 0xfd]).expect("write invalid utf8");
+        let utf8_err = read_confined_utf8(&invalid_utf8).expect_err("invalid utf8 must fail");
+        assert!(
+            utf8_err.starts_with("validation/not_utf8:"),
+            "unexpected utf8 error: {utf8_err}"
+        );
+
+        let oversized = root.join("huge.txt");
+        let oversized_file = fs::File::create(&oversized).expect("create oversized");
+        oversized_file
+            .set_len((PLUGIN_WORKSPACE_FILE_MAX_BYTES as u64) + 1)
+            .expect("extend oversized");
+        drop(oversized_file);
+        let too_large_err = read_confined_utf8(&oversized).expect_err("oversized must fail");
+        assert!(
+            too_large_err.starts_with("validation/file_too_large:"),
+            "unexpected oversized error: {too_large_err}"
+        );
+
+        // Exact boundary passes bounded reader; cap + 1 rejects.
+        let exact = root.join("exact.bin");
+        fs::write(&exact, b"0123456789abcdef").expect("write 16 bytes");
+        assert_eq!(
+            read_regular_file_bounded(&exact, 16).expect("exact cap"),
+            b"0123456789abcdef"
+        );
+        assert!(matches!(
+            read_regular_file_bounded(&exact, 15),
+            Err(BoundedPluginReadError::TooLarge)
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link.txt");
+            std::os::unix::fs::symlink(&valid, &link).expect("create symlink");
+            let symlink_err = read_confined_utf8(&link).expect_err("symlink must fail");
+            assert!(
+                symlink_err.starts_with("validation/not_a_file:"),
+                "unexpected symlink error: {symlink_err}"
+            );
+            assert!(matches!(
+                read_regular_file_bounded(&link, 1024),
+                Err(BoundedPluginReadError::NotRegularFile)
+            ));
+        }
+    }
+
+    #[test]
+    fn kv_store_open_rejects_symlinks_and_oversized_files() {
+        let home = tempfile::tempdir().expect("kv open home");
+        let kv_dir = home.path().join("plugins").join("kv");
+        fs::create_dir_all(&kv_dir).expect("create kv dir");
+
+        let oversized_id = PluginId::parse("acme.kv-oversized").expect("valid id");
+        let oversized_path = kv_dir.join(format!("{}.json", oversized_id.as_str()));
+        let oversized_file = fs::File::create(&oversized_path).expect("create oversized kv");
+        oversized_file
+            .set_len((MAX_KV_FILE_READ_BYTES as u64) + 1)
+            .expect("extend oversized kv");
+        drop(oversized_file);
+        let store = PluginKvStore::open(Some(home.path()), &oversized_id);
+        assert!(
+            store.list_keys(None).is_empty(),
+            "oversized KV file must be rejected without allocating"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = home.path().join("outside-kv.json");
+            fs::write(&target, r#"{"leaked":"secret"}"#).expect("write outside kv");
+            let symlink_id = PluginId::parse("acme.kv-symlink").expect("valid id");
+            let link_path = kv_dir.join(format!("{}.json", symlink_id.as_str()));
+            std::os::unix::fs::symlink(&target, &link_path).expect("symlink kv");
+            let linked_store = PluginKvStore::open(Some(home.path()), &symlink_id);
+            assert_eq!(
+                linked_store.get("leaked"),
+                None,
+                "symlinked KV store file must be rejected"
             );
         }
     }

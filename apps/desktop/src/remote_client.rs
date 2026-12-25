@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use vibex_backend::{BackendError, BackendResult};
@@ -23,6 +24,10 @@ pub const DESKTOP_CREDENTIAL_SCHEMA_VERSION: &str = "vibex-native-desktop-creden
 const DESKTOP_CREDENTIALS_FILE: &str = "remote-client-credentials.json";
 pub const DESKTOP_RUNTIMES_SCHEMA_VERSION: &str = "vibex-native-desktop-runtimes.v2";
 const DESKTOP_RUNTIMES_FILE: &str = "remote-runtimes.json";
+/// Maximum byte size accepted when loading persisted desktop credential or
+/// runtime registry files (2 MiB).
+const MAX_REMOTE_REGISTRY_BYTES: u64 = 2 * 1024 * 1024;
+static REMOTE_PRIVATE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// The embedded runtime's synthetic id. It is never a real server id, so a
 /// paired server can never collide with it.
 pub const LOCAL_RUNTIME_ID: &str = "local";
@@ -1012,7 +1017,7 @@ impl DesktopRemoteCredentialStore {
     }
 
     pub fn load(&self) -> Option<DesktopRemoteCredential> {
-        let bytes = std::fs::read(&self.path).ok()?;
+        let bytes = read_regular_file_bounded(&self.path, MAX_REMOTE_REGISTRY_BYTES).ok()?;
         match serde_json::from_slice::<DesktopRemoteCredential>(&bytes) {
             Ok(mut credential) => {
                 let migrated = credential.migrate_official_relay_origin();
@@ -1029,7 +1034,7 @@ impl DesktopRemoteCredentialStore {
     pub fn save(&self, credential: &DesktopRemoteCredential) -> BackendResult<()> {
         credential.validate()?;
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| {
+            ensure_private_parent_dir(parent).map_err(|_| {
                 BackendError::failed(
                     "desktop_remote_credentials_unwritable",
                     "the desktop home could not be created for remote credentials",
@@ -1098,7 +1103,7 @@ impl DesktopRuntimeRegistryStore {
     }
 
     fn load(&self) -> Option<DesktopRuntimeRegistry> {
-        let bytes = std::fs::read(&self.path).ok()?;
+        let bytes = read_regular_file_bounded(&self.path, MAX_REMOTE_REGISTRY_BYTES).ok()?;
         let mut registry = serde_json::from_slice::<DesktopRuntimeRegistry>(&bytes).ok()?;
         let mut migrated = false;
         for runtime in &mut registry.runtimes {
@@ -1142,7 +1147,7 @@ impl DesktopRuntimeRegistryStore {
     pub fn save(&self, registry: &DesktopRuntimeRegistry) -> BackendResult<()> {
         registry.validate()?;
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| {
+            ensure_private_parent_dir(parent).map_err(|_| {
                 BackendError::failed(
                     "desktop_runtimes_unwritable",
                     "the desktop home could not be created for the runtime registry",
@@ -1159,21 +1164,185 @@ impl DesktopRuntimeRegistryStore {
     }
 }
 
+/// Creates missing parent directories with `0700` mode on Unix without
+/// tightening pre-existing ancestor directories or `.`.
+fn ensure_private_parent_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Opens a regular non-symlink file once (with `O_NOFOLLOW` on Linux/macOS),
+/// validates `lstat`/`fstat` identity and size on the open descriptor, and
+/// reads at most `max_bytes` bytes.
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let lstat = std::fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read symlink or non-regular file",
+        ));
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100` (stable Darwin ABI).
+        options.custom_flags(0x0100);
+    }
+
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read non-regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(std::io::Error::other(
+                "file changed concurrently while opening",
+            ));
+        }
+    }
+    if fstat.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+
+    let initial_cap = fstat.len().min(max_bytes).min(64 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn replace_private_file_atomically(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Atomic write with owner-only permissions where the platform supports it,
 /// matching the native mobile credential contract.
 fn write_private(path: &Path, bytes: &[u8]) -> BackendResult<()> {
-    use std::io::Write;
-    let temp_path = path.with_extension("tmp");
-    {
-        let mut file = std::fs::File::create(&temp_path).map_err(|_| {
+    use std::ffi::OsString;
+    use std::io::Write as _;
+
+    let file_name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
             BackendError::failed(
                 "desktop_remote_credentials_unwritable",
-                "the credential file could not be created",
+                "the credential file path must include a file name",
             )
         })?;
+    if let Some(parent) = path.parent() {
+        ensure_private_parent_dir(parent).map_err(|_| {
+            BackendError::failed(
+                "desktop_remote_credentials_unwritable",
+                "the desktop home could not be created for remote credentials",
+            )
+        })?;
+    }
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = REMOTE_PRIVATE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp-{pid}-{seq}"));
+        let candidate = path.with_file_name(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(BackendError::failed(
+                    "desktop_remote_credentials_unwritable",
+                    "the credential file could not be created",
+                ));
+            }
+        }
+    }
+    let Some((temp_path, file)) = opened else {
+        return Err(BackendError::failed(
+            "desktop_remote_credentials_unwritable",
+            "the credential file could not be created",
+        ));
+    };
+
+    struct TempCleanup<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for TempCleanup<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut cleanup = TempCleanup {
+        path: &temp_path,
+        armed: true,
+    };
+
+    {
+        let mut file = file;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|_| {
                     BackendError::failed(
@@ -1195,17 +1364,26 @@ fn write_private(path: &Path, bytes: &[u8]) -> BackendResult<()> {
             )
         })?;
     }
-    std::fs::rename(&temp_path, path).map_err(|_| {
+
+    replace_private_file_atomically(&temp_path, path).map_err(|_| {
         BackendError::failed(
             "desktop_remote_credentials_unwritable",
             "the credential file could not be moved into place",
         )
     })?;
+    cleanup.armed = false;
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
+
     Ok(())
 }
 
@@ -1952,5 +2130,153 @@ mod tests {
     fn base64_url(bytes: &[u8]) -> String {
         use base64::Engine as _;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    #[test]
+    fn write_private_sets_0700_missing_parents_0600_files_handles_concurrency_and_cleans_up() {
+        let root = tempfile::tempdir().expect("tempdir");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755))
+                .expect("chmod root 0755");
+        }
+
+        let nested_home = root.path().join("private-home").join("nested");
+        let store = DesktopRemoteCredentialStore::new(&nested_home);
+        let (credential, _) = sample_record();
+        store.save(&credential).expect("save into nested home");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(root.path())
+                    .expect("root meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "pre-existing ancestor directory permissions must not be tightened"
+            );
+            assert_eq!(
+                std::fs::metadata(root.path().join("private-home"))
+                    .expect("private-home meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "newly created parent directories must have 0700 mode"
+            );
+            assert_eq!(
+                std::fs::metadata(&nested_home)
+                    .expect("nested meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "newly created leaf parent directory must have 0700 mode"
+            );
+            assert_eq!(
+                std::fs::metadata(store.path())
+                    .expect("credential meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "written credential file must have 0600 mode"
+            );
+        }
+
+        // Concurrent saves across threads must succeed cleanly with zero temp leftovers.
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let home_clone = nested_home.clone();
+            handles.push(std::thread::spawn(move || {
+                let thread_store = DesktopRemoteCredentialStore::new(&home_clone);
+                for step in 0..10 {
+                    let record = second_record(&format!("server-{idx}-{step}"));
+                    thread_store.save(&record).expect("concurrent save");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("writer thread");
+        }
+        assert!(store.load().is_some());
+
+        // Rename failure onto a non-empty directory must return Err and leave zero temp files.
+        let blocking_dir = root.path().join("blocked-target.json");
+        std::fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        std::fs::write(blocking_dir.join("child"), b"busy").expect("populate blocking dir");
+        assert!(write_private(&blocking_dir, b"{}").is_err());
+
+        for dir in [&nested_home, root.path()] {
+            for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".tmp"),
+                    "unexpected leftover temp file in {}: {name}",
+                    dir.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn credential_and_registry_stores_reject_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cred_store = DesktopRemoteCredentialStore::new(dir.path());
+        let reg_store = DesktopRuntimeRegistryStore::new(dir.path());
+
+        // Oversized credential and registry files (> 2 MiB) are rejected before allocation.
+        let oversized_cred = std::fs::File::create(cred_store.path()).expect("create oversized");
+        oversized_cred
+            .set_len(MAX_REMOTE_REGISTRY_BYTES + 1)
+            .expect("extend credential");
+        drop(oversized_cred);
+        assert!(cred_store.load().is_none());
+
+        let oversized_reg = std::fs::File::create(reg_store.path()).expect("create oversized reg");
+        oversized_reg
+            .set_len(MAX_REMOTE_REGISTRY_BYTES + 1)
+            .expect("extend registry");
+        drop(oversized_reg);
+        assert!(reg_store.load().is_none());
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(cred_store.path()).expect("remove oversized cred");
+            std::fs::remove_file(reg_store.path()).expect("remove oversized reg");
+
+            let (credential, _) = sample_record();
+            let real_cred = dir.path().join("real-cred.json");
+            std::fs::write(
+                &real_cred,
+                serde_json::to_vec(&credential).expect("encode cred"),
+            )
+            .expect("write real cred");
+            std::os::unix::fs::symlink(&real_cred, cred_store.path()).expect("symlink cred");
+            assert!(
+                cred_store.load().is_none(),
+                "symlinked credential file must be rejected"
+            );
+
+            let mut registry = DesktopRuntimeRegistry::default();
+            let id = registry.upsert(second_record("server-link"), 100);
+            registry.set_active(&id);
+            let real_reg = dir.path().join("real-reg.json");
+            std::fs::write(
+                &real_reg,
+                serde_json::to_vec(&registry).expect("encode registry"),
+            )
+            .expect("write real reg");
+            std::os::unix::fs::symlink(&real_reg, reg_store.path()).expect("symlink reg");
+            assert!(
+                reg_store.load().is_none(),
+                "symlinked runtime registry file must be rejected"
+            );
+        }
     }
 }

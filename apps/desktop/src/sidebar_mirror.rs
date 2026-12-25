@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::Task;
@@ -1185,12 +1186,9 @@ impl SidebarMirrorRegistry {
         let Some(path) = self.cache_path.as_deref() else {
             return;
         };
-        let Ok(bytes) = fs::read(path) else {
+        let Ok(bytes) = read_cache_regular_file_bounded(path, MAX_CACHE_FILE_BYTES) else {
             return;
         };
-        if bytes.len() > MAX_CACHE_FILE_BYTES {
-            return;
-        }
         let Ok(parsed) = serde_json::from_slice::<SidebarCacheFile>(&bytes) else {
             return;
         };
@@ -1210,6 +1208,101 @@ impl SidebarMirrorRegistry {
     }
 }
 
+static SIDEBAR_CACHE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_private_cache_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+fn read_cache_regular_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read symlink or non-regular cache file",
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100` (stable Darwin ABI).
+        options.custom_flags(0x0100);
+    }
+
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read non-regular cache file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(std::io::Error::other(
+                "cache file changed concurrently while opening",
+            ));
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("cache file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+
+    let initial_cap = (fstat.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("cache file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn replace_cache_file_atomically(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn snapshot_side_chat_ids(snapshot: &RemoteSidebarOrganizationSnapshot) -> BTreeSet<String> {
     snapshot
         .side_chat_session_ids
@@ -1219,20 +1312,97 @@ fn snapshot_side_chat_ids(snapshot: &RemoteSidebarOrganizationSnapshot) -> BTree
         .collect()
 }
 
-/// Atomically writes `bytes` to `path` using a sibling `.tmp` file + rename.
+/// Atomically writes `bytes` to `path` using a unique `0600` sibling temp file
+/// + rename, cleaning up the temp file on any error.
 pub fn write_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::ffi::OsString;
+
     if bytes.len() > MAX_CACHE_FILE_BYTES {
         return Ok(());
     }
+    let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sidebar cache path must include a file name",
+        ));
+    };
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_private_cache_dir(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = SIDEBAR_CACHE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp-{pid}-{seq}"));
+        let candidate = path.with_file_name(tmp_name);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((tmp_path, file)) = opened else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for sidebar cache",
+        ));
+    };
+
+    struct TempCleanup<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for TempCleanup<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut cleanup = TempCleanup {
+        path: &tmp_path,
+        armed: true,
+    };
+
+    {
+        let mut file = file;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+
+    replace_cache_file_atomically(&tmp_path, path)?;
+    cleanup.armed = false;
+
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1860,5 +2030,132 @@ mod tests {
             ),
             AgentSessionState::Error
         );
+    }
+
+    #[test]
+    fn write_cache_atomic_uses_private_modes_handles_concurrency_and_cleans_up_on_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))
+                .expect("chmod root 0755");
+        }
+
+        let cache_dir = temp.path().join(SIDEBAR_CACHE_SUBDIR);
+        let cache_path = cache_dir.join(SIDEBAR_CACHE_FILE_NAME);
+        write_cache_atomic(&cache_path, br#"{"schemaVersion":1,"mirrors":{}}"#)
+            .expect("atomic cache write");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(temp.path())
+                    .expect("root meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "pre-existing ancestor directory permissions must not be tightened"
+            );
+            assert_eq!(
+                fs::metadata(&cache_dir)
+                    .expect("cache dir meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "newly created cache parent dir must have 0700 mode"
+            );
+            assert_eq!(
+                fs::metadata(&cache_path)
+                    .expect("cache file meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "sidebar cache file must have 0600 mode"
+            );
+        }
+
+        // Concurrent atomic writes must never collide or leave temp files behind.
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let path_clone = cache_path.clone();
+            handles.push(std::thread::spawn(move || {
+                for step in 0..10 {
+                    let payload =
+                        format!(r#"{{"schemaVersion":1,"mirrors":{{}},"tag":"{idx}-{step}"}}"#);
+                    write_cache_atomic(&path_clone, payload.as_bytes()).expect("concurrent write");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("cache writer thread");
+        }
+
+        // Rename failure onto a non-empty directory returns Err and cleans up temp file.
+        let blocking_dir = cache_dir.join("blocked-cache.json");
+        fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        fs::write(blocking_dir.join("child"), b"busy").expect("populate blocking dir");
+        assert!(write_cache_atomic(&blocking_dir, b"{}").is_err());
+
+        for entry in fs::read_dir(&cache_dir).expect("read cache dir").flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp"),
+                "unexpected leftover temp file in cache dir: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_from_disk_rejects_symlinks_and_oversized_cache_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = temp.path().join(SIDEBAR_CACHE_SUBDIR);
+        fs::create_dir_all(&cache_dir).expect("create cache dir");
+        let cache_path = cache_dir.join(SIDEBAR_CACHE_FILE_NAME);
+
+        // Oversized cache file (> MAX_CACHE_FILE_BYTES) is rejected without unbounded read.
+        let oversized = fs::File::create(&cache_path).expect("create oversized cache");
+        oversized
+            .set_len((MAX_CACHE_FILE_BYTES as u64) + 1)
+            .expect("extend oversized cache");
+        drop(oversized);
+        let reg_oversized = SidebarMirrorRegistry::new(Some(temp.path()));
+        assert!(reg_oversized.get("ssh-1").is_none());
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&cache_path).expect("remove oversized cache");
+            let real_cache = temp.path().join("external-cache.json");
+            let mut seed = SidebarMirrorRegistry::new(None);
+            seed.upsert(sample_mirror(
+                "ssh-linked",
+                vec![sample_session("s1", 100, false, false)],
+            ));
+            let mut mirrors = BTreeMap::new();
+            mirrors.insert(
+                "ssh-linked".to_string(),
+                seed.get("ssh-linked")
+                    .expect("seeded mirror")
+                    .strip_transient_for_cache(),
+            );
+            let payload = serde_json::to_vec(&SidebarCacheFile {
+                schema_version: SIDEBAR_CACHE_SCHEMA_VERSION,
+                mirrors,
+            })
+            .expect("encode seed cache");
+            fs::write(&real_cache, &payload).expect("write external cache");
+            std::os::unix::fs::symlink(&real_cache, &cache_path).expect("symlink cache");
+
+            let reg_symlink = SidebarMirrorRegistry::new(Some(temp.path()));
+            assert!(
+                reg_symlink.get("ssh-linked").is_none(),
+                "symlinked sidebar cache file must be rejected"
+            );
+        }
     }
 }

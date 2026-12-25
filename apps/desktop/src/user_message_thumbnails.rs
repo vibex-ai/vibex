@@ -361,15 +361,43 @@ pub(super) fn decode_user_message_thumbnail(
     }
 }
 
+fn read_thumbnail_source_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0004);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    let initial_cap = meta.len().min(max_bytes).min(256 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
 pub(super) fn decode_user_message_thumbnail_from_path(
     path: &Path,
     max_edge: u32,
 ) -> Option<Arc<RenderImage>> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_THUMBNAIL_SOURCE_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = read_thumbnail_source_bytes(path, MAX_THUMBNAIL_SOURCE_BYTES)?;
     let format_hint = super::attachment_preview_image_format(path, None);
     decode_user_message_thumbnail_from_bytes(&bytes, format_hint, max_edge)
 }
@@ -710,5 +738,85 @@ mod tests {
         let next = next.expect("completing one decode should pop the next queued request");
         assert_eq!(next.key, UserMessageThumbnailKey::DataUri(2));
         assert_eq!(cache.pending_queue_len(), 2);
+    }
+
+    #[test]
+    fn thumbnail_path_reader_bounds_single_open_allows_symlinks_and_rejects_non_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let png_bytes = encode_solid_png(128, 64, [20, 120, 220, 255]);
+        let png_path = dir.path().join("sample.png");
+        std::fs::write(&png_path, &png_bytes).expect("write png");
+
+        // Exact cap passes and cap - 1 rejects.
+        assert_eq!(
+            read_thumbnail_source_bytes(&png_path, png_bytes.len() as u64).as_deref(),
+            Some(png_bytes.as_slice())
+        );
+        assert!(read_thumbnail_source_bytes(&png_path, (png_bytes.len() - 1) as u64).is_none());
+
+        // Empty file returns None.
+        let empty_path = dir.path().join("empty.png");
+        std::fs::write(&empty_path, b"").expect("write empty");
+        assert!(
+            decode_user_message_thumbnail_from_path(
+                &empty_path,
+                USER_MESSAGE_THUMBNAIL_MAX_EDGE_PX
+            )
+            .is_none()
+        );
+
+        // Directory returns None.
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        assert!(
+            decode_user_message_thumbnail_from_path(&subdir, USER_MESSAGE_THUMBNAIL_MAX_EDGE_PX)
+                .is_none()
+        );
+
+        // Oversized file (> MAX_THUMBNAIL_SOURCE_BYTES) returns None without reading unbounded bytes.
+        let oversized = dir.path().join("oversized.png");
+        let oversized_file = std::fs::File::create(&oversized).expect("create oversized");
+        oversized_file
+            .set_len(MAX_THUMBNAIL_SOURCE_BYTES + 1)
+            .expect("extend oversized");
+        drop(oversized_file);
+        assert!(
+            decode_user_message_thumbnail_from_path(&oversized, USER_MESSAGE_THUMBNAIL_MAX_EDGE_PX)
+                .is_none()
+        );
+
+        // Valid symlink to a regular image file is allowed for user attachments.
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("linked.png");
+            std::os::unix::fs::symlink(&png_path, &link_path).expect("create symlink");
+            let linked_thumb = decode_user_message_thumbnail_from_path(
+                &link_path,
+                USER_MESSAGE_THUMBNAIL_MAX_EDGE_PX,
+            )
+            .expect("valid symlinked attachment should decode");
+            assert_eq!(linked_thumb.size(0).width.0, 128);
+            assert_eq!(linked_thumb.size(0).height.0, 64);
+        }
+
+        // Non-regular FIFO never blocks and returns None immediately.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo_path = dir.path().join("attachment.fifo");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstr fifo");
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            assert!(
+                decode_user_message_thumbnail_from_path(
+                    &fifo_path,
+                    USER_MESSAGE_THUMBNAIL_MAX_EDGE_PX
+                )
+                .is_none(),
+                "FIFO must return None without blocking"
+            );
+        }
     }
 }

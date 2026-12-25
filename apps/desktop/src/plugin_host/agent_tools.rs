@@ -37,7 +37,8 @@ use vibex_desktop_runtime::PluginAgentToolRuntime;
 
 use super::diagnostics::PluginDiagnosticsRegistry;
 use super::router::{
-    PluginHostContext, PluginKvStoreRegistry, PluginSharedRuntimeState, attach_vibex_host_channel,
+    BoundedPluginReadError, PluginHostContext, PluginKvStoreRegistry, PluginSharedRuntimeState,
+    attach_vibex_host_channel, read_regular_file_bounded, read_regular_file_utf8_bounded,
 };
 use super::sandbox::{
     EffectivePluginGrants, HostPolicyCeiling, build_sandboxed_bundle, plugin_sandbox_limits,
@@ -46,9 +47,34 @@ use super::sandbox::{
 
 const AGENT_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const HEADLESS_BOOT_SETTLE_MS: u64 = 180;
+const MAX_PLUGIN_AGENT_TOOL_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HOOK_FILE_BYTES: u64 = 64 * 1024;
 const MAX_HOOK_RULES_PER_PLUGIN: usize = 32;
 const PENDING_TOOL_CALL_PRUNE_THRESHOLD: usize = 64;
+
+fn read_plugin_agent_tool_bundle(
+    entry_path: &Path,
+    entry_label: &str,
+) -> Result<Vec<u8>, VibexError> {
+    read_regular_file_bounded(entry_path, MAX_PLUGIN_AGENT_TOOL_BUNDLE_BYTES).map_err(|err| {
+        match err {
+            BoundedPluginReadError::TooLarge => VibexError::validation(
+                "plugin_bundle_too_large",
+                format!(
+                    "plugin bundle `{entry_label}` exceeds maximum size of {MAX_PLUGIN_AGENT_TOOL_BUNDLE_BYTES} bytes"
+                ),
+            ),
+            BoundedPluginReadError::NotRegularFile => VibexError::storage(
+                "plugin_bundle_read_failed",
+                format!("plugin bundle `{entry_label}` is not a regular file"),
+            ),
+            BoundedPluginReadError::Io(io_err) => VibexError::storage(
+                "plugin_bundle_read_failed",
+                format!("failed to read plugin bundle `{entry_label}`: {io_err}"),
+            ),
+        }
+    })
+}
 
 /// Pending response map shared across all live plugin `HostChannel` routers.
 #[derive(Default)]
@@ -370,15 +396,7 @@ impl PluginAgentToolBridge {
         };
         let entry_path = resolve_confined_workspace_path(&install_dir, &primary_view.entry)
             .map_err(|err| VibexError::permission("plugin_entry_invalid", err.message))?;
-        let bundle_bytes = fs::read(&entry_path).map_err(|err| {
-            VibexError::storage(
-                "plugin_bundle_read_failed",
-                format!(
-                    "failed to read plugin bundle `{}`: {err}",
-                    primary_view.entry
-                ),
-            )
-        })?;
+        let bundle_bytes = read_plugin_agent_tool_bundle(&entry_path, &primary_view.entry)?;
 
         let detail = svc.get_plugin_detail(plugin_id)?;
         let grants_map: BTreeMap<String, bool> = detail
@@ -581,13 +599,8 @@ pub fn load_plugin_hooks(install_dir: &Path, manifest: &PluginManifest) -> Vec<P
         let Ok(resolved) = resolve_confined_workspace_path(install_dir, rel) else {
             continue;
         };
-        let Ok(meta) = fs::metadata(&resolved) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_HOOK_FILE_BYTES {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&resolved) else {
+        let Ok(raw) = read_regular_file_utf8_bounded(&resolved, MAX_HOOK_FILE_BYTES as usize)
+        else {
             continue;
         };
         let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
@@ -1035,5 +1048,119 @@ mod tests {
             bridge.pending.waiters.lock().unwrap().is_empty(),
             "cancelling headless-worker invocation must remove pending waiter"
         );
+    }
+
+    #[test]
+    fn plugin_bundle_reader_rejects_oversized_and_symlink_files() {
+        let temp = tempfile::tempdir().expect("bundle reader tempdir");
+
+        let valid = temp.path().join("bundle.js");
+        fs::write(&valid, "export default {};").expect("write valid bundle");
+        assert_eq!(
+            read_plugin_agent_tool_bundle(&valid, "ui/bundle.js").expect("valid bundle"),
+            b"export default {};"
+        );
+
+        let oversized = temp.path().join("oversized.js");
+        let oversized_file = fs::File::create(&oversized).expect("create oversized bundle");
+        oversized_file
+            .set_len((MAX_PLUGIN_AGENT_TOOL_BUNDLE_BYTES as u64) + 1)
+            .expect("extend oversized bundle");
+        drop(oversized_file);
+        let oversized_err = read_plugin_agent_tool_bundle(&oversized, "ui/oversized.js")
+            .expect_err("oversized bundle must fail");
+        assert_eq!(oversized_err.code, "plugin_bundle_too_large");
+
+        let dir_path = temp.path().join("dir-entry");
+        fs::create_dir(&dir_path).expect("create dir");
+        let dir_err = read_plugin_agent_tool_bundle(&dir_path, "ui/dir-entry")
+            .expect_err("directory bundle must fail");
+        assert_eq!(dir_err.code, "plugin_bundle_read_failed");
+
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link.js");
+            std::os::unix::fs::symlink(&valid, &link).expect("create symlink bundle");
+            let link_err = read_plugin_agent_tool_bundle(&link, "ui/link.js")
+                .expect_err("symlink bundle must fail");
+            assert_eq!(link_err.code, "plugin_bundle_read_failed");
+        }
+    }
+
+    #[test]
+    fn load_plugin_hooks_enforces_size_cap_and_rejects_symlinks() {
+        let temp = tempfile::tempdir().expect("hooks tempdir");
+        let install_dir = temp.path().join("plugin");
+        let hooks_dir = install_dir.join("hooks");
+        fs::create_dir_all(&hooks_dir).expect("create hooks dir");
+
+        let valid_rule = json!({
+            "event": "session.completed",
+            "toastMessage": "done"
+        });
+        fs::write(hooks_dir.join("valid.json"), valid_rule.to_string()).expect("write valid hook");
+
+        // Oversized hook file (> MAX_HOOK_FILE_BYTES) must be ignored.
+        let oversized_path = hooks_dir.join("oversized.json");
+        let pad = " ".repeat(MAX_HOOK_FILE_BYTES as usize + 32);
+        fs::write(
+            &oversized_path,
+            format!(r#"{{"event":"session.completed","toastMessage":"big"{pad}}}"#),
+        )
+        .expect("write oversized hook");
+
+        let mut hook_paths = vec![
+            "hooks/valid.json".to_owned(),
+            "hooks/oversized.json".to_owned(),
+        ];
+
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside-hook.json");
+            fs::write(
+                &outside,
+                json!({
+                    "event": "session.completed",
+                    "toastMessage": "escaped"
+                })
+                .to_string(),
+            )
+            .expect("write outside hook");
+            std::os::unix::fs::symlink(&outside, hooks_dir.join("symlink.json"))
+                .expect("create symlink hook");
+            hook_paths.push("hooks/symlink.json".to_owned());
+        }
+
+        let plugin_id = PluginId::parse("acme.hooks-bounds").expect("valid id");
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            id: plugin_id.clone(),
+            slug: plugin_id.slug().to_owned(),
+            name: "Hooks Bounds".to_owned(),
+            name_locales: BTreeMap::new(),
+            version: "1.0.0".to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: Some("0.11.0".to_owned()),
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "Hooks bounds test".to_owned(),
+            description_locales: BTreeMap::new(),
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
+            category: PluginCategory::NativeUi,
+            tags: Vec::new(),
+            icon: None,
+            homepage: None,
+            repository: None,
+            contributes: PluginContributes {
+                hooks: hook_paths,
+                ..Default::default()
+            },
+            capabilities: PluginCapabilities::default(),
+        };
+
+        let loaded = load_plugin_hooks(&install_dir, &manifest);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].toast_message.as_deref(), Some("done"));
     }
 }

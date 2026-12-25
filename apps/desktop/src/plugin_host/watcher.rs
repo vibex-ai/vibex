@@ -24,7 +24,16 @@ use vibex_core::{
     compute_plugin_update_delta,
 };
 
+use super::router::{
+    BoundedPluginUtf8ReadError, read_regular_file_bounded, read_regular_file_utf8_bounded,
+};
+
 const DEV_WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
+const MAX_PLUGIN_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_DEV_WATCH_DEPTH: usize = 8;
+const MAX_DEV_WATCH_FILES: usize = 400;
+const MAX_DEV_WATCH_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DEV_WATCH_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 /// Result emitted when a watched local plugin directory changes on disk.
 #[derive(Debug, Clone)]
@@ -67,16 +76,39 @@ pub fn evaluate_local_plugin_change(
     previous_theme_digest: &str,
 ) -> Option<(PluginDevWatchEvent, String, String)> {
     let manifest_path = directory.join("vibex-plugin.json");
-    let raw_manifest = match fs::read_to_string(&manifest_path) {
+    let raw_manifest = match read_regular_file_utf8_bounded(
+        &manifest_path,
+        MAX_PLUGIN_MANIFEST_BYTES,
+    ) {
         Ok(raw) => raw,
         Err(err) => {
+            let (code, message) = match err {
+                BoundedPluginUtf8ReadError::TooLarge => (
+                    "plugin_manifest_invalid",
+                    format!(
+                        "vibex-plugin.json exceeds maximum size of {MAX_PLUGIN_MANIFEST_BYTES} bytes"
+                    ),
+                ),
+                BoundedPluginUtf8ReadError::NotRegularFile => (
+                    "plugin_manifest_invalid",
+                    "vibex-plugin.json must be a regular non-symlink file".to_owned(),
+                ),
+                BoundedPluginUtf8ReadError::InvalidUtf8(utf8_err) => (
+                    "plugin_manifest_invalid",
+                    format!("vibex-plugin.json is not valid UTF-8: {utf8_err}"),
+                ),
+                BoundedPluginUtf8ReadError::Io(io_err) => (
+                    "plugin_manifest_missing",
+                    format!("failed to read vibex-plugin.json: {io_err}"),
+                ),
+            };
             return Some((
                 PluginDevWatchEvent::CheckFailed {
                     plugin_id: plugin_id.clone(),
                     findings: vec![PluginCheckFinding::error(
-                        "plugin_manifest_missing",
+                        code,
                         Some("vibex-plugin.json"),
-                        format!("failed to read vibex-plugin.json: {err}"),
+                        message,
                     )],
                 },
                 previous_digest.to_owned(),
@@ -438,7 +470,8 @@ impl Drop for PluginDevWatcher {
 
 fn compute_directory_digests(directory: &Path, manifest: &PluginManifest) -> (String, String) {
     let mut files = BTreeMap::new();
-    collect_files_bounded(directory, directory, &mut files, 0);
+    let mut total_bytes = 0usize;
+    collect_files_bounded(directory, directory, &mut files, &mut total_bytes, 0);
 
     let mut all_hasher = Sha256::new();
     for (rel, bytes) in &files {
@@ -466,16 +499,20 @@ fn collect_files_bounded(
     root: &Path,
     dir: &Path,
     out: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut usize,
     depth: usize,
 ) {
-    if depth > 8 || out.len() >= 400 {
+    if depth > MAX_DEV_WATCH_DEPTH
+        || out.len() >= MAX_DEV_WATCH_FILES
+        || *total_bytes >= MAX_DEV_WATCH_TOTAL_BYTES
+    {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if out.len() >= 400 {
+        if out.len() >= MAX_DEV_WATCH_FILES || *total_bytes >= MAX_DEV_WATCH_TOTAL_BYTES {
             break;
         }
         let path = entry.path();
@@ -494,14 +531,20 @@ fn collect_files_bounded(
             continue;
         }
         if meta.is_dir() {
-            collect_files_bounded(root, &path, out, depth + 1);
-        } else if meta.is_file()
-            && meta.len() <= 2 * 1024 * 1024
-            && let Ok(rel) = path.strip_prefix(root)
-            && let Ok(bytes) = fs::read(&path)
-        {
-            let rel_key = rel.to_string_lossy().replace('\\', "/");
-            out.insert(rel_key, bytes);
+            collect_files_bounded(root, &path, out, total_bytes, depth + 1);
+        } else if meta.is_file() {
+            let remaining = MAX_DEV_WATCH_TOTAL_BYTES.saturating_sub(*total_bytes);
+            if remaining == 0 {
+                break;
+            }
+            let file_cap = MAX_DEV_WATCH_FILE_BYTES.min(remaining);
+            if let Ok(rel) = path.strip_prefix(root)
+                && let Ok(bytes) = read_regular_file_bounded(&path, file_cap)
+            {
+                *total_bytes = total_bytes.saturating_add(bytes.len());
+                let rel_key = rel.to_string_lossy().replace('\\', "/");
+                out.insert(rel_key, bytes);
+            }
         }
     }
 }
@@ -715,6 +758,123 @@ mod tests {
         assert!(
             drop_start.elapsed() < Duration::from_millis(300),
             "dropping watcher must wake and join immediately"
+        );
+    }
+
+    #[test]
+    fn evaluate_local_plugin_change_rejects_symlink_and_oversized_manifests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest_json = serde_json::json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "acme.watch-bounds",
+            "slug": "watch-bounds",
+            "name": "Watch Bounds",
+            "version": "1.0.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "acme",
+            "license": "MIT",
+            "description": "bounds test",
+            "category": "native_ui",
+            "contributes": {},
+            "capabilities": {}
+        });
+        let approved: PluginManifest =
+            serde_json::from_value(manifest_json.clone()).expect("approved manifest");
+
+        // Missing manifest reports plugin_manifest_missing.
+        let (ev, _, _) = evaluate_local_plugin_change(&approved.id, dir.path(), &approved, "", "")
+            .expect("missing manifest event");
+        match ev {
+            PluginDevWatchEvent::CheckFailed { findings, .. } => {
+                assert_eq!(findings[0].code, "plugin_manifest_missing");
+            }
+            other => panic!("expected CheckFailed for missing manifest, got {other:?}"),
+        }
+
+        // Oversized manifest (> 1 MiB) reports plugin_manifest_invalid without reading unbounded bytes.
+        let manifest_path = dir.path().join("vibex-plugin.json");
+        let oversized = fs::File::create(&manifest_path).expect("create oversized manifest");
+        oversized
+            .set_len((MAX_PLUGIN_MANIFEST_BYTES as u64) + 1)
+            .expect("extend manifest");
+        drop(oversized);
+        let (ev, _, _) = evaluate_local_plugin_change(&approved.id, dir.path(), &approved, "", "")
+            .expect("oversized manifest event");
+        match ev {
+            PluginDevWatchEvent::CheckFailed { findings, .. } => {
+                assert_eq!(findings[0].code, "plugin_manifest_invalid");
+            }
+            other => panic!("expected CheckFailed for oversized manifest, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&manifest_path).expect("remove oversized manifest");
+            let outside = dir.path().join("outside.json");
+            fs::write(
+                &outside,
+                serde_json::to_string(&manifest_json).expect("serialize"),
+            )
+            .expect("write outside manifest");
+            std::os::unix::fs::symlink(&outside, &manifest_path).expect("symlink manifest");
+            let (ev, _, _) =
+                evaluate_local_plugin_change(&approved.id, dir.path(), &approved, "", "")
+                    .expect("symlink manifest event");
+            match ev {
+                PluginDevWatchEvent::CheckFailed { findings, .. } => {
+                    assert_eq!(findings[0].code, "plugin_manifest_invalid");
+                }
+                other => panic!("expected CheckFailed for symlink manifest, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn collect_files_bounded_enforces_per_file_cap_symlinks_and_cumulative_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // File exceeding per-file 2 MiB cap must be skipped.
+        let over_single = root.join("over-single.bin");
+        let f = fs::File::create(&over_single).expect("create over-single");
+        f.set_len((MAX_DEV_WATCH_FILE_BYTES as u64) + 1)
+            .expect("extend over-single");
+        drop(f);
+
+        // Symlinked file must be skipped.
+        #[cfg(unix)]
+        {
+            let target = root.join("regular-small.txt");
+            fs::write(&target, b"small").expect("write small");
+            std::os::unix::fs::symlink(&target, root.join("symlinked.txt"))
+                .expect("create symlink");
+        }
+
+        // 20 files of exactly 2 MiB each (40 MiB total) must stop within 32 MiB cumulative budget.
+        for idx in 0..20 {
+            let chunk = root.join(format!("chunk-{idx:02}.bin"));
+            let f = fs::File::create(&chunk).expect("create chunk");
+            f.set_len(MAX_DEV_WATCH_FILE_BYTES as u64)
+                .expect("size chunk");
+        }
+
+        let mut out = BTreeMap::new();
+        let mut total_bytes = 0usize;
+        collect_files_bounded(root, root, &mut out, &mut total_bytes, 0);
+
+        assert!(!out.contains_key("over-single.bin"));
+        assert!(!out.contains_key("symlinked.txt"));
+        let actual_sum: usize = out.values().map(Vec::len).sum();
+        assert_eq!(actual_sum, total_bytes);
+        assert!(
+            actual_sum <= MAX_DEV_WATCH_TOTAL_BYTES,
+            "cumulative bytes {actual_sum} exceeded budget {MAX_DEV_WATCH_TOTAL_BYTES}"
+        );
+        // At least 15 full 2 MiB chunks (or 16 if small file came after) were collected, and never all 20.
+        let chunk_count = out.keys().filter(|k| k.starts_with("chunk-")).count();
+        assert!(
+            (15..=16).contains(&chunk_count),
+            "expected 15..=16 2 MiB chunks within 32 MiB budget, got {chunk_count}"
         );
     }
 }
