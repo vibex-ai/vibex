@@ -324,9 +324,11 @@ impl DesktopPeerPool {
     }
 
     pub fn set_on_peer_online(&self, callback: PeerOnlineCallback) {
-        if let Ok(mut guard) = self.on_peer_online.write() {
-            *guard = Some(callback);
-        }
+        let mut guard = self
+            .on_peer_online
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(callback);
     }
 
     fn normalize_slot_id(runtime_id: &str) -> String {
@@ -397,7 +399,11 @@ impl DesktopPeerPool {
             display_name.clone(),
             Arc::clone(&client.backend),
         ));
-        if let Ok(mut guard) = self.slots.write() {
+        {
+            let mut guard = self
+                .slots
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let (effective_trust, effective_preset, effective_confirm) =
                 match guard.get(&instance_id) {
                     Some(existing) if existing.trust_tier == PeerTrustTier::RestrictedPeer => (
@@ -427,18 +433,23 @@ impl DesktopPeerPool {
                 },
             );
         }
-        if let Ok(guard) = self.on_peer_online.read()
-            && let Some(cb) = guard.as_ref()
-        {
+        let callback = self
+            .on_peer_online
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(cb) = callback {
             cb(&instance_id);
         }
     }
 
     pub fn mark_offline(&self, runtime_id: &str, kind: RemoteRuntimeKind) {
         let instance_id = Self::normalize_slot_id(runtime_id);
-        if let Ok(mut guard) = self.slots.write()
-            && let Some(slot) = guard.get_mut(&instance_id)
-        {
+        let mut guard = self
+            .slots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = guard.get_mut(&instance_id) {
             slot.online = false;
             slot.client = None;
             slot.transport_kind = Self::transport_for(kind, None);
@@ -447,23 +458,28 @@ impl DesktopPeerPool {
 
     pub fn remove(&self, runtime_id: &str) {
         let instance_id = Self::normalize_slot_id(runtime_id);
-        if let Ok(mut guard) = self.slots.write() {
-            guard.remove(&instance_id);
-        }
+        let mut guard = self
+            .slots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&instance_id);
     }
 
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.slots.write() {
-            guard.clear();
-        }
+        let mut guard = self
+            .slots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
     }
 }
 
 impl PeerRuntimePool for DesktopPeerPool {
     fn list_peers(&self) -> Vec<PeerInstanceSummary> {
-        let Ok(guard) = self.slots.read() else {
-            return Vec::new();
-        };
+        let guard = self
+            .slots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .values()
             .map(|slot| {
@@ -495,7 +511,10 @@ impl PeerRuntimePool for DesktopPeerPool {
 
     fn get_peer(&self, instance_id: &str) -> Option<Arc<dyn PeerRuntimeClient>> {
         let key = Self::normalize_slot_id(instance_id);
-        let guard = self.slots.read().ok()?;
+        let guard = self
+            .slots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get(&key).and_then(|slot| {
             if slot.online {
                 slot.client.clone()
@@ -503,5 +522,233 @@ impl PeerRuntimePool for DesktopPeerPool {
                 None
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use vibex_core::{DeviceId, RemoteAuthProof, RemoteServerKind};
+    use vibex_remote_client::{
+        AutoRemoteTransport, AutoRemoteTransportConfig, DirectCandidate, RemoteClientConfig,
+        RemoteCredentialRecord,
+    };
+
+    use super::*;
+    use crate::remote_client::DesktopRemoteCredential;
+
+    struct StubPeerClient {
+        instance_id: String,
+        display_name: String,
+    }
+
+    impl PeerRuntimeClient for StubPeerClient {
+        fn instance_id(&self) -> &str {
+            &self.instance_id
+        }
+
+        fn display_name(&self) -> String {
+            self.display_name.clone()
+        }
+
+        fn is_online(&self) -> bool {
+            true
+        }
+
+        fn capabilities(&self) -> Vec<String> {
+            vec!["bot".to_string()]
+        }
+
+        fn list_workspaces(&self) -> PeerFuture<'_, Vec<PeerWorkspaceSummary>> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn list_runtime_options(&self) -> PeerFuture<'_, SessionRuntimeOptionCatalog> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn list_sessions(&self, _include_archived: bool) -> PeerFuture<'_, Vec<AgentSession>> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn create_session(
+            &self,
+            _request: CreateAgentSessionRequest,
+        ) -> PeerFuture<'_, AgentSession> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn open_session(&self, _session_id: VibexSessionId) -> PeerFuture<'_, AgentSession> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn send_message(
+            &self,
+            _request: SendAgentMessageRequest,
+            _idempotency_key: Option<String>,
+        ) -> PeerFuture<'_, Vec<TimelineItem>> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn native_steering_supported(&self, _session_id: VibexSessionId) -> PeerFuture<'_, bool> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn steer_message(
+            &self,
+            _request: SteerAgentMessageRequest,
+            _idempotency_key: Option<String>,
+        ) -> PeerFuture<'_, SteerAgentMessageResult> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn fetch_timeline(&self, _request: FetchTimelineRequest) -> PeerFuture<'_, TimelinePage> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn interrupt(&self, _session_id: VibexSessionId) -> PeerFuture<'_, bool> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn resolve_permission(
+            &self,
+            _request: ResolvePermissionRequest,
+        ) -> PeerFuture<'_, TimelineItem> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn subscribe_events(&self) -> PeerFuture<'_, Box<dyn PeerEventSubscription>> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn subscribe_bot_events(&self) -> PeerFuture<'_, Box<dyn PeerBotEventSubscription>> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+
+        fn execute_bot_action(
+            &self,
+            _action: vibex_core::RemoteBotAction,
+        ) -> PeerFuture<'_, serde_json::Value> {
+            unimplemented!("unused in pool poison recovery test")
+        }
+    }
+
+    fn test_desktop_remote_client(runtime_id: &str) -> DesktopRemoteClient {
+        let auth = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "test-peer-token".to_string(),
+        };
+        let url = "https://peer.example.test:8791".to_string();
+        let config = RemoteClientConfig::new(url.clone(), auth.clone());
+        let transport = AutoRemoteTransport::new(AutoRemoteTransportConfig {
+            remote: config,
+            direct_candidates: vec![DirectCandidate {
+                url: url.clone(),
+                label: runtime_id.to_string(),
+                priority: 0,
+                tls_certificate_der: None,
+            }],
+            relay: None,
+        })
+        .expect("transport");
+        let backend = Arc::new(WebRemoteBackend::from_auto(transport));
+        let credential = DesktopRemoteCredential {
+            schema_version: "1".to_string(),
+            record: RemoteCredentialRecord {
+                server_url: url,
+                auth,
+                device_identity_public_key: String::new(),
+                server_identity_public_key: None,
+            },
+            identity_private_key: String::new(),
+            expected_server_id: "srv-peer-2".to_string(),
+            allow_insecure_local_dev: false,
+            display_name: Some("Peer Two".to_string()),
+            server_kind: RemoteServerKind::Unknown,
+            pinned_tls_certificate_der: None,
+            relay: None,
+        };
+        DesktopRemoteClient {
+            runtime_id: runtime_id.to_string(),
+            credential,
+            backend,
+        }
+    }
+
+    #[test]
+    fn desktop_peer_pool_recovers_from_poisoned_slots_and_callback_locks() {
+        let pool = Arc::new(DesktopPeerPool::new());
+        {
+            let mut guard = pool.slots.write().unwrap();
+            guard.insert(
+                "peer-one".to_string(),
+                DesktopPeerSlot {
+                    instance_id: "peer-one".to_string(),
+                    server_id: "srv-peer-1".to_string(),
+                    display_name: "Peer One".to_string(),
+                    transport_kind: PeerTransportKind::Direct,
+                    trust_tier: PeerTrustTier::SameOwner,
+                    default_peer_link_preset: BotPeerLinkPreset::ReviewBeforeSend,
+                    confirm_before_autonomous_ask: true,
+                    online: true,
+                    last_seen_at_ms: Some(1234),
+                    client: Some(Arc::new(StubPeerClient {
+                        instance_id: "peer-one".to_string(),
+                        display_name: "Peer One".to_string(),
+                    })),
+                },
+            );
+        }
+
+        // Poison both `slots` and `on_peer_online` locks via panicking threads.
+        let pool_for_slots = Arc::clone(&pool);
+        let _ = std::thread::spawn(move || {
+            let _guard = pool_for_slots.slots.write().unwrap();
+            panic!("intentional slots RwLock poison");
+        })
+        .join();
+        assert!(pool.slots.read().is_err());
+
+        let pool_for_cb = Arc::clone(&pool);
+        let _ = std::thread::spawn(move || {
+            let _guard = pool_for_cb.on_peer_online.write().unwrap();
+            panic!("intentional on_peer_online RwLock poison");
+        })
+        .join();
+        assert!(pool.on_peer_online.read().is_err());
+
+        // Read paths recover cleanly.
+        let peers = pool.list_peers();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].instance_id, "peer-one");
+        assert!(peers[0].online);
+        assert!(pool.get_peer("peer-one").is_some());
+
+        // Callback registration + `mark_online` recover both locks and fire callback.
+        let notified = Arc::new(Mutex::new(Vec::<String>::new()));
+        let notified_clone = Arc::clone(&notified);
+        pool.set_on_peer_online(Arc::new(move |peer_id| {
+            notified_clone.lock().unwrap().push(peer_id.to_string());
+        }));
+        let client = test_desktop_remote_client("peer-two");
+        pool.mark_online(
+            "peer-two",
+            RemoteRuntimeKind::Ssh,
+            RuntimeRouteBadge::Ssh,
+            &client,
+            5678,
+        );
+        assert_eq!(notified.lock().unwrap().as_slice(), ["peer-two"]);
+        assert_eq!(pool.list_peers().len(), 2);
+        assert!(pool.get_peer("peer-two").is_some());
+
+        // Offline, remove, and clear recover cleanly.
+        pool.mark_offline("peer-one", RemoteRuntimeKind::DirectOrRelay);
+        assert!(pool.get_peer("peer-one").is_none());
+        pool.remove("peer-one");
+        assert_eq!(pool.list_peers().len(), 1);
+        pool.clear();
+        assert!(pool.list_peers().is_empty());
     }
 }

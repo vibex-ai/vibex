@@ -453,9 +453,10 @@ impl ServerPeerPool {
 
 impl PeerRuntimePool for ServerPeerPool {
     fn list_peers(&self) -> Vec<PeerInstanceSummary> {
-        let Ok(guard) = self.slots.read() else {
-            return Vec::new();
-        };
+        let guard = self
+            .slots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .values()
             .map(|slot| {
@@ -486,7 +487,10 @@ impl PeerRuntimePool for ServerPeerPool {
 
     fn get_peer(&self, instance_id: &str) -> Option<Arc<dyn PeerRuntimeClient>> {
         let key = Self::normalize_key(instance_id);
-        let guard = self.slots.read().ok()?;
+        let guard = self
+            .slots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get(&key).and_then(|slot| slot.client.clone())
     }
 
@@ -501,7 +505,11 @@ impl PeerRuntimePool for ServerPeerPool {
         let mut to_connect: Vec<(String, Arc<WebRemoteBackend>)> = Vec::new();
         let mut active_ids = std::collections::HashSet::new();
 
-        if let Ok(mut guard) = self.slots.write() {
+        {
+            let mut guard = self
+                .slots
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for record in records {
                 let key = Self::normalize_key(&record.instance_id);
                 active_ids.insert(key.clone());
@@ -550,10 +558,13 @@ impl PeerRuntimePool for ServerPeerPool {
             self.tokio_handle.spawn(async move {
                 if backend.connect().await.is_ok() {
                     let now = unix_timestamp_ms();
-                    if let Ok(mut guard) = slots.write()
-                        && let Some(slot) = guard.get_mut(&instance_id)
                     {
-                        slot.last_seen_at_ms = Some(now);
+                        let mut guard = slots
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(slot) = guard.get_mut(&instance_id) {
+                            slot.last_seen_at_ms = Some(now);
+                        }
                     }
                     handle.ensure_pump(&instance_id);
                     handle.notify_progress();
@@ -650,5 +661,111 @@ mod tests {
                 "symlinked peer credential file must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn server_peer_pool_recovers_from_poisoned_slots_lock() {
+        use vibex_core::UpsertPeerInstanceRequest;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("vibex.db");
+        let mut conn = open_database(&db_path).unwrap();
+        vibex_db::apply_migrations(&mut conn).unwrap();
+        PeerInstanceRepository::upsert(
+            &conn,
+            &UpsertPeerInstanceRequest {
+                instance_id: "peer-alpha".to_string(),
+                server_id: "srv-alpha".to_string(),
+                display_name: "Peer Alpha".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                endpoint_json: serde_json::Value::Null,
+                credential_ref: String::new(),
+                trust_tier: PeerTrustTier::SameOwner,
+                default_peer_link_preset: BotPeerLinkPreset::ReviewBeforeSend,
+                confirm_before_autonomous_ask: true,
+                enabled: true,
+            },
+        )
+        .unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pool = ServerPeerPool::new(
+            temp.path().to_path_buf(),
+            db_path.clone(),
+            runtime.handle().clone(),
+            PeerPoolHandle::new(db_path.clone()),
+        );
+        assert_eq!(pool.list_peers().len(), 1);
+
+        // Attach a built client to peer-alpha so `get_peer` can verify recovery too.
+        let cfg = HeadlessPeerEndpointConfig {
+            url: "https://peer.example.test:8791".to_string(),
+            auth: RemoteAuthProof {
+                device_id: DeviceId::new(),
+                auth_token: "secret-peer-token".to_string(),
+            },
+            client_type: None,
+            identity_private_key: None,
+            expected_server_id: None,
+            expected_server_identity_public_key: None,
+            pinned_tls_certificate_der: None,
+            allow_insecure_local_dev: false,
+            relay: None,
+        };
+        let record = test_peer_record("");
+        let backend = cfg.build_backend(&record).unwrap();
+        {
+            let mut guard = pool.slots.write().unwrap();
+            let slot = guard.get_mut("peer-alpha").unwrap();
+            slot.client = Some(Arc::new(ServerPeerClient {
+                instance_id: "peer-alpha".to_string(),
+                display_name: "Peer Alpha".to_string(),
+                backend: Arc::clone(&backend),
+            }));
+            slot._backend = Some(backend);
+        }
+
+        // Poison `pool.slots` via a panicking writer thread.
+        let slots_for_poison = Arc::clone(&pool.slots);
+        let _ = std::thread::spawn(move || {
+            let _guard = slots_for_poison.write().unwrap();
+            panic!("intentional ServerPeerPool slots RwLock poison");
+        })
+        .join();
+        assert!(pool.slots.read().is_err());
+
+        // `list_peers` and `get_peer` recover cleanly after poisoning.
+        let listed = pool.list_peers();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].instance_id, "peer-alpha");
+        assert!(pool.get_peer("peer-alpha").is_some());
+
+        // `refresh_from_registry` recovers and picks up newly added peer records.
+        PeerInstanceRepository::upsert(
+            &conn,
+            &UpsertPeerInstanceRequest {
+                instance_id: "peer-beta".to_string(),
+                server_id: "srv-beta".to_string(),
+                display_name: "Peer Beta".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                endpoint_json: serde_json::Value::Null,
+                credential_ref: String::new(),
+                trust_tier: PeerTrustTier::SameOwner,
+                default_peer_link_preset: BotPeerLinkPreset::ReviewBeforeSend,
+                confirm_before_autonomous_ask: true,
+                enabled: true,
+            },
+        )
+        .unwrap();
+        pool.refresh_from_registry();
+        let refreshed_ids: Vec<String> = pool
+            .list_peers()
+            .into_iter()
+            .map(|peer| peer.instance_id)
+            .collect();
+        assert_eq!(refreshed_ids, vec!["peer-alpha", "peer-beta"]);
     }
 }

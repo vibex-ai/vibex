@@ -345,28 +345,31 @@ impl RuntimeManagerBridge {
     pub fn latest_snapshot(&self) -> RuntimeManagerSnapshot {
         self.latest
             .lock()
-            .expect("runtime manager snapshot lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
     pub fn push_snapshot(&self, snapshot: RuntimeManagerSnapshot) {
         self.reduced_motion
             .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = snapshot.clone();
-        }
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
-        }
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.clone();
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
     }
 
     pub fn subscribe_snapshots(&self) -> UnboundedReceiver<RuntimeManagerSnapshot> {
         let (tx, rx) = mpsc::unbounded();
         let current = self.latest_snapshot();
         let _ = tx.unbounded_send(current);
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.push(tx);
-        }
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(tx);
         rx
     }
 
@@ -2398,5 +2401,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn runtime_manager_bridge_recovers_from_poisoned_mutexes() {
+        let initial = RuntimeManagerSnapshot {
+            revision: 1,
+            online_count: 1,
+            total_count: 2,
+            ..Default::default()
+        };
+        let (bridge, _cmd_rx) = RuntimeManagerBridge::new(initial.clone());
+
+        let poison_latest = Arc::clone(&bridge);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_latest.latest.lock().unwrap();
+            panic!("poison latest");
+        })
+        .join();
+        assert!(bridge.latest.lock().is_err());
+
+        let poison_subs = Arc::clone(&bridge);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_subs.subscribers.lock().unwrap();
+            panic!("poison subscribers");
+        })
+        .join();
+        assert!(bridge.subscribers.lock().is_err());
+
+        assert_eq!(bridge.latest_snapshot(), initial);
+
+        let mut rx = bridge.subscribe_snapshots();
+        assert_eq!(rx.try_recv().unwrap(), initial);
+
+        let updated = RuntimeManagerSnapshot {
+            revision: 2,
+            online_count: 2,
+            total_count: 2,
+            ..Default::default()
+        };
+        bridge.push_snapshot(updated.clone());
+        assert_eq!(bridge.latest_snapshot(), updated);
+        assert_eq!(rx.try_recv().unwrap(), updated);
     }
 }

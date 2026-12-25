@@ -51,8 +51,76 @@ fn resolve_trash_target_path(path: &Path) -> std::path::PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const MAX_TRASH_COLLISION_ATTEMPTS: usize = 10_000;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TRASH_HELPER_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(any(target_os = "linux", target_os = "macos", all(unix, test)))]
+fn kill_and_reap_trash_helper_child(child: &mut std::process::Child) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(pgid) = libc::pid_t::try_from(child.id())
+            && pgid > 1
+        {
+            // SAFETY: `child` was placed in its own process group (`pgid == child.id()`)
+            // via `CommandExt::process_group(0)` and has not been reaped yet, so `-pgid`
+            // targets only this helper process group and `pgid > 1` never signals our
+            // own group (`0`) or all processes (`-1`).
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run an external Unix Trash helper (`gio trash` or `osascript`) in its own
+/// process group with all stdio detached and a hard timeout so a stalled D-Bus,
+/// `gvfsd-trash`, or Finder modal can never hang the desktop worker. Returns
+/// `true` only when the helper spawns and exits successfully within `timeout`.
+#[cfg(any(target_os = "linux", target_os = "macos", all(unix, test)))]
+fn run_bounded_trash_helper_command(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> bool {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_delay = Duration::from_millis(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_and_reap_trash_helper_child(&mut child);
+                    return false;
+                }
+                let sleep_for = poll_delay.min(deadline.saturating_duration_since(now));
+                std::thread::sleep(sleep_for);
+                poll_delay = (poll_delay * 2).min(Duration::from_millis(20));
+            }
+            Err(_) => {
+                kill_and_reap_trash_helper_child(&mut child);
+                return false;
+            }
+        }
+    }
+}
 
 /// Strip AppImage mount-local entries from GLib/GIO module variables (which
 /// `sanitize_inherited_appimage_environment` does not cover) and clean up
@@ -135,10 +203,12 @@ fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
     let abs_path = resolve_trash_target_path(path);
 
     // Prefer `gio trash` when installed since it handles cross-mount trash
-    // directories cleanly per the FreeDesktop Trash specification.
-    if let Ok(output) = build_linux_gio_trash_command(&abs_path).output()
-        && output.status.success()
-    {
+    // directories cleanly per the FreeDesktop Trash specification, bounded so a
+    // stalled `gvfsd-trash` / D-Bus call falls back promptly.
+    if run_bounded_trash_helper_command(
+        build_linux_gio_trash_command(&abs_path),
+        TRASH_HELPER_COMMAND_TIMEOUT,
+    ) {
         return Ok(());
     }
 
@@ -278,7 +348,7 @@ fn percent_encode_trash_path(path: &str) -> String {
     encoded
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", all(unix, test)))]
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::fs;
     let meta = fs::symlink_metadata(src)?;
@@ -320,30 +390,233 @@ fn build_macos_osascript_trash_command(abs_path: &Path) -> std::process::Command
     cmd
 }
 
-#[cfg(target_os = "macos")]
-fn move_to_macos_trash(path: &Path) -> Result<(), String> {
-    let abs_path = resolve_trash_target_path(path);
-    let output = build_macos_osascript_trash_command(&abs_path)
-        .output()
-        .map_err(|error| format!("Failed to invoke Finder Trash: {error}"))?;
-    if output.status.success() {
-        return Ok(());
+#[cfg(any(target_os = "macos", test))]
+fn ensure_real_trash_dir(trash_dir: &Path) -> Result<(), String> {
+    use std::fs;
+
+    let verify_real_dir = |meta: &fs::Metadata| -> Result<(), String> {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "Refusing to move item into non-directory or symlinked Trash path: {}",
+                trash_dir.display()
+            ));
+        }
+        Ok(())
+    };
+
+    match fs::symlink_metadata(trash_dir) {
+        Ok(meta) => verify_real_dir(&meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(trash_dir)
+                .map_err(|error| format!("Failed to prepare ~/.Trash: {error}"))?;
+            let meta = fs::symlink_metadata(trash_dir)
+                .map_err(|error| format!("Failed to inspect ~/.Trash: {error}"))?;
+            verify_real_dir(&meta)
+        }
+        Err(error) => Err(format!("Failed to inspect ~/.Trash: {error}")),
     }
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| "Unable to determine macOS Trash directory".to_string())?;
-    let trash_dir = std::path::PathBuf::from(home).join(".Trash");
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn reserve_trash_file_placeholder(candidate: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(candidate)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn move_to_macos_trash_dir(abs_path: &Path, trash_dir: &Path) -> Result<(), String> {
+    use std::fs;
+
+    let src_meta = fs::symlink_metadata(abs_path)
+        .map_err(|error| format!("Failed to inspect path to trash: {error}"))?;
+    ensure_real_trash_dir(trash_dir)?;
+
     let base_name = abs_path
         .file_name()
         .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
         .unwrap_or("item");
-    let mut candidate = trash_dir.join(base_name);
-    let mut counter = 1usize;
-    while candidate.exists() || candidate.symlink_metadata().is_ok() {
-        counter += 1;
-        candidate = trash_dir.join(format!("{base_name}.{counter}"));
+
+    for counter in 1usize..=MAX_TRASH_COLLISION_ATTEMPTS {
+        let candidate_name = if counter == 1 {
+            base_name.to_string()
+        } else {
+            format!("{base_name}.{counter}")
+        };
+        let candidate = trash_dir.join(&candidate_name);
+        if fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+
+        if src_meta.file_type().is_file() {
+            match fs::hard_link(abs_path, &candidate) {
+                Ok(()) => {
+                    if let Err(remove_error) = fs::remove_file(abs_path) {
+                        let _ = fs::remove_file(&candidate);
+                        return Err(format!(
+                            "Failed to remove original after linking into ~/.Trash: {remove_error}"
+                        ));
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => {
+                    let placeholder = match reserve_trash_file_placeholder(&candidate) {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            continue;
+                        }
+                        Err(error) => {
+                            return Err(format!("Failed to reserve ~/.Trash entry: {error}"));
+                        }
+                    };
+                    drop(placeholder);
+
+                    #[cfg(unix)]
+                    let rename_result = fs::rename(abs_path, &candidate);
+                    #[cfg(not(unix))]
+                    let rename_result: std::io::Result<()> = Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "placeholder rename fallback",
+                    ));
+
+                    if let Err(rename_error) = rename_result {
+                        if let Err(copy_error) = fs::copy(abs_path, &candidate) {
+                            let _ = fs::remove_file(&candidate);
+                            return Err(format!(
+                                "Failed to move to ~/.Trash ({rename_error}; copy fallback: {copy_error})"
+                            ));
+                        }
+                        fs::remove_file(abs_path).map_err(|remove_error| {
+                            format!(
+                                "Copied to ~/.Trash but failed to remove original: {remove_error}"
+                            )
+                        })?;
+                    }
+                    return Ok(());
+                }
+            }
+        } else if src_meta.file_type().is_dir() {
+            #[cfg(unix)]
+            {
+                match fs::create_dir(&candidate) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(format!("Failed to reserve ~/.Trash directory: {error}"));
+                    }
+                }
+                if let Err(rename_error) = fs::rename(abs_path, &candidate) {
+                    if let Err(copy_error) = copy_recursive(abs_path, &candidate) {
+                        let _ = fs::remove_dir_all(&candidate);
+                        return Err(format!(
+                            "Failed to move directory to ~/.Trash ({rename_error}; copy fallback: {copy_error})"
+                        ));
+                    }
+                    fs::remove_dir_all(abs_path).map_err(|remove_error| {
+                        format!(
+                            "Copied directory to ~/.Trash but failed to remove original: {remove_error}"
+                        )
+                    })?;
+                }
+                return Ok(());
+            }
+            #[cfg(not(unix))]
+            {
+                match fs::symlink_metadata(&candidate) {
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!("Failed to inspect ~/.Trash destination: {error}"));
+                    }
+                }
+                fs::rename(abs_path, &candidate)
+                    .map_err(|error| format!("Failed to move directory to ~/.Trash: {error}"))?;
+                return Ok(());
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                let placeholder = match reserve_trash_file_placeholder(&candidate) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(format!("Failed to reserve ~/.Trash entry: {error}"));
+                    }
+                };
+                drop(placeholder);
+                if let Err(rename_error) = fs::rename(abs_path, &candidate) {
+                    if src_meta.file_type().is_symlink() {
+                        let target = fs::read_link(abs_path).map_err(|read_error| {
+                            let _ = fs::remove_file(&candidate);
+                            format!("Failed to read symlink for ~/.Trash fallback: {read_error}")
+                        })?;
+                        let _ = fs::remove_file(&candidate);
+                        match std::os::unix::fs::symlink(&target, &candidate) {
+                            Ok(()) => {
+                                fs::remove_file(abs_path).map_err(|remove_error| {
+                                    format!(
+                                        "Copied symlink to ~/.Trash but failed to remove original: {remove_error}"
+                                    )
+                                })?;
+                                return Ok(());
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                continue;
+                            }
+                            Err(copy_error) => {
+                                return Err(format!(
+                                    "Failed to move symlink to ~/.Trash ({rename_error}; copy fallback: {copy_error})"
+                                ));
+                            }
+                        }
+                    }
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("Failed to move to ~/.Trash: {rename_error}"));
+                }
+                return Ok(());
+            }
+            #[cfg(not(unix))]
+            {
+                match fs::symlink_metadata(&candidate) {
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!("Failed to inspect ~/.Trash destination: {error}"));
+                    }
+                }
+                fs::rename(abs_path, &candidate)
+                    .map_err(|error| format!("Failed to move to ~/.Trash: {error}"))?;
+                return Ok(());
+            }
+        }
     }
-    std::fs::rename(&abs_path, &candidate)
-        .map_err(|error| format!("Failed to move to ~/.Trash: {error}"))
+
+    Err(format!(
+        "Failed to reserve unique Trash entry for '{base_name}' after {MAX_TRASH_COLLISION_ATTEMPTS} attempts"
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn move_to_macos_trash(path: &Path) -> Result<(), String> {
+    let abs_path = resolve_trash_target_path(path);
+    if run_bounded_trash_helper_command(
+        build_macos_osascript_trash_command(&abs_path),
+        TRASH_HELPER_COMMAND_TIMEOUT,
+    ) {
+        return Ok(());
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Unable to determine macOS Trash directory".to_string())?;
+    let trash_dir = std::path::PathBuf::from(home).join(".Trash");
+    move_to_macos_trash_dir(&abs_path, &trash_dir)
 }
 
 /// Strip `\\?\` verbatim prefixes emitted by `Path::canonicalize` on Windows
@@ -710,6 +983,253 @@ mod tests {
         assert_eq!(payloads.len(), worker_count);
         for index in 0..worker_count {
             assert!(payloads.contains(&format!("payload-{index}")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_trash_helper_times_out_reaps_process_group_and_allows_fallback() {
+        use std::time::{Duration, Instant};
+
+        // Non-existent helper binary returns false instead of panicking or aborting fallback.
+        assert!(!super::run_bounded_trash_helper_command(
+            Command::new("/nonexistent/vibex-missing-trash-helper"),
+            Duration::from_secs(1),
+        ));
+
+        // Fast succeeding helper returns true.
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd.args(["-c", "exit 0"]);
+        assert!(super::run_bounded_trash_helper_command(
+            ok_cmd,
+            Duration::from_secs(2),
+        ));
+
+        // Failing helper returns false.
+        let mut fail_cmd = Command::new("/bin/sh");
+        fail_cmd.args(["-c", "exit 42"]);
+        assert!(!super::run_bounded_trash_helper_command(
+            fail_cmd,
+            Duration::from_secs(2),
+        ));
+
+        // Hung helper with a background grandchild must time out promptly, reap its
+        // process group, and allow direct Trash directory fallback to succeed.
+        let dir = tempfile::tempdir().unwrap();
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let mut hang = Command::new("/bin/sh");
+        hang.args([
+            "-c",
+            "sleep 30 & pid=$!; printf '%s' \"$pid\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait",
+            "--",
+            &grandchild_pid_file.to_string_lossy(),
+        ]);
+        let started = Instant::now();
+        let succeeded = super::run_bounded_trash_helper_command(hang, Duration::from_millis(250));
+        assert!(!succeeded, "hung helper command must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "bounded helper must not stall past timeout"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let raw_pid = std::fs::read_to_string(&grandchild_pid_file)
+                .expect("grandchild pid file should be written before timeout");
+            let grandchild_pid = raw_pid
+                .trim()
+                .parse::<libc::pid_t>()
+                .expect("valid grandchild pid");
+            assert!(grandchild_pid > 1);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut alive = true;
+            while Instant::now() < deadline {
+                // SAFETY: signal 0 only probes process existence.
+                let rc = unsafe { libc::kill(grandchild_pid, 0) };
+                if rc != 0 {
+                    alive = false;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !alive,
+                "timed-out grandchild {grandchild_pid} must be terminated by SIGKILL to -pgid"
+            );
+        }
+
+        // Direct fallbacks succeed after helper timeout.
+        let src_file = dir.path().join("after-timeout.txt");
+        std::fs::write(&src_file, "fallback-payload").unwrap();
+        let fallback_trash = dir.path().join("FallbackTrash");
+        super::move_to_macos_trash_dir(&src_file, &fallback_trash).unwrap();
+        assert!(!src_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(fallback_trash.join("after-timeout.txt")).unwrap(),
+            "fallback-payload"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let xdg_src = dir.path().join("after-timeout-xdg.txt");
+            std::fs::write(&xdg_src, "xdg-fallback-payload").unwrap();
+            let xdg_trash = dir.path().join("XdgTrash");
+            super::move_to_xdg_trash_dir(&xdg_src, &xdg_trash).unwrap();
+            assert!(!xdg_src.exists());
+            assert_eq!(
+                std::fs::read_to_string(xdg_trash.join("files").join("after-timeout-xdg.txt"))
+                    .unwrap(),
+                "xdg-fallback-payload"
+            );
+            assert!(
+                xdg_trash
+                    .join("info")
+                    .join("after-timeout-xdg.txt.trashinfo")
+                    .exists()
+            );
+        }
+    }
+
+    #[test]
+    fn macos_trash_dir_creates_missing_dir_rejects_symlink_and_handles_collisions() {
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Creates missing `trash_dir` automatically.
+        let trash_dir = dir.path().join("nested").join(".Trash");
+        assert!(!trash_dir.exists());
+        let first_file = dir.path().join("report.txt");
+        std::fs::write(&first_file, "first-report").unwrap();
+        super::move_to_macos_trash_dir(&first_file, &trash_dir).unwrap();
+        assert!(trash_dir.is_dir());
+        assert!(!first_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(trash_dir.join("report.txt")).unwrap(),
+            "first-report"
+        );
+
+        // 2. Handles filename collision without overwriting existing trashed file.
+        let second_file = dir.path().join("report.txt");
+        std::fs::write(&second_file, "second-report").unwrap();
+        super::move_to_macos_trash_dir(&second_file, &trash_dir).unwrap();
+        assert!(!second_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(trash_dir.join("report.txt")).unwrap(),
+            "first-report"
+        );
+        assert_eq!(
+            std::fs::read_to_string(trash_dir.join("report.txt.2")).unwrap(),
+            "second-report"
+        );
+
+        // 3. Handles directory trashing and directory collisions.
+        let dir_a = dir.path().join("folder");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::write(dir_a.join("a.txt"), "dir-a").unwrap();
+        super::move_to_macos_trash_dir(&dir_a, &trash_dir).unwrap();
+        assert!(!dir_a.exists());
+        assert_eq!(
+            std::fs::read_to_string(trash_dir.join("folder").join("a.txt")).unwrap(),
+            "dir-a"
+        );
+
+        let dir_b = dir.path().join("folder");
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_b.join("b.txt"), "dir-b").unwrap();
+        super::move_to_macos_trash_dir(&dir_b, &trash_dir).unwrap();
+        assert!(!dir_b.exists());
+        assert_eq!(
+            std::fs::read_to_string(trash_dir.join("folder").join("a.txt")).unwrap(),
+            "dir-a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(trash_dir.join("folder.2").join("b.txt")).unwrap(),
+            "dir-b"
+        );
+
+        // 4. Rejects a non-directory regular file at `trash_dir`.
+        let file_trash = dir.path().join("not-a-dir");
+        std::fs::write(&file_trash, "nope").unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep-me").unwrap();
+        let err = super::move_to_macos_trash_dir(&victim, &file_trash).unwrap_err();
+        assert!(
+            err.contains("non-directory") || err.contains("symlinked"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        // 5. Rejects symlinked `trash_dir` (both live directory symlink and dangling symlink)
+        //    and avoids clobbering pre-existing dangling symlinks inside `trash_dir`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_target = dir.path().join("real-target-dir");
+            std::fs::create_dir_all(&real_target).unwrap();
+            let symlink_trash = dir.path().join("symlink-trash");
+            symlink(&real_target, &symlink_trash).unwrap();
+            let err = super::move_to_macos_trash_dir(&victim, &symlink_trash).unwrap_err();
+            assert!(err.contains("symlinked"), "{err}");
+            assert!(victim.exists());
+
+            let dangling_trash = dir.path().join("dangling-trash");
+            symlink(dir.path().join("does-not-exist"), &dangling_trash).unwrap();
+            let err = super::move_to_macos_trash_dir(&victim, &dangling_trash).unwrap_err();
+            assert!(err.contains("symlinked"), "{err}");
+            assert!(victim.exists());
+
+            // Pre-existing dangling symlink inside `trash_dir` must cause collision skip.
+            symlink(
+                dir.path().join("missing-target"),
+                trash_dir.join("victim.txt"),
+            )
+            .unwrap();
+            super::move_to_macos_trash_dir(&victim, &trash_dir).unwrap();
+            assert!(!victim.exists());
+            assert!(
+                std::fs::symlink_metadata(trash_dir.join("victim.txt"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                std::fs::read_to_string(trash_dir.join("victim.txt.2")).unwrap(),
+                "keep-me"
+            );
+        }
+
+        // 6. Concurrent same-basename trashing never clobbers files.
+        let concurrent_trash = Arc::new(dir.path().join("ConcurrentTrash"));
+        let worker_count = 8usize;
+        let barrier = Arc::new(Barrier::new(worker_count));
+        let mut handles = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
+            let src_dir = dir.path().join(format!("macos-src-{index}"));
+            std::fs::create_dir_all(&src_dir).unwrap();
+            let src_file = src_dir.join("shared.txt");
+            std::fs::write(&src_file, format!("macos-payload-{index}")).unwrap();
+
+            let trash_ref = Arc::clone(&concurrent_trash);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                super::move_to_macos_trash_dir(&src_file, &trash_ref)
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let mut payloads = BTreeSet::new();
+        for entry in std::fs::read_dir(concurrent_trash.as_ref()).unwrap() {
+            let entry = entry.unwrap();
+            payloads.insert(std::fs::read_to_string(entry.path()).unwrap());
+        }
+        assert_eq!(payloads.len(), worker_count);
+        for index in 0..worker_count {
+            assert!(payloads.contains(&format!("macos-payload-{index}")));
         }
     }
 }

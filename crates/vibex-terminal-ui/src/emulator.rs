@@ -159,6 +159,10 @@ impl Dimensions for TerminalGridSize {
     }
 }
 
+/// Hard upper bound on un-drained PTY replies queued by [`PtyReplyQueue`] so
+/// malicious or runaway terminal query floods cannot grow memory unboundedly.
+pub const MAX_PENDING_PTY_REPLY_BYTES: usize = 64 * 1024;
+
 /// Collects the replies the emulator owes a program on the other end.
 ///
 /// The terminal core answers queries — device attributes, cursor position,
@@ -179,18 +183,18 @@ pub struct PtyReplyQueue {
 impl PtyReplyQueue {
     /// Takes the replies accumulated since the last drain.
     pub fn take(&self) -> Vec<u8> {
-        let mut pending = match self.pending.lock() {
-            Ok(pending) => pending,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::mem::take(&mut *pending)
     }
 
     pub fn is_empty(&self) -> bool {
         self.pending
             .lock()
-            .map(|pending| pending.is_empty())
-            .unwrap_or(true)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
     }
 }
 
@@ -199,11 +203,16 @@ impl EventListener for PtyReplyQueue {
         // Only replies travel back to the program. Everything else — title,
         // bell, clipboard, wakeup — belongs to a UI this crate does not own.
         if let Event::PtyWrite(text) = event {
-            let mut pending = match self.pending.lock() {
-                Ok(pending) => pending,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            pending.extend_from_slice(text.as_bytes());
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let remaining = MAX_PENDING_PTY_REPLY_BYTES.saturating_sub(pending.len());
+            if remaining > 0 {
+                let bytes = text.as_bytes();
+                let take = bytes.len().min(remaining);
+                pending.extend_from_slice(&bytes[..take]);
+            }
         }
     }
 }
@@ -982,5 +991,54 @@ mod tests {
         assert_eq!(modes.kitty_keyboard_flags, 0);
         assert!(!modes.bracketed_paste);
         assert!(!modes.mouse_reporting);
+    }
+
+    #[test]
+    fn pty_reply_queue_recovers_from_poison_and_caps_pending_bytes() {
+        let queue = PtyReplyQueue::default();
+        queue.send_event(Event::PtyWrite("\x1b[?6c".to_string()));
+        assert!(!queue.is_empty());
+
+        let poisoned_ref = queue.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_ref.pending.lock().unwrap();
+            panic!("intentional PtyReplyQueue poison");
+        })
+        .join();
+        assert!(queue.pending.lock().is_err());
+
+        // `is_empty()`, `send_event()`, and `take()` must all agree after poison.
+        assert!(!queue.is_empty());
+        queue.send_event(Event::PtyWrite("\x1b[1;1R".to_string()));
+        assert!(!queue.is_empty());
+        assert_eq!(queue.take(), b"\x1b[?6c\x1b[1;1R");
+        assert!(queue.is_empty());
+
+        // Flood beyond MAX_PENDING_PTY_REPLY_BYTES (64 KiB): must truncate and drop excess.
+        let chunk = "A".repeat(4096);
+        for _ in 0..20 {
+            queue.send_event(Event::PtyWrite(chunk.clone()));
+        }
+        queue.send_event(Event::PtyWrite("OVERFLOW".to_string()));
+        let drained = queue.take();
+        assert_eq!(drained.len(), MAX_PENDING_PTY_REPLY_BYTES);
+        assert!(drained.iter().all(|&b| b == b'A'));
+        assert!(queue.is_empty());
+
+        // Single oversized reply is truncated cleanly to the 64 KiB cap, and draining
+        // restores capacity for subsequent replies.
+        queue.send_event(Event::PtyWrite(
+            "B".repeat(MAX_PENDING_PTY_REPLY_BYTES + 123),
+        ));
+        assert_eq!(queue.take().len(), MAX_PENDING_PTY_REPLY_BYTES);
+        queue.send_event(Event::PtyWrite("ok".to_string()));
+        assert_eq!(queue.take(), b"ok");
+
+        // Un-drained terminal query flood through TerminalEmulator is bounded too.
+        let mut emulator = TerminalEmulator::new(4, 20);
+        let query_flood = b"\x1b[c".repeat(20_000);
+        emulator.advance(&query_flood);
+        let replies = emulator.take_pty_replies();
+        assert_eq!(replies.len(), MAX_PENDING_PTY_REPLY_BYTES);
     }
 }

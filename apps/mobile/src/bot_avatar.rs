@@ -310,10 +310,9 @@ fn with_orbit_state_in<R>(
 }
 
 fn with_orbit_state<R>(key: &str, f: impl FnOnce(&mut AvatarOrbitDrag) -> R) -> R {
-    let Ok(mut map) = orbit_store().lock() else {
-        let mut fallback = AvatarOrbitDrag::default();
-        return f(&mut fallback);
-    };
+    let mut map = orbit_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     with_orbit_state_in(&mut map, key, f)
 }
 
@@ -387,9 +386,9 @@ fn evaluate_blended_transition(
     target: AvatarMotionState,
     now_secs: f32,
 ) -> (Option<AvatarMotionState>, f32) {
-    let Ok(mut map) = transition_store().lock() else {
-        return (None, 1.0);
-    };
+    let mut map = transition_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     evaluate_blended_transition_in(&mut map, key, target, now_secs)
 }
 
@@ -744,8 +743,16 @@ pub(crate) fn render_mobile_bot_avatar(
 mod tests {
     use super::*;
 
+    fn global_store_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn evaluate_blended_transition_preserves_inflight_crossfade_past_capacity() {
+        let _test_lock = global_store_test_lock();
         let active_key = "test-transition-active-inflight";
 
         // Seed an avatar in Idle, then trigger an active cross-fade to Working at t = 10.0.
@@ -971,14 +978,65 @@ mod tests {
         assert_eq!(map.len(), MAX_ORBIT_ENTRIES);
 
         // Also exercise global wrapper past 64 entries.
+        let _test_lock = global_store_test_lock();
         for i in 0..(MAX_ORBIT_ENTRIES + 10) {
             let key = format!("test:mobile_global_orbit_bound:{i}");
             let _ = with_orbit_state(&key, |orbit| orbit.is_active());
         }
-        let global_len = orbit_store().lock().unwrap().len();
+        let global_len = orbit_store()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
         assert!(
             global_len <= MAX_ORBIT_ENTRIES,
             "global orbit store exceeded cap: {global_len}"
         );
+    }
+
+    #[test]
+    fn orbit_and_transition_stores_recover_from_poisoned_mutexes() {
+        let _test_lock = global_store_test_lock();
+        let _ = std::thread::spawn(|| {
+            let _guard = orbit_store()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic!("intentional orbit_store poison");
+        })
+        .join();
+        assert!(orbit_store().lock().is_err());
+
+        let _ = std::thread::spawn(|| {
+            let _guard = transition_store()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic!("intentional transition_store poison");
+        })
+        .join();
+        assert!(transition_store().lock().is_err());
+
+        // `with_orbit_state` persists drag state across calls even after poisoning.
+        let orbit_key = "test:poison_recovery_orbit";
+        with_orbit_state(orbit_key, |orbit| {
+            orbit.begin_drag(0.0, 0.0, 5.0);
+            orbit.update_drag(32.0, -10.0);
+        });
+        let (dragging, yaw) = with_orbit_state(orbit_key, |orbit| (orbit.dragging, orbit.yaw));
+        assert!(dragging);
+        assert!(yaw > 0.0);
+
+        // `evaluate_blended_transition` tracks cross-fades even after poisoning.
+        let transition_key = "test:poison_recovery_transition";
+        assert_eq!(
+            evaluate_blended_transition(transition_key, AvatarMotionState::Idle, 40.0),
+            (None, 1.0)
+        );
+        let (prev, progress) =
+            evaluate_blended_transition(transition_key, AvatarMotionState::Working, 40.0);
+        assert_eq!(prev, Some(AvatarMotionState::Idle));
+        assert!(progress.abs() < 1e-4);
+        let (prev_mid, progress_mid) =
+            evaluate_blended_transition(transition_key, AvatarMotionState::Working, 40.17);
+        assert_eq!(prev_mid, Some(AvatarMotionState::Idle));
+        assert!((progress_mid - 0.5).abs() < 0.02);
     }
 }
