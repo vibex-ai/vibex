@@ -2041,30 +2041,131 @@ fn file_uri(path: &str) -> String {
 /// Write clipboard bytes to a file the runtime and the desktop can both read.
 ///
 /// Named by content, so attaching the same screenshot twice writes it once, and
-/// beside the OS's own temporary files, which is where a message's bytes belong
-/// when the message is the only owner. `None` when the platform will not have
-/// it: the data URL still reaches the Agent, it is only the picture that the
-/// other clients cannot draw.
+/// stored under the user-private `$VIBEX_HOME/tmp/attachments` (or
+/// `~/.vibex/tmp/attachments`) directory with private permissions on Unix.
+/// `None` when the platform will not have it: the data URL still reaches the
+/// Agent, it is only the picture that the other clients cannot draw.
 ///
 /// Shared with [`crate::queue_prefs`], which has to file a held message's
 /// pictures somewhere before it can write the queue down: a state file carrying
 /// raw pixels would grow by megabytes for one screenshot.
 pub(crate) fn materialise_attachment(mime_type: &str, bytes: &[u8]) -> Option<String> {
     use std::hash::{Hash, Hasher};
+
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     mime_type.hash(&mut hasher);
     bytes.hash(&mut hasher);
-    let extension = crate::composer::image_mime_for_path(mime_type)
-        .or_else(|| mime_type.strip_prefix("image/").map(|_| mime_type))
-        .map(|mime| mime.rsplit('/').next().unwrap_or("png").to_string())
-        .unwrap_or_else(|| "png".to_string());
-    let directory = std::env::temp_dir().join("vibex-attachments");
-    std::fs::create_dir_all(&directory).ok()?;
+    let extension = sanitize_attachment_extension(mime_type);
+    let (directory, private_tmp_dir) = attachment_directory();
+    ensure_private_directory(&directory, private_tmp_dir.as_deref()).ok()?;
     let path = directory.join(format!("{:016x}.{}", hasher.finish(), extension));
     if !path.exists() {
-        std::fs::write(&path, bytes).ok()?;
+        write_private_file_atomic(&directory, &path, bytes).ok()?;
     }
     Some(path.display().to_string())
+}
+
+fn attachment_directory() -> (std::path::PathBuf, Option<std::path::PathBuf>) {
+    if let Some(tmp_dir) = crate::user_home::vibex_tmp_dir() {
+        (tmp_dir.join("attachments"), Some(tmp_dir))
+    } else {
+        (std::env::temp_dir().join("vibex-attachments"), None)
+    }
+}
+
+fn sanitize_attachment_extension(mime_type: &str) -> String {
+    let canonical = crate::composer::image_mime_for_path(mime_type).unwrap_or(mime_type);
+    let media_type = canonical
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match media_type.as_str() {
+        "image/png" => return "png".to_string(),
+        "image/jpeg" | "image/jpg" => return "jpg".to_string(),
+        "image/gif" => return "gif".to_string(),
+        "image/webp" => return "webp".to_string(),
+        "image/bmp" => return "bmp".to_string(),
+        _ => {}
+    }
+    if let Some((kind, subtype)) = media_type.split_once('/')
+        && kind == "image"
+        && (1..=8).contains(&subtype.len())
+        && subtype.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return subtype.to_string();
+    }
+    "bin".to_string()
+}
+
+fn ensure_private_directory(
+    directory: &std::path::Path,
+    private_tmp_dir: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(directory)?;
+        if let Some(tmp_dir) = private_tmp_dir {
+            let _ = std::fs::set_permissions(tmp_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = private_tmp_dir;
+        std::fs::create_dir_all(directory)
+    }
+}
+
+fn write_private_file_atomic(
+    directory: &std::path::Path,
+    target: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = directory.join(format!(".tmp-{}-{seq}.part", std::process::id()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    match std::fs::rename(&tmp_path, target) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            if target.exists() { Ok(()) } else { Err(err) }
+        }
+    }
 }
 
 /// The image type for a path, when its extension names one.
@@ -3499,6 +3600,8 @@ mod tests {
         );
 
         // On the authority they become a file the desktop can draw.
+        let home = tempfile::tempdir().expect("isolated VIBEX_HOME");
+        let _vibex_home = crate::user_home::ScopedTestVibexHome::set(home.path());
         let local = message_attachment(
             &ImageAttachment {
                 label: "[Image #4]".into(),
@@ -3515,11 +3618,101 @@ mod tests {
             .ok()
             .and_then(|url| url.to_file_path().ok())
             .expect("a file uri");
+        assert!(
+            path.starts_with(home.path().join("tmp").join("attachments")),
+            "attachment should land under VIBEX_HOME/tmp/attachments: {path:?}"
+        );
         assert_eq!(
             std::fs::read(&path).expect("the bytes were written"),
             png_bytes()
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn materialise_attachment_uses_vibex_home_tmp_with_private_permissions() {
+        let home = tempfile::tempdir().expect("isolated VIBEX_HOME");
+        let _vibex_home = crate::user_home::ScopedTestVibexHome::set(home.path());
+
+        let path_str =
+            materialise_attachment("image/png", &png_bytes()).expect("materialised path");
+        let path = std::path::PathBuf::from(&path_str);
+        let tmp_dir = home.path().join("tmp");
+        let attachments_dir = tmp_dir.join("attachments");
+
+        assert_eq!(path.parent(), Some(attachments_dir.as_path()));
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("png"));
+        assert_eq!(std::fs::read(&path).unwrap(), png_bytes());
+
+        // Atomic write should leave no `.tmp-*` sibling files behind.
+        let entries: Vec<_> = std::fs::read_dir(&attachments_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "unexpected files left behind: {entries:?}"
+        );
+
+        // Re-materialising identical content returns the same path without error.
+        let second = materialise_attachment("image/png", &png_bytes()).expect("second path");
+        assert_eq!(second, path_str);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp_mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(&attachments_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tmp_mode, 0o700);
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn materialise_attachment_sanitizes_mime_extensions() {
+        assert_eq!(sanitize_attachment_extension("image/png"), "png");
+        assert_eq!(sanitize_attachment_extension("image/jpeg"), "jpg");
+        assert_eq!(sanitize_attachment_extension("image/jpg"), "jpg");
+        assert_eq!(sanitize_attachment_extension("image/gif"), "gif");
+        assert_eq!(sanitize_attachment_extension("image/webp"), "webp");
+        assert_eq!(sanitize_attachment_extension("image/bmp"), "bmp");
+        assert_eq!(
+            sanitize_attachment_extension("image/PNG; charset=binary"),
+            "png"
+        );
+        assert_eq!(sanitize_attachment_extension("image/avif"), "avif");
+        assert_eq!(sanitize_attachment_extension("image/svg+xml"), "bin");
+        assert_eq!(
+            sanitize_attachment_extension("image/../../etc/passwd"),
+            "bin"
+        );
+        assert_eq!(sanitize_attachment_extension("image/foo/bar"), "bin");
+        assert_eq!(sanitize_attachment_extension("image/waytoolongext"), "bin");
+        assert_eq!(
+            sanitize_attachment_extension("application/octet-stream"),
+            "bin"
+        );
+        assert_eq!(sanitize_attachment_extension(""), "bin");
+
+        let home = tempfile::tempdir().expect("isolated VIBEX_HOME");
+        let _vibex_home = crate::user_home::ScopedTestVibexHome::set(home.path());
+        let path_str = materialise_attachment("image/../../etc/passwd", b"payload")
+            .expect("crafted mime still materialises safely");
+        let path = std::path::PathBuf::from(path_str);
+        assert_eq!(
+            path.parent(),
+            Some(home.path().join("tmp").join("attachments").as_path())
+        );
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("bin"));
     }
 
     #[test]

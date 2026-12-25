@@ -433,12 +433,8 @@ mod tests {
         ModelRouteMember, RouteKind, RouteStrategy,
     };
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-route-service-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ));
-        let _ = std::fs::remove_file(&path);
+    fn service() -> (crate::model_gateway::TempDbPath, ProviderConfigService) {
+        let path = crate::model_gateway::temp_db_path("route-service");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }
@@ -962,11 +958,8 @@ mod catalog_tests {
         ModelRouteMember, RouteKind, RouteStatus, RouteStrategy,
     };
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-route-catalog-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ));
+    fn service() -> (crate::model_gateway::TempDbPath, ProviderConfigService) {
+        let path = crate::model_gateway::temp_db_path("route-catalog");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }
@@ -1105,12 +1098,8 @@ mod capability_tests {
         ProviderModelCapabilities, RouteKind, RouteStatus, RouteStrategy,
     };
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-route-caps-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ));
-        let _ = std::fs::remove_file(&path);
+    fn service() -> (crate::model_gateway::TempDbPath, ProviderConfigService) {
+        let path = crate::model_gateway::temp_db_path("route-caps");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }
@@ -1277,12 +1266,8 @@ mod model_group_tests {
         ModelRouteMember, RouteKind, RouteStrategy,
     };
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-route-model-group-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ));
-        let _ = std::fs::remove_file(&path);
+    fn service() -> (crate::model_gateway::TempDbPath, ProviderConfigService) {
+        let path = crate::model_gateway::temp_db_path("route-model-group");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }

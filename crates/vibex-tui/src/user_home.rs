@@ -11,6 +11,7 @@
 //! Every reader that needs "the user's home directory" goes through
 //! [`user_home`], so the two clients agree about where that is.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// The current user's home directory.
@@ -27,6 +28,74 @@ pub fn user_home() -> Option<PathBuf> {
 /// the default place its own files live.
 pub fn default_vibex_home() -> Option<PathBuf> {
     user_home().map(|home| home.join(".vibex"))
+}
+
+pub(crate) fn non_empty_env_path(value: OsString) -> Option<PathBuf> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str()
+        && text.trim().is_empty()
+    {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// Resolves `<vibex_home>/tmp` from an optional `VIBEX_HOME` value and the
+/// default `~/.vibex` location.
+pub(crate) fn vibex_tmp_dir_from(
+    env_vibex_home: Option<OsString>,
+    default_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    env_vibex_home
+        .and_then(non_empty_env_path)
+        .or(default_home)
+        .map(|home| home.join("tmp"))
+}
+
+pub(crate) fn vibex_home_env_value() -> Option<OsString> {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_VIBEX_HOME.with(|cell| cell.borrow().clone()) {
+        return overridden.map(PathBuf::into_os_string);
+    }
+    std::env::var_os("VIBEX_HOME")
+}
+
+/// The user-private temporary directory (`$VIBEX_HOME/tmp` or `~/.vibex/tmp`).
+pub(crate) fn vibex_tmp_dir() -> Option<PathBuf> {
+    vibex_tmp_dir_from(vibex_home_env_value(), default_vibex_home())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_VIBEX_HOME: std::cell::RefCell<Option<Option<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Safe, thread-local `VIBEX_HOME` override for unit tests so parallel tests
+/// never mutate process-wide environment variables or pollute `~/.vibex`.
+#[cfg(test)]
+pub(crate) struct ScopedTestVibexHome {
+    previous: Option<Option<PathBuf>>,
+}
+
+#[cfg(test)]
+impl ScopedTestVibexHome {
+    pub(crate) fn set(path: impl Into<PathBuf>) -> Self {
+        let previous = TEST_VIBEX_HOME.with(|cell| cell.replace(Some(Some(path.into()))));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTestVibexHome {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        TEST_VIBEX_HOME.with(|cell| {
+            *cell.borrow_mut() = previous;
+        });
+    }
 }
 
 #[cfg(test)]

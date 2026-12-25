@@ -9,6 +9,8 @@
 
 #[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 /// Writes to the descriptor itself.
 ///
@@ -24,17 +26,22 @@ fn write_to_stderr(text: &str) {
     stderr.flush().expect("stderr flushes");
 }
 
-/// The spill file the client picks when `VIBEX_TUI_LOG` is unset.
-#[cfg(unix)]
-fn default_spill_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("vibex-tui-{}.log", std::process::id()))
-}
-
 #[cfg(unix)]
 #[test]
 fn diverted_output_is_captured_and_the_terminal_is_restored() {
-    let path = default_spill_path();
-    let _ = std::fs::remove_file(&path);
+    let isolated_home = tempfile::tempdir().expect("isolated VIBEX_HOME");
+    let explicit_log =
+        std::env::var_os(vibex_tui::console::LOG_ENVIRONMENT).filter(|value| !value.is_empty());
+    let expected_default = isolated_home
+        .path()
+        .join("tmp")
+        .join(format!("vibex-tui-{}.log", std::process::id()));
+    if explicit_log.is_none() {
+        // SAFETY: this integration test runs in its own single-test process.
+        unsafe {
+            std::env::set_var("VIBEX_HOME", isolated_home.path());
+        }
+    }
 
     vibex_tui::console::divert_stderr().expect("the spill file is writable");
     write_to_stderr("console-test-marker-1\n");
@@ -42,6 +49,22 @@ fn diverted_output_is_captured_and_the_terminal_is_restored() {
 
     let (captured_path, bytes) = vibex_tui::console::captured().expect("output was captured");
     assert!(bytes > 0, "the spill file recorded no bytes");
+    if explicit_log.is_none() {
+        assert_eq!(captured_path, expected_default);
+        let dir_mode = std::fs::metadata(isolated_home.path().join("tmp"))
+            .expect("tmp dir exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "tmp dir must have 0700 permissions");
+    }
+    let file_mode = std::fs::metadata(&captured_path)
+        .expect("spill file exists")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600, "spill file must have 0600 permissions");
+
     let spilled = std::fs::read_to_string(&captured_path).expect("the spill file exists");
     assert!(spilled.contains("console-test-marker-1"), "{spilled}");
 
@@ -54,12 +77,6 @@ fn diverted_output_is_captured_and_the_terminal_is_restored() {
     let spilled = std::fs::read_to_string(&captured_path).expect("the spill file survives");
     assert!(spilled.contains("console-test-marker-1"), "{spilled}");
     assert!(spilled.contains("console-test-marker-2"), "{spilled}");
-
-    // Only the default file belongs to this test; a developer-set
-    // `VIBEX_TUI_LOG` is left alone.
-    if captured_path == path {
-        let _ = std::fs::remove_file(&path);
-    }
 }
 
 #[cfg(not(unix))]

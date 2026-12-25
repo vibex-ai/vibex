@@ -207,12 +207,8 @@ mod tests {
         }
     }
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-agent-model-source-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ));
-        let _ = std::fs::remove_file(&path);
+    fn service() -> (crate::model_gateway::TempDbPath, ProviderConfigService) {
+        let path = crate::model_gateway::temp_db_path("agent-model-source");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }

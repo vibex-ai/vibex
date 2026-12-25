@@ -1531,12 +1531,151 @@ mod tests {
         .unwrap()
     }
 
-    fn temp_db_path(label: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("vibex-{label}-{}.db", unix_timestamp_ms()))
+    #[derive(Debug)]
+    struct TempDbPath {
+        path: std::path::PathBuf,
     }
 
-    fn cleanup_db(path: std::path::PathBuf) {
+    impl std::ops::Deref for TempDbPath {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.path
+        }
+    }
+
+    impl AsRef<std::path::Path> for TempDbPath {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl From<&TempDbPath> for std::path::PathBuf {
+        fn from(value: &TempDbPath) -> Self {
+            value.path.clone()
+        }
+    }
+
+    impl Drop for TempDbPath {
+        fn drop(&mut self) {
+            cleanup_db_files(&self.path);
+        }
+    }
+
+    fn non_empty_env_path(value: std::ffi::OsString) -> Option<std::path::PathBuf> {
+        if value.is_empty() {
+            return None;
+        }
+        if let Some(text) = value.to_str()
+            && text.trim().is_empty()
+        {
+            return None;
+        }
+        Some(std::path::PathBuf::from(value))
+    }
+
+    fn resolve_test_temp_dir(
+        tmpdir_env: Option<std::ffi::OsString>,
+        home_dir: Option<std::path::PathBuf>,
+        fallback: std::path::PathBuf,
+    ) -> std::path::PathBuf {
+        if let Some(dir) = tmpdir_env.and_then(non_empty_env_path) {
+            return dir;
+        }
+        if let Some(home_tmp) = home_dir
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|home| home.join("tmp"))
+            .filter(|path| path.is_dir())
+        {
+            return home_tmp;
+        }
+        fallback
+    }
+
+    fn test_temp_dir() -> std::path::PathBuf {
+        let dir = resolve_test_temp_dir(
+            std::env::var_os("TMPDIR"),
+            dirs::home_dir(),
+            std::env::temp_dir(),
+        );
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn cleanup_db_files(path: &std::path::Path) {
         let _ = std::fs::remove_file(path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+        }
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    fn temp_db_path(label: &str) -> TempDbPath {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = test_temp_dir().join(format!(
+            "vibex-{label}-{}-{seq}-{}.db",
+            std::process::id(),
+            vibex_core::RequestId::new().as_str()
+        ));
+        TempDbPath { path }
+    }
+
+    fn cleanup_db(path: impl AsRef<std::path::Path>) {
+        cleanup_db_files(path.as_ref());
+    }
+
+    #[test]
+    fn temp_db_path_cleans_db_wal_shm_on_drop_and_avoids_collisions() {
+        let first = temp_db_path("collision-check");
+        let second = temp_db_path("collision-check");
+        assert_ne!(first.as_ref(), second.as_ref());
+
+        let db_path: std::path::PathBuf;
+        let wal_path: std::path::PathBuf;
+        let shm_path: std::path::PathBuf;
+        {
+            let temp = temp_db_path("drop-check");
+            db_path = temp.to_path_buf();
+            let mut wal = db_path.as_os_str().to_os_string();
+            wal.push("-wal");
+            wal_path = std::path::PathBuf::from(wal);
+            let mut shm = db_path.as_os_str().to_os_string();
+            shm.push("-shm");
+            shm_path = std::path::PathBuf::from(shm);
+            std::fs::write(&db_path, b"db").unwrap();
+            std::fs::write(&wal_path, b"wal").unwrap();
+            std::fs::write(&shm_path, b"shm").unwrap();
+        }
+        assert!(!db_path.exists());
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+
+        let root = tempfile::tempdir().unwrap();
+        let home_tmp = root.path().join("tmp");
+        std::fs::create_dir_all(&home_tmp).unwrap();
+        let explicit_tmpdir = root.path().join("explicit-tmp");
+        assert_eq!(
+            resolve_test_temp_dir(
+                Some(explicit_tmpdir.clone().into_os_string()),
+                Some(root.path().to_path_buf()),
+                std::path::PathBuf::from("/fallback"),
+            ),
+            explicit_tmpdir
+        );
+        assert_eq!(
+            resolve_test_temp_dir(
+                None,
+                Some(root.path().to_path_buf()),
+                std::path::PathBuf::from("/fallback"),
+            ),
+            home_tmp
+        );
     }
 
     #[allow(dead_code)]

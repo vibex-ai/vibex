@@ -25,8 +25,10 @@
 use std::io;
 use std::path::PathBuf;
 
-/// Chooses the spill file. Without it the file is
-/// `std::env::temp_dir()/vibex-tui-<pid>.log`.
+/// Chooses the spill file. Without it the file lives in the user-private
+/// `$VIBEX_HOME/tmp/vibex-tui-<pid>.log` (or `~/.vibex/tmp/vibex-tui-<pid>.log`),
+/// falling back to `std::env::temp_dir()/vibex-tui-<pid>.log` only when no
+/// home directory is available.
 pub const LOG_ENVIRONMENT: &str = "VIBEX_TUI_LOG";
 
 /// The spill file for this process, installed once and reused across terminal
@@ -55,13 +57,138 @@ fn spill() -> std::sync::MutexGuard<'static, Option<Spill>> {
 }
 
 #[cfg(unix)]
+fn spill_path_from(
+    log_env: Option<std::ffi::OsString>,
+    vibex_home_env: Option<std::ffi::OsString>,
+    default_vibex_home: Option<PathBuf>,
+    pid: u32,
+) -> (PathBuf, Option<PathBuf>) {
+    if let Some(explicit) = log_env.and_then(crate::user_home::non_empty_env_path) {
+        return (explicit, None);
+    }
+    let file_name = format!("vibex-tui-{pid}.log");
+    if let Some(dir) = crate::user_home::vibex_tmp_dir_from(vibex_home_env, default_vibex_home) {
+        return (dir.join(file_name), Some(dir));
+    }
+    (std::env::temp_dir().join(file_name), None)
+}
+
+#[cfg(unix)]
+fn spill_path_and_private_dir() -> (PathBuf, Option<PathBuf>) {
+    spill_path_from(
+        std::env::var_os(LOG_ENVIRONMENT),
+        crate::user_home::vibex_home_env_value(),
+        crate::user_home::default_vibex_home(),
+        std::process::id(),
+    )
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
 fn spill_path() -> PathBuf {
-    std::env::var_os(LOG_ENVIRONMENT)
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("vibex-tui-{}.log", std::process::id()))
-        })
+    spill_path_and_private_dir().0
+}
+
+#[cfg(unix)]
+fn parse_spill_pid(file_name: &str) -> Option<u32> {
+    let middle = file_name.strip_prefix("vibex-tui-")?.strip_suffix(".log")?;
+    if middle.is_empty() || !middle.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    middle.parse::<u32>().ok()
+}
+
+#[cfg(unix)]
+fn pid_is_dead(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    if i32::try_from(pid).is_err() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/proc").is_dir() {
+        return match std::fs::metadata(format!("/proc/{pid}")) {
+            Ok(_) => false,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+    }
+    let pid_arg = pid.to_string();
+    let probe = |program: &str| {
+        std::process::Command::new(program)
+            .args(["-0", &pid_arg])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+    };
+    let Ok(output) = probe("/bin/kill").or_else(|_| probe("kill")) else {
+        return false;
+    };
+    if output.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&output.stderr)
+        .to_ascii_lowercase()
+        .contains("no such process")
+}
+
+#[cfg(unix)]
+fn cleanup_stale_spill_logs(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = parse_spill_pid(name) else {
+            continue;
+        };
+        if pid_is_dead(pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_spill_file(
+    path: &std::path::Path,
+    private_dir: Option<&std::path::Path>,
+) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    if let Some(dir) = private_dir {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        cleanup_stale_spill_logs(dir);
+    } else if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent)?;
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    Ok(file)
 }
 
 /// Point the process's `stderr` at the spill file, creating it on first use.
@@ -72,12 +199,8 @@ fn spill_path() -> PathBuf {
 pub fn divert_stderr() -> io::Result<()> {
     let mut spill = spill();
     if spill.is_none() {
-        let path = spill_path();
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)?;
+        let (path, private_dir) = spill_path_and_private_dir();
+        let file = open_spill_file(&path, private_dir.as_deref())?;
         let terminal = rustix::io::dup(rustix::stdio::stderr()).map_err(io::Error::from)?;
         *spill = Some(Spill {
             terminal,
@@ -136,4 +259,103 @@ pub fn restore_stderr() {}
 #[cfg(not(unix))]
 pub fn captured() -> Option<(PathBuf, u64)> {
     None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn spill_path_resolves_under_vibex_home_tmp_by_default() {
+        let home = tempfile::tempdir().expect("temp VIBEX_HOME");
+        let _vibex_home = crate::user_home::ScopedTestVibexHome::set(home.path());
+
+        let expected_dir = home.path().join("tmp");
+        let expected_path = expected_dir.join(format!("vibex-tui-{}.log", std::process::id()));
+        if std::env::var_os(LOG_ENVIRONMENT)
+            .and_then(crate::user_home::non_empty_env_path)
+            .is_none()
+        {
+            assert_eq!(spill_path(), expected_path);
+            assert_eq!(
+                spill_path_and_private_dir(),
+                (expected_path.clone(), Some(expected_dir.clone()))
+            );
+        }
+
+        let (resolved, private_dir) = spill_path_from(
+            None,
+            Some(home.path().as_os_str().to_os_string()),
+            Some(PathBuf::from("/ignored/default")),
+            std::process::id(),
+        );
+        assert_eq!(resolved, expected_path);
+        assert_eq!(private_dir, Some(expected_dir));
+    }
+
+    #[test]
+    fn spill_path_falls_back_from_empty_vibex_home_to_default_and_temp_dir() {
+        let default_home = PathBuf::from("/example/home/.vibex");
+        let (path, private_dir) = spill_path_from(
+            None,
+            Some(OsString::from("   ")),
+            Some(default_home.clone()),
+            4242,
+        );
+        assert_eq!(path, default_home.join("tmp").join("vibex-tui-4242.log"));
+        assert_eq!(private_dir, Some(default_home.join("tmp")));
+
+        let (fallback_path, fallback_private) = spill_path_from(None, None, None, 4242);
+        assert_eq!(
+            fallback_path,
+            std::env::temp_dir().join("vibex-tui-4242.log")
+        );
+        assert_eq!(fallback_private, None);
+    }
+
+    #[test]
+    fn spill_path_honors_explicit_log_env_override() {
+        let custom = PathBuf::from("/custom/logs/my-tui.log");
+        let (path, private_dir) = spill_path_from(
+            Some(custom.clone().into_os_string()),
+            Some(OsString::from("/ignored/vibex")),
+            Some(PathBuf::from("/ignored/default")),
+            4242,
+        );
+        assert_eq!(path, custom);
+        assert_eq!(private_dir, None);
+    }
+
+    #[test]
+    fn open_spill_file_sets_private_permissions_and_cleans_dead_pid_logs() {
+        let home = tempfile::tempdir().expect("temp VIBEX_HOME");
+        let tmp_dir = home.path().join("tmp");
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        // Seed looser permissions to verify tightening to 0700.
+        std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set initial mode");
+
+        // `i32::MAX` exceeds kernel pid_max on Linux and macOS, so kill(pid, 0)
+        // reliably reports ESRCH.
+        let dead_log = tmp_dir.join(format!("vibex-tui-{}.log", i32::MAX));
+        let live_log = tmp_dir.join(format!("vibex-tui-{}.log", std::process::id()));
+        let unrelated = tmp_dir.join("vibex-tui-notes.log");
+        std::fs::write(&dead_log, b"stale").expect("write dead log");
+        std::fs::write(&live_log, b"live").expect("write live log");
+        std::fs::write(&unrelated, b"keep").expect("write unrelated");
+
+        let target = tmp_dir.join("vibex-tui-active.log");
+        let _file = open_spill_file(&target, Some(&tmp_dir)).expect("open spill file");
+
+        let dir_mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "tmp dir must be 0700");
+        assert_eq!(file_mode, 0o600, "spill log file must be 0600");
+        assert!(!dead_log.exists(), "dead-PID spill log should be removed");
+        assert!(live_log.exists(), "live-PID spill log should be preserved");
+        assert!(unrelated.exists(), "non-PID log files should be preserved");
+    }
 }

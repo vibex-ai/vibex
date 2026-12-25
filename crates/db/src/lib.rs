@@ -67,14 +67,118 @@ mod usage;
 pub use usage::*;
 #[cfg(test)]
 pub(crate) mod tests_support {
+    use std::ffi::OsString;
     use std::fs;
-    use std::path::PathBuf;
+    use std::ops::Deref;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Removes a temporary database and its write-ahead log.
-    pub(crate) fn cleanup(path: PathBuf) {
-        let _ = fs::remove_file(&path);
+    /// RAII guard for a temporary test SQLite database file and its WAL/SHM
+    /// sidecars. Dropping the guard removes `.db`, `-wal`, `-shm`, and
+    /// `-journal` automatically on scope exit or panic.
+    #[derive(Debug)]
+    pub(crate) struct TempDbPath {
+        path: PathBuf,
+    }
+
+    impl TempDbPath {
+        pub(crate) fn new(path: PathBuf) -> Self {
+            Self { path }
+        }
+    }
+
+    impl Deref for TempDbPath {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempDbPath {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl From<&TempDbPath> for PathBuf {
+        fn from(value: &TempDbPath) -> Self {
+            value.path.clone()
+        }
+    }
+
+    impl Drop for TempDbPath {
+        fn drop(&mut self) {
+            cleanup_db_files(&self.path);
+        }
+    }
+
+    fn non_empty_env_path(value: OsString) -> Option<PathBuf> {
+        if value.is_empty() {
+            return None;
+        }
+        if let Some(text) = value.to_str()
+            && text.trim().is_empty()
+        {
+            return None;
+        }
+        Some(PathBuf::from(value))
+    }
+
+    pub(crate) fn resolve_test_temp_dir(
+        tmpdir_env: Option<OsString>,
+        home_dir: Option<PathBuf>,
+        fallback: PathBuf,
+    ) -> PathBuf {
+        if let Some(dir) = tmpdir_env.and_then(non_empty_env_path) {
+            return dir;
+        }
+        if let Some(home_tmp) = home_dir
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|home| home.join("tmp"))
+            .filter(|path| path.is_dir())
+        {
+            return home_tmp;
+        }
+        fallback
+    }
+
+    pub(crate) fn test_temp_dir() -> PathBuf {
+        let dir = resolve_test_temp_dir(
+            std::env::var_os("TMPDIR"),
+            dirs::home_dir(),
+            std::env::temp_dir(),
+        );
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub(crate) fn temp_db_path(label: &str) -> TempDbPath {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = test_temp_dir().join(format!(
+            "vibex-db-{label}-{}-{seq}-{}.db",
+            std::process::id(),
+            vibex_core::RequestId::new().as_str()
+        ));
+        TempDbPath::new(path)
+    }
+
+    /// Removes a temporary database and its write-ahead log / shared-memory sidecars.
+    pub(crate) fn cleanup_db_files(path: &Path) {
+        let _ = fs::remove_file(path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(sidecar));
+        }
         let _ = fs::remove_file(path.with_extension("db-wal"));
         let _ = fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    /// Removes a temporary database and its write-ahead log.
+    pub(crate) fn cleanup(path: impl AsRef<Path>) {
+        cleanup_db_files(path.as_ref());
     }
 }
 mod vibex_use;
@@ -25754,7 +25858,7 @@ mod tests {
         correlation: &str,
         rows: usize,
         interleave_reasoning: bool,
-    ) -> (PathBuf, Connection, AgentSession) {
+    ) -> (tests_support::TempDbPath, Connection, AgentSession) {
         let temp = temp_db_path(label);
         let mut conn = open_database(&temp).unwrap();
         apply_migrations(&mut conn).unwrap();
@@ -26378,7 +26482,7 @@ mod tests {
         in_flight_rows: usize,
         summary_bytes: usize,
     ) -> (
-        PathBuf,
+        tests_support::TempDbPath,
         DbConnection,
         AgentSession,
         TimelineItem,
@@ -26894,7 +26998,9 @@ mod tests {
     }
 
     /// Seeds a session and returns it with its first row's sequence.
-    fn seed_session_for_coalescing(label: &str) -> (PathBuf, DbConnection, AgentSession, i64) {
+    fn seed_session_for_coalescing(
+        label: &str,
+    ) -> (tests_support::TempDbPath, DbConnection, AgentSession, i64) {
         let temp = temp_db_path(label);
         let mut conn = open_database(&temp).unwrap();
         apply_migrations(&mut conn).unwrap();
@@ -28971,7 +29077,12 @@ mod tests {
     fn turn_boundary_fixture(
         label: &str,
         turns: &[(usize, bool)],
-    ) -> (DbConnection, VibexSessionId, Vec<i64>, PathBuf) {
+    ) -> (
+        DbConnection,
+        VibexSessionId,
+        Vec<i64>,
+        tests_support::TempDbPath,
+    ) {
         let temp = temp_db_path(label);
         let mut conn = open_database(&temp).unwrap();
         apply_migrations(&mut conn).unwrap();
@@ -30750,17 +30861,105 @@ mod tests {
         Ok(())
     }
 
-    fn temp_db_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "vibex-db-{label}-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ))
+    fn temp_db_path(label: &str) -> tests_support::TempDbPath {
+        tests_support::temp_db_path(label)
     }
 
-    fn cleanup_db(path: PathBuf) {
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(path.with_extension("db-wal"));
-        let _ = fs::remove_file(path.with_extension("db-shm"));
+    fn cleanup_db(path: impl AsRef<Path>) {
+        tests_support::cleanup(path);
+    }
+
+    #[test]
+    fn temp_db_path_drop_deletes_db_wal_and_shm_without_explicit_cleanup() {
+        let db_path: PathBuf;
+        let wal_path: PathBuf;
+        let shm_path: PathBuf;
+        {
+            let temp = temp_db_path("raii-drop-cleanup");
+            db_path = temp.to_path_buf();
+            let mut wal = db_path.as_os_str().to_os_string();
+            wal.push("-wal");
+            wal_path = PathBuf::from(wal);
+            let mut shm = db_path.as_os_str().to_os_string();
+            shm.push("-shm");
+            shm_path = PathBuf::from(shm);
+
+            let mut conn = open_database(&temp).unwrap();
+            apply_migrations(&mut conn).unwrap();
+            fs::write(&wal_path, b"wal").unwrap();
+            fs::write(&shm_path, b"shm").unwrap();
+            assert!(db_path.exists());
+            assert!(wal_path.exists());
+            assert!(shm_path.exists());
+        }
+        assert!(!db_path.exists(), "db file should be removed on drop");
+        assert!(!wal_path.exists(), "wal file should be removed on drop");
+        assert!(!shm_path.exists(), "shm file should be removed on drop");
+    }
+
+    #[test]
+    fn temp_db_path_drop_cleans_up_on_panic_and_honors_tmpdir_and_home_tmp() {
+        let first = temp_db_path("unique-check");
+        let second = temp_db_path("unique-check");
+        assert_ne!(first.as_ref(), second.as_ref());
+
+        let home_root = tests_support::test_temp_dir().join(format!(
+            "vibex-db-home-tmp-check-{}",
+            vibex_core::RequestId::new().as_str()
+        ));
+        let home_tmp = home_root.join("tmp");
+        fs::create_dir_all(&home_tmp).unwrap();
+        let custom_tmpdir = home_root.join("explicit-tmpdir");
+
+        assert_eq!(
+            tests_support::resolve_test_temp_dir(
+                Some(custom_tmpdir.clone().into_os_string()),
+                Some(home_root.clone()),
+                PathBuf::from("/fallback"),
+            ),
+            custom_tmpdir
+        );
+        assert_eq!(
+            tests_support::resolve_test_temp_dir(
+                Some(std::ffi::OsString::from("  ")),
+                Some(home_root.clone()),
+                PathBuf::from("/fallback"),
+            ),
+            home_tmp
+        );
+        assert_eq!(
+            tests_support::resolve_test_temp_dir(
+                None,
+                Some(home_root.join("no-tmp-subdir")),
+                PathBuf::from("/fallback"),
+            ),
+            PathBuf::from("/fallback")
+        );
+        let _ = fs::remove_dir_all(&home_root);
+
+        let panicked_paths =
+            std::sync::Arc::new(std::sync::Mutex::new(None::<(PathBuf, PathBuf, PathBuf)>));
+        let captured = std::sync::Arc::clone(&panicked_paths);
+        let outcome = std::panic::catch_unwind(move || {
+            let temp = temp_db_path("raii-panic-cleanup");
+            let db = temp.to_path_buf();
+            let mut wal = db.as_os_str().to_os_string();
+            wal.push("-wal");
+            let wal = PathBuf::from(wal);
+            let mut shm = db.as_os_str().to_os_string();
+            shm.push("-shm");
+            let shm = PathBuf::from(shm);
+            fs::write(&db, b"db").unwrap();
+            fs::write(&wal, b"wal").unwrap();
+            fs::write(&shm, b"shm").unwrap();
+            *captured.lock().unwrap() = Some((db, wal, shm));
+            panic!("simulated test failure");
+        });
+        assert!(outcome.is_err());
+        let (db, wal, shm) = panicked_paths.lock().unwrap().clone().unwrap();
+        assert!(!db.exists());
+        assert!(!wal.exists());
+        assert!(!shm.exists());
     }
 }
 
@@ -30768,17 +30967,12 @@ mod tests {
 mod permission_lifecycle_tests {
     use super::*;
 
-    fn temp_db_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "vibex-db-{label}-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ))
+    fn temp_db_path(label: &str) -> tests_support::TempDbPath {
+        tests_support::temp_db_path(label)
     }
 
-    fn cleanup_db(path: PathBuf) {
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(path.with_extension("db-wal"));
-        let _ = fs::remove_file(path.with_extension("db-shm"));
+    fn cleanup_db(path: impl AsRef<Path>) {
+        tests_support::cleanup(path);
     }
 
     fn seeded_session(conn: &Connection, label: &str) -> VibexSessionId {

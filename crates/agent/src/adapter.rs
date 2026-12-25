@@ -297,10 +297,9 @@ fn write_data_url_attachment(
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     let digest = hasher.finish();
-    let dir = std::env::temp_dir()
-        .join("vibex-agent-attachments")
-        .join(sanitize_path_segment(session_id.as_str()));
-    fs::create_dir_all(&dir).map_err(|err| {
+    let (root, private_tmp_dir) = attachment_root();
+    let dir = root.join(sanitize_path_segment(session_id.as_str()));
+    ensure_private_attachment_dir(&dir, &root, private_tmp_dir.as_deref()).map_err(|err| {
         VibexError::storage(
             "attachment_materialize_dir_failed",
             "failed to create provider attachment directory",
@@ -314,7 +313,7 @@ fn write_data_url_attachment(
         digest,
         extension
     ));
-    fs::write(&path, bytes).map_err(|err| {
+    write_private_attachment_atomic(&dir, &path, &bytes).map_err(|err| {
         VibexError::storage(
             "attachment_materialize_write_failed",
             "failed to write provider attachment file",
@@ -322,6 +321,106 @@ fn write_data_url_attachment(
         .with_diagnostic("error", err.to_string())
     })?;
     Ok(path)
+}
+
+fn non_empty_env_path(value: std::ffi::OsString) -> Option<PathBuf> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str()
+        && text.trim().is_empty()
+    {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+fn attachment_root_from(
+    env_vibex_home: Option<std::ffi::OsString>,
+    home_dir: Option<PathBuf>,
+) -> (PathBuf, Option<PathBuf>) {
+    let vibex_home = env_vibex_home.and_then(non_empty_env_path).or_else(|| {
+        home_dir
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|home| home.join(".vibex"))
+    });
+    if let Some(home) = vibex_home {
+        let tmp_dir = home.join("tmp");
+        (tmp_dir.join("agent-attachments"), Some(tmp_dir))
+    } else {
+        (std::env::temp_dir().join("vibex-agent-attachments"), None)
+    }
+}
+
+fn attachment_root() -> (PathBuf, Option<PathBuf>) {
+    attachment_root_from(std::env::var_os("VIBEX_HOME"), dirs::home_dir())
+}
+
+fn ensure_private_attachment_dir(
+    session_dir: &Path,
+    root_dir: &Path,
+    private_tmp_dir: Option<&Path>,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(session_dir)?;
+        if let Some(tmp_dir) = private_tmp_dir {
+            let _ = fs::set_permissions(tmp_dir, fs::Permissions::from_mode(0o700));
+        }
+        let _ = fs::set_permissions(root_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(session_dir, fs::Permissions::from_mode(0o700));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root_dir, private_tmp_dir);
+        fs::create_dir_all(session_dir)
+    }
+}
+
+fn write_private_attachment_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp-{}-{seq}.part", std::process::id()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    match fs::rename(&tmp_path, target) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            if target.exists() { Ok(()) } else { Err(err) }
+        }
+    }
 }
 
 fn local_path_from_attachment_uri(uri: &str) -> Option<PathBuf> {
@@ -889,8 +988,44 @@ mod tests {
         }
     }
 
+    struct ScopedVibexHome {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedVibexHome {
+        fn set(path: &Path) -> Self {
+            static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+            let previous = std::env::var_os("VIBEX_HOME");
+            // SAFETY: serialized across adapter tests via `ENV_LOCK`.
+            unsafe {
+                std::env::set_var("VIBEX_HOME", path);
+            }
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for ScopedVibexHome {
+        fn drop(&mut self) {
+            // SAFETY: serialized across adapter tests via `ENV_LOCK`.
+            unsafe {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var("VIBEX_HOME", value),
+                    None => std::env::remove_var("VIBEX_HOME"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn materializes_data_url_attachments_to_local_files() {
+        let vibex_home = tempfile::tempdir().expect("isolated VIBEX_HOME");
+        let _env = ScopedVibexHome::set(vibex_home.path());
+
         let session_id = VibexSessionId::new();
         let attachment = MessageAttachment {
             label: "pasted image.png".to_string(),
@@ -905,6 +1040,10 @@ mod tests {
 
         assert_eq!(materialized.len(), 1);
         let path = materialized[0].local_path.as_ref().unwrap();
+        let expected_tmp = vibex_home.path().join("tmp");
+        let expected_root = expected_tmp.join("agent-attachments");
+        let expected_session_dir = expected_root.join(sanitize_path_segment(session_id.as_str()));
+        assert_eq!(path.parent(), Some(expected_session_dir.as_path()));
         assert!(path.exists());
         assert_eq!(
             path.extension().and_then(|value| value.to_str()),
@@ -915,10 +1054,81 @@ mod tests {
         assert_eq!(materialized[0].mime_type.as_deref(), Some("image/png"));
         assert!(materialized[0].is_image());
 
-        let _ = std::fs::remove_file(path);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::remove_dir(parent);
+        // Atomic write should not leave temporary siblings behind.
+        let entries: Vec<_> = std::fs::read_dir(&expected_session_dir)
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            assert_eq!(
+                std::fs::metadata(&expected_tmp)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&expected_root)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&expected_session_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
+    }
+
+    #[test]
+    fn attachment_root_prefers_vibex_home_then_default_home_then_temp_dir() {
+        let custom = PathBuf::from("/private/vibex-home");
+        assert_eq!(
+            attachment_root_from(
+                Some(custom.clone().into_os_string()),
+                Some(PathBuf::from("/ignored/user")),
+            ),
+            (
+                custom.join("tmp").join("agent-attachments"),
+                Some(custom.join("tmp")),
+            )
+        );
+
+        let user_home = PathBuf::from("/home/alice");
+        assert_eq!(
+            attachment_root_from(
+                Some(std::ffi::OsString::from("  ")),
+                Some(user_home.clone()),
+            ),
+            (
+                user_home
+                    .join(".vibex")
+                    .join("tmp")
+                    .join("agent-attachments"),
+                Some(user_home.join(".vibex").join("tmp")),
+            )
+        );
+
+        assert_eq!(
+            attachment_root_from(None, None),
+            (std::env::temp_dir().join("vibex-agent-attachments"), None)
+        );
     }
 
     #[test]

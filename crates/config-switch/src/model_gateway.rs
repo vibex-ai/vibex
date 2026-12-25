@@ -802,17 +802,183 @@ pub(crate) fn test_connection(path: &std::path::Path) -> VibexResult<vibex_db::D
 }
 
 #[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct TempDbPath {
+    path: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TempDbPath {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+impl AsRef<std::path::Path> for TempDbPath {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+impl From<&TempDbPath> for std::path::PathBuf {
+    fn from(value: &TempDbPath) -> Self {
+        value.path.clone()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDbPath {
+    fn drop(&mut self) {
+        cleanup_db_files(&self.path);
+    }
+}
+
+#[cfg(test)]
+fn non_empty_env_path(value: std::ffi::OsString) -> Option<std::path::PathBuf> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str()
+        && text.trim().is_empty()
+    {
+        return None;
+    }
+    Some(std::path::PathBuf::from(value))
+}
+
+#[cfg(test)]
+fn resolve_test_temp_dir(
+    tmpdir_env: Option<std::ffi::OsString>,
+    home_dir: Option<std::path::PathBuf>,
+    fallback: std::path::PathBuf,
+) -> std::path::PathBuf {
+    if let Some(dir) = tmpdir_env.and_then(non_empty_env_path) {
+        return dir;
+    }
+    if let Some(home_tmp) = home_dir
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|home| home.join("tmp"))
+        .filter(|path| path.is_dir())
+    {
+        return home_tmp;
+    }
+    fallback
+}
+
+#[cfg(test)]
+fn test_temp_dir() -> std::path::PathBuf {
+    let dir = resolve_test_temp_dir(
+        std::env::var_os("TMPDIR"),
+        dirs::home_dir(),
+        std::env::temp_dir(),
+    );
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[cfg(test)]
+fn cleanup_db_files(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+    }
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[cfg(test)]
+pub(crate) fn temp_db_path(label: &str) -> TempDbPath {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = test_temp_dir().join(format!(
+        "vibex-{label}-{}-{seq}-{}.db",
+        std::process::id(),
+        vibex_core::RequestId::new().as_str()
+    ));
+    TempDbPath { path }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn cleanup_db(path: impl AsRef<std::path::Path>) {
+    cleanup_db_files(path.as_ref());
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use vibex_core::RequestId;
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-gateway-wiring-{}.db",
-            RequestId::new().as_str()
-        ));
+    fn service() -> (TempDbPath, ProviderConfigService) {
+        let path = temp_db_path("gateway-wiring");
         let service = ProviderConfigService::new(&path);
         (path, service)
+    }
+
+    #[test]
+    fn temp_db_path_deletes_db_wal_and_shm_on_drop_and_honors_tmpdir() {
+        let first = temp_db_path("gateway-unique");
+        let second = temp_db_path("gateway-unique");
+        assert_ne!(first.as_ref(), second.as_ref());
+
+        let db_path: std::path::PathBuf;
+        let wal_path: std::path::PathBuf;
+        let shm_path: std::path::PathBuf;
+        {
+            let temp = temp_db_path("gateway-raii-drop");
+            db_path = temp.to_path_buf();
+            let mut wal = db_path.as_os_str().to_os_string();
+            wal.push("-wal");
+            wal_path = std::path::PathBuf::from(wal);
+            let mut shm = db_path.as_os_str().to_os_string();
+            shm.push("-shm");
+            shm_path = std::path::PathBuf::from(shm);
+            let _conn = test_connection(&temp).unwrap();
+            std::fs::write(&wal_path, b"wal").unwrap();
+            std::fs::write(&shm_path, b"shm").unwrap();
+            assert!(db_path.exists());
+            assert!(wal_path.exists());
+            assert!(shm_path.exists());
+        }
+        assert!(!db_path.exists());
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+
+        let root = tempfile::tempdir().unwrap();
+        let home_tmp = root.path().join("tmp");
+        std::fs::create_dir_all(&home_tmp).unwrap();
+        let explicit_tmpdir = root.path().join("explicit-tmp");
+        assert_eq!(
+            resolve_test_temp_dir(
+                Some(explicit_tmpdir.clone().into_os_string()),
+                Some(root.path().to_path_buf()),
+                std::path::PathBuf::from("/fallback"),
+            ),
+            explicit_tmpdir
+        );
+        assert_eq!(
+            resolve_test_temp_dir(
+                None,
+                Some(root.path().to_path_buf()),
+                std::path::PathBuf::from("/fallback"),
+            ),
+            home_tmp
+        );
+        assert_eq!(
+            resolve_test_temp_dir(
+                None,
+                Some(root.path().join("missing-tmp")),
+                std::path::PathBuf::from("/fallback"),
+            ),
+            std::path::PathBuf::from("/fallback")
+        );
     }
 
     fn agent(id: &str) -> AgentId {
@@ -1604,11 +1770,8 @@ mod fingerprint_tests {
         AgentCredential, AgentCredentialStatus, ProjectionSecretReference, RequestId,
     };
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-gateway-fingerprint-{}.db",
-            RequestId::new().as_str()
-        ));
+    fn service() -> (TempDbPath, ProviderConfigService) {
+        let path = temp_db_path("gateway-fingerprint");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }
@@ -1807,11 +1970,8 @@ mod credential_tests {
     use super::*;
     use vibex_core::RequestId;
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-gateway-credential-{}.db",
-            RequestId::new().as_str()
-        ));
+    fn service() -> (TempDbPath, ProviderConfigService) {
+        let path = temp_db_path("gateway-credential");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }
@@ -1933,11 +2093,8 @@ mod credential_tests {
 mod legacy_mirror_tests {
     use super::*;
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-legacy-mirror-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ));
+    fn service() -> (TempDbPath, ProviderConfigService) {
+        let path = temp_db_path("legacy-mirror");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }
@@ -2134,11 +2291,8 @@ mod legacy_mirror_tests {
 mod bind_to_agent_tests {
     use super::*;
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-bind-agent-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ));
+    fn service() -> (TempDbPath, ProviderConfigService) {
+        let path = temp_db_path("bind-agent");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }
@@ -2229,11 +2383,8 @@ mod bind_to_agent_tests {
 mod shared_provider_tests {
     use super::*;
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-shared-provider-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ));
+    fn service() -> (TempDbPath, ProviderConfigService) {
+        let path = temp_db_path("shared-provider");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }
@@ -2334,11 +2485,8 @@ mod shared_provider_tests {
 mod shared_bind_tests {
     use super::*;
 
-    fn service() -> (std::path::PathBuf, ProviderConfigService) {
-        let path = std::env::temp_dir().join(format!(
-            "vibex-shared-bind-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ));
+    fn service() -> (TempDbPath, ProviderConfigService) {
+        let path = temp_db_path("shared-bind");
         let service = ProviderConfigService::new(&path);
         (path, service)
     }

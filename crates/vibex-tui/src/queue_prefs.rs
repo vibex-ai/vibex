@@ -340,6 +340,7 @@ mod tests {
     #[test]
     fn a_picture_travels_as_a_file_and_comes_back_with_its_place() {
         let directory = tempfile::tempdir().unwrap();
+        let _vibex_home = crate::user_home::ScopedTestVibexHome::set(directory.path());
         let mut queue = vec![message("session_queue0001", "look at Image #1", None)];
         queue[0].images.push((
             ImageAttachment {
