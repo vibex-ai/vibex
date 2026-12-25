@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -11,6 +11,165 @@ use serde::{Deserialize, Serialize};
 use crate::{AppUpdateError, AppUpdateResult, InstallMode, UpdateArtifact};
 
 const PENDING_INSTALL_FILE: &str = "pending-install.json";
+const MAX_PENDING_INSTALL_MARKER_BYTES: usize = 64 * 1024;
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn read_pending_install_marker(path: &Path) -> AppUpdateResult<Option<Vec<u8>>> {
+    let lstat = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(AppUpdateError::new(
+                "app_update_install_marker_read_failed",
+                "the previous update marker could not be read",
+            ));
+        }
+    };
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(AppUpdateError::new(
+            "app_update_install_marker_read_failed",
+            "the previous update marker is not a regular file",
+        ));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(AppUpdateError::new(
+                "app_update_install_marker_read_failed",
+                "the previous update marker could not be read",
+            ));
+        }
+    };
+
+    let fstat = file.metadata().map_err(|_| {
+        AppUpdateError::new(
+            "app_update_install_marker_read_failed",
+            "the previous update marker could not be read",
+        )
+    })?;
+    if !fstat.is_file() {
+        return Err(AppUpdateError::new(
+            "app_update_install_marker_read_failed",
+            "the previous update marker is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(AppUpdateError::new(
+                "app_update_install_marker_read_failed",
+                "the previous update marker changed while opening",
+            ));
+        }
+    }
+    if fstat.len() > MAX_PENDING_INSTALL_MARKER_BYTES as u64 {
+        return Err(AppUpdateError::new(
+            "app_update_install_marker_invalid",
+            "the previous update marker exceeds the maximum allowed size",
+        ));
+    }
+
+    let mut bytes =
+        Vec::with_capacity((fstat.len() as usize).min(MAX_PENDING_INSTALL_MARKER_BYTES));
+    file.take((MAX_PENDING_INSTALL_MARKER_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| {
+            AppUpdateError::new(
+                "app_update_install_marker_read_failed",
+                "the previous update marker could not be read",
+            )
+        })?;
+    if bytes.len() > MAX_PENDING_INSTALL_MARKER_BYTES {
+        return Err(AppUpdateError::new(
+            "app_update_install_marker_invalid",
+            "the previous update marker exceeds the maximum allowed size",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+fn inspect_regular_backup(path: &Path) -> AppUpdateResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(AppUpdateError::new(
+            "app_update_backup_invalid",
+            "the previous application backup is not a regular file",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(AppUpdateError::new(
+            "app_update_backup_cleanup_failed",
+            "the previous application backup could not be inspected",
+        )),
+    }
+}
 
 #[cfg(any(unix, test))]
 const UNIX_RESTART_WAIT_SCRIPT: &str = "i=0; while kill -0 \"$1\" 2>/dev/null; do i=$((i + 1)); if [ \"$i\" -ge 300 ]; then exit 1; fi; sleep 0.1; done; exec \"$2\"";
@@ -345,15 +504,8 @@ impl Installation {
         updates_dir: &Path,
     ) -> AppUpdateResult<()> {
         let marker_path = updates_dir.join(PENDING_INSTALL_FILE);
-        let bytes = match fs::read(&marker_path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) => {
-                return Err(AppUpdateError::new(
-                    "app_update_install_marker_read_failed",
-                    "the previous update marker could not be read",
-                ));
-            }
+        let Some(bytes) = read_pending_install_marker(&marker_path)? else {
+            return Ok(());
         };
         let marker: PendingInstall = serde_json::from_slice(&bytes).map_err(|_| {
             AppUpdateError::new(
@@ -374,8 +526,13 @@ impl Installation {
                 "the previous update marker does not match this installation",
             ));
         }
-        if marker.version != current_version {
-            if !marker.target.exists() && marker.backup.exists() {
+        let mut backup_is_regular = inspect_regular_backup(&marker.backup)?;
+        let target_missing = matches!(
+            fs::symlink_metadata(&marker.target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        if marker.version != current_version && backup_is_regular {
+            if target_missing {
                 fs::rename(&marker.backup, &marker.target).map_err(|_| {
                     AppUpdateError::new(
                         "app_update_backup_restore_failed",
@@ -385,7 +542,7 @@ impl Installation {
                 if let Some(parent) = marker.target.parent() {
                     sync_directory(parent)?;
                 }
-            } else if marker.backup.exists() {
+            } else {
                 fs::remove_file(&marker.backup).map_err(|_| {
                     AppUpdateError::new(
                         "app_update_backup_cleanup_failed",
@@ -393,14 +550,23 @@ impl Installation {
                     )
                 })?;
             }
+            backup_is_regular = false;
         }
-        if marker.backup.exists() {
+        if backup_is_regular {
             fs::remove_file(&marker.backup).map_err(|_| {
                 AppUpdateError::new(
                     "app_update_backup_cleanup_failed",
                     "the previous application backup could not be removed",
                 )
             })?;
+        }
+        if !fs::symlink_metadata(&marker_path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+        {
+            return Err(AppUpdateError::new(
+                "app_update_install_marker_cleanup_failed",
+                "the completed update marker is not a regular file",
+            ));
         }
         fs::remove_file(marker_path).map_err(|_| {
             AppUpdateError::new(
@@ -1464,5 +1630,114 @@ mod tests {
         assert_eq!(recorded.trim_end(), "/dev/null|/dev/null|/dev/null|");
         #[cfg(not(target_os = "linux"))]
         assert!(recorded.is_empty());
+    }
+
+    #[test]
+    fn confirm_current_version_rejects_symlinks_non_regular_and_oversized_markers_and_backups() {
+        let directory = tempdir().unwrap();
+        let target = directory.path().join("Vibex.AppImage");
+        let backup = appimage_backup_path(&target).unwrap();
+        let updates = directory.path().join("updates");
+        fs::create_dir_all(&updates).unwrap();
+        let marker_path = updates.join(PENDING_INSTALL_FILE);
+        let installation = Installation {
+            kind: InstallationKind::AppImage,
+            package: "appimage".to_string(),
+            target_path: Some(target.clone()),
+        };
+
+        // 1. Directory at pending-install.json must be rejected.
+        fs::create_dir_all(&marker_path).unwrap();
+        let dir_err = installation
+            .confirm_current_version("0.2.0", &updates)
+            .unwrap_err();
+        assert_eq!(dir_err.code, "app_update_install_marker_read_failed");
+        fs::remove_dir(&marker_path).unwrap();
+
+        // 2. Oversized pending-install.json (> 64 KiB) must be rejected without OOM.
+        let oversized = File::create(&marker_path).unwrap();
+        oversized
+            .set_len((MAX_PENDING_INSTALL_MARKER_BYTES as u64) + 1)
+            .unwrap();
+        drop(oversized);
+        let size_err = installation
+            .confirm_current_version("0.2.0", &updates)
+            .unwrap_err();
+        assert_eq!(size_err.code, "app_update_install_marker_invalid");
+        fs::remove_file(&marker_path).unwrap();
+
+        // 3. Symlink at pending-install.json must be rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_marker = directory.path().join("real-marker.json");
+            write_json_atomic(
+                &real_marker,
+                &PendingInstall {
+                    version: "0.2.0".to_string(),
+                    target: target.clone(),
+                    backup: backup.clone(),
+                },
+            )
+            .unwrap();
+            symlink(&real_marker, &marker_path).unwrap();
+            let sym_err = installation
+                .confirm_current_version("0.2.0", &updates)
+                .unwrap_err();
+            assert_eq!(sym_err.code, "app_update_install_marker_read_failed");
+            fs::remove_file(&marker_path).unwrap();
+        }
+
+        // 4. Directory at backup path must be rejected before removal or restore.
+        write_json_atomic(
+            &marker_path,
+            &PendingInstall {
+                version: "0.2.0".to_string(),
+                target: target.clone(),
+                backup: backup.clone(),
+            },
+        )
+        .unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        let backup_dir_err = installation
+            .confirm_current_version("0.2.0", &updates)
+            .unwrap_err();
+        assert_eq!(backup_dir_err.code, "app_update_backup_invalid");
+        assert!(backup.is_dir());
+        fs::remove_dir(&backup).unwrap();
+
+        // 5. Symlink at backup path must be rejected without touching the symlink target
+        //    in both cleanup (`version == current`) and restore (`version != current`) paths.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = directory.path().join("precious.bin");
+            fs::write(&outside, b"keep-me").unwrap();
+            symlink(&outside, &backup).unwrap();
+
+            let cleanup_err = installation
+                .confirm_current_version("0.2.0", &updates)
+                .unwrap_err();
+            assert_eq!(cleanup_err.code, "app_update_backup_invalid");
+            assert_eq!(fs::read(&outside).unwrap(), b"keep-me");
+            assert!(
+                fs::symlink_metadata(&backup)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+
+            let restore_err = installation
+                .confirm_current_version("0.1.0", &updates)
+                .unwrap_err();
+            assert_eq!(restore_err.code, "app_update_backup_invalid");
+            assert_eq!(fs::read(&outside).unwrap(), b"keep-me");
+            assert!(
+                fs::symlink_metadata(&target)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            );
+        }
     }
 }

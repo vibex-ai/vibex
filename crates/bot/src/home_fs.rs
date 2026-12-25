@@ -15,11 +15,216 @@
 //!   - `scratch/` (ephemeral scratch workspace)
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use vibex_core::{BOT_MAX_SOUL_BYTES, BotSoulDrift, VibexError, VibexResult};
+
+/// Hard upper bound on any single Bot regular file read (memory, topic, soul, archive, journal).
+pub(crate) const MAX_BOT_REGULAR_FILE_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+#[cfg(unix)]
+pub(crate) const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+/// Returns `true` iff `path` exists as a real non-symlink directory.
+pub(crate) fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+}
+
+/// Rejects `path` if it exists as a symlink or non-directory; missing paths are allowed.
+pub(crate) fn reject_symlink_or_non_dir_if_present(
+    path: &Path,
+    err_code: &'static str,
+) -> VibexResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            Err(VibexError::storage(
+                err_code,
+                format!(
+                    "refusing to traverse symlink or non-directory {}",
+                    path.display()
+                ),
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(VibexError::storage(
+            err_code,
+            format!("failed to inspect directory {}: {err}", path.display()),
+        )),
+    }
+}
+
+/// Reads a regular UTF-8 file up to `max_bytes` without following symlinks,
+/// defending against TOCTOU path swaps via `O_NOFOLLOW` and `(dev, ino)` matching.
+///
+/// Returns `Ok(None)` when `path` does not exist (`NotFound`).
+pub(crate) fn read_bounded_regular_utf8_file(
+    path: &Path,
+    max_bytes: u64,
+    err_code: &'static str,
+) -> VibexResult<Option<String>> {
+    let lstat = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(VibexError::storage(
+                err_code,
+                format!("failed to inspect {}: {err}", path.display()),
+            ));
+        }
+    };
+    if lstat.file_type().is_symlink() {
+        return Err(VibexError::storage(
+            err_code,
+            format!("refusing to read symlink {}", path.display()),
+        ));
+    }
+    if !lstat.file_type().is_file() {
+        return Err(VibexError::storage(
+            err_code,
+            format!("refusing to read non-regular file {}", path.display()),
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(VibexError::storage(
+                err_code,
+                format!("failed to read {}: {err}", path.display()),
+            ));
+        }
+    };
+
+    let fstat = file.metadata().map_err(|err| {
+        VibexError::storage(
+            err_code,
+            format!("failed to inspect {}: {err}", path.display()),
+        )
+    })?;
+    if !fstat.is_file() {
+        return Err(VibexError::storage(
+            err_code,
+            format!("refusing to read non-regular file {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(VibexError::storage(
+                err_code,
+                format!("file {} changed concurrently while opening", path.display()),
+            ));
+        }
+    }
+    if fstat.len() > max_bytes {
+        return Err(VibexError::storage(
+            err_code,
+            format!(
+                "file {} exceeds maximum readable size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+
+    let capacity = (fstat.len() as usize)
+        .min(max_bytes as usize)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(capacity);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            VibexError::storage(
+                err_code,
+                format!("failed to read {}: {err}", path.display()),
+            )
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(VibexError::storage(
+            err_code,
+            format!(
+                "file {} exceeds maximum readable size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+
+    String::from_utf8(buf).map(Some).map_err(|err| {
+        VibexError::storage(
+            err_code,
+            format!("file {} is not valid UTF-8: {err}", path.display()),
+        )
+    })
+}
 
 /// Resolved filesystem paths for a single Bot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,15 +401,36 @@ impl BotHomeFs {
         paths: &BotHomePaths,
         db_sha256: &str,
     ) -> VibexResult<Option<BotSoulDrift>> {
-        if !paths.soul_path.exists() {
-            return Ok(None);
+        match fs::symlink_metadata(&paths.meta_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                return Err(VibexError::storage(
+                    "bot_soul_read_failed",
+                    format!(
+                        "refusing to read SOUL.md from symlink or non-directory {}",
+                        paths.meta_dir.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "bot_soul_read_failed",
+                    format!(
+                        "failed to inspect meta dir {}: {err}",
+                        paths.meta_dir.display()
+                    ),
+                ));
+            }
         }
-        let disk_content = fs::read_to_string(&paths.soul_path).map_err(|err| {
-            VibexError::storage(
-                "bot_soul_read_failed",
-                format!("failed to read SOUL.md: {err}"),
-            )
-        })?;
+        let Some(disk_content) = read_bounded_regular_utf8_file(
+            &paths.soul_path,
+            MAX_BOT_REGULAR_FILE_READ_BYTES,
+            "bot_soul_read_failed",
+        )?
+        else {
+            return Ok(None);
+        };
         let disk_sha256 = sha256_hex(disk_content.as_bytes());
         if disk_sha256 == db_sha256 {
             Ok(None)
@@ -660,6 +886,73 @@ mod tests {
         let err = atomic_write(&link_path, b"overwrite").expect_err("symlink target must fail");
         assert_eq!(err.code, "bot_atomic_write_symlink_rejected");
         assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_soul_drift_rejects_symlinks_non_regular_and_oversized_files() {
+        let root =
+            std::env::temp_dir().join(format!("vibex-bot-soul-sec-{}", uuid::Uuid::new_v4()));
+        let fs_mgr = BotHomeFs::new(root.clone());
+        let paths = fs_mgr
+            .ensure_bot_layout("soul-sec", "Soul Sec", "# Soul\n")
+            .unwrap();
+        let db_hash = sha256_hex(b"# Soul\n");
+
+        // Missing SOUL.md returns Ok(None).
+        fs::remove_file(&paths.soul_path).unwrap();
+        assert!(
+            fs_mgr
+                .detect_soul_drift(&paths, &db_hash)
+                .unwrap()
+                .is_none()
+        );
+
+        // Directory at SOUL.md (non-regular) must fail with bot_soul_read_failed.
+        fs::create_dir_all(&paths.soul_path).unwrap();
+        let dir_err = fs_mgr
+            .detect_soul_drift(&paths, &db_hash)
+            .expect_err("directory SOUL.md must be rejected");
+        assert_eq!(dir_err.code, "bot_soul_read_failed");
+        fs::remove_dir(&paths.soul_path).unwrap();
+
+        // Oversized SOUL.md (> 8 MiB) must fail without reading past the cap.
+        let oversized = fs::File::create(&paths.soul_path).unwrap();
+        oversized
+            .set_len(MAX_BOT_REGULAR_FILE_READ_BYTES + 1)
+            .unwrap();
+        drop(oversized);
+        let size_err = fs_mgr
+            .detect_soul_drift(&paths, &db_hash)
+            .expect_err("oversized SOUL.md must be rejected");
+        assert_eq!(size_err.code, "bot_soul_read_failed");
+        fs::remove_file(&paths.soul_path).unwrap();
+
+        // Symlinked SOUL.md and symlinked meta/ directory must be rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = root.join("outside-secret.txt");
+            fs::write(&outside, "SECRET_TOKEN").unwrap();
+            symlink(&outside, &paths.soul_path).unwrap();
+            let sym_err = fs_mgr
+                .detect_soul_drift(&paths, &db_hash)
+                .expect_err("symlink SOUL.md must be rejected");
+            assert_eq!(sym_err.code, "bot_soul_read_failed");
+            fs::remove_file(&paths.soul_path).unwrap();
+
+            let outside_dir = root.join("outside-meta");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("SOUL.md"), "EXTERNAL_SOUL").unwrap();
+            fs::remove_dir_all(&paths.meta_dir).unwrap();
+            symlink(&outside_dir, &paths.meta_dir).unwrap();
+            let meta_sym_err = fs_mgr
+                .detect_soul_drift(&paths, &db_hash)
+                .expect_err("symlink meta dir must be rejected");
+            assert_eq!(meta_sym_err.code, "bot_soul_read_failed");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

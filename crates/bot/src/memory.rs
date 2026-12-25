@@ -4,71 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read as _, Write};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Hard upper bound on any single Bot memory, topic, or journal file read.
-const MAX_BOT_MEMORY_READ_BYTES: u64 = 8 * 1024 * 1024;
-
-#[cfg(unix)]
-const fn unix_o_nofollow_flag() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        )
-    ))]
-    {
-        0x8000
-    }
-    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
-    {
-        0x0040_0000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        )),
-        not(all(target_os = "android", target_arch = "riscv64"))
-    ))]
-    {
-        0x20000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        0
-    }
-}
+const MAX_BOT_MEMORY_READ_BYTES: u64 = crate::home_fs::MAX_BOT_REGULAR_FILE_READ_BYTES;
 
 fn create_private_parent_dir(path: &Path, err_code: &'static str) -> VibexResult<()> {
     let Some(parent) = path.parent() else {
@@ -129,7 +70,9 @@ fn open_private_append_file(path: &Path, err_code: &'static str) -> VibexResult<
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(unix_o_nofollow_flag());
+        options
+            .mode(0o600)
+            .custom_flags(crate::home_fs::unix_o_nofollow_flag());
     }
 
     let file = options.open(path).map_err(|err| {
@@ -162,90 +105,15 @@ fn read_bounded_file(
     err_code: &'static str,
     allow_missing: bool,
 ) -> VibexResult<String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(VibexError::storage(
-                err_code,
-                format!("refusing to read symlink {}", path.display()),
-            ));
-        }
-        Ok(meta) if !meta.file_type().is_file() => {
-            return Err(VibexError::storage(
-                err_code,
-                format!("refusing to read non-regular file {}", path.display()),
-            ));
-        }
-        Ok(_) => {}
-        Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => {
-            return Ok(String::new());
-        }
-        Err(err) => {
-            return Err(VibexError::storage(
-                err_code,
-                format!("failed to inspect {}: {err}", path.display()),
-            ));
-        }
-    }
-
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
+    match crate::home_fs::read_bounded_regular_utf8_file(path, MAX_BOT_MEMORY_READ_BYTES, err_code)?
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(unix_o_nofollow_flag());
+        Some(content) => Ok(content),
+        None if allow_missing => Ok(String::new()),
+        None => Err(VibexError::storage(
+            err_code,
+            format!("file {} does not exist", path.display()),
+        )),
     }
-
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => {
-            return Ok(String::new());
-        }
-        Err(err) => {
-            return Err(VibexError::storage(
-                err_code,
-                format!("failed to read {}: {err}", path.display()),
-            ));
-        }
-    };
-
-    let metadata = file.metadata().map_err(|err| {
-        VibexError::storage(
-            err_code,
-            format!("failed to inspect {}: {err}", path.display()),
-        )
-    })?;
-    if !metadata.is_file() {
-        return Err(VibexError::storage(
-            err_code,
-            format!("refusing to read non-regular file {}", path.display()),
-        ));
-    }
-
-    let mut buf = Vec::new();
-    file.take(MAX_BOT_MEMORY_READ_BYTES.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|err| {
-            VibexError::storage(
-                err_code,
-                format!("failed to read {}: {err}", path.display()),
-            )
-        })?;
-    if buf.len() as u64 > MAX_BOT_MEMORY_READ_BYTES {
-        return Err(VibexError::storage(
-            err_code,
-            format!(
-                "file {} exceeds maximum readable size of {MAX_BOT_MEMORY_READ_BYTES} bytes",
-                path.display()
-            ),
-        ));
-    }
-
-    String::from_utf8(buf).map_err(|err| {
-        VibexError::storage(
-            err_code,
-            format!("file {} is not valid UTF-8: {err}", path.display()),
-        )
-    })
 }
 
 use vibex_core::{
@@ -962,10 +830,15 @@ fn write_journal_entries(path: &Path, entries: &[BotMemoryJournalEntry]) -> Vibe
 }
 
 fn list_topic_files(paths: &BotHomePaths) -> VibexResult<Vec<BotMemoryTopicSummary>> {
+    if !crate::home_fs::is_non_symlink_dir(&paths.home_dir)
+        || !crate::home_fs::is_non_symlink_dir(&paths.memory_dir)
+    {
+        return Ok(Vec::new());
+    }
     let mut topics = Vec::new();
     let mut seen_slugs = HashSet::new();
     for dir in [&paths.memory_topics_dir, &paths.memory_dir] {
-        if !dir.exists() {
+        if !crate::home_fs::is_non_symlink_dir(dir) {
             continue;
         }
         let entries = fs::read_dir(dir).map_err(|err| {

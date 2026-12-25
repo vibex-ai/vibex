@@ -48,6 +48,10 @@ const COPY_PROFILE_DIR: &str = "Default";
 /// Ceiling on localStorage entries one import reads, so a pathological store
 /// cannot turn an import into an out-of-memory event.
 const MAX_LOCAL_STORAGE_ENTRIES: usize = 200_000;
+/// Ceiling on `Local State` JSON size read during profile discovery (16 MiB).
+const MAX_LOCAL_STATE_BYTES: usize = 16 * 1024 * 1024;
+/// Ceiling on directory entries scanned when discovering browser profiles on disk.
+const MAX_PROFILE_SCAN_ENTRIES: usize = 1_024;
 
 /// One profile on the runtime host that can be imported from.
 #[derive(Debug, Clone)]
@@ -475,12 +479,60 @@ struct ProfileEntry {
     name: String,
 }
 
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+}
+
+fn read_bounded_regular_file_to_string(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+
+    let lstat = fs::symlink_metadata(path).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return None;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    let fstat = file.metadata().ok()?;
+    if !fstat.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return None;
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return None;
+    }
+    let capacity = (fstat.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut buf = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn profile_directories(root: &Path) -> Vec<ProfileEntry> {
+    if !is_non_symlink_dir(root) {
+        return Vec::new();
+    }
     let mut entries = profiles_from_local_state(root);
     if entries.is_empty() {
         entries = profiles_from_disk(root);
     }
-    entries.retain(|entry| root.join(&entry.dir).is_dir());
+    entries.retain(|entry| is_non_symlink_dir(&root.join(&entry.dir)));
     // A profile the browser has forgotten about is still readable, so a
     // directory with a cookie store that `Local State` does not list is added
     // rather than hidden.
@@ -493,7 +545,12 @@ fn profile_directories(root: &Path) -> Vec<ProfileEntry> {
 }
 
 fn profiles_from_local_state(root: &Path) -> Vec<ProfileEntry> {
-    let Ok(raw) = fs::read_to_string(root.join("Local State")) else {
+    if !is_non_symlink_dir(root) {
+        return Vec::new();
+    }
+    let Some(raw) =
+        read_bounded_regular_file_to_string(&root.join("Local State"), MAX_LOCAL_STATE_BYTES)
+    else {
         return Vec::new();
     };
     let Ok(state) = serde_json::from_str::<Value>(&raw) else {
@@ -556,12 +613,20 @@ fn profile_entry(info_cache: &serde_json::Map<String, Value>, dir: &str) -> Opti
 }
 
 fn profiles_from_disk(root: &Path) -> Vec<ProfileEntry> {
+    if !is_non_symlink_dir(root) {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
     let mut names: Vec<String> = entries
+        .take(MAX_PROFILE_SCAN_ENTRIES)
         .flatten()
-        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|kind| !kind.is_symlink() && kind.is_dir())
+        })
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| name == "Default" || name.starts_with("Profile "))
         .collect();
@@ -840,6 +905,94 @@ mod tests {
             );
             assert!(discovery::candidate_for(candidate.id).is_some());
         }
+    }
+
+    #[test]
+    fn local_state_and_profile_discovery_reject_symlinks_non_regular_and_oversized_inputs() {
+        let root = tempfile::tempdir().expect("temp dir");
+        fs::create_dir_all(root.path().join("Default")).expect("default dir");
+
+        // 1. Directory at `Local State` is non-regular and ignored.
+        let local_state_path = root.path().join("Local State");
+        fs::create_dir_all(&local_state_path).expect("dir local state");
+        assert!(profiles_from_local_state(root.path()).is_empty());
+        fs::remove_dir(&local_state_path).expect("remove dir local state");
+
+        // 2. Oversized `Local State` (> 16 MiB) is rejected without reading past the cap.
+        let oversized = fs::File::create(&local_state_path).expect("oversized local state");
+        oversized
+            .set_len((MAX_LOCAL_STATE_BYTES as u64) + 1)
+            .expect("set len");
+        drop(oversized);
+        assert!(profiles_from_local_state(root.path()).is_empty());
+        fs::remove_file(&local_state_path).expect("remove oversized");
+
+        // 3. Valid `Local State` works for regular profile directories and skips symlinked ones.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = tempfile::tempdir().expect("outside dir");
+            let outside_profile = outside.path().join("OutsideProfile");
+            fs::create_dir_all(&outside_profile).expect("outside profile");
+            symlink(&outside_profile, root.path().join("Profile 2")).expect("symlink profile");
+
+            let local_state_json = serde_json::json!({
+                "profile": {
+                    "profiles_order": ["Default", "Profile 2"],
+                    "info_cache": {
+                        "Default": { "name": "Work" },
+                        "Profile 2": { "name": "Escaped" }
+                    }
+                }
+            });
+            let outside_state = outside.path().join("outside-local-state.json");
+            fs::write(
+                &outside_state,
+                serde_json::to_vec(&local_state_json).unwrap(),
+            )
+            .expect("write outside state");
+
+            // Symlinked `Local State` must be rejected.
+            symlink(&outside_state, &local_state_path).expect("symlink local state");
+            assert!(profiles_from_local_state(root.path()).is_empty());
+            fs::remove_file(&local_state_path).expect("remove symlink local state");
+
+            // Real `Local State` parses, but `profile_directories` filters out symlinked `Profile 2`.
+            fs::write(
+                &local_state_path,
+                serde_json::to_vec(&local_state_json).unwrap(),
+            )
+            .expect("write real local state");
+            let discovered = profile_directories(root.path());
+            let dirs: Vec<&str> = discovered.iter().map(|e| e.dir.as_str()).collect();
+            assert_eq!(dirs, vec!["Default"]);
+            assert_eq!(discovered[0].name, "Work");
+
+            // `profiles_from_disk` also skips symlinked `Profile 2`.
+            let on_disk: Vec<String> = profiles_from_disk(root.path())
+                .into_iter()
+                .map(|e| e.dir)
+                .collect();
+            assert_eq!(on_disk, vec!["Default"]);
+
+            // Symlinked user-data root directory itself must be rejected everywhere.
+            let symlink_root = outside.path().join("linked-root");
+            symlink(root.path(), &symlink_root).expect("symlink root");
+            assert!(profiles_from_local_state(&symlink_root).is_empty());
+            assert!(profiles_from_disk(&symlink_root).is_empty());
+            assert!(profile_directories(&symlink_root).is_empty());
+        }
+    }
+
+    #[test]
+    fn profiles_from_disk_caps_scanned_directory_entries() {
+        let root = tempfile::tempdir().expect("temp dir");
+        for idx in 1..=(MAX_PROFILE_SCAN_ENTRIES + 40) {
+            fs::create_dir(root.path().join(format!("Profile {idx}"))).expect("create profile dir");
+        }
+        let discovered = profiles_from_disk(root.path());
+        assert_eq!(discovered.len(), MAX_PROFILE_SCAN_ENTRIES);
     }
 }
 

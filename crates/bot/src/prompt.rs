@@ -8,6 +8,7 @@
 //!   thread private note, open `BotItem`s, active workers, cross-session memory
 //!   deltas, and `FIRST_RUN_RULES` when First Look has not yet completed.
 
+use std::collections::HashSet;
 use std::fs;
 
 use vibex_core::{
@@ -17,8 +18,14 @@ use vibex_core::{
     VibexSessionId, unix_timestamp_ms,
 };
 
-use crate::home_fs::BotHomePaths;
+use crate::home_fs::{
+    BotHomePaths, MAX_BOT_REGULAR_FILE_READ_BYTES, is_non_symlink_dir,
+    read_bounded_regular_utf8_file,
+};
 use crate::memory::MemoryDelta;
+
+const MAX_PROMPT_TOPIC_NAMES: usize = 256;
+const MAX_PROMPT_TOPIC_SCAN_ENTRIES: usize = 4_096;
 
 /// Input context assembled by the runtime before dispatching a Bot turn.
 #[derive(Debug, Clone)]
@@ -305,8 +312,15 @@ fn build_volatile_suffix(ctx: &BotPromptContext<'_>, today_iso: &str) -> String 
         );
     }
 
-    if ctx.bot.memory_config.enabled {
-        if let Ok(raw) = fs::read_to_string(&ctx.paths.memory_md_path) {
+    if ctx.bot.memory_config.enabled
+        && is_non_symlink_dir(&ctx.paths.home_dir)
+        && is_non_symlink_dir(&ctx.paths.memory_dir)
+    {
+        if let Ok(Some(raw)) = read_bounded_regular_utf8_file(
+            &ctx.paths.memory_md_path,
+            MAX_BOT_REGULAR_FILE_READ_BYTES,
+            "bot_prompt_memory_read_failed",
+        ) {
             let filtered = filter_expired_memory_lines(&raw, today_iso);
             let clipped = clip_to_budget(&filtered, BOT_MEMORY_MAX_LINES, BOT_MEMORY_MAX_BYTES);
             if !clipped.trim().is_empty() {
@@ -325,9 +339,15 @@ fn build_volatile_suffix(ctx: &BotPromptContext<'_>, today_iso: &str) -> String 
             ));
         }
 
-        if ctx.bot.memory_config.thread_scoped_memory {
+        if ctx.bot.memory_config.thread_scoped_memory
+            && is_non_symlink_dir(&ctx.paths.memory_threads_dir)
+        {
             let thread_path = ctx.paths.thread_memory_path(ctx.session_id.as_str());
-            if let Ok(raw) = fs::read_to_string(thread_path) {
+            if let Ok(Some(raw)) = read_bounded_regular_utf8_file(
+                &thread_path,
+                MAX_BOT_REGULAR_FILE_READ_BYTES,
+                "bot_prompt_thread_memory_read_failed",
+            ) {
                 let filtered = filter_expired_memory_lines(&raw, today_iso);
                 let clipped = clip_to_budget(
                     &filtered,
@@ -474,21 +494,37 @@ fn clip_to_budget(text: &str, max_lines: usize, max_bytes: usize) -> String {
 }
 
 fn list_topic_names(paths: &BotHomePaths) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(&paths.memory_dir) else {
+    if !is_non_symlink_dir(&paths.home_dir) || !is_non_symlink_dir(&paths.memory_dir) {
         return Vec::new();
-    };
+    }
     let mut names = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+    let mut seen = HashSet::new();
+    for dir in [&paths.memory_topics_dir, &paths.memory_dir] {
+        if !is_non_symlink_dir(dir) {
             continue;
         }
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name.ends_with(".md")
-            && !name.eq_ignore_ascii_case("MEMORY.md")
-            && !name.eq_ignore_ascii_case("archive.md")
-        {
-            names.push(name.to_string());
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.take(MAX_PROMPT_TOPIC_SCAN_ENTRIES).flatten() {
+            if names.len() >= MAX_PROMPT_TOPIC_NAMES {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str()
+                && name.ends_with(".md")
+                && !name.eq_ignore_ascii_case("MEMORY.md")
+                && !name.eq_ignore_ascii_case("archive.md")
+                && seen.insert(name.to_ascii_lowercase())
+            {
+                names.push(name.to_string());
+            }
         }
     }
     names.sort();
@@ -803,6 +839,112 @@ mod tests {
             },
         );
         assert!(guide_prompt.stable.contains("`guide` (read-only)"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_volatile_suffix_and_list_topic_names_ignore_symlinks_and_oversized_memory() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("vibex-bot-prompt-sec-{}", uuid::Uuid::new_v4()));
+        let home_fs = BotHomeFs::new(root.clone());
+        let paths = home_fs
+            .ensure_bot_layout("prompt-sec", "Prompt Sec", "# Soul\n")
+            .unwrap();
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_secret = outside_dir.join("host-secret.md");
+        fs::write(&outside_secret, "HOST_SECRET_CONTENT_DO_NOT_INJECT").unwrap();
+
+        let sid = VibexSessionId::new();
+        let thread_path = paths.thread_memory_path(sid.as_str());
+
+        // Replace MEMORY.md and thread memory with symlinks; add symlinked + legitimate topics.
+        fs::remove_file(&paths.memory_md_path).unwrap();
+        symlink(&outside_secret, &paths.memory_md_path).unwrap();
+        symlink(&outside_secret, &thread_path).unwrap();
+        symlink(&outside_secret, paths.memory_topics_dir.join("leak.md")).unwrap();
+        symlink(&outside_secret, paths.memory_dir.join("root-leak.md")).unwrap();
+        fs::write(paths.memory_topics_dir.join("safe.md"), "# Safe\n").unwrap();
+
+        let bot = BotRecord {
+            id: BotId::new(),
+            slug: "prompt-sec".to_string(),
+            name: "Prompt Sec".to_string(),
+            description: "Prompt security test".to_string(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::Concise,
+            soul: "# Soul\n".to_string(),
+            soul_sha256: "abc".to_string(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::StandardEngineering,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::DelegateCodeWork,
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: None,
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            peer_link_preset: vibex_core::BotPeerLinkPreset::Off,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            archived_at_ms: None,
+        };
+
+        let ctx = BotPromptContext {
+            bot: &bot,
+            paths: &paths,
+            session_id: &sid,
+            open_items: &[],
+            active_workers: &[],
+            memory_deltas: &[],
+            allowed_project_labels: &[],
+            authorized_forge_repos: &[],
+            today_iso: Some("2026-12-26".to_string()),
+        };
+
+        let assembled = BotPromptBuilder::assemble(&ctx);
+        assert!(
+            !assembled
+                .volatile
+                .contains("HOST_SECRET_CONTENT_DO_NOT_INJECT"),
+            "symlinked MEMORY.md or thread memory must never be injected"
+        );
+        assert!(
+            !assembled.volatile.contains("leak.md") && !assembled.volatile.contains("root-leak.md"),
+            "symlinked topic files must not be listed"
+        );
+        assert!(
+            assembled.volatile.contains("safe.md"),
+            "legitimate topic file should be listed"
+        );
+        assert_eq!(list_topic_names(&paths), vec!["safe.md".to_string()]);
+
+        // Symlinked memory/topics and memory/threads directories must be skipped.
+        fs::remove_dir_all(&paths.memory_topics_dir).unwrap();
+        symlink(&outside_dir, &paths.memory_topics_dir).unwrap();
+        fs::remove_dir_all(&paths.memory_threads_dir).unwrap();
+        symlink(&outside_dir, &paths.memory_threads_dir).unwrap();
+        assert!(list_topic_names(&paths).is_empty());
+
+        // Oversized MEMORY.md (> 8 MiB) must be skipped without OOM.
+        fs::remove_file(&paths.memory_md_path).unwrap();
+        let oversized = fs::File::create(&paths.memory_md_path).unwrap();
+        oversized
+            .set_len(MAX_BOT_REGULAR_FILE_READ_BYTES + 1)
+            .unwrap();
+        drop(oversized);
+        let assembled_oversized = BotPromptBuilder::assemble(&ctx);
+        assert!(!assembled_oversized.volatile.contains("<vibex_bot_memory "));
 
         let _ = fs::remove_dir_all(&root);
     }

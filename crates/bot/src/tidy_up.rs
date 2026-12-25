@@ -8,7 +8,10 @@ use vibex_core::{
     BotTidyUpProposal, VibexError, VibexResult, unix_timestamp_ms,
 };
 
-use crate::home_fs::{BotHomePaths, atomic_write};
+use crate::home_fs::{
+    BotHomePaths, MAX_BOT_REGULAR_FILE_READ_BYTES, atomic_write, read_bounded_regular_utf8_file,
+    reject_symlink_or_non_dir_if_present,
+};
 use crate::redaction::redact_secrets;
 
 /// Hard host guardrails enforced on every tool-free overnight `Tidy-up` pass.
@@ -150,14 +153,16 @@ pub fn apply_validated_tidy_up(
     previous_content: String,
     plan: ValidatedTidyUpPlan,
 ) -> VibexResult<(BotTidyUpOutcome, BotMemoryJournalEntry)> {
-    atomic_write(&paths.memory_md_path, plan.sanitized_markdown.as_bytes())?;
+    reject_symlink_or_non_dir_if_present(&paths.home_dir, "bot_tidy_up_archive_read_failed")?;
+    reject_symlink_or_non_dir_if_present(&paths.memory_dir, "bot_tidy_up_archive_read_failed")?;
 
-    if !plan.archived_lines.is_empty() {
-        let mut archive_content = if paths.memory_archive_path.exists() {
-            std::fs::read_to_string(&paths.memory_archive_path).unwrap_or_default()
-        } else {
-            "# Archived Memory\n\n".to_string()
-        };
+    let archive_update = if !plan.archived_lines.is_empty() {
+        let mut archive_content = read_bounded_regular_utf8_file(
+            &paths.memory_archive_path,
+            MAX_BOT_REGULAR_FILE_READ_BYTES,
+            "bot_tidy_up_archive_read_failed",
+        )?
+        .unwrap_or_else(|| "# Archived Memory\n\n".to_string());
         archive_content.push_str(&format!(
             "\n## Overnight tidy-up ({})\n",
             unix_timestamp_ms()
@@ -166,6 +171,13 @@ pub fn apply_validated_tidy_up(
             archive_content.push_str(line);
             archive_content.push('\n');
         }
+        Some(archive_content)
+    } else {
+        None
+    };
+
+    atomic_write(&paths.memory_md_path, plan.sanitized_markdown.as_bytes())?;
+    if let Some(archive_content) = archive_update {
         atomic_write(&paths.memory_archive_path, archive_content.as_bytes())?;
     }
 
@@ -273,5 +285,81 @@ mod tests {
         assert_eq!(plan.archived_lines.len(), 1);
         assert!(plan.sanitized_markdown.contains("[REDACTED"));
         assert!(!plan.sanitized_markdown.contains("sk-proj-"));
+    }
+
+    #[test]
+    fn apply_validated_tidy_up_rejects_symlink_non_regular_and_oversized_archive() {
+        let root =
+            std::env::temp_dir().join(format!("vibex-bot-tidy-sec-{}", uuid::Uuid::new_v4()));
+        let home_fs = crate::home_fs::BotHomeFs::new(root.clone());
+        let paths = home_fs
+            .ensure_bot_layout("tidy-sec", "Tidy Sec", "# Soul\n")
+            .unwrap();
+        let initial_memory = "# Memory\n- Keep fact\n- Old fact\n";
+        std::fs::write(&paths.memory_md_path, initial_memory).unwrap();
+
+        let proposal = BotTidyUpProposal {
+            proposed_global_markdown: "# Memory\n- Keep fact\n".to_string(),
+            archived_lines: vec!["- Old fact".to_string()],
+            recategorized_count: 0,
+            note: None,
+        };
+        let plan = validate_tidy_up_proposal(initial_memory, &proposal).unwrap();
+        let bot_id = BotId::new();
+
+        // 1. Directory at archive.md must fail without mutating MEMORY.md.
+        std::fs::create_dir_all(&paths.memory_archive_path).unwrap();
+        let dir_err =
+            apply_validated_tidy_up(&bot_id, &paths, initial_memory.to_string(), plan.clone())
+                .expect_err("directory archive.md must fail");
+        assert_eq!(dir_err.code, "bot_tidy_up_archive_read_failed");
+        assert_eq!(
+            std::fs::read_to_string(&paths.memory_md_path).unwrap(),
+            initial_memory
+        );
+        std::fs::remove_dir(&paths.memory_archive_path).unwrap();
+
+        // 2. Oversized archive.md (> 8 MiB) must fail without OOM or mutating MEMORY.md.
+        let oversized = std::fs::File::create(&paths.memory_archive_path).unwrap();
+        oversized
+            .set_len(MAX_BOT_REGULAR_FILE_READ_BYTES + 1)
+            .unwrap();
+        drop(oversized);
+        let size_err =
+            apply_validated_tidy_up(&bot_id, &paths, initial_memory.to_string(), plan.clone())
+                .expect_err("oversized archive.md must fail");
+        assert_eq!(size_err.code, "bot_tidy_up_archive_read_failed");
+        std::fs::remove_file(&paths.memory_archive_path).unwrap();
+
+        // 3. Symlinked archive.md must fail without reading or overwriting the external target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = root.join("outside-target.txt");
+            std::fs::write(&outside, "DO_NOT_TOUCH").unwrap();
+            symlink(&outside, &paths.memory_archive_path).unwrap();
+            let sym_err =
+                apply_validated_tidy_up(&bot_id, &paths, initial_memory.to_string(), plan.clone())
+                    .expect_err("symlink archive.md must fail");
+            assert_eq!(sym_err.code, "bot_tidy_up_archive_read_failed");
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "DO_NOT_TOUCH");
+            assert_eq!(
+                std::fs::read_to_string(&paths.memory_md_path).unwrap(),
+                initial_memory
+            );
+            std::fs::remove_file(&paths.memory_archive_path).unwrap();
+        }
+
+        // 4. Missing archive.md initializes cleanly and writes archived lines.
+        let (outcome, _) =
+            apply_validated_tidy_up(&bot_id, &paths, initial_memory.to_string(), plan)
+                .expect("valid tidy-up must succeed");
+        assert_eq!(outcome.archived_count, 1);
+        let archive = std::fs::read_to_string(&paths.memory_archive_path).unwrap();
+        assert!(archive.starts_with("# Archived Memory\n\n"));
+        assert!(archive.contains("- Old fact"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
