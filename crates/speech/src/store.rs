@@ -11,17 +11,20 @@
 //!   HuggingFace / Handy / T3 Code caches or user-linked `.gguf` paths;
 //! - Deleting a linked model removes only the link and never touches the source.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
 use futures_util::StreamExt as _;
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use sha2::{Digest, Sha256};
 use tar::Archive;
+use tokio::io::AsyncWriteExt as _;
 
 use crate::catalog::{
     SILERO_VAD_ARTIFACT, SpeechModelCatalogEntry, TRANSCRIBE_ENGINE_VERSION,
@@ -86,6 +89,14 @@ impl SpeechModelStore {
                 let name = entry.file_name();
                 if name.to_string_lossy().contains(".staging-") {
                     let _ = fs::remove_dir_all(entry.path());
+                } else if entry.path().is_dir()
+                    && let Ok(sub_entries) = fs::read_dir(entry.path())
+                {
+                    for sub in sub_entries.flatten() {
+                        if sub.file_name().to_string_lossy().contains(".staging-") {
+                            let _ = fs::remove_dir_all(sub.path());
+                        }
+                    }
                 }
             }
         }
@@ -115,21 +126,36 @@ impl SpeechModelStore {
         }
 
         let artifact = current_host_runtime_artifact()?;
+        self.resolve_installed_runtime_for(
+            artifact.version,
+            artifact.target_key,
+            artifact.sha256,
+            artifact.library_filename,
+        )
+    }
+
+    fn resolve_installed_runtime_for(
+        &self,
+        version: &str,
+        target_key: &str,
+        expected_sha256: &str,
+        library_filename: &str,
+    ) -> Option<ResolvedRuntimePaths> {
         let target_dir = self
             .runtime_root_dir()
-            .join(format!("v{}", artifact.version))
-            .join(artifact.target_key);
+            .join(format!("v{version}"))
+            .join(target_key);
         let ready_path = target_dir.join(RUNTIME_READY_MARKER);
         let ready = fs::read_to_string(&ready_path).ok()?;
-        if ready.trim() != artifact.sha256 {
+        if ready.trim() != expected_sha256 {
             return None;
         }
-        let lib = find_transcribe_library_in_dir(&target_dir)?;
+        let lib = find_named_file_in_dir(&target_dir, library_filename)?;
         let artifact_dir = lib.parent().unwrap_or(&target_dir).to_path_buf();
         Some(ResolvedRuntimePaths {
             artifact_dir,
             library_path: lib,
-            version: artifact.version.to_string(),
+            version: version.to_string(),
         })
     }
 
@@ -226,7 +252,7 @@ impl SpeechModelStore {
     pub async fn ensure_runtime<F>(
         &self,
         cancel: &AtomicBool,
-        mut on_progress: F,
+        on_progress: F,
     ) -> SpeechResult<ResolvedRuntimePaths>
     where
         F: FnMut(u64, u64),
@@ -241,62 +267,120 @@ impl SpeechModelStore {
                 std::env::consts::ARCH
             ))
         })?;
-
-        let rt_root = self.runtime_root_dir();
-        fs::create_dir_all(&rt_root)
-            .map_err(|e| SpeechError::Storage(format!("failed to create runtime dir: {e}")))?;
-
-        let archive_path = rt_root.join(artifact.archive_name);
-        self.download_verified_file(
+        self.ensure_runtime_for_artifact(
+            artifact.target_key,
+            artifact.version,
+            artifact.archive_name,
+            artifact.library_filename,
             artifact.download_url,
-            &archive_path,
             artifact.size_bytes,
             artifact.sha256,
+            cancel,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_runtime_for_artifact<F>(
+        &self,
+        target_key: &str,
+        version: &str,
+        archive_name: &str,
+        library_filename: &str,
+        download_url: &str,
+        size_bytes: u64,
+        expected_sha256: &str,
+        cancel: &AtomicBool,
+        mut on_progress: F,
+    ) -> SpeechResult<ResolvedRuntimePaths>
+    where
+        F: FnMut(u64, u64),
+    {
+        let rt_root = self.runtime_root_dir();
+        let version_dir = rt_root.join(format!("v{version}"));
+        tokio::fs::create_dir_all(&version_dir)
+            .await
+            .map_err(|e| SpeechError::Storage(format!("failed to create version dir: {e}")))?;
+
+        let final_dir = version_dir.join(target_key);
+        let runtime_lock = destination_lock(&final_dir);
+        let _runtime_guard = runtime_lock.lock().await;
+
+        if cancel.load(Ordering::Acquire) {
+            return Err(SpeechError::Cancelled);
+        }
+        if let Some(existing) = self.resolve_installed_runtime_for(
+            version,
+            target_key,
+            expected_sha256,
+            library_filename,
+        ) {
+            on_progress(size_bytes, size_bytes);
+            return Ok(existing);
+        }
+
+        let archive_path = rt_root.join(archive_name);
+        self.download_verified_file(
+            download_url,
+            &archive_path,
+            size_bytes,
+            expected_sha256,
             cancel,
             &mut on_progress,
         )
         .await?;
 
-        let version_dir = rt_root.join(format!("v{}", artifact.version));
-        fs::create_dir_all(&version_dir)
-            .map_err(|e| SpeechError::Storage(format!("failed to create version dir: {e}")))?;
-        let final_dir = version_dir.join(artifact.target_key);
-        let staging_dir = version_dir.join(format!(
-            "{}.staging-{}",
-            artifact.target_key,
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&staging_dir);
-        fs::create_dir_all(&staging_dir)
+        let staging_dir = next_staging_dir(&version_dir, target_key);
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        tokio::fs::create_dir_all(&staging_dir)
+            .await
             .map_err(|e| SpeechError::Storage(format!("failed to create staging dir: {e}")))?;
 
-        let extract_result = extract_tar_gz_safely(&archive_path, &staging_dir);
-        let _ = fs::remove_file(&archive_path);
-        let _ = fs::remove_file(verified_marker_path(&archive_path));
+        let archive_for_extract = archive_path.clone();
+        let staging_for_extract = staging_dir.clone();
+        let extract_result = match tokio::task::spawn_blocking(move || {
+            extract_tar_gz_safely(&archive_for_extract, &staging_for_extract)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => Err(SpeechError::Storage(format!(
+                "runtime extraction task failed: {e}"
+            ))),
+        };
+        let _ = tokio::fs::remove_file(&archive_path).await;
+        let _ = tokio::fs::remove_file(verified_marker_path(&archive_path)).await;
         if let Err(err) = extract_result {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return Err(err);
         }
 
-        fs::write(staging_dir.join(RUNTIME_READY_MARKER), artifact.sha256).map_err(|e| {
-            let _ = fs::remove_dir_all(&staging_dir);
-            SpeechError::Storage(format!("failed to write runtime ready marker: {e}"))
-        })?;
-
-        if final_dir.exists() {
-            let _ = fs::remove_dir_all(&final_dir);
+        if let Err(err) =
+            tokio::fs::write(staging_dir.join(RUNTIME_READY_MARKER), expected_sha256).await
+        {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            return Err(SpeechError::Storage(format!(
+                "failed to write runtime ready marker: {err}"
+            )));
         }
-        fs::rename(&staging_dir, &final_dir).map_err(|e| {
-            let _ = fs::remove_dir_all(&staging_dir);
-            SpeechError::Storage(format!("failed to commit extracted runtime: {e}"))
-        })?;
 
-        self.resolve_installed_runtime().ok_or_else(|| {
-            SpeechError::Runtime(format!(
-                "extracted runtime archive did not contain {}",
-                artifact.library_filename
-            ))
-        })
+        if tokio::fs::try_exists(&final_dir).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_dir_all(&final_dir).await;
+        }
+        if let Err(err) = tokio::fs::rename(&staging_dir, &final_dir).await {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            return Err(SpeechError::Storage(format!(
+                "failed to commit extracted runtime: {err}"
+            )));
+        }
+
+        self.resolve_installed_runtime_for(version, target_key, expected_sha256, library_filename)
+            .ok_or_else(|| {
+                SpeechError::Runtime(format!(
+                    "extracted runtime archive did not contain {library_filename}"
+                ))
+            })
     }
 
     /// Ensures the 1.24 MB MIT-licensed Silero VAD v6.2 GGUF model is installed.
@@ -480,6 +564,50 @@ impl SpeechModelStore {
             .map_err(|e| SpeechError::Storage(format!("failed to write verified marker: {e}")))
     }
 
+    async fn is_file_verified_async(
+        &self,
+        path: &Path,
+        expected_size: u64,
+        expected_sha256: &str,
+    ) -> bool {
+        let Ok(meta) = tokio::fs::metadata(path).await else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() != expected_size {
+            return false;
+        }
+        let fingerprint = format_stat_fingerprint(&meta, expected_sha256);
+        if let Ok(cached) = tokio::fs::read_to_string(verified_marker_path(path)).await
+            && cached.trim() == fingerprint
+        {
+            return true;
+        }
+        let path_owned = path.to_path_buf();
+        let actual = tokio::task::spawn_blocking(move || sha256_file(&path_owned))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if let Some(actual) = actual
+            && actual.eq_ignore_ascii_case(expected_sha256)
+        {
+            let _ = self
+                .write_verified_marker_async(path, expected_sha256)
+                .await;
+            return true;
+        }
+        false
+    }
+
+    async fn write_verified_marker_async(&self, path: &Path, sha256: &str) -> SpeechResult<()> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| SpeechError::Storage(format!("failed to stat verified file: {e}")))?;
+        let fingerprint = format_stat_fingerprint(&meta, sha256);
+        tokio::fs::write(verified_marker_path(path), fingerprint)
+            .await
+            .map_err(|e| SpeechError::Storage(format!("failed to write verified marker: {e}")))
+    }
+
     async fn download_verified_file<F>(
         &self,
         url: &str,
@@ -493,9 +621,25 @@ impl SpeechModelStore {
         F: FnMut(u64, u64),
     {
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
+            tokio::fs::create_dir_all(parent)
+                .await
                 .map_err(|e| SpeechError::Storage(format!("failed to create directory: {e}")))?;
         }
+
+        let dest_lock = destination_lock(dest);
+        let _dest_guard = dest_lock.lock().await;
+
+        if cancel.load(Ordering::Acquire) {
+            return Err(SpeechError::Cancelled);
+        }
+        if self
+            .is_file_verified_async(dest, expected_size, expected_sha256)
+            .await
+        {
+            on_progress(expected_size, expected_size);
+            return Ok(());
+        }
+
         let part = part_path(dest);
         let client = reqwest::Client::builder()
             .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
@@ -504,19 +648,27 @@ impl SpeechModelStore {
             .map_err(|e| SpeechError::Download(format!("HTTP client init failed: {e}")))?;
 
         let mut no_progress_attempts = 0usize;
+        let mut best_written = 0u64;
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(SpeechError::Cancelled);
             }
-            let existing_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-            if existing_len > expected_size {
-                let _ = fs::remove_file(&part);
+            let existing_len = tokio::fs::metadata(&part)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if expected_size > 0 && existing_len > expected_size {
+                let _ = tokio::fs::remove_file(&part).await;
             }
-            let offset = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            let offset = tokio::fs::metadata(&part)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
             if offset == expected_size && expected_size > 0 {
                 // Already fully downloaded to `.part`; proceed straight to verification.
                 break;
             }
+            best_written = best_written.max(offset);
 
             let mut req = client.get(url);
             if offset > 0 {
@@ -538,8 +690,9 @@ impl SpeechModelStore {
             };
 
             let status = response.status();
-            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-                let _ = fs::remove_file(&part);
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
+                let _ = tokio::fs::remove_file(&part).await;
+                best_written = 0;
                 continue;
             }
             if !status.is_success() {
@@ -550,30 +703,80 @@ impl SpeechModelStore {
             }
 
             let resuming = offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
+            if resuming
+                && content_range_start(response.headers()).is_some_and(|start| start != offset)
+            {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(SpeechError::Download(format!(
+                    "download server resumed at unexpected range offset (expected {offset})"
+                )));
+            }
+
+            let mut written = if resuming { offset } else { 0 };
+            if expected_size > 0
+                && let Some(content_len) = response.content_length()
+                && written
+                    .checked_add(content_len)
+                    .is_none_or(|total| total > expected_size)
+            {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(SpeechError::Download(format!(
+                    "download content-length exceeds expected size (expected {expected_size} bytes, server announced {} bytes)",
+                    written.saturating_add(content_len)
+                )));
+            }
+
             let mut file = if resuming {
-                OpenOptions::new().create(true).append(true).open(&part)
+                tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&part)
+                    .await
             } else {
-                File::create(&part)
+                tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&part)
+                    .await
             }
             .map_err(|e| SpeechError::Storage(format!("failed to open partial file: {e}")))?;
 
-            let mut written = if resuming { offset } else { 0 };
-            let start_written = written;
             on_progress(written, expected_size);
 
             let mut stream = response.bytes_stream();
             let mut stream_err: Option<String> = None;
             while let Some(chunk_res) = stream.next().await {
                 if cancel.load(Ordering::Acquire) {
+                    let _ = file.flush().await;
+                    drop(file);
                     return Err(SpeechError::Cancelled);
                 }
                 match chunk_res {
                     Ok(chunk) => {
-                        file.write_all(&chunk).map_err(|e| {
+                        let next_written = written.checked_add(chunk.len() as u64);
+                        if expected_size > 0
+                            && next_written.is_none_or(|total| total > expected_size)
+                        {
+                            drop(file);
+                            let _ = tokio::fs::remove_file(&part).await;
+                            return Err(SpeechError::Download(format!(
+                                "download exceeded expected size (expected {expected_size} bytes, received {} bytes)",
+                                written.saturating_add(chunk.len() as u64)
+                            )));
+                        }
+                        file.write_all(&chunk).await.map_err(|e| {
                             SpeechError::Storage(format!("failed writing download chunk: {e}"))
                         })?;
-                        written = written.saturating_add(chunk.len() as u64);
-                        on_progress(written.min(expected_size), expected_size);
+                        written = next_written.unwrap_or(u64::MAX);
+                        on_progress(
+                            if expected_size > 0 {
+                                written.min(expected_size)
+                            } else {
+                                written
+                            },
+                            expected_size,
+                        );
                     }
                     Err(err) => {
                         stream_err = Some(err.to_string());
@@ -581,11 +784,19 @@ impl SpeechModelStore {
                     }
                 }
             }
-            let _ = file.flush();
+            file.flush()
+                .await
+                .map_err(|e| SpeechError::Storage(format!("failed flushing download file: {e}")))?;
+            if stream_err.is_none() && (expected_size == 0 || written >= expected_size) {
+                file.sync_all().await.map_err(|e| {
+                    SpeechError::Storage(format!("failed syncing download file: {e}"))
+                })?;
+            }
             drop(file);
 
             if let Some(err) = stream_err {
-                if written > start_written {
+                if written > best_written {
+                    best_written = written;
                     no_progress_attempts = 0;
                 } else {
                     no_progress_attempts += 1;
@@ -600,7 +811,8 @@ impl SpeechModelStore {
             }
 
             if written < expected_size {
-                if written > start_written {
+                if written > best_written {
+                    best_written = written;
                     no_progress_attempts = 0;
                     continue;
                 }
@@ -619,9 +831,12 @@ impl SpeechModelStore {
             return Err(SpeechError::Cancelled);
         }
 
-        let actual_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let actual_len = tokio::fs::metadata(&part)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
         if actual_len != expected_size {
-            let _ = fs::remove_file(&part);
+            let _ = tokio::fs::remove_file(&part).await;
             return Err(SpeechError::Verification(format!(
                 "downloaded size mismatch (expected {expected_size} bytes, got {actual_len} bytes)"
             )));
@@ -632,21 +847,62 @@ impl SpeechModelStore {
             .await
             .map_err(|e| SpeechError::Verification(format!("SHA-256 task failed: {e}")))??;
         if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
-            let _ = fs::remove_file(&part);
+            let _ = tokio::fs::remove_file(&part).await;
             return Err(SpeechError::Verification(format!(
                 "downloaded SHA-256 mismatch (expected {expected_sha256}, got {actual_sha})"
             )));
         }
 
         #[cfg(windows)]
-        let _ = fs::remove_file(dest);
-        fs::rename(&part, dest)
+        let _ = tokio::fs::remove_file(dest).await;
+        tokio::fs::rename(&part, dest)
+            .await
             .map_err(|e| SpeechError::Storage(format!("failed to commit downloaded file: {e}")))?;
-        let _ = fs::remove_file(source_marker_path(dest));
-        self.write_verified_marker(dest, expected_sha256)?;
+        let _ = tokio::fs::remove_file(source_marker_path(dest)).await;
+        self.write_verified_marker_async(dest, expected_sha256)
+            .await?;
         on_progress(expected_size, expected_size);
         Ok(())
     }
+}
+
+fn normalize_lock_key(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = fs::canonicalize(parent)
+    {
+        return canonical_parent.join(file_name);
+    }
+    path.to_path_buf()
+}
+
+fn destination_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let key = normalize_lock_key(path);
+    let mut map = LOCKS
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    map.retain(|_, weak| weak.strong_count() > 0);
+    lock
+}
+
+fn next_staging_dir(version_dir: &Path, target_key: &str) -> PathBuf {
+    static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    version_dir.join(format!("{target_key}.staging-{}-{seq}", std::process::id()))
+}
+
+fn content_range_start(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers.get(CONTENT_RANGE)?.to_str().ok()?;
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (start, _) = rest.split_once('-')?;
+    start.trim().parse().ok()
 }
 
 fn part_path(dest: &Path) -> PathBuf {
@@ -758,9 +1014,6 @@ fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> SpeechResult<(
 
 /// Recursively locates `libtranscribe.{so,dylib}` / `transcribe.dll` under `dir`.
 pub fn find_transcribe_library_in_dir(dir: &Path) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
-    }
     let expected = current_host_runtime_artifact()
         .map(|a| a.library_filename)
         .unwrap_or(if cfg!(target_os = "macos") {
@@ -770,6 +1023,13 @@ pub fn find_transcribe_library_in_dir(dir: &Path) -> Option<PathBuf> {
         } else {
             "libtranscribe.so"
         });
+    find_named_file_in_dir(dir, expected)
+}
+
+fn find_named_file_in_dir(dir: &Path, expected_filename: &str) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
 
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
@@ -782,7 +1042,7 @@ pub fn find_transcribe_library_in_dir(dir: &Path) -> Option<PathBuf> {
                 && path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n == expected)
+                    .is_some_and(|n| n == expected_filename)
             {
                 return Some(path);
             }
@@ -869,7 +1129,54 @@ fn discover_external_cache_candidates(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::TcpListener;
+
     use super::*;
+
+    fn sha256_bytes(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = socket.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16 * 1024 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn build_test_runtime_tar_gz(library_rel_path: &str, library_bytes: &[u8]) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(library_bytes.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, library_rel_path, library_bytes)
+            .unwrap();
+        let encoder = builder.into_inner().unwrap();
+        encoder.finish().unwrap()
+    }
 
     #[test]
     fn link_local_model_and_delete_preserves_original_source_file() {
@@ -891,5 +1198,394 @@ mod tests {
         // Removing the link must NOT delete the original user file.
         fs::remove_file(&dest).unwrap();
         assert!(src_file.exists());
+    }
+
+    #[tokio::test]
+    async fn download_rejects_oversized_chunked_stream_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chunks_sent = Arc::new(AtomicUsize::new(0));
+        let chunks_sent_server = Arc::clone(&chunks_sent);
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _req = read_http_request(&mut socket).await;
+            let header =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            socket.write_all(header.as_bytes()).await.unwrap();
+
+            // Expected size is 1024 bytes; send 1024 bytes then attempt 64 extra 1 KiB chunks.
+            let chunk = vec![b'A'; 512];
+            for _ in 0..66 {
+                let frame = format!("{:x}\r\n", chunk.len());
+                if socket.write_all(frame.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+                chunks_sent_server.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path().join("home"));
+        let dest = store.model_path("oversized-chunked.gguf");
+        let expected_payload = vec![b'A'; 1024];
+        let expected_sha = sha256_bytes(&expected_payload);
+        let cancel = AtomicBool::new(false);
+
+        let err = store
+            .download_verified_file(
+                &format!("http://{addr}/model.gguf"),
+                &dest,
+                expected_payload.len() as u64,
+                &expected_sha,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .await
+            .expect_err("oversized stream must fail immediately");
+
+        match err {
+            SpeechError::Download(msg) => {
+                assert!(
+                    msg.contains("exceeded expected size"),
+                    "unexpected download error: {msg}"
+                );
+            }
+            other => panic!("expected SpeechError::Download, got {other:?}"),
+        }
+        assert!(!dest.exists(), "destination must not exist after abort");
+        assert!(
+            !part_path(&dest).exists(),
+            ".part file must be removed after oversized abort"
+        );
+        assert!(
+            chunks_sent.load(Ordering::SeqCst) < 20,
+            "client should abort promptly instead of draining oversized stream (sent {} chunks)",
+            chunks_sent.load(Ordering::SeqCst)
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn download_rejects_oversized_content_length_upfront() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _req = read_http_request(&mut socket).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&vec![b'B'; 4096]).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path().join("home"));
+        let dest = store.model_path("oversized-cl.gguf");
+        let expected_payload = vec![b'B'; 1024];
+        let expected_sha = sha256_bytes(&expected_payload);
+        let cancel = AtomicBool::new(false);
+
+        let err = store
+            .download_verified_file(
+                &format!("http://{addr}/model.gguf"),
+                &dest,
+                expected_payload.len() as u64,
+                &expected_sha,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .await
+            .expect_err("oversized content-length must fail upfront");
+
+        assert!(matches!(err, SpeechError::Download(_)));
+        assert!(!dest.exists());
+        assert!(!part_path(&dest).exists());
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn download_rejects_oversized_206_resume_stream_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _req = read_http_request(&mut socket).await;
+            // Client already has 512 bytes and expects 1024 total; server sends 206 with 1024 more bytes (1536 total).
+            let header = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 512-1535/1536\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(header.as_bytes()).await;
+            let chunk = vec![b'C'; 1024];
+            let frame = format!("{:x}\r\n", chunk.len());
+            let _ = socket.write_all(frame.as_bytes()).await;
+            let _ = socket.write_all(&chunk).await;
+            let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path().join("home"));
+        let dest = store.model_path("oversized-206.gguf");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(part_path(&dest), vec![b'C'; 512]).unwrap();
+
+        let expected_payload = vec![b'C'; 1024];
+        let expected_sha = sha256_bytes(&expected_payload);
+        let cancel = AtomicBool::new(false);
+
+        let err = store
+            .download_verified_file(
+                &format!("http://{addr}/model.gguf"),
+                &dest,
+                expected_payload.len() as u64,
+                &expected_sha,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .await
+            .expect_err("oversized 206 resume stream must fail immediately");
+
+        assert!(matches!(err, SpeechError::Download(_)));
+        assert!(!dest.exists());
+        assert!(!part_path(&dest).exists());
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn download_truncates_part_and_resets_written_when_resume_returns_200_ok() {
+        let payload: Vec<u8> = (0u32..2048).map(|i| (i % 251) as u8).collect();
+        let digest = sha256_bytes(&payload);
+        let payload_server = payload.clone();
+        let saw_range = Arc::new(AtomicBool::new(false));
+        let saw_range_server = Arc::clone(&saw_range);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            if req.to_ascii_lowercase().contains("range: bytes=512-") {
+                saw_range_server.store(true, Ordering::SeqCst);
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_server.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&payload_server).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path().join("home"));
+        let dest = store.model_path("resume-200.gguf");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        // Pre-populate stale `.part` bytes; server will ignore Range and reply 200 OK.
+        fs::write(part_path(&dest), vec![0xAAu8; 512]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut progress_points = Vec::new();
+        store
+            .download_verified_file(
+                &format!("http://{addr}/model.gguf"),
+                &dest,
+                payload.len() as u64,
+                &digest,
+                &cancel,
+                &mut |done, total| progress_points.push((done, total)),
+            )
+            .await
+            .unwrap();
+
+        assert!(saw_range.load(Ordering::SeqCst));
+        assert_eq!(progress_points.first().copied(), Some((0, 2048)));
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert!(!part_path(&dest).exists());
+        let _ = server.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_download_verified_file_calls_serialize_cleanly() {
+        let payload: Vec<u8> = (0u32..8192).map(|i| ((i * 31) % 256) as u8).collect();
+        let digest = sha256_bytes(&payload);
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let request_count_server = Arc::clone(&request_count);
+        let payload_server = Arc::new(payload.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                request_count_server.fetch_add(1, Ordering::SeqCst);
+                let payload = Arc::clone(&payload_server);
+                tokio::spawn(async move {
+                    let _req = read_http_request(&mut socket).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    if socket.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for chunk in payload.chunks(1024) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        let url = format!("http://{addr}/concurrent.gguf");
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let store = SpeechModelStore::new(&home_dir);
+            let url = url.clone();
+            let digest = digest.clone();
+            let barrier = Arc::clone(&barrier);
+            let expected_len = payload.len() as u64;
+            tasks.push(tokio::spawn(async move {
+                let dest = store.model_path("concurrent.gguf");
+                let cancel = AtomicBool::new(false);
+                barrier.wait().await;
+                store
+                    .download_verified_file(
+                        &url,
+                        &dest,
+                        expected_len,
+                        &digest,
+                        &cancel,
+                        &mut |_, _| {},
+                    )
+                    .await
+            }));
+        }
+
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        let store = SpeechModelStore::new(&home_dir);
+        let dest = store.model_path("concurrent.gguf");
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert!(store.is_file_verified(&dest, payload.len() as u64, &digest));
+        assert!(!part_path(&dest).exists());
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            1,
+            "concurrent callers for the same destination should serialize and share one download"
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_ensure_runtime_calls_serialize_and_use_unique_staging_dirs() {
+        let lib_bytes = b"fake-transcribe-native-library-payload";
+        let archive = build_test_runtime_tar_gz("nested/libtranscribe_test.so", lib_bytes);
+        let archive_sha = sha256_bytes(&archive);
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let request_count_server = Arc::clone(&request_count);
+        let archive_server = Arc::new(archive.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                request_count_server.fetch_add(1, Ordering::SeqCst);
+                let archive = Arc::clone(&archive_server);
+                tokio::spawn(async move {
+                    let _req = read_http_request(&mut socket).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        archive.len()
+                    );
+                    if socket.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for chunk in archive.chunks(64) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(8)).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        let url = format!("http://{addr}/runtime.tar.gz");
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+
+        // Verify staging dir names are unique even within the same process.
+        let s1 = next_staging_dir(tmp.path(), "linux-x86_64");
+        let s2 = next_staging_dir(tmp.path(), "linux-x86_64");
+        assert_ne!(s1, s2);
+
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let store = SpeechModelStore::new(&home_dir);
+            let url = url.clone();
+            let archive_sha = archive_sha.clone();
+            let barrier = Arc::clone(&barrier);
+            let archive_len = archive.len() as u64;
+            tasks.push(tokio::spawn(async move {
+                let cancel = AtomicBool::new(false);
+                barrier.wait().await;
+                store
+                    .ensure_runtime_for_artifact(
+                        "test-target",
+                        "0.6.0-test",
+                        "runtime-test.tar.gz",
+                        "libtranscribe_test.so",
+                        &url,
+                        archive_len,
+                        &archive_sha,
+                        &cancel,
+                        |_, _| {},
+                    )
+                    .await
+            }));
+        }
+
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.unwrap().unwrap());
+        }
+
+        let first = &results[0];
+        assert!(results.iter().all(|r| r == first));
+        assert_eq!(fs::read(&first.library_path).unwrap(), lib_bytes);
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            1,
+            "concurrent ensure_runtime calls should serialize and download/extract once"
+        );
+
+        let version_dir = SpeechModelStore::new(&home_dir)
+            .runtime_root_dir()
+            .join("v0.6.0-test");
+        for entry in fs::read_dir(&version_dir).unwrap().flatten() {
+            assert!(
+                !entry.file_name().to_string_lossy().contains(".staging-"),
+                "stale staging directory left behind: {}",
+                entry.path().display()
+            );
+        }
+        server.abort();
     }
 }

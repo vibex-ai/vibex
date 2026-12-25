@@ -26,8 +26,16 @@ const WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const WORKER_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(90);
 const WORKER_VAD_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[cfg(windows)]
-const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+fn spawn_worker_command(mut cmd: Command) -> std::io::Result<Child> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let tokio_handle = tokio::runtime::Handle::try_current().ok();
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(cmd.as_std_mut());
+        cmd.spawn()
+    })
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -264,27 +272,36 @@ impl SpeechWorkerClient {
                 std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vibex-desktop"))
             });
 
-        let mut cmd = Command::new(&exe);
+        Self::spawn_and_load_with_exe(
+            &exe,
+            model_id,
+            artifact_dir,
+            library_path,
+            model_path,
+            vad_path,
+            acceleration,
+        )
+        .await
+    }
+
+    async fn spawn_and_load_with_exe(
+        exe: &Path,
+        model_id: String,
+        artifact_dir: &Path,
+        library_path: &Path,
+        model_path: &Path,
+        vad_path: Option<&Path>,
+        acceleration: SpeechAcceleration,
+    ) -> SpeechResult<Self> {
+        let mut cmd = Command::new(exe);
+        vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
         cmd.arg(SPEECH_WORKER_ARG)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
-        #[cfg(target_os = "linux")]
-        #[allow(unsafe_code)]
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = spawn_worker_command(cmd).map_err(|e| {
             SpeechError::Runtime(format!(
                 "failed to spawn speech worker `{}`: {e}",
                 exe.display()
@@ -495,5 +512,83 @@ mod tests {
         let samples = vec![-32768i16, -1234, 0, 567, 32767];
         let b64 = encode_pcm_i16_b64(&samples);
         assert_eq!(decode_pcm_i16_b64(&b64).unwrap(), samples);
+    }
+
+    #[test]
+    fn worker_spawn_uses_core_pdeathsig_spawner_thread() {
+        let source = include_str!("worker.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        assert!(production.contains("spawn_on_parent_death_signal_thread"));
+        assert!(production.contains("attach_parent_death_signal"));
+        assert!(!production.contains("PR_SET_PDEATHSIG"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speech_worker_survives_transient_caller_thread_exit() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-speech-worker.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"op":"load"'*)
+      printf '{"status":"loaded","backend_used":"mock","vad_loaded":false,"load_ms":1}\n'
+      ;;
+    *'"op":"transcribe"'*)
+      printf '{"status":"transcript","text":"worker-alive","detected_language":"en","duration_ms":1,"speech_detected":true}\n'
+      ;;
+    *)
+      printf '{"status":"ok"}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let artifact_dir = dir.path().to_path_buf();
+        let lib_path = dir.path().join("libtranscribe.so");
+        let model_path = dir.path().join("model.gguf");
+        let exe_path = script.clone();
+
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let caller_thread = std::thread::spawn(move || {
+            let res = handle.block_on(SpeechWorkerClient::spawn_and_load_with_exe(
+                &exe_path,
+                "mock-model".to_string(),
+                &artifact_dir,
+                &lib_path,
+                &model_path,
+                None,
+                SpeechAcceleration::Cpu,
+            ));
+            let _ = tx.send(res);
+        });
+
+        let mut client = rx.await.unwrap().unwrap();
+        // Wait until the transient OS thread that called spawn_and_load has fully exited.
+        tokio::task::spawn_blocking(move || caller_thread.join().unwrap())
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            client.child.try_wait().unwrap().is_none(),
+            "speech worker exited prematurely after transient caller thread exited"
+        );
+
+        let transcript = client
+            .transcribe(&[0i16; 160], Some("en"), false)
+            .await
+            .expect("speech worker should remain responsive after caller thread exit");
+        assert_eq!(transcript.text, "worker-alive");
+
+        client.kill_now().await;
     }
 }

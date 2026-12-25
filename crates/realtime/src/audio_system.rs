@@ -392,18 +392,22 @@ fn probe_playback_command() -> Option<AudioCommandSpec> {
 
 fn build_audio_command(spec: &AudioCommandSpec) -> Command {
     let mut cmd = Command::new(&spec.program);
+    vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
     cmd.args(&spec.args)
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    #[cfg(target_os = "linux")]
-    unsafe {
-        // Ensure child audio processes terminate immediately if Vibex crashes.
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
-    }
     cmd
+}
+
+fn spawn_audio_command(mut cmd: Command) -> std::io::Result<Child> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let tokio_handle = tokio::runtime::Handle::try_current().ok();
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(cmd.as_std_mut());
+        cmd.spawn()
+    })
 }
 
 struct ActivePlaybackProcess {
@@ -491,7 +495,7 @@ impl SystemAudioBackend {
         };
         let mut cmd = build_audio_command(spec);
         cmd.stdin(Stdio::piped()).stdout(Stdio::null());
-        let mut child = cmd.spawn().map_err(|err| {
+        let mut child = spawn_audio_command(cmd).map_err(|err| {
             let reason = format!(
                 "failed to start audio playback ({}): {err}",
                 spec.backend_label
@@ -541,7 +545,7 @@ impl AudioBackend for SystemAudioBackend {
             loop {
                 let mut cmd = build_audio_command(&spec);
                 cmd.stdin(Stdio::null()).stdout(Stdio::piped());
-                let mut child = match cmd.spawn() {
+                let mut child = match spawn_audio_command(cmd) {
                     Ok(child) => child,
                     Err(err) => {
                         attempt += 1;
@@ -887,6 +891,140 @@ mod tests {
         );
 
         drop(rx);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_spawn_uses_core_pdeathsig_spawner_thread() {
+        let source = include_str!("audio_system.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        assert!(production.contains("spawn_on_parent_death_signal_thread"));
+        assert!(production.contains("attach_parent_death_signal"));
+        assert!(!production.contains("libc::prctl"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audio_children_survive_transient_caller_thread_exit() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-audio-pdeathsig-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink_file = dir.join("played.raw");
+
+        let play_script = dir.join("fake-play.sh");
+        std::fs::write(
+            &play_script,
+            format!("#!/bin/sh\ncat > '{}'\n", sink_file.display()),
+        )
+        .unwrap();
+        let cap_script = dir.join("fake-capture.sh");
+        std::fs::write(
+            &cap_script,
+            "#!/bin/sh\npython3 -c 'import sys,time; sys.stdout.buffer.write(bytes([0x07,0x00])*320); sys.stdout.buffer.flush(); time.sleep(0.25); sys.stdout.buffer.write(bytes([0x08,0x00])*320); sys.stdout.buffer.flush(); time.sleep(5)'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&play_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&cap_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cap_spec = AudioCommandSpec::new(&cap_script, Vec::new(), "fake-cap");
+        let play_spec = AudioCommandSpec::new(&play_script, Vec::new(), "fake-play");
+
+        // 1. Playback child spawned via SystemAudioBackend on a transient OS thread survives exit.
+        let handle = tokio::runtime::Handle::current();
+        let (play_tx, play_rx) = tokio::sync::oneshot::channel();
+        let play_spec_clone = play_spec.clone();
+        let cap_spec_clone = cap_spec.clone();
+        let play_thread = std::thread::spawn(move || {
+            let mut backend =
+                SystemAudioBackend::with_commands(Some(cap_spec_clone), Some(play_spec_clone));
+            let res = handle.block_on(async {
+                backend.play_24k(PlaybackKey(1), vec![100i16; 120]).await?;
+                Ok::<_, RealtimeError>(backend)
+            });
+            let _ = play_tx.send(res);
+        });
+        let mut backend = play_rx.await.unwrap().unwrap();
+        tokio::task::spawn_blocking(move || play_thread.join().unwrap())
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let pid_before = backend
+            .playback_proc
+            .as_ref()
+            .expect("playback child active")
+            .child
+            .id();
+        assert!(
+            backend
+                .playback_proc
+                .as_mut()
+                .expect("playback child active")
+                .child
+                .try_wait()
+                .unwrap()
+                .is_none(),
+            "playback child exited prematurely after transient caller thread exited"
+        );
+
+        backend
+            .play_24k(PlaybackKey(2), vec![200i16; 120])
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .playback_proc
+                .as_ref()
+                .expect("playback child active")
+                .child
+                .id(),
+            pid_before,
+            "playback child should stay alive without respawning after caller thread exit"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        backend.flush_playback().await.unwrap();
+        assert_eq!(std::fs::read(&sink_file).unwrap().len(), (120 + 120) * 2);
+
+        // 2. Capture child spawned via spawn_audio_command on a transient OS thread survives exit.
+        let handle = tokio::runtime::Handle::current();
+        let (cap_tx, cap_rx) = tokio::sync::oneshot::channel();
+        let cap_thread = std::thread::spawn(move || {
+            let res = handle.block_on(async {
+                let mut cmd = build_audio_command(&cap_spec);
+                cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+                spawn_audio_command(cmd)
+            });
+            let _ = cap_tx.send(res);
+        });
+        let mut cap_child = cap_rx.await.unwrap().unwrap();
+        tokio::task::spawn_blocking(move || cap_thread.join().unwrap())
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            cap_child.try_wait().unwrap().is_none(),
+            "capture child exited prematurely after transient caller thread exited"
+        );
+
+        let mut stdout = cap_child.stdout.take().unwrap();
+        let mut buf = vec![0u8; CAPTURE_CHUNK_BYTES * 2];
+        tokio::time::timeout(Duration::from_secs(3), stdout.read_exact(&mut buf))
+            .await
+            .expect("capture child should keep streaming after caller thread exit")
+            .unwrap();
+        assert_eq!(&buf[..2], &[0x07, 0x00]);
+        assert_eq!(
+            &buf[CAPTURE_CHUNK_BYTES..CAPTURE_CHUNK_BYTES + 2],
+            &[0x08, 0x00]
+        );
+
+        let _ = cap_child.kill().await;
         drop(backend);
         let _ = std::fs::remove_dir_all(&dir);
     }
