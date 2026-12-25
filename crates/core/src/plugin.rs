@@ -53,6 +53,35 @@ pub const PLUGIN_MAX_RELEASE_NOTES_CHARS: usize = 4_000;
 pub const PLUGIN_MAX_AGENT_TOOL_NAME_CHARS: usize = 64;
 pub const PLUGIN_THEME_MAX_DECORATIONS: usize = 8;
 pub const PLUGIN_THEME_MAX_SVG_BYTES: usize = 256 * 1024;
+/// Current `nsh` JS runtime version embedded in Vibex Desktop.
+pub const CURRENT_NSH_RUNTIME_VERSION: &str = "0.11.0";
+
+/// Returns `true` when a plugin's optional `nshRuntimeVersion` declaration is
+/// compatible with `current_nsh_version`.
+///
+/// For `0.y.z` runtimes, the minor series (`y`) must match exactly and the
+/// required patch must not exceed the host's patch (`0.11.x` only accepts
+/// `0.11.<=x`), preventing silent breakage across `0.11 -> 0.12` upgrades.
+/// For `>= 1.0.0`, the major version must match and `required <= current`.
+pub fn is_nsh_runtime_version_compatible(
+    required: Option<&str>,
+    current_nsh_version: &str,
+) -> bool {
+    let Some(raw) = required.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Ok(req) = Version::parse(raw) else {
+        return false;
+    };
+    let Ok(cur) = Version::parse(current_nsh_version.trim()) else {
+        return true;
+    };
+    if cur.major == 0 {
+        req.major == 0 && req.minor == cur.minor && req.patch <= cur.patch
+    } else {
+        req.major == cur.major && req <= cur
+    }
+}
 
 /// Whitelisted desktop UI icon slots that theme plugins may override with
 /// static, sanitized SVG icons.
@@ -599,8 +628,79 @@ pub struct PluginMcpServerContribution {
     pub args: Vec<String>,
     #[serde(default)]
     pub url: Option<String>,
+    /// Optional environment variable templates for stdio MCP servers. Supports
+    /// `${secret:<settingKey>}`, `${setting:<settingKey>}`, and
+    /// `${oauth:access_token}` placeholders resolved exclusively on the host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Optional HTTP header templates for HTTP/SSE MCP servers. Supports
+    /// `${secret:<settingKey>}`, `${setting:<settingKey>}`, and
+    /// `${oauth:access_token}` placeholders resolved exclusively on the host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub expose_to_agents_by_default: bool,
+}
+
+/// Declarative OAuth 2.0 / PKCE authorization metadata for connector plugins.
+///
+/// Tokens are exchanged and stored strictly inside the host Keychain and are
+/// never returned in plaintext to the plugin QuickJS sandbox; plugins consume
+/// them through `${oauth:access_token}` in host-proxied `vibex.http.request`
+/// headers or contributed MCP servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginOAuthContribution {
+    pub provider_name: String,
+    pub authorize_url: String,
+    pub token_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_setting: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_setting: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_client_id: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub pkce: bool,
+    /// Client authentication style when exchanging at `tokenUrl`: `"body"`
+    /// (default, OAuth 2.0 form parameters) or `"basic"` (HTTP Basic Auth,
+    /// required by providers such as Notion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_auth_method: Option<String>,
+    /// Extra query parameters appended to `authorizeUrl` (e.g. `owner=user`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_authorize_params: BTreeMap<String, String>,
+}
+
+/// Non-secret OAuth connection summary exposed to Config Center and
+/// `vibex.auth.status` (never contains plaintext access or refresh tokens).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginOAuthStatus {
+    pub connected: bool,
+    pub provider_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// One declarative hook rule loaded from a plugin's `contributes.hooks` JSON
+/// descriptor (`hooks/*.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHookRule {
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toast_message: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -639,6 +739,8 @@ pub struct PluginContributes {
     pub hooks: Vec<String>,
     #[serde(default)]
     pub agent_tools: Vec<PluginAgentToolContribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<PluginOAuthContribution>,
     #[serde(default)]
     pub settings_schema: Option<Value>,
 }
@@ -1103,6 +1205,82 @@ impl PluginManifest {
                     ));
                 }
             }
+            for (k, v) in server.env.iter().chain(server.headers.iter()) {
+                if k.trim().is_empty()
+                    || k.chars().any(char::is_control)
+                    || v.chars().any(char::is_control)
+                {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_mcp_header_invalid",
+                        Some("contributes.mcpServers"),
+                        format!(
+                            "MCP server `{}` contains an empty or control-character env/header entry",
+                            server.id
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut declared_commands = BTreeSet::new();
+        for cmd in &self.contributes.commands {
+            if cmd.id.trim().is_empty() || cmd.title.trim().is_empty() {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_command_invalid",
+                    Some("contributes.commands"),
+                    "contributed command must declare non-empty id and title",
+                ));
+            } else {
+                declared_commands.insert(cmd.id.trim().to_owned());
+            }
+        }
+        for menu in &self.contributes.menus {
+            if menu.location.trim().is_empty() || menu.command.trim().is_empty() {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_menu_invalid",
+                    Some("contributes.menus"),
+                    "contributed menu item must declare non-empty location and command",
+                ));
+            } else if !declared_commands.is_empty()
+                && !declared_commands.contains(menu.command.trim())
+            {
+                findings.push(PluginCheckFinding::warning(
+                    "plugin_manifest_menu_command_unknown",
+                    Some("contributes.menus"),
+                    format!(
+                        "menu entry references undeclared command `{}`",
+                        menu.command
+                    ),
+                ));
+            }
+        }
+        if let Some(oauth) = &self.contributes.oauth {
+            if oauth.provider_name.trim().is_empty() {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_oauth_invalid",
+                    Some("contributes.oauth"),
+                    "contributes.oauth.providerName must be non-empty",
+                ));
+            }
+            if !is_valid_plugin_public_https_url(&oauth.authorize_url)
+                || !is_valid_plugin_public_https_url(&oauth.token_url)
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_url_rejected",
+                    Some("contributes.oauth"),
+                    "contributes.oauth authorizeUrl and tokenUrl must be public https:// URLs",
+                ));
+            }
+            if let Some(method) = oauth.token_auth_method.as_deref()
+                && !matches!(method.trim(), "body" | "basic")
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_oauth_invalid",
+                    Some("contributes.oauth"),
+                    format!(
+                        "unsupported contributes.oauth.tokenAuthMethod `{method}` (expected `body` or `basic`)"
+                    ),
+                ));
+            }
         }
         for tool in &self.contributes.agent_tools {
             let valid_tool_name = !tool.name.is_empty()
@@ -1428,6 +1606,8 @@ pub struct PluginDetailResponse {
     pub readme_locales: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screenshots: Vec<PluginResolvedScreenshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_status: Option<PluginOAuthStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1523,6 +1703,8 @@ pub struct PluginMarketEntry {
 pub struct PluginMarketVersionInfo {
     pub version: String,
     pub min_vibex_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nsh_runtime_version: Option<String>,
     pub download_url: String,
     pub sha256: String,
     pub size_bytes: u64,

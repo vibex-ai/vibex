@@ -62,26 +62,38 @@ pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
     "vibex.agent.activeSession",
     "vibex.agent.usageSnapshot",
     "vibex.agent.helperAi.complete",
+    "vibex.agent.sendMessage",
+    "vibex.agent.postCard",
+    "vibex.agent.subscribeTimeline",
+    "vibex.agent.tools.respond",
     "vibex.bot.activeSession",
     "vibex.bot.usageSnapshot",
     "vibex.bot.helperAi.complete",
+    "vibex.bot.sendMessage",
+    "vibex.bot.postCard",
+    "vibex.bot.subscribeTimeline",
     // UI
     "vibex.ui.toast",
     "vibex.ui.openSlot",
     "vibex.ui.closeSlot",
     "vibex.ui.openWindow",
     "vibex.ui.setStatusBadge",
+    "vibex.ui.registerCommand",
     // Theme
     "vibex.theme.current",
     "vibex.theme.applyPreview",
     "vibex.theme.clearPreview",
     "vibex.theme.registerRuntimeVariant",
-    // Storage & Secrets
+    // Storage, Secrets, Host-Signed HTTP & OAuth
     "vibex.storage.kv.get",
     "vibex.storage.kv.set",
     "vibex.storage.kv.delete",
     "vibex.storage.kv.list",
     "vibex.secrets.has",
+    "vibex.http.request",
+    "vibex.auth.status",
+    "vibex.auth.connect",
+    "vibex.auth.disconnect",
     // MCP
     "vibex.mcp.status",
     "vibex.mcp.listOwnTools",
@@ -230,24 +242,41 @@ impl EffectivePluginGrants {
             for method in [
                 "vibex.agent.activeSession",
                 "vibex.agent.usageSnapshot",
+                "vibex.agent.subscribeTimeline",
                 "vibex.bot.activeSession",
                 "vibex.bot.usageSnapshot",
+                "vibex.bot.subscribeTimeline",
             ] {
                 allowed_host_rpcs.insert(method.to_owned());
             }
         }
-        if has_key("agent.helper_ai") {
+        if has_key("agent.send") && ceiling.allow_agent_send {
+            for method in [
+                "vibex.agent.sendMessage",
+                "vibex.agent.postCard",
+                "vibex.bot.sendMessage",
+                "vibex.bot.postCard",
+            ] {
+                allowed_host_rpcs.insert(method.to_owned());
+            }
+        }
+        if has_key("agent.helper_ai") && ceiling.allow_helper_ai {
             allowed_host_rpcs.insert("vibex.agent.helperAi.complete".to_owned());
             allowed_host_rpcs.insert("vibex.bot.helperAi.complete".to_owned());
+        }
+        if !manifest.contributes.agent_tools.is_empty() {
+            allowed_host_rpcs.insert("vibex.agent.tools.respond".to_owned());
         }
         if has_key("notifications") {
             allowed_host_rpcs.insert("vibex.ui.toast".to_owned());
             allowed_host_rpcs.insert("vibex.ui.setStatusBadge".to_owned());
         }
         if !manifest.contributes.views.is_empty() {
-            // A plugin may ask the host to open or close its own declared slots.
+            // A plugin may ask the host to open/close its own declared slots
+            // or dynamically register commands for the command palette.
             allowed_host_rpcs.insert("vibex.ui.openSlot".to_owned());
             allowed_host_rpcs.insert("vibex.ui.closeSlot".to_owned());
+            allowed_host_rpcs.insert("vibex.ui.registerCommand".to_owned());
         }
         let max_windows = manifest
             .capabilities
@@ -282,6 +311,13 @@ impl EffectivePluginGrants {
         let declares_settings = manifest.contributes.settings_schema.is_some();
         if declares_settings || has_key("storage") {
             allowed_host_rpcs.insert("vibex.secrets.has".to_owned());
+        }
+        if manifest.contributes.oauth.is_some() {
+            allowed_host_rpcs.insert("vibex.auth.status".to_owned());
+            allowed_host_rpcs.insert("vibex.auth.connect".to_owned());
+            allowed_host_rpcs.insert("vibex.auth.disconnect".to_owned());
+        } else if declares_settings {
+            allowed_host_rpcs.insert("vibex.auth.status".to_owned());
         }
         let has_own_mcp_servers = !manifest.contributes.mcp_servers.is_empty();
         if has_own_mcp_servers {
@@ -329,6 +365,9 @@ impl EffectivePluginGrants {
                     path_prefixes: prefixes,
                 });
             }
+        }
+        if !allowed_http_hosts.is_empty() || !allowed_http_rules.is_empty() {
+            allowed_host_rpcs.insert("vibex.http.request".to_owned());
         }
 
         let mut allowed_sockets = Vec::new();

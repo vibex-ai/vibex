@@ -225,7 +225,8 @@ pub use storage::{StorageCleanupKind, StorageCleanupReport};
 pub use timeline_display_settings::TimelineDisplaySettingsBridge;
 pub use usage::AgentUsageService;
 pub use vibex_use::{
-    LOCAL_AUTHORITY, VibexUseService, fingerprint_of, runtime_option_ref, selection_fingerprint,
+    LOCAL_AUTHORITY, PluginAgentToolRuntime, VibexUseService, fingerprint_of, runtime_option_ref,
+    selection_fingerprint,
 };
 pub use worktree::{WorktreeCoordinator, WorktreeCreateContext};
 

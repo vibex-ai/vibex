@@ -15546,6 +15546,9 @@ enum CommandPaletteEntry {
     /// whether it can run right now. The row dispatches its own Action, so
     /// confirming it only has to dismiss the palette.
     Action(&'static str, bool),
+    /// A command contributed by an enabled Vibex plugin (`contributes.commands`
+    /// or `vibex.ui.registerCommand`).
+    PluginCommand(crate::plugin_slots::PluginCommandItem),
 }
 
 /// One Agent the palette can hand over to the Config Center.
@@ -19893,6 +19896,72 @@ impl VibexWorkbench {
 
     pub(crate) fn plugin_backend(&self) -> Option<Arc<BackendFacade>> {
         self.backend.clone().map(Arc::new)
+    }
+
+    /// Submits a rate-limited, attributed message from an enabled plugin into
+    /// the active (or targeted) Agent/Bot session via `vibex.agent.sendMessage`.
+    pub(crate) fn submit_plugin_agent_message(
+        &mut self,
+        plugin_name: &str,
+        text: String,
+        target_session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_id = target_session_id
+            .as_deref()
+            .and_then(|id| self.registered_session(id).map(|s| s.id.clone()))
+            .or_else(|| self.view_session_id.clone());
+        let Some(session_id) = session_id else {
+            window.push_notification(
+                (
+                    NotificationType::Warning,
+                    locale::text(
+                        "Open an Agent session before sending a message from a plugin",
+                        "请先打开一个 Agent 会话，再由插件发送消息",
+                        "請先開啟一個 Agent 會話，再由外掛傳送訊息",
+                    )
+                    .to_string(),
+                ),
+                cx,
+            );
+            return;
+        };
+        let Some(selection) = self.view_runtime_selection() else {
+            window.push_notification(
+                (
+                    NotificationType::Warning,
+                    locale::text(
+                        "Agent runtime selection is not ready yet",
+                        "Agent 运行时配置尚未就绪",
+                        "Agent 執行環境設定尚未就緒",
+                    )
+                    .to_string(),
+                ),
+                cx,
+            );
+            return;
+        };
+        let attributed_text = format!("[Plugin: {plugin_name}]\n\n{}", text.trim());
+        self.composer_queue_serial = self.composer_queue_serial.saturating_add(1).max(1);
+        let message = ComposerQueueMessage {
+            id: self.composer_queue_serial,
+            session_id,
+            desired_runtime: selection,
+            text: attributed_text,
+            attachments: Vec::new(),
+            command_invocation: None,
+            scheduled_at_ms: None,
+            mentions: Vec::new(),
+            dispatch_key: mint_composer_queue_dispatch_key(),
+        };
+        self.dispatch_composer_message(
+            message,
+            ComposerQueueDispatchBehavior::ExplicitSend,
+            window,
+            cx,
+        );
+        self.composer_queue_changed();
     }
 
     pub(crate) fn plugin_tokio_handle(&self, cx: &App) -> Option<tokio::runtime::Handle> {
@@ -32207,6 +32276,11 @@ impl VibexWorkbench {
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = None;
         self.runtime = Some(runtime.clone());
+        runtime
+            .vibex_use()
+            .attach_plugin_tools(self.plugin_slots.host.tool_bridge.clone());
+        self.plugin_slots
+            .set_home_dir(Some(runtime.config().home_dir.clone()));
         {
             let peer_pool = self.runtime_pool.peer_pool();
             let rt_weak = Arc::downgrade(&runtime);
@@ -32227,6 +32301,10 @@ impl VibexWorkbench {
         self.start_sidebar_organization_bridge(&runtime, cx);
         self.start_session_group_presentation_bridge(&runtime, cx);
         let facade = Arc::new(NativeBackend::new(runtime.clone())).facade();
+        self.plugin_slots.host.tool_bridge.set_runtime_handles(
+            Some(Arc::new(facade.clone())),
+            self.plugin_tokio_handle(cx),
+        );
         self.shared_workflow = Some(AgentFileGitController::from_facade(&facade));
         self.shared_terminal = Some(TerminalWorkflowController::new(
             facade.terminal().clone(),
@@ -37946,6 +38024,10 @@ impl VibexWorkbench {
                 && self.local_attached.is_none()
             {
                 let facade = Arc::new(NativeBackend::new(runtime.clone())).facade();
+                self.plugin_slots.host.tool_bridge.set_runtime_handles(
+                    Some(Arc::new(facade.clone())),
+                    self.plugin_tokio_handle(cx),
+                );
                 self.management_view
                     .update(cx, |management, cx| management.set_runtime(runtime, cx));
                 self.forge_hub_view
@@ -74841,6 +74923,16 @@ impl VibexWorkbench {
                 }
             }
             Some(CommandPaletteEntry::Action(_, false)) => {}
+            Some(CommandPaletteEntry::PluginCommand(cmd)) => {
+                self.close_command_palette(window, cx);
+                self.dispatch_plugin_command(
+                    &cmd.plugin_id,
+                    &cmd.command_id,
+                    serde_json::json!({ "source": "command_palette" }),
+                    window,
+                    cx,
+                );
+            }
             None => self.close_command_palette(window, cx),
         }
     }
@@ -117222,6 +117314,10 @@ impl VibexWorkbench {
                     .child(name),
             );
         }
+        let plugin_status_widgets = self.plugin_slots.render_status_bar_plugin_widgets(cx);
+        if !plugin_status_widgets.is_empty() {
+            leading = leading.children(plugin_status_widgets);
+        }
         let mut trailing = h_flex()
             .flex_none()
             .items_center()
@@ -121997,6 +122093,26 @@ impl VibexWorkbench {
                     entries: actions,
                 });
             }
+
+            let needle = query.trim().to_ascii_lowercase();
+            let plugin_commands: Vec<CommandPaletteEntry> = self
+                .plugin_slots
+                .all_enabled_commands()
+                .into_iter()
+                .filter(|cmd| {
+                    needle.is_empty()
+                        || cmd.title.to_ascii_lowercase().contains(&needle)
+                        || cmd.plugin_name.to_ascii_lowercase().contains(&needle)
+                        || cmd.command_id.to_ascii_lowercase().contains(&needle)
+                })
+                .map(CommandPaletteEntry::PluginCommand)
+                .collect();
+            if !plugin_commands.is_empty() {
+                sections.push(CommandPaletteSection {
+                    heading: locale::text("Plugins", "插件命令", "外掛命令").into(),
+                    entries: plugin_commands,
+                });
+            }
         }
 
         sections
@@ -122067,7 +122183,9 @@ impl VibexWorkbench {
                     Some(CommandPaletteEntry::Session(_)) => GlobalSearchScope::Sessions,
                     Some(CommandPaletteEntry::Agent(_)) => GlobalSearchScope::Agents,
                     Some(CommandPaletteEntry::Setting(_)) => GlobalSearchScope::Settings,
-                    Some(CommandPaletteEntry::Action(..)) | None => GlobalSearchScope::Actions,
+                    Some(CommandPaletteEntry::Action(..))
+                    | Some(CommandPaletteEntry::PluginCommand(..))
+                    | None => GlobalSearchScope::Actions,
                 };
                 let entries = section
                     .entries
@@ -122147,6 +122265,15 @@ impl VibexWorkbench {
                                 enabled,
                             }
                         }
+                        CommandPaletteEntry::PluginCommand(cmd) => GlobalSearchEntry::Action {
+                            section_index,
+                            row_index,
+                            action_id: format!("plugin:{}:{}", cmd.plugin_id.as_str(), cmd.command_id),
+                            label: format!("{} · {}", cmd.plugin_name, cmd.title),
+                            icon_kind: "puzzle".to_string(),
+                            shortcut: cmd.shortcut,
+                            enabled: true,
+                        },
                     })
                     .collect();
 

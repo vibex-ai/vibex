@@ -603,8 +603,21 @@ pub fn reload_user_and_plugin_themes(
     home: &std::path::Path,
     plugin_themes: Vec<vibex_ui::PluginThemeRegistration>,
 ) -> vibex_ui::ThemeCatalogReloadSummary {
+    let safe_mode = crate::is_safe_mode();
+    let plugin_themes = if safe_mode {
+        crate::plugin_theme_visuals::replace_all_visuals(
+            crate::plugin_theme_visuals::ThemeVisualsRegistry::default(),
+        );
+        Vec::new()
+    } else {
+        plugin_themes
+    };
     let directory = vibex_ui::theme_directory(home);
-    let (user_themes, errors) = vibex_ui::load_directory(&directory);
+    let (user_themes, errors) = if safe_mode {
+        (Vec::new(), Vec::new())
+    } else {
+        vibex_ui::load_directory(&directory)
+    };
     for (path, error) in &errors {
         tracing::warn!(
             code = error.stable_code(),

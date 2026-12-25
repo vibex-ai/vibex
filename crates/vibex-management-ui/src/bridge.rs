@@ -2445,6 +2445,12 @@ pub enum ManagementCommand {
         setting_key: String,
         plaintext_value: Option<String>,
     },
+    ConnectPluginOAuth {
+        plugin_id: String,
+    },
+    DisconnectPluginOAuth {
+        plugin_id: String,
+    },
     SetPluginPermissions {
         plugin_id: String,
         grants: BTreeMap<String, bool>,

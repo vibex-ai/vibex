@@ -82,6 +82,27 @@ pub const DEFAULT_HEIGHT: u32 = 780;
 pub const MIN_WIDTH: u32 = 360;
 pub const MIN_HEIGHT: u32 = 620;
 
+static SAFE_MODE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enables emergency safe mode (`--safe-mode` / `VIBEX_SAFE_MODE=1`), which
+/// skips loading third-party plugin themes, visual effects, `nsh(js)` views,
+/// and dev watchers while keeping Config Center available for recovery.
+pub fn enable_safe_mode() {
+    SAFE_MODE_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Returns `true` when Vibex Desktop was launched in `--safe-mode` (or with
+/// `VIBEX_SAFE_MODE=1` / `true`).
+pub fn is_safe_mode() -> bool {
+    if SAFE_MODE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    std::env::var("VIBEX_SAFE_MODE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 /// The user-visible name of the application for one release channel.
 ///
 /// Windows labels a taskbar button with the window title, and this desktop

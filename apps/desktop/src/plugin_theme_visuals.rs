@@ -279,7 +279,11 @@ pub fn collect_visuals_for_optional_source(
 /// Atomically swaps the desktop's active Theme Pack v2 visuals registry.
 pub fn replace_all_visuals(next: ThemeVisualsRegistry) {
     let mut guard = registry().write().unwrap_or_else(|e| e.into_inner());
-    *guard = next;
+    *guard = if crate::is_safe_mode() {
+        ThemeVisualsRegistry::default()
+    } else {
+        next
+    };
 }
 
 /// Serves dynamic sanitized SVG icon/decoration assets registered by enabled

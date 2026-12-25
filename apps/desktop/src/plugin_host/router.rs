@@ -23,7 +23,10 @@ use vibex_core::{
     HelperTarget, PluginDetailRequest, PluginId, PluginManifest, PluginSlotKind, WorkspaceId,
 };
 
+use super::agent_tools::PendingAgentToolCalls;
 use super::diagnostics::{PluginDiagnosticLevel, PluginDiagnosticsRegistry};
+use super::http_proxy::execute_plugin_http_request;
+use super::oauth::run_plugin_oauth_connect;
 use super::sandbox::{
     ALL_VIBEX_HOST_METHODS, EffectivePluginGrants, PLUGIN_WORKSPACE_FILE_MAX_BYTES,
     inspect_plugin_outbound_url, resolve_confined_workspace_path,
@@ -32,6 +35,8 @@ use super::sandbox::{
 const MAX_KV_KEYS_PER_PLUGIN: usize = 500;
 const MAX_KV_BYTES_PER_PLUGIN: usize = 1024 * 1024;
 const THEME_PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(500);
+const AGENT_SEND_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const AGENT_SEND_MAX_CHARS: usize = 8_000;
 
 /// Active desktop workspace metadata projected into plugin RPCs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +149,29 @@ pub enum PluginUiHostAction {
         ascii_host: String,
         request: OpenUrlRequest,
     },
+    AgentSendMessage {
+        plugin_id: PluginId,
+        plugin_name: String,
+        text: String,
+        session_id: Option<String>,
+    },
+    AgentPostCard {
+        plugin_id: PluginId,
+        plugin_name: String,
+        title: String,
+        markdown: String,
+        tone: String,
+    },
+    SubscribeTimeline {
+        plugin_id: PluginId,
+        view_id: String,
+        subscribe: bool,
+    },
+    RegisterCommand {
+        plugin_id: PluginId,
+        command_id: String,
+        title: String,
+    },
 }
 
 /// Namespaced, bounded JSON KV storage strictly isolated per `plugin_id`.
@@ -249,7 +277,10 @@ pub struct PluginHostContext {
     pub kv_store: Arc<PluginKvStore>,
     pub diagnostics: PluginDiagnosticsRegistry,
     pub ui_tx: Option<UnboundedSender<PluginUiHostAction>>,
+    pub home_dir: Option<PathBuf>,
+    pub pending_tool_calls: Option<Arc<PendingAgentToolCalls>>,
     theme_last_preview: Mutex<Option<Instant>>,
+    agent_last_send: Mutex<Option<Instant>>,
 }
 
 impl PluginHostContext {
@@ -281,7 +312,10 @@ impl PluginHostContext {
             kv_store,
             diagnostics,
             ui_tx,
+            home_dir: None,
+            pending_tool_calls: None,
             theme_last_preview: Mutex::new(None),
+            agent_last_send: Mutex::new(None),
         }
     }
 
@@ -302,6 +336,24 @@ impl PluginHostContext {
         {
             return Err(
                 "permission/plugin_theme_rate_limited: theme preview is capped at 2 updates/sec"
+                    .to_owned(),
+            );
+        }
+        *guard = Some(now);
+        Ok(())
+    }
+
+    fn check_agent_send_rate_limit(&self) -> Result<(), String> {
+        let mut guard = self
+            .agent_last_send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(prev) = *guard
+            && now.duration_since(prev) < AGENT_SEND_MIN_INTERVAL
+        {
+            return Err(
+                "permission/plugin_agent_rate_limited: agent session writes are capped at 1/sec"
                     .to_owned(),
             );
         }
@@ -940,6 +992,119 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 serde_json::to_value(res).map_err(|e| e.to_string())
             });
         }
+        "vibex.agent.sendMessage" | "vibex.bot.sendMessage" => {
+            if let Err(err) = ctx.check_agent_send_rate_limit() {
+                call.reject(err);
+                return;
+            }
+            let Some(text) = call
+                .data()
+                .get("text")
+                .or_else(|| call.data().get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(AGENT_SEND_MAX_CHARS).collect::<String>())
+            else {
+                call.reject("validation/missing_text: non-empty `text` string is required");
+                return;
+            };
+            let session_id = call
+                .data()
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            ctx.emit_ui_action(PluginUiHostAction::AgentSendMessage {
+                plugin_id: ctx.plugin_id.clone(),
+                plugin_name: ctx.manifest.name.clone(),
+                text,
+                session_id,
+            });
+            call.resolve(json!({ "ok": true }));
+        }
+        "vibex.agent.postCard" | "vibex.bot.postCard" => {
+            if let Err(err) = ctx.check_agent_send_rate_limit() {
+                call.reject(err);
+                return;
+            }
+            let title = call
+                .data()
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&ctx.manifest.name)
+                .chars()
+                .take(120)
+                .collect::<String>();
+            let Some(markdown) = call
+                .data()
+                .get("markdown")
+                .or_else(|| call.data().get("body"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(AGENT_SEND_MAX_CHARS).collect::<String>())
+            else {
+                call.reject("validation/missing_markdown: non-empty `markdown` string is required");
+                return;
+            };
+            let tone = call
+                .data()
+                .get("tone")
+                .and_then(Value::as_str)
+                .unwrap_or("info")
+                .to_owned();
+            ctx.emit_ui_action(PluginUiHostAction::AgentPostCard {
+                plugin_id: ctx.plugin_id.clone(),
+                plugin_name: ctx.manifest.name.clone(),
+                title,
+                markdown,
+                tone,
+            });
+            call.resolve(json!({ "ok": true }));
+        }
+        "vibex.agent.subscribeTimeline" | "vibex.bot.subscribeTimeline" => {
+            let subscribe = call
+                .data()
+                .get("subscribe")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            ctx.emit_ui_action(PluginUiHostAction::SubscribeTimeline {
+                plugin_id: ctx.plugin_id.clone(),
+                view_id: ctx.view_id.clone(),
+                subscribe,
+            });
+            call.resolve(json!({ "subscribed": subscribe }));
+        }
+        "vibex.agent.tools.respond" => {
+            let Some(call_id) = call
+                .data()
+                .get("callId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                call.reject("validation/missing_call_id: `callId` string is required");
+                return;
+            };
+            let ok = call.data().get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let outcome = if ok {
+                Ok(call.data().get("result").cloned().unwrap_or(Value::Null))
+            } else {
+                Err(call
+                    .data()
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("plugin agent tool returned an error")
+                    .to_owned())
+            };
+            let matched = ctx
+                .pending_tool_calls
+                .as_ref()
+                .is_some_and(|pending| pending.resolve(call_id, outcome));
+            call.resolve(json!({ "matched": matched }));
+        }
 
         // -------------------------------------------------------------------
         // vibex.ui.*
@@ -1072,6 +1237,36 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 title,
                 width,
                 height,
+            });
+            call.resolve(json!({ "ok": true }));
+        }
+        "vibex.ui.registerCommand" => {
+            let Some(command_id) = call
+                .data()
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+                .map(str::to_owned)
+            else {
+                call.reject("validation/missing_command_id: non-empty `id` string is required");
+                return;
+            };
+            let Some(title) = call
+                .data()
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(80).collect::<String>())
+            else {
+                call.reject("validation/missing_command_title: non-empty `title` string is required");
+                return;
+            };
+            ctx.emit_ui_action(PluginUiHostAction::RegisterCommand {
+                plugin_id: ctx.plugin_id.clone(),
+                command_id,
+                title,
             });
             call.resolve(json!({ "ok": true }));
         }
@@ -1292,6 +1487,94 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 })
                 .collect();
             call.resolve(json!({ "tools": tools }));
+        }
+
+        // -------------------------------------------------------------------
+        // vibex.http.request (host-signed, secret-injected HTTP proxy)
+        // -------------------------------------------------------------------
+        "vibex.http.request" => {
+            let Some(handle) = ctx.tokio_handle.clone() else {
+                call.reject("capability/runtime_unavailable: async runtime handle is unavailable");
+                return;
+            };
+            let home_dir = ctx.home_dir.clone();
+            let plugin_id = ctx.plugin_id.clone();
+            let grants = ctx.grants.clone();
+            let params = call.data().clone();
+            handle.spawn(async move {
+                match execute_plugin_http_request(home_dir.as_deref(), &plugin_id, &grants, &params)
+                    .await
+                {
+                    Ok(value) => call.resolve(value),
+                    Err(err) => call.reject(err),
+                }
+            });
+        }
+
+        // -------------------------------------------------------------------
+        // vibex.auth.* (plugin-level OAuth 2.0 / PKCE hosted exclusively in Rust)
+        // -------------------------------------------------------------------
+        "vibex.auth.status" => {
+            let Some(home) = ctx.home_dir.as_deref() else {
+                call.resolve(json!({
+                    "connected": false,
+                    "providerName": ctx
+                        .manifest
+                        .contributes
+                        .oauth
+                        .as_ref()
+                        .map(|o| o.provider_name.as_str())
+                        .unwrap_or(&ctx.manifest.name),
+                    "accountLabel": Value::Null,
+                    "expiresAtMs": Value::Null,
+                    "scopes": [],
+                }));
+                return;
+            };
+            let svc = vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
+            match svc.plugin_oauth_status(&ctx.plugin_id) {
+                Ok(status) => match serde_json::to_value(status) {
+                    Ok(val) => call.resolve(val),
+                    Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                },
+                Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
+            }
+        }
+        "vibex.auth.connect" => {
+            let Some(oauth) = ctx.manifest.contributes.oauth.clone() else {
+                call.reject(
+                    "validation/oauth_not_declared: plugin does not declare `contributes.oauth`",
+                );
+                return;
+            };
+            let (Some(home), Some(handle)) = (ctx.home_dir.clone(), ctx.tokio_handle.clone()) else {
+                call.reject("capability/runtime_unavailable: local OAuth host is unavailable");
+                return;
+            };
+            let plugin_id = ctx.plugin_id.clone();
+            handle.spawn(async move {
+                match run_plugin_oauth_connect(&home, &plugin_id, &oauth).await {
+                    Ok(status) => match serde_json::to_value(status) {
+                        Ok(val) => call.resolve(val),
+                        Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                    },
+                    Err(err) => call.reject(err),
+                }
+            });
+        }
+        "vibex.auth.disconnect" => {
+            let Some(home) = ctx.home_dir.as_deref() else {
+                call.reject("capability/runtime_unavailable: local OAuth host is unavailable");
+                return;
+            };
+            let svc = vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
+            match svc.clear_plugin_oauth_tokens(&ctx.plugin_id) {
+                Ok(status) => match serde_json::to_value(status) {
+                    Ok(val) => call.resolve(val),
+                    Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                },
+                Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
+            }
         }
         _ => {
             call.reject(format!(

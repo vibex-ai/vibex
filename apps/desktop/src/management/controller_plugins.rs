@@ -349,6 +349,14 @@ impl ManagementCenter {
                 self.run_save_plugin_secret(plugin_id, setting_key, plaintext_value, cx);
                 None
             }
+            ManagementCommand::ConnectPluginOAuth { plugin_id } => {
+                self.run_connect_plugin_oauth(plugin_id, cx);
+                None
+            }
+            ManagementCommand::DisconnectPluginOAuth { plugin_id } => {
+                self.run_disconnect_plugin_oauth(plugin_id, cx);
+                None
+            }
             ManagementCommand::SetPluginPermissions { plugin_id, grants } => {
                 self.run_set_plugin_permissions(plugin_id, grants, cx);
                 None
@@ -1447,6 +1455,125 @@ impl ManagementCenter {
                                 "Secret updated in OS Keychain",
                                 "密钥已更新至系统密钥链",
                                 "金鑰已更新至系統鑰匙圈",
+                            )
+                            .to_string(),
+                        );
+                        cx.emit(ManagementEvent::PluginSettingsChanged {
+                            plugin_id: plugin_id.clone(),
+                        });
+                        this.open_plugin_detail(plugin_id, false, cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_connect_plugin_oauth(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let Some(home_dir) = self.plugin_theme_home_dir() else {
+            self.plugins.error = Some(
+                management_locale_text(
+                    "OAuth connect is only available on a local Vibex runtime",
+                    "OAuth 授权仅支持本地 Vibex 运行时",
+                    "OAuth 授權僅支援本機 Vibex 執行環境",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        let Some(oauth) = self
+            .plugins
+            .installed_detail
+            .as_ref()
+            .filter(|d| d.plugin.plugin_id == parsed_id)
+            .and_then(|d| d.plugin.manifest.contributes.oauth.clone())
+        else {
+            self.plugins.error = Some("Plugin does not declare contributes.oauth".to_owned());
+            cx.notify();
+            return;
+        };
+        let provider_name = oauth.provider_name.clone();
+        self.set_plugin_busy(
+            "oauth",
+            Some(plugin_id.clone()),
+            format!(
+                "{} {provider_name}...",
+                management_locale_text(
+                    "Waiting for browser authorization for",
+                    "正在等待浏览器完成授权：",
+                    "正在等待瀏覽器完成授權：",
+                )
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                crate::plugin_host::oauth::run_plugin_oauth_connect(&home_dir, &parsed_id, &oauth)
+                    .await
+                    .map_err(|msg| {
+                        vibex_backend::BackendError::from(vibex_core::VibexError::process(
+                            "plugin_oauth_failed",
+                            msg,
+                        ))
+                    })
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok(_) => {
+                        this.plugins.error = None;
+                        this.plugins.notice = Some(format!(
+                            "{} {provider_name}",
+                            management_locale_text(
+                                "Connected OAuth account:",
+                                "已完成 OAuth 连接：",
+                                "已完成 OAuth 連線：",
+                            )
+                        ));
+                        cx.emit(ManagementEvent::PluginSettingsChanged {
+                            plugin_id: plugin_id.clone(),
+                        });
+                        this.open_plugin_detail(plugin_id, false, cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_disconnect_plugin_oauth(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let Some(home_dir) = self.plugin_theme_home_dir() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                let svc = vibex_config_switch::PluginConfigService::new(
+                    &home_dir,
+                    home_dir.join("vibex.db"),
+                );
+                svc.clear_plugin_oauth_tokens(&parsed_id)
+                    .map_err(vibex_backend::BackendError::from)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => {
+                        this.plugins.error = None;
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Disconnected OAuth account and cleared tokens from Keychain",
+                                "已断开 OAuth 连接并清除密钥链中的令牌",
+                                "已中斷 OAuth 連線並清除鑰匙圈中的權杖",
                             )
                             .to_string(),
                         );

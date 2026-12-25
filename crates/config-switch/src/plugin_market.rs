@@ -37,7 +37,7 @@ use vibex_db::PluginRepository;
 use crate::plugin::{
     PluginConfigService, advisory_matches_version, assert_not_blocked_by_advisory,
     build_permission_grants, copy_dir_recursive, default_expose_tools, ensure_vibex_compatible,
-    first_theme_slug_in_json, is_manifest_compatible_with_vibex, is_version_compatible_with_vibex,
+    first_theme_slug_in_json, is_manifest_compatible_with_vibex, is_version_and_nsh_compatible,
     merge_permission_grants_for_upgrade, resolve_theme_preview_from_dir,
     rewrite_markdown_relative_images, sha256_hex, sync_plugin_layer1_resources,
     theme_json_contains_slug, validate_plugin_theme_json,
@@ -352,7 +352,12 @@ impl PluginConfigService {
             .versions
             .into_iter()
             .map(|mut v| {
-                v.compatible = is_version_compatible_with_vibex(&v.min_vibex_version);
+                v.compatible = is_version_and_nsh_compatible(
+                    &v.min_vibex_version,
+                    v.nsh_runtime_version
+                        .as_deref()
+                        .or(item.manifest.nsh_runtime_version.as_deref()),
+                );
                 v
             })
             .collect();
@@ -857,7 +862,13 @@ impl PluginConfigService {
 
         Ok(PluginInstallPlan {
             requested_permissions: manifest.capabilities.canonical_keys().into_iter().collect(),
-            compatible: is_version_compatible_with_vibex(&selected_version.min_vibex_version),
+            compatible: is_version_and_nsh_compatible(
+                &selected_version.min_vibex_version,
+                selected_version
+                    .nsh_runtime_version
+                    .as_deref()
+                    .or(manifest.nsh_runtime_version.as_deref()),
+            ),
             source_kind: PluginSourceKind::Marketplace,
             trust_tier: item.entry.trust_tier,
             manifest,
@@ -1019,12 +1030,24 @@ impl PluginConfigService {
                 ),
             ));
         }
-        if !is_version_compatible_with_vibex(&version_info.min_vibex_version) {
+        if !is_version_and_nsh_compatible(
+            &version_info.min_vibex_version,
+            version_info
+                .nsh_runtime_version
+                .as_deref()
+                .or(item.manifest.nsh_runtime_version.as_deref()),
+        ) {
             return Err(VibexError::capability(
                 "plugin_incompatible",
                 format!(
-                    "plugin `{}` v{} requires Vibex >= {}",
-                    plugin_id, version_info.version, version_info.min_vibex_version
+                    "plugin `{}` v{} is incompatible with this Vibex or nsh runtime (requires Vibex >= {}, nsh {:?})",
+                    plugin_id,
+                    version_info.version,
+                    version_info.min_vibex_version,
+                    version_info
+                        .nsh_runtime_version
+                        .as_deref()
+                        .or(item.manifest.nsh_runtime_version.as_deref())
                 ),
             ));
         }
@@ -1316,7 +1339,12 @@ impl PluginConfigService {
                 .iter()
                 .filter(|v| {
                     !v.withdrawn
-                        && is_version_compatible_with_vibex(&v.min_vibex_version)
+                        && is_version_and_nsh_compatible(
+                            &v.min_vibex_version,
+                            v.nsh_runtime_version
+                                .as_deref()
+                                .or(item.manifest.nsh_runtime_version.as_deref()),
+                        )
                         && !advisories.iter().any(|adv| {
                             adv.plugin_id == installed.plugin_id
                                 && advisory_matches_version(adv, &v.version)
@@ -2199,7 +2227,13 @@ fn raw_preview_mirror_bases(raw_base: &str) -> Vec<String> {
 fn highest_compatible_version(versions: &[PluginMarketVersionInfo]) -> Option<String> {
     versions
         .iter()
-        .filter(|v| !v.withdrawn && is_version_compatible_with_vibex(&v.min_vibex_version))
+        .filter(|v| {
+            !v.withdrawn
+                && is_version_and_nsh_compatible(
+                    &v.min_vibex_version,
+                    v.nsh_runtime_version.as_deref(),
+                )
+        })
         .filter_map(|v| {
             Version::parse(&v.version)
                 .ok()
@@ -2226,7 +2260,13 @@ fn select_market_version<'a>(
     }
     versions
         .iter()
-        .filter(|v| !v.withdrawn && is_version_compatible_with_vibex(&v.min_vibex_version))
+        .filter(|v| {
+            !v.withdrawn
+                && is_version_and_nsh_compatible(
+                    &v.min_vibex_version,
+                    v.nsh_runtime_version.as_deref(),
+                )
+        })
         .filter_map(|v| Version::parse(&v.version).ok().map(|p| (p, v)))
         .max_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, v)| v)
@@ -2399,6 +2439,8 @@ mod tests {
                     command: Some("npx".to_owned()),
                     args: vec!["-y".to_owned(), "@acme/ink-helper".to_owned()],
                     url: None,
+                    env: BTreeMap::new(),
+                    headers: BTreeMap::new(),
                     expose_to_agents_by_default: true,
                 }],
                 skills: vec!["skills/helper/SKILL.md".to_owned()],
@@ -2603,6 +2645,7 @@ mod tests {
                     PluginMarketVersionInfo {
                         version: "1.1.0".to_owned(),
                         min_vibex_version: "0.2.0".to_owned(),
+                        nsh_runtime_version: None,
                         download_url: format!("{base_url}/ink-1.1.0.vbxpkg"),
                         sha256: sha_v2.clone(),
                         size_bytes: zip_v2.len() as u64,
@@ -2614,6 +2657,7 @@ mod tests {
                     PluginMarketVersionInfo {
                         version: "1.0.0".to_owned(),
                         min_vibex_version: "0.2.0".to_owned(),
+                        nsh_runtime_version: None,
                         download_url: format!("{base_url}/ink-1.0.0.vbxpkg"),
                         sha256: sha_v1.clone(),
                         size_bytes: zip_v1.len() as u64,
@@ -3078,6 +3122,7 @@ mod tests {
                 versions: vec![PluginMarketVersionInfo {
                     version: "0.2.0".to_owned(),
                     min_vibex_version: "0.2.0".to_owned(),
+                    nsh_runtime_version: None,
                     download_url: format!("{base_url}/releases/holiday-0.2.0.vbxpkg"),
                     sha256: zip_sha,
                     size_bytes: zip_bytes.len() as u64,
@@ -3223,6 +3268,7 @@ mod tests {
                 versions: vec![PluginMarketVersionInfo {
                     version: "0.2.0".to_owned(),
                     min_vibex_version: "0.2.0".to_owned(),
+                    nsh_runtime_version: None,
                     // Archive endpoint intentionally missing (404) to force raw fallback.
                     download_url: format!("{base_url}/releases/unavailable.vbxpkg"),
                     sha256: zip_sha,
@@ -3410,6 +3456,7 @@ mod tests {
                     versions: vec![PluginMarketVersionInfo {
                         version: "1.0.0".to_owned(),
                         min_vibex_version: "0.2.0".to_owned(),
+                        nsh_runtime_version: None,
                         download_url: format!("{base_url}/com-1.0.0.vbxpkg"),
                         sha256: sha256_hex(&zip_com),
                         size_bytes: zip_com.len() as u64,
@@ -3429,6 +3476,7 @@ mod tests {
                     versions: vec![PluginMarketVersionInfo {
                         version: "1.0.0".to_owned(),
                         min_vibex_version: "0.2.0".to_owned(),
+                        nsh_runtime_version: None,
                         download_url: format!("{base_url}/off-1.0.0.vbxpkg"),
                         sha256: sha256_hex(&zip_off),
                         size_bytes: zip_off.len() as u64,
@@ -3455,6 +3503,7 @@ mod tests {
                         PluginMarketVersionInfo {
                             version: "1.1.0".to_owned(),
                             min_vibex_version: "0.2.0".to_owned(),
+                            nsh_runtime_version: None,
                             download_url: format!("{base_url}/ver-1.1.0.vbxpkg"),
                             sha256: sha256_hex(&zip_ver_v2),
                             size_bytes: zip_ver_v2.len() as u64,
@@ -3466,6 +3515,7 @@ mod tests {
                         PluginMarketVersionInfo {
                             version: "1.0.0".to_owned(),
                             min_vibex_version: "0.2.0".to_owned(),
+                            nsh_runtime_version: None,
                             download_url: format!("{base_url}/ver-1.0.0.vbxpkg"),
                             sha256: sha256_hex(&zip_ver_v1),
                             size_bytes: zip_ver_v1.len() as u64,
@@ -3902,6 +3952,7 @@ mod tests {
                 PluginMarketVersionInfo {
                     version: "1.1.0".to_owned(),
                     min_vibex_version: "0.2.0".to_owned(),
+                    nsh_runtime_version: None,
                     download_url: format!("{base_url}{v2_url}"),
                     sha256: sha256_hex(v2_zip),
                     size_bytes: v2_zip.len() as u64,
@@ -3913,6 +3964,7 @@ mod tests {
                 PluginMarketVersionInfo {
                     version: "1.0.0".to_owned(),
                     min_vibex_version: "0.2.0".to_owned(),
+                    nsh_runtime_version: None,
                     download_url: format!("{base_url}{v1_url}"),
                     sha256: sha256_hex(v1_zip),
                     size_bytes: v1_zip.len() as u64,

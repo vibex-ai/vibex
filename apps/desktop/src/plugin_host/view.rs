@@ -351,6 +351,13 @@ impl PluginViewMount {
         let _ = self.host_channel.send(name, payload);
     }
 
+    /// Clones the underlying `HostChannel` handle so the desktop runtime's
+    /// `PluginAgentToolBridge` can route `agent.tool.invoke` calls directly to
+    /// an already-mounted view.
+    pub fn host_channel(&self) -> HostChannel {
+        self.host_channel.clone()
+    }
+
     /// Synchronizes desktop theme, scale, font, and locale changes onto the
     /// embedded `AppView`.
     pub fn sync_environment(&mut self, reduced_motion: bool, cx: &mut Context<Self>) {

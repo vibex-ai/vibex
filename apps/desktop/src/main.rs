@@ -155,7 +155,20 @@ fn main() {
 
 fn run() {
     configure_allocator();
-    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    let raw_arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    let mut arguments = Vec::with_capacity(raw_arguments.len());
+    for arg in raw_arguments {
+        if arg == "--safe-mode" {
+            vibex_desktop::enable_safe_mode();
+        } else {
+            arguments.push(arg);
+        }
+    }
+    if vibex_desktop::is_safe_mode() {
+        eprintln!(
+            "Vibex safe mode active (--safe-mode): third-party plugin themes, UI views, and hooks are disabled for this session."
+        );
+    }
     // Both self-exec sidecar modes are dispatched here. They run before any
     // GPUI setup, because the process that launches them is a third-party Agent
     // CLI and it expects a plain stdio MCP server on the other end.
@@ -445,7 +458,7 @@ fn run() {
         [] => LaunchMode::Workbench,
         _ => {
             eprintln!(
-                "usage: vibex-desktop [tui [--local]|--probe|--agent-delegation-mcp|--browser-mcp|--code-workbench-fixture <files|diff|markdown>|--native-content-contract <output.json>|--native-content-switch-contract <output.json>|--native-content-document-interaction <pdfium-library> <fixture.pdf> <fixture.docx> <output.json>|--native-content-pdf-controller <pdfium-library> <fixture.pdf> <encrypted-fixture.pdf> <too-many-pages.pdf> <extreme-page.pdf> <oversized-source.pdf> <output.json>|--native-content-pdf-worker-once <pdfium-library> <fixture.pdf> <generation> <page-index> <target-width> <output-directory> <report.json> <none|crash|hang>|--native-content-pdf-worker-supervisor <pdfium-library> <fixture.pdf> <output.json>|--native-content-pdf-worker-soak <pdfium-library> <fixture.pdf> <output.json>|--native-content-pdf-workbench <pdfium-library> <fixture.pdf> [output.json]|--native-content-workbench [output.json]|--spike-acp-lifecycle <output.json>|--spike-composer <output.json>|--spike-terminal <output.json>|--spike-pdf <pdfium-library> <fixture.pdf> <output.json> <preview.rgba>]"
+                "usage: vibex-desktop [--safe-mode] [tui [--local]|--probe|--agent-delegation-mcp|--browser-mcp|--code-workbench-fixture <files|diff|markdown>|--native-content-contract <output.json>|--native-content-switch-contract <output.json>|--native-content-document-interaction <pdfium-library> <fixture.pdf> <fixture.docx> <output.json>|--native-content-pdf-controller <pdfium-library> <fixture.pdf> <encrypted-fixture.pdf> <too-many-pages.pdf> <extreme-page.pdf> <oversized-source.pdf> <output.json>|--native-content-pdf-worker-once <pdfium-library> <fixture.pdf> <generation> <page-index> <target-width> <output-directory> <report.json> <none|crash|hang>|--native-content-pdf-worker-supervisor <pdfium-library> <fixture.pdf> <output.json>|--native-content-pdf-worker-soak <pdfium-library> <fixture.pdf> <output.json>|--native-content-pdf-workbench <pdfium-library> <fixture.pdf> [output.json]|--native-content-workbench [output.json]|--spike-acp-lifecycle <output.json>|--spike-composer <output.json>|--spike-terminal <output.json>|--spike-pdf <pdfium-library> <fixture.pdf> <output.json> <preview.rgba>]"
             );
             std::process::exit(2);
         }

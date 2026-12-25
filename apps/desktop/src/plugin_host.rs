@@ -5,7 +5,10 @@
 //! Strictly governed by `docs/specs/runtime/plugins.md` §5 and
 //! `docs/specs/surfaces/plugins.md` §4.
 
+pub mod agent_tools;
 pub mod diagnostics;
+pub mod http_proxy;
+pub mod oauth;
 pub mod router;
 pub mod sandbox;
 pub mod view;
@@ -22,6 +25,7 @@ use futures_channel::mpsc::UnboundedSender;
 use vibex_backend::BackendFacade;
 use vibex_core::{InstalledPlugin, PluginId, PluginSlotKind, PluginSourceKind};
 
+pub use agent_tools::{PendingAgentToolCalls, PluginAgentToolBridge, load_plugin_hooks};
 pub use diagnostics::{
     PluginDiagnosticEntry, PluginDiagnosticLevel, PluginDiagnosticsRegistry,
     PluginDiagnosticsSnapshot, PluginRuntimeMetrics,
@@ -49,6 +53,7 @@ pub struct PluginHost {
     pub diagnostics: PluginDiagnosticsRegistry,
     pub ui_tx: UnboundedSender<PluginUiHostAction>,
     pub dev_watcher: PluginDevWatcher,
+    pub tool_bridge: Arc<PluginAgentToolBridge>,
 }
 
 impl PluginHost {
@@ -57,18 +62,29 @@ impl PluginHost {
         ui_tx: UnboundedSender<PluginUiHostAction>,
         watch_tx: UnboundedSender<PluginDevWatchEvent>,
     ) -> Self {
+        let policy_ceiling = HostPolicyCeiling::default();
+        let shared = Arc::new(PluginSharedRuntimeState::default());
+        let diagnostics = PluginDiagnosticsRegistry::new();
+        let tool_bridge = PluginAgentToolBridge::new(
+            home_dir.clone(),
+            shared.clone(),
+            diagnostics.clone(),
+            policy_ceiling.clone(),
+        );
         Self {
             home_dir,
-            policy_ceiling: HostPolicyCeiling::default(),
-            shared: Arc::new(PluginSharedRuntimeState::default()),
-            diagnostics: PluginDiagnosticsRegistry::new(),
+            policy_ceiling,
+            shared,
+            diagnostics,
             ui_tx,
             dev_watcher: PluginDevWatcher::start(watch_tx),
+            tool_bridge,
         }
     }
 
     pub fn set_home_dir(&mut self, home_dir: Option<PathBuf>) {
-        self.home_dir = home_dir;
+        self.home_dir = home_dir.clone();
+        self.tool_bridge.set_home_dir(home_dir);
     }
 
     /// Computes effective grants and constructs a [`PluginHostContext`] for a
@@ -82,6 +98,8 @@ impl PluginHost {
         backend: Option<Arc<BackendFacade>>,
         tokio_handle: Option<tokio::runtime::Handle>,
     ) -> (EffectivePluginGrants, Arc<PluginHostContext>) {
+        self.tool_bridge
+            .set_runtime_handles(backend.clone(), tokio_handle.clone());
         let grants = EffectivePluginGrants::compute(
             &plugin.manifest,
             user_grants,
@@ -92,7 +110,7 @@ impl PluginHost {
             self.home_dir.as_deref(),
             &plugin.plugin_id,
         ));
-        let ctx = Arc::new(PluginHostContext::new(
+        let mut ctx = PluginHostContext::new(
             plugin.plugin_id.clone(),
             plugin.installed_version.clone(),
             slot,
@@ -105,8 +123,10 @@ impl PluginHost {
             kv_store,
             self.diagnostics.clone(),
             Some(self.ui_tx.clone()),
-        ));
-        (grants, ctx)
+        );
+        ctx.home_dir = self.home_dir.clone();
+        ctx.pending_tool_calls = Some(self.tool_bridge.pending());
+        (grants, Arc::new(ctx))
     }
 
     /// Synchronizes local development directory watchers for all enabled

@@ -7,7 +7,7 @@
 //!
 //! Strictly governed by `docs/specs/surfaces/plugins.md` §4.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ use nsh_platform_gpui::titlebar_options;
 use serde_json::json;
 use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
-    InstalledPlugin, PluginCustomEditorPriority, PluginDetailRequest, PluginId,
+    InstalledPlugin, PluginCustomEditorPriority, PluginDetailRequest, PluginHookRule, PluginId,
     PluginLifecycleState, PluginPermissionsUpdateRequest, PluginSetEnabledRequest, PluginSlotKind,
     PluginUiBundleRequest, PluginViewContribution, WorkspaceId,
 };
@@ -71,6 +71,28 @@ pub struct PluginSlotEntry {
     pub plugin_name: String,
     pub view_title: String,
     pub slot: PluginSlotKind,
+}
+
+/// Command palette entry contributed by an enabled plugin (manifest-declared
+/// or dynamically registered via `vibex.ui.registerCommand`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginCommandItem {
+    pub plugin_id: PluginId,
+    pub plugin_name: String,
+    pub command_id: String,
+    pub title: String,
+    pub shortcut: Option<String>,
+    pub icon: Option<String>,
+}
+
+/// Context or toolbar menu action contributed by an enabled plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginMenuActionItem {
+    pub plugin_id: PluginId,
+    pub plugin_name: String,
+    pub command_id: String,
+    pub title: String,
+    pub location: String,
 }
 
 /// Matched custom editor association for an opened workspace file path.
@@ -151,6 +173,9 @@ pub struct PluginSlotManager {
     pub active_settings_page: Option<PluginSlotKey>,
     pub floating_windows: HashMap<PluginSlotKey, AnyWindowHandle>,
     pub status_badges: HashMap<String, String>,
+    pub registered_commands: HashMap<(PluginId, String), String>,
+    pub loaded_hooks: HashMap<String, Vec<PluginHookRule>>,
+    pub timeline_subscribers: HashSet<PluginSlotKey>,
     pub refresh_generation: u64,
 }
 
@@ -178,6 +203,9 @@ impl PluginSlotManager {
             active_settings_page: None,
             floating_windows: HashMap::new(),
             status_badges: HashMap::new(),
+            registered_commands: HashMap::new(),
+            loaded_hooks: HashMap::new(),
+            timeline_subscribers: HashSet::new(),
             refresh_generation: 0,
         };
         (manager, ui_rx, watch_rx)
@@ -211,11 +239,13 @@ impl PluginSlotManager {
             })
         });
         self.host.shared.set_active_workspace(ws);
+        let event_payload = payload.unwrap_or(json!(null));
         for mount in self.mounts.values() {
             mount
                 .read(cx)
-                .push_host_event("workspace.changed", payload.clone().unwrap_or(json!(null)));
+                .push_host_event("workspace.changed", event_payload.clone());
         }
+        self.push_matching_event_hooks("workspace.changed", &event_payload, cx);
     }
 
     pub fn set_active_session(&self, session: Option<PluginSessionSnapshot>, cx: &App) {
@@ -239,10 +269,69 @@ impl PluginSlotManager {
             })
         });
         self.host.shared.set_active_session(session);
+        let event_payload = payload.unwrap_or(json!(null));
         for mount in self.mounts.values() {
             mount
                 .read(cx)
-                .push_host_event("session.changed", payload.clone().unwrap_or(json!(null)));
+                .push_host_event("session.changed", event_payload.clone());
+        }
+        self.push_matching_event_hooks("session.changed", &event_payload, cx);
+    }
+
+    fn push_matching_event_hooks(&self, event_name: &str, payload: &serde_json::Value, cx: &App) {
+        if crate::is_safe_mode() {
+            return;
+        }
+        for (plugin_id_str, rules) in &self.loaded_hooks {
+            for rule in rules {
+                if rule.event != event_name {
+                    continue;
+                }
+                for (key, mount) in &self.mounts {
+                    if key.plugin_id.as_str() != plugin_id_str {
+                        continue;
+                    }
+                    if let Some(target_view) = rule.view_id.as_deref()
+                        && key.view_id != target_view
+                    {
+                        continue;
+                    }
+                    mount.read(cx).push_host_event(
+                        "hook.triggered",
+                        json!({
+                            "event": event_name,
+                            "commandId": rule.command,
+                            "viewId": rule.view_id,
+                            "toastMessage": rule.toast_message,
+                            "payload": payload,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Broadcasts a timeline update event to every live mounted plugin view
+    /// that opted in via `vibex.agent.subscribeTimeline`.
+    pub fn notify_timeline_update(
+        &self,
+        session_id: &str,
+        payload: serde_json::Value,
+        cx: &App,
+    ) {
+        if crate::is_safe_mode() || self.timeline_subscribers.is_empty() {
+            return;
+        }
+        let body = json!({
+            "sessionId": session_id,
+            "payload": payload,
+        });
+        for key in &self.timeline_subscribers {
+            if let Some(mount) = self.mounts.get(key) {
+                mount
+                    .read(cx)
+                    .push_host_event("agent.timeline.updated", body.clone());
+            }
         }
     }
 
@@ -303,6 +392,21 @@ impl PluginSlotManager {
         grants: HashMap<String, BTreeMap<String, bool>>,
         cx: &mut App,
     ) -> Vec<PluginId> {
+        if crate::is_safe_mode() {
+            let all_keys: Vec<PluginSlotKey> = self.mounts.keys().cloned().collect();
+            for key in all_keys {
+                self.dispose_slot_mount(&key, cx);
+            }
+            self.loaded_hooks.clear();
+            self.registered_commands.clear();
+            self.timeline_subscribers.clear();
+            self.status_badges.clear();
+            self.host.sync_dev_watchers(&[]);
+            self.installed = installed;
+            self.grants_by_plugin = grants;
+            return Vec::new();
+        }
+
         let enabled_ids: HashMap<String, &InstalledPlugin> = installed
             .iter()
             .filter(|p| p.lifecycle_state == PluginLifecycleState::Enabled)
@@ -318,6 +422,29 @@ impl PluginSlotManager {
         for key in keys_to_remove {
             self.dispose_slot_mount(&key, cx);
         }
+
+        self.registered_commands
+            .retain(|(pid, _), _| enabled_ids.contains_key(pid.as_str()));
+        self.timeline_subscribers
+            .retain(|key| enabled_ids.contains_key(key.plugin_id.as_str()));
+        self.status_badges
+            .retain(|pid, _| enabled_ids.contains_key(pid));
+
+        let mut next_hooks: HashMap<String, Vec<PluginHookRule>> = HashMap::new();
+        for plugin in &installed {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled
+                || plugin.manifest.contributes.hooks.is_empty()
+            {
+                continue;
+            }
+            if let Some(dir) = self.host.resolve_asset_dir(plugin) {
+                let rules = crate::plugin_host::load_plugin_hooks(&dir, &plugin.manifest);
+                if !rules.is_empty() {
+                    next_hooks.insert(plugin.plugin_id.as_str().to_owned(), rules);
+                }
+            }
+        }
+        self.loaded_hooks = next_hooks;
 
         let prev_versions: HashMap<&str, (&str, &str)> = self
             .installed
@@ -358,8 +485,96 @@ impl PluginSlotManager {
         reload_plugin_ids
     }
 
+    /// Returns all command palette entries contributed by enabled plugins
+    /// (combining manifest `contributes.commands` and dynamically registered
+    /// commands via `vibex.ui.registerCommand`).
+    pub fn all_enabled_commands(&self) -> Vec<PluginCommandItem> {
+        if crate::is_safe_mode() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for plugin in &self.installed {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+                continue;
+            }
+            for cmd in &plugin.manifest.contributes.commands {
+                seen.insert((plugin.plugin_id.as_str().to_owned(), cmd.id.clone()));
+                out.push(PluginCommandItem {
+                    plugin_id: plugin.plugin_id.clone(),
+                    plugin_name: plugin.display_name.clone(),
+                    command_id: cmd.id.clone(),
+                    title: cmd.title.clone(),
+                    shortcut: cmd.shortcut.clone(),
+                    icon: None,
+                });
+            }
+        }
+        for ((plugin_id, command_id), title) in &self.registered_commands {
+            if seen.contains(&(plugin_id.as_str().to_owned(), command_id.clone())) {
+                continue;
+            }
+            if let Some(plugin) = self.installed.iter().find(|p| {
+                p.plugin_id == *plugin_id && p.lifecycle_state == PluginLifecycleState::Enabled
+            }) {
+                out.push(PluginCommandItem {
+                    plugin_id: plugin_id.clone(),
+                    plugin_name: plugin.display_name.clone(),
+                    command_id: command_id.clone(),
+                    title: title.clone(),
+                    shortcut: None,
+                    icon: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// Returns all menu actions declared by enabled plugins for a given shell
+    /// `location` (e.g., `"rightRail/header"`, `"session/toolbar"`).
+    pub fn menus_for_location(&self, location: &str) -> Vec<PluginMenuActionItem> {
+        if crate::is_safe_mode() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for plugin in &self.installed {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+                continue;
+            }
+            for menu in &plugin.manifest.contributes.menus {
+                if menu.location != location {
+                    continue;
+                }
+                let title = plugin
+                    .manifest
+                    .contributes
+                    .commands
+                    .iter()
+                    .find(|c| c.id == menu.command)
+                    .map(|c| c.title.clone())
+                    .or_else(|| {
+                        self.registered_commands
+                            .get(&(plugin.plugin_id.clone(), menu.command.clone()))
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| menu.command.clone());
+                out.push(PluginMenuActionItem {
+                    plugin_id: plugin.plugin_id.clone(),
+                    plugin_name: plugin.display_name.clone(),
+                    command_id: menu.command.clone(),
+                    title,
+                    location: menu.location.clone(),
+                });
+            }
+        }
+        out
+    }
+
     /// Returns all enabled plugin view contributions targeting `slot`.
     pub fn entries_for_slot(&self, slot: PluginSlotKind) -> Vec<PluginSlotEntry> {
+        if crate::is_safe_mode() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for plugin in &self.installed {
             if plugin.lifecycle_state != PluginLifecycleState::Enabled {
@@ -530,8 +745,22 @@ impl PluginSlotManager {
             });
         }
         self.mount_subs.remove(key);
+        self.timeline_subscribers.remove(key);
         if let Some(mount) = self.mounts.remove(key) {
             mount.read(cx).stop(cx);
+        }
+        if let Some((_, replacement)) = self
+            .mounts
+            .iter()
+            .find(|(other_key, _)| other_key.plugin_id == key.plugin_id)
+        {
+            self.host
+                .tool_bridge
+                .register_live_channel(&key.plugin_id, replacement.read(cx).host_channel());
+        } else {
+            self.host
+                .tool_bridge
+                .unregister_live_channel(&key.plugin_id);
         }
     }
 
@@ -547,6 +776,12 @@ impl PluginSlotManager {
             self.dispose_slot_mount(&key, cx);
         }
         self.status_badges.remove(plugin_id.as_str());
+        self.loaded_hooks.remove(plugin_id.as_str());
+        self.registered_commands
+            .retain(|(pid, _), _| pid != plugin_id);
+        self.timeline_subscribers
+            .retain(|k| &k.plugin_id != plugin_id);
+        self.host.tool_bridge.unregister_live_channel(plugin_id);
     }
 
     /// Tears down all mounted plugin views, floating windows, cached grants,
@@ -572,6 +807,9 @@ impl PluginSlotManager {
         self.installed.clear();
         self.grants_by_plugin.clear();
         self.status_badges.clear();
+        self.registered_commands.clear();
+        self.loaded_hooks.clear();
+        self.timeline_subscribers.clear();
         self.host.set_home_dir(None);
         self.host.sync_dev_watchers(&[]);
     }
@@ -588,6 +826,9 @@ impl PluginSlotManager {
         window: &mut Window,
         cx: &mut Context<VibexWorkbench>,
     ) -> Option<Entity<PluginViewMount>> {
+        if crate::is_safe_mode() {
+            return None;
+        }
         if let Some(existing) = self.mounts.get(key) {
             return Some(existing.clone());
         }
@@ -635,6 +876,9 @@ impl PluginSlotManager {
         );
         self.mounts.insert(key.clone(), mount.clone());
         self.mount_subs.insert(key.clone(), sub);
+        self.host
+            .tool_bridge
+            .register_live_channel(&plugin.plugin_id, mount.read(cx).host_channel());
 
         hydrate_mount_bundle(
             mount.clone(),
@@ -700,6 +944,12 @@ impl PluginSlotManager {
         reduced_motion: bool,
         cx: &mut Context<VibexWorkbench>,
     ) -> Result<(), String> {
+        if crate::is_safe_mode() {
+            return Err(
+                "Safe mode active (--safe-mode): third-party plugin windows are disabled"
+                    .to_owned(),
+            );
+        }
         let (plugin, view) = self
             .find_enabled_view(&key.plugin_id, &key.view_id)
             .ok_or_else(|| {
@@ -831,7 +1081,53 @@ impl PluginSlotManager {
         let plugin_name = mount.read(cx).plugin_name.clone();
         let reload_key = key.clone();
         let close_key = key.clone();
+        let header_menus: Vec<PluginMenuActionItem> = self
+            .menus_for_location("rightRail/header")
+            .into_iter()
+            .filter(|m| m.plugin_id == key.plugin_id)
+            .take(3)
+            .collect();
         let theme = cx.theme();
+
+        let mut header_actions = h_flex().items_center().gap(px(4.0));
+        for (idx, item) in header_menus.into_iter().enumerate() {
+            let pid = item.plugin_id.clone();
+            let cid = item.command_id.clone();
+            header_actions = header_actions.child(
+                Button::new(("plugin-rail-menu-action", idx))
+                    .ghost()
+                    .xsmall()
+                    .label(item.title)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.dispatch_plugin_command(
+                            &pid,
+                            &cid,
+                            json!({ "source": "rightRail/header" }),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+        header_actions = header_actions
+            .child(
+                Button::new("plugin-rail-reload")
+                    .ghost()
+                    .xsmall()
+                    .label(locale::text("Reload", "重载", "重載"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.reload_plugin_slot(&reload_key, cx);
+                    })),
+            )
+            .child(
+                Button::new("plugin-rail-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Close))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_plugin_slot(&close_key, cx);
+                    })),
+            );
 
         Some(
             v_flex()
@@ -873,33 +1169,113 @@ impl PluginSlotManager {
                                         .child(plugin_name),
                                 ),
                         )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    Button::new("plugin-rail-reload")
-                                        .ghost()
-                                        .xsmall()
-                                        .label(locale::text("Reload", "重载", "重載"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.reload_plugin_slot(&reload_key, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("plugin-rail-close")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(IconName::Close))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.close_plugin_slot(&close_key, cx);
-                                        })),
-                                ),
-                        ),
+                        .child(header_actions),
                 )
                 .child(div().flex_1().size_full().child(mount))
                 .into_any_element(),
         )
+    }
+
+    /// Renders compact status-bar plugin pills (`PluginSlotKind::StatusBar`
+    /// views + live `vibex.ui.setStatusBadge` chips) and a quiet Safe Mode
+    /// indicator when `--safe-mode` is active.
+    pub fn render_status_bar_plugin_widgets(
+        &self,
+        cx: &mut Context<VibexWorkbench>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let mut pills: Vec<AnyElement> = Vec::new();
+        if crate::is_safe_mode() {
+            pills.push(
+                div()
+                    .id("plugin-safe-mode-badge")
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(theme.warning.opacity(0.16))
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme.warning)
+                    .child(locale::text("Safe Mode", "安全模式", "安全模式"))
+                    .into_any_element(),
+            );
+            return pills;
+        }
+
+        let mut covered_plugins: HashSet<String> = HashSet::new();
+        for (idx, entry) in self
+            .entries_for_slot(PluginSlotKind::StatusBar)
+            .into_iter()
+            .take(4)
+            .enumerate()
+        {
+            let pid_str = entry.key.plugin_id.as_str().to_owned();
+            covered_plugins.insert(pid_str.clone());
+            let label = self
+                .status_badges
+                .get(&pid_str)
+                .cloned()
+                .unwrap_or_else(|| entry.view_title.clone());
+            let tooltip_text = format!("{} · {}", entry.plugin_name, entry.view_title);
+            let click_pid = pid_str.clone();
+            let preferred_view = self
+                .installed
+                .iter()
+                .find(|p| p.plugin_id == entry.key.plugin_id)
+                .and_then(|p| {
+                    p.manifest
+                        .contributes
+                        .views
+                        .iter()
+                        .find(|v| v.slot == PluginSlotKind::RightRail)
+                        .or_else(|| {
+                            p.manifest
+                                .contributes
+                                .views
+                                .iter()
+                                .find(|v| v.slot == PluginSlotKind::FloatingWindow)
+                        })
+                        .map(|v| v.id.clone())
+                })
+                .unwrap_or_else(|| entry.key.view_id.clone());
+            pills.push(
+                Button::new(("plugin-statusbar-widget", idx))
+                    .ghost()
+                    .xsmall()
+                    .tooltip(tooltip_text)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_plugin_view_by_id(&click_pid, &preferred_view, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        for (idx, (pid_str, badge)) in self.status_badges.iter().enumerate() {
+            if covered_plugins.contains(pid_str) || badge.trim().is_empty() {
+                continue;
+            }
+            let click_pid = pid_str.clone();
+            let first_view = self
+                .installed
+                .iter()
+                .find(|p| p.plugin_id.as_str() == pid_str)
+                .and_then(|p| p.manifest.contributes.views.first().map(|v| v.id.clone()));
+            let Some(view_id) = first_view else {
+                continue;
+            };
+            pills.push(
+                Button::new(("plugin-statusbar-badge", idx))
+                    .ghost()
+                    .xsmall()
+                    .label(badge.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_plugin_view_by_id(&click_pid, &view_id, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        pills
     }
 
     /// Renders open `WorkbenchTab` plugin views inside a closable tab strip
@@ -1394,7 +1770,164 @@ impl VibexWorkbench {
                     self.plugin_slots.active_settings_page = Some(key);
                 }
             }
-            PluginSlotKind::StatusBar => {}
+            PluginSlotKind::StatusBar => {
+                if let Err(err) = self.plugin_slots.open_floating_window(
+                    key,
+                    None,
+                    Some(380.0),
+                    Some(260.0),
+                    backend,
+                    tokio_handle,
+                    reduced_motion,
+                    cx,
+                ) {
+                    window.push_notification((NotificationType::Warning, err), cx);
+                }
+            }
+        }
+    }
+
+    /// Dispatches a plugin command (from Command Palette, context menu, or
+    /// declarative hook) to live mounts of `plugin_id`, auto-opening the
+    /// plugin's primary view when none is currently mounted.
+    pub(crate) fn dispatch_plugin_command(
+        &mut self,
+        plugin_id: &PluginId,
+        command_id: &str,
+        payload: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::is_safe_mode() {
+            window.push_notification(
+                (
+                    NotificationType::Warning,
+                    locale::text(
+                        "Safe mode active: plugin commands are disabled",
+                        "安全模式已启用：插件命令已禁用",
+                        "安全模式已啟用：外掛命令已停用",
+                    )
+                    .to_string(),
+                ),
+                cx,
+            );
+            return;
+        }
+        self.touch_plugin_last_used_async(plugin_id.clone(), cx);
+        let event_payload = json!({
+            "pluginId": plugin_id.as_str(),
+            "commandId": command_id,
+            "payload": payload,
+        });
+        let live_mounts: Vec<Entity<PluginViewMount>> = self
+            .plugin_slots
+            .mounts
+            .iter()
+            .filter(|(k, _)| &k.plugin_id == plugin_id)
+            .map(|(_, m)| m.clone())
+            .collect();
+        if !live_mounts.is_empty() {
+            for mount in live_mounts {
+                mount
+                    .read(cx)
+                    .push_host_event("command.invoked", event_payload.clone());
+            }
+            return;
+        }
+        // Auto-open the plugin's primary view (preferring RightRail, then
+        // FloatingWindow, then first view) and deliver the command once hydrated.
+        let primary_view_id = self
+            .plugin_slots
+            .installed
+            .iter()
+            .find(|p| p.plugin_id == *plugin_id && p.lifecycle_state == PluginLifecycleState::Enabled)
+            .and_then(|p| {
+                p.manifest
+                    .contributes
+                    .views
+                    .iter()
+                    .find(|v| v.slot == PluginSlotKind::RightRail)
+                    .or_else(|| p.manifest.contributes.views.first())
+                    .map(|v| v.id.clone())
+            });
+        if let Some(view_id) = primary_view_id {
+            self.open_plugin_view_by_id(plugin_id.as_str(), &view_id, window, cx);
+            let target_key = PluginSlotKey::new(plugin_id.clone(), view_id);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(240))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(mount) = this.plugin_slots.mounts.get(&target_key) {
+                        mount
+                            .read(cx)
+                            .push_host_event("command.invoked", event_payload);
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Evaluates loaded declarative plugin hook rules for `event_name` and
+    /// executes matching notifications, commands, or JS events.
+    #[allow(dead_code)]
+    pub(crate) fn dispatch_plugin_hook_event(
+        &mut self,
+        event_name: &str,
+        payload: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::is_safe_mode() || self.plugin_slots.loaded_hooks.is_empty() {
+            return;
+        }
+        let mut to_notify: Vec<String> = Vec::new();
+        let mut to_run_commands: Vec<(PluginId, String)> = Vec::new();
+        for (plugin_id_str, rules) in &self.plugin_slots.loaded_hooks {
+            let Ok(plugin_id) = PluginId::parse(plugin_id_str) else {
+                continue;
+            };
+            for rule in rules {
+                if rule.event != event_name {
+                    continue;
+                }
+                if let Some(msg) = rule.toast_message.as_deref()
+                    && !msg.trim().is_empty()
+                {
+                    to_notify.push(msg.to_owned());
+                }
+                if let Some(cmd_id) = rule.command.as_deref()
+                    && !cmd_id.trim().is_empty()
+                {
+                    to_run_commands.push((plugin_id.clone(), cmd_id.to_owned()));
+                }
+                for (key, mount) in &self.plugin_slots.mounts {
+                    if key.plugin_id != plugin_id {
+                        continue;
+                    }
+                    if let Some(target_view) = rule.view_id.as_deref()
+                        && key.view_id != target_view
+                    {
+                        continue;
+                    }
+                    mount.read(cx).push_host_event(
+                        "hook.triggered",
+                        json!({
+                            "event": event_name,
+                            "commandId": rule.command,
+                            "viewId": rule.view_id,
+                            "payload": payload,
+                        }),
+                    );
+                }
+            }
+        }
+        for msg in to_notify {
+            window.push_notification((NotificationType::Info, msg), cx);
+        }
+        for (pid, cmd_id) in to_run_commands {
+            self.dispatch_plugin_command(&pid, &cmd_id, payload.clone(), window, cx);
         }
     }
 
@@ -1905,6 +2438,70 @@ impl VibexWorkbench {
                                 ),
                         )
                 });
+            }
+            PluginUiHostAction::AgentSendMessage {
+                plugin_id,
+                plugin_name,
+                text,
+                session_id,
+            } => {
+                self.touch_plugin_last_used_async(plugin_id, cx);
+                self.submit_plugin_agent_message(&plugin_name, text, session_id, window, cx);
+            }
+            PluginUiHostAction::AgentPostCard {
+                plugin_id,
+                plugin_name,
+                title,
+                markdown,
+                tone,
+            } => {
+                self.touch_plugin_last_used_async(plugin_id.clone(), cx);
+                let kind = match tone.as_str() {
+                    "success" => NotificationType::Success,
+                    "warning" => NotificationType::Warning,
+                    "error" | "danger" => NotificationType::Error,
+                    _ => NotificationType::Info,
+                };
+                let snippet = markdown
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or_default()
+                    .trim();
+                let summary = if snippet.is_empty() {
+                    format!("[{plugin_name}] {title}")
+                } else {
+                    format!("[{plugin_name}] {title} — {snippet}")
+                };
+                self.plugin_slots.host.diagnostics.record(
+                    &plugin_id,
+                    PluginDiagnosticLevel::Info,
+                    "agent.postCard",
+                    "plugin_card_posted",
+                    &summary,
+                );
+                window.push_notification((kind, summary), cx);
+            }
+            PluginUiHostAction::SubscribeTimeline {
+                plugin_id,
+                view_id,
+                subscribe,
+            } => {
+                let key = PluginSlotKey::new(plugin_id, view_id);
+                if subscribe {
+                    self.plugin_slots.timeline_subscribers.insert(key);
+                } else {
+                    self.plugin_slots.timeline_subscribers.remove(&key);
+                }
+            }
+            PluginUiHostAction::RegisterCommand {
+                plugin_id,
+                command_id,
+                title,
+            } => {
+                self.plugin_slots
+                    .registered_commands
+                    .insert((plugin_id, command_id), title);
+                cx.notify();
             }
         }
     }

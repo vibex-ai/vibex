@@ -3288,6 +3288,10 @@ fn tool_input_schema_part_6(tool: VibexUseTool) -> Value {
 pub type VibexUseToolFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Value, crate::VibexError>> + Send + 'a>>;
 
+/// Boxed future returned by [`VibexUseToolHost::call_dynamic_tool`].
+pub type VibexUseDynamicToolFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Value>, crate::VibexError>> + Send + 'a>>;
+
 /// The one entry point the protocol adapter knows about.
 ///
 /// The MCP sidecar owns framing only: it derives the actor from its scoped
@@ -3333,6 +3337,25 @@ pub trait VibexUseToolHost: Send + Sync + 'static {
     fn tool_definitions(&self, actor: &VibexUseActor) -> Vec<VibexUseToolDefinition> {
         let _ = actor;
         Vec::new()
+    }
+
+    /// Additional runtime-supplied tools (such as enabled JS plugin
+    /// `contributes.agentTools`) surfaced alongside built-in delegation tools.
+    fn dynamic_tool_definitions(&self, actor: &VibexUseActor) -> Vec<VibexUseToolDefinition> {
+        let _ = actor;
+        Vec::new()
+    }
+
+    /// Dispatches a dynamic runtime tool call (e.g. `plugin__<slug>__<tool>`).
+    /// Returning `Ok(None)` indicates the tool name is not handled dynamically.
+    fn call_dynamic_tool<'a>(
+        &'a self,
+        actor: VibexUseActor,
+        name: &'a str,
+        arguments: Value,
+    ) -> VibexUseDynamicToolFuture<'a> {
+        let _ = (actor, name, arguments);
+        Box::pin(async { Ok(None) })
     }
 }
 

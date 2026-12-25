@@ -1047,6 +1047,105 @@ fn render_settings_tab(
         theme,
     ));
 
+    // Plugin-level OAuth 2.0 connection card when declared in `contributes.oauth`.
+    if let Some(oauth) = &plugin.manifest.contributes.oauth {
+        let connected = detail
+            .oauth_status
+            .as_ref()
+            .is_some_and(|status| status.connected);
+        let account_label = detail
+            .oauth_status
+            .as_ref()
+            .and_then(|s| s.account_label.as_deref())
+            .filter(|s| !s.trim().is_empty());
+        let subtitle = if connected {
+            match account_label {
+                Some(label) => locale.tr_fmt(
+                    "Connected as {label}. OAuth tokens are stored in your OS Keychain and injected only by the host proxy.",
+                    "已连接账号 {label}。OAuth 令牌存储在系统密钥链中，仅由宿主代理注入请求头。",
+                    "已連線帳號 {label}。OAuth 權杖儲存在系統鑰匙圈中，僅由宿主代理注入請求標頭。",
+                    &[("label", label.to_owned())],
+                ),
+                None => locale
+                    .tr(
+                        "Connected. OAuth tokens are stored in your OS Keychain and injected only by the host proxy.",
+                        "已连接。OAuth 令牌存储在系统密钥链中，仅由宿主代理注入请求头。",
+                        "已連線。OAuth 權杖儲存在系統鑰匙圈中，僅由宿主代理注入請求標頭。",
+                    )
+                    .to_owned(),
+            }
+        } else {
+            locale.tr_fmt(
+                "Authorize {provider} via your browser (local loopback callback) or configure an API token below.",
+                "通过浏览器完成 {provider} 授权（本地回环回调），或在下方手动配置 API Token。",
+                "透過瀏覽器完成 {provider} 授權（本機迴圈回呼），或在下方手動設定 API Token。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        };
+        let pid_oauth = pid.clone();
+        let b_oauth = bridge.clone();
+        let oauth_control = if connected {
+            let pid_disc = pid_oauth.clone();
+            let b_disc = b_oauth.clone();
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(status_pill(
+                    locale.tr("Connected", "已连接", "已連線"),
+                    theme.success,
+                    true,
+                    theme,
+                ))
+                .child(secondary_btn(
+                    locale.tr("Disconnect", "断开连接", "中斷連線"),
+                    None,
+                    false,
+                    false,
+                    28.0,
+                    theme,
+                    move || {
+                        b_disc.send(ManagementCommand::DisconnectPluginOAuth {
+                            plugin_id: pid_disc.clone(),
+                        });
+                    },
+                ))
+                .into_element()
+        } else {
+            accent_cta_btn(
+                locale.tr_fmt(
+                    "Connect {provider}",
+                    "连接 {provider}",
+                    "連線 {provider}",
+                    &[("provider", oauth.provider_name.clone())],
+                ),
+                Some(icons::check()),
+                false,
+                28.0,
+                theme,
+                move || {
+                    b_oauth.send(ManagementCommand::ConnectPluginOAuth {
+                        plugin_id: pid_oauth.clone(),
+                    });
+                },
+            )
+        };
+        col = col.child(section_card(
+            Some(locale.tr("OAuth connection", "OAuth 账号授权", "OAuth 帳號授權")),
+            None,
+            None,
+            vec![setting_row(
+                oauth.provider_name.clone(),
+                Some(subtitle),
+                oauth_control,
+                false,
+                false,
+                theme,
+            )],
+            theme,
+        ));
+    }
+
     // Auto-generated schema settings form (non-secret + OS keychain secret fields).
     if let Some(properties) = plugin
         .manifest
