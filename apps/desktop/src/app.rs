@@ -6982,6 +6982,26 @@ fn right_rail_activity_button(id: impl Into<ElementId>, icon: Icon) -> Button {
         .icon(icon)
 }
 
+fn right_rail_plugin_activity_button(
+    id: impl Into<ElementId>,
+    custom_icon: Option<Arc<gpui::RenderImage>>,
+) -> Button {
+    if let Some(icon_img) = custom_icon {
+        Button::new(id)
+            .ghost()
+            .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
+            .p_0()
+            .child(
+                gpui::img(icon_img)
+                    .size(px(18.0))
+                    .rounded(px(4.5))
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+    } else {
+        right_rail_activity_button(id, Icon::default().path("icons/vibex/puzzle.svg"))
+    }
+}
+
 /// One button in the right rail's activity bar.
 ///
 /// The ids are the keys of the persisted activity order, so they must stay
@@ -77848,6 +77868,7 @@ impl VibexWorkbench {
             let selected =
                 panel_open && self.plugin_slots.active_right_rail.as_ref() == Some(&entry.key);
             let click_key = entry.key.clone();
+            let custom_icon = self.plugin_slots.icon_for_slot(&entry.key);
             let tooltip_text = format!("{} · {}", entry.view_title, entry.plugin_name);
             let id = SharedString::from(format!("activity-{}", entry.key.persisted_id()));
             activities.push(
@@ -77859,17 +77880,12 @@ impl VibexWorkbench {
                     .relative()
                     .flex_none()
                     .child(
-                        right_rail_activity_button(
-                            id,
-                            Icon::default().path("icons/vibex/puzzle.svg"),
-                        )
-                        .tooltip(tooltip_text)
-                        .selected(selected)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
+                        right_rail_plugin_activity_button(id, custom_icon)
+                            .tooltip(tooltip_text)
+                            .selected(selected)
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_right_rail_plugin(click_key.clone(), window, cx);
-                            },
-                        )),
+                            })),
                     )
                     .into_any_element(),
             );

@@ -13,7 +13,7 @@ use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{
     InstalledPlugin, PluginCategory, PluginCheckSeverity, PluginLifecycleState, PluginMarketEntry,
-    PluginSourceKind, PluginTrustTier, PluginUpdateCandidate, PluginVisibility,
+    PluginSourceKind, PluginThemeSwatch, PluginTrustTier, PluginUpdateCandidate, PluginVisibility,
 };
 use vibex_nsh_ui::{
     FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot,
@@ -904,20 +904,13 @@ fn render_discover_card(
         }
         body_col = body_col.child(chip_row);
     }
-    if entry.has_themes {
-        // Miniature semantic Light/Dark preview strip for theme plugins.
-        let swatch = view()
-            .w_full()
-            .h(px(22.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.card_border)
-            .overflow_hidden()
-            .flex_row()
-            .child(view().flex_1().h_full().bg(theme.surface_subtle))
-            .child(view().flex_1().h_full().bg(theme.surface_card))
-            .child(view().w(px(28.0)).h_full().bg(theme.primary));
-        body_col = body_col.child(swatch);
+    if entry.has_themes
+        && let Some(swatch_bar) = entry
+            .theme_swatch
+            .as_ref()
+            .and_then(|s| render_theme_palette_swatch(s, theme))
+    {
+        body_col = body_col.child(swatch_bar);
     }
 
     let footer_label = format!(
@@ -2788,4 +2781,73 @@ fn render_screenshot_lightbox_modal(
         theme,
         move || local.screenshot_lightbox.set(None),
     )
+}
+
+fn parse_swatch_color(raw: &str) -> Option<Hsla> {
+    let hex = raw.trim().strip_prefix('#')?;
+    let (r, g, b, a) = match hex.len() {
+        3 => (
+            u8::from_str_radix(&hex[0..1], 16).ok()? * 17,
+            u8::from_str_radix(&hex[1..2], 16).ok()? * 17,
+            u8::from_str_radix(&hex[2..3], 16).ok()? * 17,
+            255u8,
+        ),
+        6 => (
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+            255u8,
+        ),
+        8 => (
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+            u8::from_str_radix(&hex[6..8], 16).ok()?,
+        ),
+        _ => return None,
+    };
+    let packed = ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32);
+    Some(rgba(packed).into())
+}
+
+fn render_theme_palette_swatch(swatch: &PluginThemeSwatch, theme: NshTheme) -> Option<View> {
+    let raw_stops = if theme.dark {
+        if !swatch.dark.is_empty() {
+            &swatch.dark
+        } else {
+            &swatch.light
+        }
+    } else if !swatch.light.is_empty() {
+        &swatch.light
+    } else {
+        &swatch.dark
+    };
+    let colors: Vec<Hsla> = raw_stops
+        .iter()
+        .filter_map(|hex| parse_swatch_color(hex))
+        .take(5)
+        .collect();
+    if colors.len() < 2 {
+        return None;
+    }
+
+    let mut strip = view()
+        .w_full()
+        .h(px(20.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(theme.card_border)
+        .overflow_hidden()
+        .flex_row();
+
+    for (idx, color) in colors.into_iter().enumerate() {
+        let stop = match idx {
+            0 | 1 => view().flex_1().h_full().bg(color),
+            2 => view().w(px(34.0)).h_full().bg(color),
+            3 => view().w(px(24.0)).h_full().bg(color),
+            _ => view().w(px(20.0)).h_full().bg(color),
+        };
+        strip = strip.child(stop);
+    }
+    Some(strip)
 }

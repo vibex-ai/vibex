@@ -8,14 +8,18 @@
 //! Strictly governed by `docs/specs/surfaces/plugins.md` §4.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use futures_channel::mpsc::{self, UnboundedReceiver};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _, Subscription, Window,
-    WindowBounds, WindowDecorations, WindowOptions, div, prelude::FluentBuilder as _, px, size,
+    IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Render, RenderImage, Styled as _,
+    StyledImage as _, Subscription, Window, WindowBounds, WindowDecorations, WindowOptions, div,
+    img, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Root, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
@@ -25,13 +29,15 @@ use gpui_component::{
     notification::NotificationType,
     v_flex,
 };
+use image::{DynamicImage, ImageDecoder as _, imageops::FilterType};
 use nsh_platform_gpui::titlebar_options;
 use serde_json::json;
 use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
-    InstalledPlugin, PluginCustomEditorPriority, PluginDetailRequest, PluginHookRule, PluginId,
-    PluginLifecycleState, PluginPermissionsUpdateRequest, PluginSetEnabledRequest, PluginSlotKind,
-    PluginUiBundleRequest, PluginViewContribution, WorkspaceId,
+    InstalledPlugin, PLUGIN_MAX_ICON_BYTES, PluginCustomEditorPriority, PluginDetailRequest,
+    PluginHookRule, PluginId, PluginLifecycleState, PluginPermissionsUpdateRequest,
+    PluginSetEnabledRequest, PluginSlotKind, PluginUiBundleRequest, PluginViewContribution,
+    WorkspaceId, is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
 };
 
 use crate::app::VibexWorkbench;
@@ -106,15 +112,24 @@ pub struct PluginCustomEditorMatch {
     pub priority: PluginCustomEditorPriority,
 }
 
+/// Cached decoded HiDPI icon (`64px` max edge) for one plugin view slot so
+/// `render` never touches the filesystem or runs SVG/image decoding.
+#[derive(Clone)]
+struct CachedPluginSlotIcon {
+    fingerprint: String,
+    image: Option<Arc<RenderImage>>,
+}
+
 /// Standalone bounded GPUI window hosting one `FloatingWindow` plugin view.
 struct PluginFloatingWindow {
     title: String,
+    icon: Option<Arc<RenderImage>>,
     mount: Entity<PluginViewMount>,
 }
 
 impl PluginFloatingWindow {
-    fn new(title: String, mount: Entity<PluginViewMount>) -> Self {
-        Self { title, mount }
+    fn new(title: String, icon: Option<Arc<RenderImage>>, mount: Entity<PluginViewMount>) -> Self {
+        Self { title, icon, mount }
     }
 }
 
@@ -129,6 +144,13 @@ impl Render for PluginFloatingWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let mount_for_close = self.mount.clone();
+        let header_icon = self.icon.clone().map(|icon_img| {
+            img(icon_img)
+                .size(px(15.0))
+                .rounded(px(3.5))
+                .object_fit(ObjectFit::Contain)
+                .flex_none()
+        });
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -146,11 +168,19 @@ impl Render for PluginFloatingWindow {
                         .justify_between()
                         .px(px(12.0))
                         .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(theme.foreground)
-                                .child(self.title.clone()),
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .when_some(header_icon, |this, el| this.child(el))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(self.title.clone()),
+                                ),
                         ),
                 ),
             )
@@ -165,6 +195,7 @@ pub struct PluginSlotManager {
     pub grants_by_plugin: HashMap<String, BTreeMap<String, bool>>,
     pub mounts: HashMap<PluginSlotKey, Entity<PluginViewMount>>,
     pub mount_subs: HashMap<PluginSlotKey, Subscription>,
+    slot_icons: HashMap<PluginSlotKey, CachedPluginSlotIcon>,
     pub active_right_rail: Option<PluginSlotKey>,
     pub closing_right_rail: Option<PluginSlotKey>,
     pub closing_dispose_right_rail: bool,
@@ -197,6 +228,7 @@ impl PluginSlotManager {
             grants_by_plugin: HashMap::new(),
             mounts: HashMap::new(),
             mount_subs: HashMap::new(),
+            slot_icons: HashMap::new(),
             active_right_rail: None,
             closing_right_rail: None,
             closing_dispose_right_rail: false,
@@ -317,12 +349,7 @@ impl PluginSlotManager {
 
     /// Broadcasts a timeline update event to every live mounted plugin view
     /// that opted in via `vibex.agent.subscribeTimeline`.
-    pub fn notify_timeline_update(
-        &self,
-        session_id: &str,
-        payload: serde_json::Value,
-        cx: &App,
-    ) {
+    pub fn notify_timeline_update(&self, session_id: &str, payload: serde_json::Value, cx: &App) {
         if crate::is_safe_mode() || self.timeline_subscribers.is_empty() {
             return;
         }
@@ -483,10 +510,66 @@ impl PluginSlotManager {
             }
         }
 
+        let mut next_icons: HashMap<PluginSlotKey, CachedPluginSlotIcon> = HashMap::new();
+        for plugin in &installed {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+                continue;
+            }
+            let asset_dir = self.host.resolve_asset_dir(plugin);
+            for view in &plugin.manifest.contributes.views {
+                let key = PluginSlotKey::new(plugin.plugin_id.clone(), view.id.clone());
+                let icon_rel = view
+                    .icon
+                    .as_deref()
+                    .or(plugin.manifest.icon.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(icon_rel) = icon_rel else {
+                    continue;
+                };
+                let Some(dir) = asset_dir.as_deref() else {
+                    continue;
+                };
+                let mtime_tag = fs::symlink_metadata(dir.join(icon_rel))
+                    .ok()
+                    .map(|m| {
+                        let secs = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        format!("{}:{secs}", m.len())
+                    })
+                    .unwrap_or_default();
+                let fingerprint = format!(
+                    "{}|{}|{}|{}",
+                    plugin.installed_version, plugin.active_content_sha256, icon_rel, mtime_tag,
+                );
+                if let Some(prev) = self.slot_icons.get(&key)
+                    && prev.fingerprint == fingerprint
+                {
+                    next_icons.insert(key, prev.clone());
+                    continue;
+                }
+                let image = load_confined_plugin_slot_icon(dir, icon_rel);
+                next_icons.insert(key, CachedPluginSlotIcon { fingerprint, image });
+            }
+        }
+        self.slot_icons = next_icons;
+
         self.host.sync_dev_watchers(&installed);
         self.installed = installed;
         self.grants_by_plugin = grants;
         reload_plugin_ids
+    }
+
+    /// Returns the cached decoded custom icon for a plugin view slot, if the
+    /// view or plugin manifest declared a valid local icon asset.
+    pub fn icon_for_slot(&self, key: &PluginSlotKey) -> Option<Arc<RenderImage>> {
+        self.slot_icons
+            .get(key)
+            .and_then(|cached| cached.image.clone())
     }
 
     /// Returns all command palette entries contributed by enabled plugins
@@ -1057,6 +1140,7 @@ impl PluginSlotManager {
         let plugin_clone = plugin.clone();
         let view_clone = view.clone();
         let title_clone = title.clone();
+        let floating_icon = self.icon_for_slot(&key);
         let key_insert = key.clone();
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         let open_task = cx.open_window(
@@ -1092,7 +1176,8 @@ impl PluginSlotManager {
                     tokio_handle,
                     cx,
                 );
-                let root_view = cx.new(|_| PluginFloatingWindow::new(title_clone, mount));
+                let root_view =
+                    cx.new(|_| PluginFloatingWindow::new(title_clone, floating_icon, mount));
                 cx.new(|cx| Root::new(root_view, window, cx))
             },
         );
@@ -1170,6 +1255,21 @@ impl PluginSlotManager {
                     })),
             );
 
+        let header_icon = if let Some(icon_img) = self.icon_for_slot(key) {
+            img(icon_img)
+                .size(px(15.0))
+                .rounded(px(3.5))
+                .object_fit(ObjectFit::Contain)
+                .flex_none()
+                .into_any_element()
+        } else {
+            Icon::default()
+                .path("icons/vibex/puzzle.svg")
+                .size(px(14.0))
+                .text_color(theme.muted_foreground)
+                .into_any_element()
+        };
+
         Some(
             v_flex()
                 .size_full()
@@ -1188,12 +1288,7 @@ impl PluginSlotManager {
                                 .items_center()
                                 .gap(px(6.0))
                                 .min_w_0()
-                                .child(
-                                    Icon::default()
-                                        .path("icons/vibex/puzzle.svg")
-                                        .size(px(14.0))
-                                        .text_color(theme.muted_foreground),
-                                )
+                                .child(header_icon)
                                 .child(
                                     div()
                                         .text_xs()
@@ -1881,7 +1976,9 @@ impl VibexWorkbench {
             .plugin_slots
             .installed
             .iter()
-            .find(|p| p.plugin_id == *plugin_id && p.lifecycle_state == PluginLifecycleState::Enabled)
+            .find(|p| {
+                p.plugin_id == *plugin_id && p.lifecycle_state == PluginLifecycleState::Enabled
+            })
             .and_then(|p| {
                 p.manifest
                     .contributes
@@ -2566,10 +2663,145 @@ impl VibexWorkbench {
     }
 }
 
+const PLUGIN_SLOT_ICON_MAX_EDGE_PX: u32 = 64;
+
+/// Loads and rasterizes a plugin view's local icon asset (`svg` or raster
+/// image) strictly confined inside `install_dir`.
+fn load_confined_plugin_slot_icon(install_dir: &Path, rel_path: &str) -> Option<Arc<RenderImage>> {
+    if !is_safe_plugin_relative_path(rel_path) {
+        return None;
+    }
+    let candidate = install_dir.join(rel_path);
+    let meta = fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > PLUGIN_MAX_ICON_BYTES
+    {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(install_dir).ok()?;
+    let canonical_file = fs::canonicalize(&candidate).ok()?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return None;
+    }
+    let bytes = fs::read(&canonical_file).ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > PLUGIN_MAX_ICON_BYTES {
+        return None;
+    }
+
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".svg") {
+        if !is_safe_plugin_svg_bytes(&bytes) {
+            return None;
+        }
+        return rasterize_svg_plugin_icon(&bytes, PLUGIN_SLOT_ICON_MAX_EDGE_PX);
+    }
+
+    let mut reader = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = DynamicImage::from_decoder(decoder).ok()?;
+    decoded.apply_orientation(orientation);
+    let (w, h) = (decoded.width().max(1), decoded.height().max(1));
+    let (target_w, target_h) = fit_icon_dimensions(w, h, PLUGIN_SLOT_ICON_MAX_EDGE_PX);
+    let resized = if (target_w, target_h) != (w, h) {
+        decoded.resize_exact(target_w, target_h, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let mut rgba = resized.into_rgba8();
+    let pixels: &mut [u8] = rgba.as_mut();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+}
+
+fn fit_icon_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let longest = w.max(h);
+    if longest <= max_edge {
+        return (w, h);
+    }
+    let scale = max_edge as f32 / longest as f32;
+    let tw = ((w as f32 * scale).round() as u32).clamp(1, max_edge);
+    let th = ((h as f32 * scale).round() as u32).clamp(1, max_edge);
+    (tw, th)
+}
+
+fn rasterize_svg_plugin_icon(bytes: &[u8], max_edge: u32) -> Option<Arc<RenderImage>> {
+    let options = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(bytes, &options).ok()?;
+    let size = tree.size();
+    let (sw, sh) = (size.width(), size.height());
+    if !sw.is_finite() || !sh.is_finite() || sw <= 0.0 || sh <= 0.0 {
+        return None;
+    }
+    let scale = max_edge as f32 / sw.max(sh);
+    let target_w = ((sw * scale).round() as u32).clamp(1, max_edge);
+    let target_h = ((sh * scale).round() as u32).clamp(1, max_edge);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(target_w as f32 / sw, target_h as f32 / sh),
+        &mut pixmap.as_mut(),
+    );
+    let mut pixels = pixmap.take();
+    // Unpremultiply tiny-skia RGBA and swap to BGRA for GPUI RenderImage.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        if alpha > 0 && alpha < 255 {
+            for channel in &mut pixel[..3] {
+                if let Some(unpremultiplied) =
+                    (u16::from(*channel) * 255 + alpha / 2).checked_div(alpha)
+                {
+                    *channel = unpremultiplied.min(255) as u8;
+                }
+            }
+        }
+        pixel.swap(0, 2);
+    }
+    let bgra = image::RgbaImage::from_raw(target_w, target_h, pixels)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn load_confined_plugin_slot_icon_renders_valid_svg_and_rejects_unsafe_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        let valid_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#2dd4bf"/></svg>"##;
+        fs::write(assets.join("icon.svg"), valid_svg).unwrap();
+        let unsafe_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><script>alert(1)</script></svg>"#;
+        fs::write(assets.join("evil.svg"), unsafe_svg).unwrap();
+
+        let rendered = load_confined_plugin_slot_icon(dir.path(), "assets/icon.svg");
+        assert!(rendered.is_some(), "valid plugin SVG should rasterize");
+        assert!(
+            load_confined_plugin_slot_icon(dir.path(), "../outside.svg").is_none(),
+            "path traversal must be rejected"
+        );
+        assert!(
+            load_confined_plugin_slot_icon(dir.path(), "assets/evil.svg").is_none(),
+            "scripted SVG must be rejected"
+        );
+    }
 
     fn sha256_hex(bytes: &[u8]) -> String {
         let digest = Sha256::digest(bytes);

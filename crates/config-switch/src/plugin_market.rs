@@ -28,9 +28,10 @@ use vibex_core::{
     PluginMarketSearchRequest, PluginMarketSearchResponse, PluginMarketSortOrder,
     PluginMarketVersionInfo, PluginResolvedScreenshot, PluginSourceKind,
     PluginSwitchVersionRequest, PluginThemePreviewPayload, PluginThemePreviewRequest,
-    PluginTrustTier, PluginUpdateCandidate, PluginUpdateCheckResponse, PluginUpdateRequest,
-    PluginVersionRecord, VibexError, VibexResult, compute_plugin_update_delta,
-    is_safe_plugin_relative_path, is_valid_plugin_public_https_url, unix_timestamp_ms,
+    PluginThemeSwatch, PluginTrustTier, PluginUpdateCandidate, PluginUpdateCheckResponse,
+    PluginUpdateRequest, PluginVersionRecord, VibexError, VibexResult, compute_plugin_update_delta,
+    extract_plugin_theme_swatch, is_safe_plugin_relative_path, is_valid_plugin_public_https_url,
+    unix_timestamp_ms,
 };
 use vibex_db::PluginRepository;
 
@@ -357,11 +358,12 @@ impl PluginConfigService {
             .unwrap_or(req.offset)
             .min(total_matches);
 
-        let page: Vec<PluginMarketEntry> = matched
+        let mut page: Vec<PluginMarketEntry> = matched
             .drain(offset..)
             .take(limit)
             .map(|(_, entry)| entry)
             .collect();
+        self.enrich_missing_theme_swatches_from_installed(&mut page);
         let next_offset = offset + page.len();
         let has_more = next_offset < total_matches;
 
@@ -402,6 +404,9 @@ impl PluginConfigService {
 
         let mut entry = item.entry;
         entry.compatible_version = highest_compatible_version(&item.versions);
+        if entry.has_themes && entry.theme_swatch.is_none() {
+            entry.theme_swatch = self.extract_installed_theme_swatch(&entry.plugin_id);
+        }
 
         let versions: Vec<PluginMarketVersionInfo> = item
             .versions
@@ -508,6 +513,34 @@ impl PluginConfigService {
             readme_locales,
             screenshots,
         })
+    }
+
+    fn enrich_missing_theme_swatches_from_installed(&self, entries: &mut [PluginMarketEntry]) {
+        if !entries
+            .iter()
+            .any(|e| e.has_themes && e.theme_swatch.is_none())
+        {
+            return;
+        }
+        for entry in entries.iter_mut() {
+            if entry.has_themes && entry.theme_swatch.is_none() {
+                entry.theme_swatch = self.extract_installed_theme_swatch(&entry.plugin_id);
+            }
+        }
+    }
+
+    fn extract_installed_theme_swatch(&self, plugin_id: &PluginId) -> Option<PluginThemeSwatch> {
+        let conn = self.open_migrated_db().ok()?;
+        let plugin = PluginRepository::get_plugin(&conn, plugin_id).ok()??;
+        let theme_rel = plugin.manifest.contributes.themes.first()?.path.as_str();
+        if !is_safe_plugin_relative_path(theme_rel) {
+            return None;
+        }
+        let install_dir = self.resolve_plugin_install_dir(plugin_id).ok()??;
+        let theme_path = install_dir.join(theme_rel);
+        let raw = fs::read_to_string(&theme_path).ok()?;
+        let doc: Value = serde_json::from_str(&raw).ok()?;
+        extract_plugin_theme_swatch(&doc)
     }
 
     pub fn get_plugin_market_icon(&self, plugin_id: &PluginId) -> VibexResult<MarketIcon> {
@@ -2772,6 +2805,7 @@ mod tests {
                     has_native_ui: false,
                     has_themes: true,
                     has_mcp_servers: true,
+                    theme_swatch: None,
                     updated_at_ms: now_ms,
                 },
                 manifest: m2.clone(),
@@ -3250,6 +3284,7 @@ mod tests {
                     has_native_ui: false,
                     has_themes: true,
                     has_mcp_servers: false,
+                    theme_swatch: None,
                     updated_at_ms: now_ms,
                 },
                 manifest: manifest.clone(),
@@ -3396,6 +3431,7 @@ mod tests {
                     has_native_ui: false,
                     has_themes: true,
                     has_mcp_servers: false,
+                    theme_swatch: None,
                     updated_at_ms: now_ms,
                 },
                 manifest: manifest.clone(),
@@ -3572,6 +3608,7 @@ mod tests {
             has_native_ui: false,
             has_themes: true,
             has_mcp_servers: true,
+            theme_swatch: None,
             updated_at_ms,
         };
 
@@ -4094,6 +4131,7 @@ mod tests {
                 has_native_ui: false,
                 has_themes: true,
                 has_mcp_servers: true,
+                theme_swatch: None,
                 updated_at_ms: now_ms,
             },
             manifest: m_latest.clone(),

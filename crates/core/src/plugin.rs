@@ -1668,6 +1668,140 @@ pub struct PluginBatchResult {
     pub failed: BTreeMap<String, String>,
 }
 
+/// Compact preview color swatch (`#RRGGBB` hex colors) extracted from a theme
+/// plugin's declared palette JSON for dark and light modes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginThemeSwatch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dark: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub light: Vec<String>,
+}
+
+impl PluginThemeSwatch {
+    pub fn is_empty(&self) -> bool {
+        self.dark.is_empty() && self.light.is_empty()
+    }
+}
+
+fn parse_swatch_hex_rgb(raw: &str) -> Option<(u8, u8, u8, String)> {
+    let trimmed = raw.trim();
+    // Skip alpha-slash notations like `#f3e5c3 / 14%` used for translucent borders.
+    if trimmed.contains('/') {
+        return None;
+    }
+    let hex = trimmed.strip_prefix('#')?;
+    let (r, g, b) = match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            (r, g, b)
+        }
+        6 | 8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            (r, g, b)
+        }
+        _ => return None,
+    };
+    Some((r, g, b, format!("#{r:02x}{g:02x}{b:02x}")))
+}
+
+fn swatch_color_distance_sq(a: (u8, u8, u8), b: (u8, u8, u8)) -> i32 {
+    let dr = i32::from(a.0) - i32::from(b.0);
+    let dg = i32::from(a.1) - i32::from(b.1);
+    let db = i32::from(a.2) - i32::from(b.2);
+    dr * dr + dg * dg + db * db
+}
+
+fn extract_variant_swatch(semantic: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut picked_rgb: Vec<(u8, u8, u8)> = Vec::with_capacity(5);
+    let mut picked_hex: Vec<String> = Vec::with_capacity(5);
+
+    let mut push_first = |keys: &[&str], min_dist_sq: i32| {
+        for key in keys {
+            let Some(val) = semantic.get(*key).and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((r, g, b, hex)) = parse_swatch_hex_rgb(val) else {
+                continue;
+            };
+            if picked_rgb
+                .iter()
+                .all(|prev| swatch_color_distance_sq(*prev, (r, g, b)) >= min_dist_sq)
+            {
+                picked_rgb.push((r, g, b));
+                picked_hex.push(hex);
+                return;
+            }
+        }
+    };
+
+    // 1. Canvas background, 2. Elevated surface, 3. Primary brand accent
+    push_first(&["background", "sidebar"], 0);
+    push_first(&["secondary", "card", "sidebar", "muted", "accent"], 64);
+    push_first(&["primary", "sidebar-primary"], 64);
+
+    // 4-5. Up to two perceptually distinct supporting accents (charts / ring / warning)
+    for key in ["chart-1", "chart-2", "chart-3", "ring", "warning", "accent"] {
+        if picked_hex.len() >= 5 {
+            break;
+        }
+        let Some(val) = semantic.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((r, g, b, hex)) = parse_swatch_hex_rgb(val) else {
+            continue;
+        };
+        if picked_rgb
+            .iter()
+            .all(|prev| swatch_color_distance_sq(*prev, (r, g, b)) >= 2500)
+        {
+            picked_rgb.push((r, g, b));
+            picked_hex.push(hex);
+        }
+    }
+
+    picked_hex
+}
+
+/// Extracts compact dark/light preview swatches from a `vibex-theme-file.v1`
+/// JSON document (`themes[].mode` + `themes[].semanticColors`).
+pub fn extract_plugin_theme_swatch(theme_json: &Value) -> Option<PluginThemeSwatch> {
+    let themes = theme_json.get("themes")?.as_array()?;
+    let mut swatch = PluginThemeSwatch::default();
+    for entry in themes {
+        let Some(semantic) = entry.get("semanticColors").and_then(Value::as_object) else {
+            continue;
+        };
+        let mode = entry
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let colors = extract_variant_swatch(semantic);
+        if colors.len() < 2 {
+            continue;
+        }
+        if mode == "light" {
+            if swatch.light.is_empty() {
+                swatch.light = colors;
+            }
+        } else if swatch.dark.is_empty() {
+            swatch.dark = colors;
+        }
+    }
+    if swatch.is_empty() {
+        None
+    } else {
+        Some(swatch)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginMarketEntry {
@@ -1696,6 +1830,8 @@ pub struct PluginMarketEntry {
     pub has_native_ui: bool,
     pub has_themes: bool,
     pub has_mcp_servers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_swatch: Option<PluginThemeSwatch>,
     pub updated_at_ms: i64,
 }
 
@@ -2396,6 +2532,49 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<RemotePluginChangedEvent>(val).unwrap(),
             settings
+        );
+    }
+
+    #[test]
+    fn extract_plugin_theme_swatch_picks_distinct_dark_and_light_colors() {
+        let doc = serde_json::json!({
+            "schemaVersion": "vibex-theme-file.v1",
+            "themes": [
+                {
+                    "id": "aurora-dark",
+                    "mode": "dark",
+                    "semanticColors": {
+                        "background": "#070c14",
+                        "secondary": "#162438",
+                        "primary": "#2dd4bf",
+                        "chart-1": "#2dd4bf",
+                        "chart-2": "#38bdf8",
+                        "chart-3": "#a78bfa",
+                        "border": "#a0d4ff / 12%"
+                    }
+                },
+                {
+                    "id": "aurora-light",
+                    "mode": "light",
+                    "semanticColors": {
+                        "background": "#f5f9fc",
+                        "secondary": "#e4f0f7",
+                        "primary": "#0d9488",
+                        "chart-1": "#0d9488",
+                        "chart-2": "#0284c7",
+                        "chart-3": "#7c3aed"
+                    }
+                }
+            ]
+        });
+        let swatch = extract_plugin_theme_swatch(&doc).expect("swatch should extract");
+        assert_eq!(
+            swatch.dark,
+            vec!["#070c14", "#162438", "#2dd4bf", "#38bdf8", "#a78bfa"]
+        );
+        assert_eq!(
+            swatch.light,
+            vec!["#f5f9fc", "#e4f0f7", "#0d9488", "#0284c7", "#7c3aed"]
         );
     }
 }
