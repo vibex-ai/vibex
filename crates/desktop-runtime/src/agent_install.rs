@@ -6824,6 +6824,20 @@ fn extract_tar_with_strip(
     destination: &Path,
     strip_components: usize,
 ) -> VibexResult<()> {
+    extract_tar_with_strip_and_limit(
+        reader,
+        destination,
+        strip_components,
+        ARCHIVE_MAX_UNPACKED_BYTES,
+    )
+}
+
+fn extract_tar_with_strip_and_limit(
+    reader: impl Read,
+    destination: &Path,
+    strip_components: usize,
+    max_unpacked_bytes: u64,
+) -> VibexResult<()> {
     // On Windows, archives such as DeepSeek Harness's standalone runtime carry
     // nested paths that exceed the legacy 260-character MAX_PATH ceiling.
     // Canonicalizing the destination directory yields an extended-length
@@ -6862,7 +6876,7 @@ fn extract_tar_with_strip(
             )
         })?;
         entry_count = entry_count.saturating_add(1);
-        check_archive_budget(entry_count, unpacked_bytes)?;
+        check_archive_budget_with_limit(entry_count, unpacked_bytes, max_unpacked_bytes)?;
         let relative = entry.path().map_err(|error| {
             storage_error(
                 "agent_archive_path_invalid",
@@ -6904,13 +6918,15 @@ fn extract_tar_with_strip(
                 )
             })?;
         } else if kind.is_file() {
-            unpacked_bytes = unpacked_bytes.checked_add(entry.size()).ok_or_else(|| {
+            let declared_size = entry.size();
+            let prospective_bytes = unpacked_bytes.checked_add(declared_size).ok_or_else(|| {
                 VibexError::validation(
                     "agent_archive_unpacked_too_large",
                     "Agent archive expanded beyond the allowed size",
                 )
             })?;
-            check_archive_budget(entry_count, unpacked_bytes)?;
+            check_archive_budget_with_limit(entry_count, prospective_bytes, max_unpacked_bytes)?;
+            let remaining_budget = max_unpacked_bytes.saturating_sub(unpacked_bytes);
             if let Some(parent) = output.parent() {
                 fs::create_dir_all(parent).map_err(|error| {
                     storage_error(
@@ -6920,13 +6936,56 @@ fn extract_tar_with_strip(
                     )
                 })?;
             }
-            entry.unpack(&output).map_err(|error| {
+            let mut output_file = File::create(&output).map_err(|error| {
                 storage_error(
                     "agent_archive_extract_failed",
                     "Agent tar entry could not be extracted",
                     error,
                 )
             })?;
+            let actual_bytes = match copy_bounded_to_budget(
+                &mut entry,
+                &mut output_file,
+                remaining_budget,
+                "agent_archive_extract_failed",
+                "Agent tar entry could not be extracted",
+            ) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    drop(output_file);
+                    let _ = fs::remove_file(&output);
+                    return Err(error);
+                }
+            };
+            drop(output_file);
+            #[cfg(unix)]
+            if let Ok(mode) = entry.header().mode() {
+                use std::os::unix::fs::PermissionsExt as _;
+                let sanitized_mode = mode & 0o777;
+                if sanitized_mode != 0 {
+                    fs::set_permissions(&output, fs::Permissions::from_mode(sanitized_mode))
+                        .map_err(|error| {
+                            storage_error(
+                                "agent_archive_extract_failed",
+                                "Agent tar entry permissions could not be applied",
+                                error,
+                            )
+                        })?;
+                }
+            }
+            let charged_bytes = actual_bytes.max(declared_size);
+            unpacked_bytes = unpacked_bytes.checked_add(charged_bytes).ok_or_else(|| {
+                VibexError::validation(
+                    "agent_archive_unpacked_too_large",
+                    "Agent archive expanded beyond the allowed size",
+                )
+            })?;
+            check_archive_budget_with_limit(entry_count, unpacked_bytes, max_unpacked_bytes)?;
+        } else if entry.size() > max_unpacked_bytes.saturating_sub(unpacked_bytes) {
+            return Err(VibexError::validation(
+                "agent_archive_unpacked_too_large",
+                "Agent archive expanded beyond the allowed size",
+            ));
         }
     }
     Ok(())
@@ -6937,6 +6996,20 @@ fn extract_zip_with_progress(
     destination: &Path,
     on_progress: Option<ExtractProgressCallback>,
 ) -> VibexResult<()> {
+    extract_zip_with_progress_and_limit(
+        archive,
+        destination,
+        on_progress,
+        ARCHIVE_MAX_UNPACKED_BYTES,
+    )
+}
+
+fn extract_zip_with_progress_and_limit(
+    archive: &Path,
+    destination: &Path,
+    on_progress: Option<ExtractProgressCallback>,
+    max_unpacked_bytes: u64,
+) -> VibexResult<()> {
     let file = open_archive(archive)?;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| {
         VibexError::validation("agent_zip_invalid", "Agent zip archive was invalid")
@@ -6945,7 +7018,8 @@ fn extract_zip_with_progress(
     let total_entries = archive.len() as u64;
     let mut unpacked_bytes = 0_u64;
     for index in 0..archive.len() {
-        check_archive_budget(index.saturating_add(1), unpacked_bytes)?;
+        let entry_count = index.saturating_add(1);
+        check_archive_budget_with_limit(entry_count, unpacked_bytes, max_unpacked_bytes)?;
         let mut entry = archive.by_index(index).map_err(|error| {
             VibexError::validation("agent_zip_entry_invalid", "Agent zip entry was invalid")
                 .with_diagnostic("error", error.to_string())
@@ -6979,13 +7053,15 @@ fn extract_zip_with_progress(
             }
             continue;
         }
-        unpacked_bytes = unpacked_bytes.checked_add(entry.size()).ok_or_else(|| {
+        let declared_size = entry.size();
+        let prospective_bytes = unpacked_bytes.checked_add(declared_size).ok_or_else(|| {
             VibexError::validation(
                 "agent_archive_unpacked_too_large",
                 "Agent archive expanded beyond the allowed size",
             )
         })?;
-        check_archive_budget(index.saturating_add(1), unpacked_bytes)?;
+        check_archive_budget_with_limit(entry_count, prospective_bytes, max_unpacked_bytes)?;
+        let remaining_budget = max_unpacked_bytes.saturating_sub(unpacked_bytes);
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent).map_err(|error| {
                 storage_error(
@@ -7002,13 +7078,29 @@ fn extract_zip_with_progress(
                 error,
             )
         })?;
-        io::copy(&mut entry, &mut output_file).map_err(|error| {
-            storage_error(
-                "agent_zip_extract_failed",
-                "Agent zip entry could not be extracted",
-                error,
+        let actual_bytes = match copy_bounded_to_budget(
+            &mut entry,
+            &mut output_file,
+            remaining_budget,
+            "agent_zip_extract_failed",
+            "Agent zip entry could not be extracted",
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                drop(output_file);
+                let _ = fs::remove_file(&output);
+                return Err(error);
+            }
+        };
+        drop(output_file);
+        let charged_bytes = actual_bytes.max(declared_size);
+        unpacked_bytes = unpacked_bytes.checked_add(charged_bytes).ok_or_else(|| {
+            VibexError::validation(
+                "agent_archive_unpacked_too_large",
+                "Agent archive expanded beyond the allowed size",
             )
         })?;
+        check_archive_budget_with_limit(entry_count, unpacked_bytes, max_unpacked_bytes)?;
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt as _;
@@ -7029,14 +7121,65 @@ fn extract_zip_with_progress(
     Ok(())
 }
 
+fn copy_bounded_to_budget(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    remaining_budget: u64,
+    extract_error_code: &'static str,
+    extract_error_message: &'static str,
+) -> VibexResult<u64> {
+    let mut copied = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        // Read at most `remaining_budget - copied + 1` bytes so we detect
+        // overflow immediately without writing past `remaining_budget`.
+        let max_to_read = remaining_budget
+            .saturating_sub(copied)
+            .saturating_add(1)
+            .min(buffer.len() as u64) as usize;
+        let read = match reader.read(&mut buffer[..max_to_read]) {
+            Ok(0) => return Ok(copied),
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(storage_error(
+                    extract_error_code,
+                    extract_error_message,
+                    error,
+                ));
+            }
+        };
+        let allowed_to_write = remaining_budget.saturating_sub(copied);
+        if read as u64 > allowed_to_write {
+            return Err(VibexError::validation(
+                "agent_archive_unpacked_too_large",
+                "Agent archive expanded beyond the allowed size",
+            ));
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| storage_error(extract_error_code, extract_error_message, error))?;
+        copied = copied.saturating_add(read as u64);
+    }
+}
+
+#[cfg(test)]
 fn check_archive_budget(entry_count: usize, unpacked_bytes: u64) -> VibexResult<()> {
+    check_archive_budget_with_limit(entry_count, unpacked_bytes, ARCHIVE_MAX_UNPACKED_BYTES)
+}
+
+fn check_archive_budget_with_limit(
+    entry_count: usize,
+    unpacked_bytes: u64,
+    max_unpacked_bytes: u64,
+) -> VibexResult<()> {
     if entry_count > ARCHIVE_MAX_ENTRIES {
         return Err(VibexError::validation(
             "agent_archive_too_many_entries",
             "Agent archive contained too many entries",
         ));
     }
-    if unpacked_bytes > ARCHIVE_MAX_UNPACKED_BYTES {
+    if unpacked_bytes > max_unpacked_bytes {
         return Err(VibexError::validation(
             "agent_archive_unpacked_too_large",
             "Agent archive expanded beyond the allowed size",
@@ -9752,5 +9895,222 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
             config_service.managed_install_progress(&omp).is_none(),
             "dropping InstallProgressGuard must clear live progress"
         );
+    }
+
+    #[test]
+    fn copy_bounded_to_budget_stops_deflate_stream_without_writing_past_cap() {
+        let payload = vec![b'z'; 128 * 1024];
+        let mut compressed = Vec::new();
+        {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(&mut compressed, flate2::Compression::default());
+            encoder.write_all(&payload).unwrap();
+            encoder.finish().unwrap();
+        }
+        assert!(
+            compressed.len() < 1024,
+            "fixture should represent a high-ratio deflate payload"
+        );
+
+        let mut reader = flate2::read::DeflateDecoder::new(io::Cursor::new(&compressed));
+        let mut out = Vec::new();
+        let err = copy_bounded_to_budget(
+            &mut reader,
+            &mut out,
+            1024,
+            "agent_zip_extract_failed",
+            "Agent zip entry could not be extracted",
+        )
+        .expect_err("deflate stream exceeding budget must fail");
+        assert_eq!(err.code, "agent_archive_unpacked_too_large");
+        assert!(
+            out.len() <= 1024,
+            "bounded copy must never write past remaining_budget, wrote {}",
+            out.len()
+        );
+
+        let exact_payload = vec![b'k'; 1024];
+        let mut exact_reader = io::Cursor::new(&exact_payload);
+        let mut exact_out = Vec::new();
+        let copied = copy_bounded_to_budget(
+            &mut exact_reader,
+            &mut exact_out,
+            1024,
+            "agent_zip_extract_failed",
+            "Agent zip entry could not be extracted",
+        )
+        .expect("exact-budget payload should succeed");
+        assert_eq!(copied, 1024);
+        assert_eq!(exact_out, exact_payload);
+    }
+
+    #[test]
+    fn extract_zip_enforces_actual_decompressed_byte_cap_for_spoofed_and_normal_deflate_bombs() {
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Single-entry high-ratio deflated ZIP whose decompressed payload (64 KiB)
+        //    exceeds the 1024-byte budget fails cleanly with `agent_archive_unpacked_too_large`.
+        let bomb_zip_path = temp.path().join("deflate-bomb.zip");
+        {
+            let file = File::create(&bomb_zip_path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            writer
+                .start_file(
+                    "bin/bomb.bin",
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(&vec![b'A'; 64 * 1024]).unwrap();
+            writer.finish().unwrap();
+        }
+        let bomb_out = temp.path().join("bomb-out");
+        fs::create_dir_all(&bomb_out).unwrap();
+        let err = extract_zip_with_progress_and_limit(&bomb_zip_path, &bomb_out, None, 1024)
+            .expect_err("deflated ZIP exceeding byte budget must fail");
+        assert_eq!(err.code, "agent_archive_unpacked_too_large");
+        assert!(
+            !bomb_out.join("bin/bomb.bin").exists(),
+            "oversized ZIP entry must not leave partial files on disk"
+        );
+
+        // 2. Spoofed-header deflated ZIP (claims 16 bytes in LFH + CDH while the
+        //    deflate stream expands to 64 KiB) is rejected and removes any partial output.
+        let mut zip_bytes = fs::read(&bomb_zip_path).unwrap();
+        let spoofed_size = 16_u32.to_le_bytes();
+        let lfh_pos = zip_bytes
+            .windows(4)
+            .position(|w| w == b"PK\x03\x04")
+            .expect("local file header");
+        zip_bytes[lfh_pos + 22..lfh_pos + 26].copy_from_slice(&spoofed_size);
+        let cdh_pos = zip_bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header");
+        zip_bytes[cdh_pos + 24..cdh_pos + 28].copy_from_slice(&spoofed_size);
+
+        let spoofed_zip_path = temp.path().join("spoofed-bomb.zip");
+        fs::write(&spoofed_zip_path, &zip_bytes).unwrap();
+        {
+            let mut verify = zip::ZipArchive::new(File::open(&spoofed_zip_path).unwrap()).unwrap();
+            assert_eq!(
+                verify.by_index(0).unwrap().size(),
+                16,
+                "spoofed ZIP header should report only 16 uncompressed bytes"
+            );
+        }
+
+        let spoofed_out = temp.path().join("spoofed-out");
+        fs::create_dir_all(&spoofed_out).unwrap();
+        let err = extract_zip_with_progress_and_limit(&spoofed_zip_path, &spoofed_out, None, 1024)
+            .expect_err("spoofed deflate bomb must be rejected without writing past cap");
+        assert!(
+            matches!(
+                err.code.as_str(),
+                "agent_archive_unpacked_too_large" | "agent_zip_extract_failed"
+            ),
+            "unexpected error code: {}",
+            err.code
+        );
+        assert!(
+            !spoofed_out.join("bin/bomb.bin").exists(),
+            "partial extracted file must be removed when extraction aborts"
+        );
+
+        // 3. Multi-entry deflated ZIP whose cumulative payload exceeds the budget.
+        let normal_zip_path = temp.path().join("normal-over-budget.zip");
+        {
+            let file = File::create(&normal_zip_path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer.start_file("part1.bin", options).unwrap();
+            writer.write_all(&vec![b'1'; 600]).unwrap();
+            writer.start_file("part2.bin", options).unwrap();
+            writer.write_all(&vec![b'2'; 600]).unwrap();
+            writer.finish().unwrap();
+        }
+        let normal_out = temp.path().join("normal-out");
+        fs::create_dir_all(&normal_out).unwrap();
+        let err = extract_zip_with_progress_and_limit(&normal_zip_path, &normal_out, None, 1024)
+            .expect_err("cumulative deflated ZIP payload over cap must fail");
+        assert_eq!(err.code, "agent_archive_unpacked_too_large");
+        assert!(!normal_out.join("part2.bin").exists());
+
+        // 4. Exact-budget deflated ZIP succeeds.
+        let exact_zip_path = temp.path().join("exact-budget.zip");
+        let exact_payload = vec![b'E'; 1024];
+        {
+            let file = File::create(&exact_zip_path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            writer
+                .start_file(
+                    "ok.bin",
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(&exact_payload).unwrap();
+            writer.finish().unwrap();
+        }
+        let exact_out = temp.path().join("exact-out");
+        fs::create_dir_all(&exact_out).unwrap();
+        extract_zip_with_progress_and_limit(&exact_zip_path, &exact_out, None, 1024)
+            .expect("exact-budget deflated ZIP should succeed");
+        assert_eq!(fs::read(exact_out.join("ok.bin")).unwrap(), exact_payload);
+    }
+
+    #[test]
+    fn extract_tar_enforces_unpacked_byte_cap_and_preserves_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("bounded.tar.gz");
+        let payload = vec![b'B'; 4096];
+        {
+            let file = File::create(&archive_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "bin/agent", payload.as_slice())
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let over_dir = temp.path().join("tar-over");
+        fs::create_dir_all(&over_dir).unwrap();
+        let err = extract_tar_with_strip_and_limit(
+            GzDecoder::new(File::open(&archive_path).unwrap()),
+            &over_dir,
+            0,
+            1024,
+        )
+        .expect_err("tar payload exceeding cap must fail");
+        assert_eq!(err.code, "agent_archive_unpacked_too_large");
+        assert!(!over_dir.join("bin/agent").exists());
+
+        let ok_dir = temp.path().join("tar-ok");
+        fs::create_dir_all(&ok_dir).unwrap();
+        extract_tar_with_strip_and_limit(
+            GzDecoder::new(File::open(&archive_path).unwrap()),
+            &ok_dir,
+            0,
+            payload.len() as u64,
+        )
+        .expect("tar payload within cap should extract");
+        assert_eq!(fs::read(ok_dir.join("bin/agent")).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(ok_dir.join("bin/agent"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
     }
 }

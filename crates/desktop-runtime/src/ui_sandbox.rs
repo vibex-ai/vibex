@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use command_group::{AsyncCommandGroup as _, AsyncGroupChild};
 use tokio::process::Command;
 use tokio::time::timeout;
 use url::Url;
@@ -27,6 +28,10 @@ pub const UI_SURFACE_STRICT_CSP: &str = "default-src 'none'; style-src 'unsafe-i
 
 /// Snapshot capture timeout in milliseconds.
 const SNAPSHOT_TIMEOUT_MS: u64 = 8_000;
+/// Bounded wait time after terminating a headless snapshot process group.
+const SNAPSHOT_PROCESS_GROUP_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const SNAPSHOT_PROCESS_GROUP_REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Maximum accepted PNG snapshot size (6 MiB).
 const MAX_SNAPSHOT_PNG_BYTES: usize = 6 * 1024 * 1024;
 
@@ -595,6 +600,58 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
         || (seg0 & 0xffc0) == 0xfe80
 }
 
+struct SnapshotProcessGroupGuard {
+    child: AsyncGroupChild,
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
+    disarmed: bool,
+}
+
+impl SnapshotProcessGroupGuard {
+    fn new(child: AsyncGroupChild) -> Self {
+        #[cfg(unix)]
+        let pgid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
+        Self {
+            child,
+            #[cfg(unix)]
+            pgid,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    async fn kill_and_reap(&mut self) {
+        self.disarmed = true;
+        let _ = self.child.start_kill();
+        let _ = timeout(SNAPSHOT_PROCESS_GROUP_REAP_TIMEOUT, self.child.wait()).await;
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            let deadline = tokio::time::Instant::now() + SNAPSHOT_PROCESS_GROUP_REAP_TIMEOUT;
+            while tokio::time::Instant::now() < deadline {
+                // SAFETY: signal 0 only checks whether any process in `-pgid` still exists.
+                let alive = unsafe { libc::kill(-pgid, 0) } == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(SNAPSHOT_PROCESS_GROUP_REAP_POLL_INTERVAL).await;
+            }
+        }
+    }
+}
+
+impl Drop for SnapshotProcessGroupGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
 /// Captures a PNG snapshot of a sandboxed HTML document using a local headless
 /// Chromium-family browser when one is installed.
 ///
@@ -610,7 +667,25 @@ pub async fn capture_html_snapshot_png(
 ) -> Option<CapturedHtmlSnapshot> {
     let installations = vibex_browser::discovery::cached_installations();
     let executable = installations.first()?.executable.clone();
+    capture_html_snapshot_png_with_executable(
+        Path::new(&executable),
+        sandboxed_html,
+        width,
+        height,
+        scratch_root,
+        Duration::from_millis(SNAPSHOT_TIMEOUT_MS),
+    )
+    .await
+}
 
+async fn capture_html_snapshot_png_with_executable(
+    executable: &Path,
+    sandboxed_html: &str,
+    width: u32,
+    height: u32,
+    scratch_root: &Path,
+    snapshot_timeout: Duration,
+) -> Option<CapturedHtmlSnapshot> {
     let render_width = width.clamp(360, 1440);
     let render_height = height.clamp(240, 1600);
 
@@ -634,7 +709,7 @@ pub async fn capture_html_snapshot_png(
         return None;
     };
 
-    let mut cmd = Command::new(&executable);
+    let mut cmd = Command::new(executable);
     vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
     vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
     cmd.arg("--headless=new")
@@ -665,29 +740,37 @@ pub async fn capture_html_snapshot_png(
     let spawned = vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
         let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
         vibex_core::process_environment::attach_parent_death_signal(cmd.as_std_mut());
-        cmd.spawn()
+        let mut process_group = cmd.group();
+        #[cfg(windows)]
+        process_group.creation_flags(vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW);
+        process_group.kill_on_drop(true).spawn()
     });
 
     let result = match spawned {
-        Ok(mut child) => match timeout(Duration::from_millis(SNAPSHOT_TIMEOUT_MS), async move {
-            child.wait().await
-        })
-        .await
-        {
-            Ok(Ok(status)) if status.success() => tokio::fs::read(&png_path)
-                .await
-                .ok()
-                .filter(|bytes| bytes.len() <= MAX_SNAPSHOT_PNG_BYTES)
-                .and_then(|png_bytes| {
-                    let (w, h) = parse_png_dimensions(&png_bytes)?;
-                    Some(CapturedHtmlSnapshot {
-                        png_bytes,
-                        width: w,
-                        height: h,
-                    })
-                }),
-            _ => None,
-        },
+        Ok(child) => {
+            let mut guard = SnapshotProcessGroupGuard::new(child);
+            match timeout(snapshot_timeout, guard.child.wait()).await {
+                Ok(Ok(status)) if status.success() => {
+                    guard.disarm();
+                    tokio::fs::read(&png_path)
+                        .await
+                        .ok()
+                        .filter(|bytes| bytes.len() <= MAX_SNAPSHOT_PNG_BYTES)
+                        .and_then(|png_bytes| {
+                            let (w, h) = parse_png_dimensions(&png_bytes)?;
+                            Some(CapturedHtmlSnapshot {
+                                png_bytes,
+                                width: w,
+                                height: h,
+                            })
+                        })
+                }
+                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                    guard.kill_and_reap().await;
+                    None
+                }
+            }
+        }
         Err(_) => None,
     };
 
@@ -1480,5 +1563,82 @@ mod tests {
         assert!(production.contains("spawn_on_parent_death_signal_thread"));
         assert!(production.contains("attach_parent_death_signal"));
         assert!(!production.contains("cmd.status()"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn html_snapshot_timeout_kills_and_reaps_wrapper_and_grandchild_process_group() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let scratch_root = temp.path().join("scratch");
+        std::fs::create_dir_all(&scratch_root).unwrap();
+
+        let pids_tmp = temp.path().join("pids.tmp");
+        let pids_file = temp.path().join("pids.txt");
+        let wrapper = temp.path().join("fake-chromium.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             sleep 60 &\n\
+             grandchild=$!\n\
+             printf '%s %s\\n' \"$$\" \"$grandchild\" > \"{}\"\n\
+             mv \"{}\" \"{}\"\n\
+             wait \"$grandchild\"\n",
+            pids_tmp.display(),
+            pids_tmp.display(),
+            pids_file.display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let captured = capture_html_snapshot_png_with_executable(
+            &wrapper,
+            "<!DOCTYPE html><html><body>slow render</body></html>",
+            800,
+            600,
+            &scratch_root,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(captured.is_none(), "timed-out snapshot must return None");
+
+        let raw_pids = std::fs::read_to_string(&pids_file)
+            .expect("wrapper script should have recorded wrapper and grandchild PIDs");
+        let mut parts = raw_pids.split_whitespace();
+        let wrapper_pid: libc::pid_t = parts
+            .next()
+            .expect("wrapper pid")
+            .parse()
+            .expect("valid wrapper pid");
+        let grandchild_pid: libc::pid_t = parts
+            .next()
+            .expect("grandchild pid")
+            .parse()
+            .expect("valid grandchild pid");
+        assert!(wrapper_pid > 0 && grandchild_pid > 0 && wrapper_pid != grandchild_pid);
+
+        for (label, pid) in [("wrapper", wrapper_pid), ("grandchild", grandchild_pid)] {
+            // SAFETY: signal 0 only probes process existence.
+            let rc = unsafe { libc::kill(pid, 0) };
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                rc, -1,
+                "{label} PID {pid} must be terminated on snapshot timeout"
+            );
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ESRCH),
+                "{label} PID {pid} must be reaped (ESRCH), got {err}"
+            );
+        }
+
+        let remaining_entries: Vec<_> = std::fs::read_dir(&scratch_root)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            remaining_entries.is_empty(),
+            "run_dir must be removed after killing the process group"
+        );
     }
 }

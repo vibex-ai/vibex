@@ -20,7 +20,9 @@
 
 use std::time::Duration;
 
+use command_group::{AsyncCommandGroup as _, AsyncGroupChild};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
 use vibex_config_switch::{ProviderConfigService, secrets};
 use vibex_core::{
     AgentCredentialKind, AgentCredentialStatus, HELPER_EMPTY_REPLY, HELPER_GATEWAY_AGENT,
@@ -50,6 +52,14 @@ const PROVIDER_PROTOCOL_PREFERENCE: [WireProtocol; 4] = [
 
 /// The longest upstream message an error carries.
 const MAX_ERROR_MESSAGE_CHARS: usize = 400;
+/// Maximum stdout bytes accepted from a one-shot Helper AI CLI invocation (2 MiB).
+const MAX_HELPER_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum stderr bytes retained for diagnostic error reporting (64 KiB).
+const MAX_HELPER_STDERR_BYTES: usize = 64 * 1024;
+/// Bounded wait time after terminating a Helper AI CLI process group.
+const HELPER_PROCESS_GROUP_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const HELPER_PROCESS_GROUP_REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Answers one helper call.
 ///
@@ -189,6 +199,124 @@ pub async fn complete_via_agent_account(
         ));
     };
 
+    run_agent_account_helper_command(
+        agent_id.as_str(),
+        &plan,
+        request.timeout,
+        MAX_HELPER_STDOUT_BYTES,
+        MAX_HELPER_STDERR_BYTES,
+    )
+    .await
+}
+
+struct HelperProcessGroupGuard {
+    child: AsyncGroupChild,
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
+    disarmed: bool,
+}
+
+impl HelperProcessGroupGuard {
+    fn new(child: AsyncGroupChild) -> Self {
+        #[cfg(unix)]
+        let pgid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
+        Self {
+            child,
+            #[cfg(unix)]
+            pgid,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    async fn kill_and_reap(&mut self) {
+        self.disarmed = true;
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(HELPER_PROCESS_GROUP_REAP_TIMEOUT, self.child.wait()).await;
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            let deadline = tokio::time::Instant::now() + HELPER_PROCESS_GROUP_REAP_TIMEOUT;
+            while tokio::time::Instant::now() < deadline {
+                // SAFETY: signal 0 only checks whether any process in `-pgid` still exists.
+                let alive = unsafe { libc::kill(-pgid, 0) } == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(HELPER_PROCESS_GROUP_REAP_POLL_INTERVAL).await;
+            }
+        }
+    }
+}
+
+impl Drop for HelperProcessGroupGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+enum BoundedStdoutError {
+    Overflow,
+    Io(std::io::Error),
+}
+
+enum HelperCliWaitError {
+    StdoutTooLarge,
+    Io(std::io::Error),
+}
+
+async fn read_helper_stdout_bounded(
+    mut stdout: tokio::process::ChildStdout,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedStdoutError> {
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 8 * 1024];
+    loop {
+        let read = stdout
+            .read(&mut buffer)
+            .await
+            .map_err(BoundedStdoutError::Io)?;
+        if read == 0 {
+            return Ok(output);
+        }
+        if output.len().saturating_add(read) > max_bytes {
+            return Err(BoundedStdoutError::Overflow);
+        }
+        output.extend_from_slice(&buffer[..read]);
+    }
+}
+
+async fn read_helper_stderr_truncated(
+    mut stderr: tokio::process::ChildStderr,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 8 * 1024];
+    loop {
+        let read = stderr.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(output);
+        }
+        let remaining = max_bytes.saturating_sub(output.len());
+        if remaining > 0 {
+            output.extend_from_slice(&buffer[..read.min(remaining)]);
+        }
+    }
+}
+
+async fn run_agent_account_helper_command(
+    agent_label: &str,
+    plan: &AgentAccountHelperCommand,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> VibexResult<HelperCompletion> {
     let mut command = tokio::process::Command::new(&plan.program);
     vibex_core::process_environment::sanitize_inherited_appimage_environment(command.as_std_mut());
     vibex_core::process_environment::apply_windows_no_window(command.as_std_mut());
@@ -203,68 +331,109 @@ pub async fn complete_via_agent_account(
     let child = vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
         let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
         vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
-        command.spawn()
+        let mut process_group = command.group();
+        #[cfg(windows)]
+        process_group.creation_flags(vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW);
+        process_group.kill_on_drop(true).spawn()
     })
     .map_err(|error| {
         VibexError::provider(
             HELPER_UPSTREAM,
-            format!(
-                "failed to launch Helper AI CLI `{}`: {}",
-                agent_id.as_str(),
-                error
-            ),
+            format!("failed to launch Helper AI CLI `{agent_label}`: {error}"),
         )
     })?;
-    let output = tokio::time::timeout(request.timeout, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            VibexError::provider(
-                HELPER_TIMEOUT,
-                format!(
-                    "Helper AI CLI `{}` timed out after {}s",
-                    agent_id.as_str(),
-                    request.timeout.as_secs()
-                ),
-            )
-        })?
-        .map_err(|error| {
-            VibexError::provider(
+
+    let mut guard = HelperProcessGroupGuard::new(child);
+    let Some(stdout) = guard.child.inner().stdout.take() else {
+        guard.kill_and_reap().await;
+        return Err(VibexError::provider(
+            HELPER_UPSTREAM,
+            format!("Helper AI CLI `{agent_label}` stdout pipe was unavailable"),
+        ));
+    };
+    let Some(stderr) = guard.child.inner().stderr.take() else {
+        guard.kill_and_reap().await;
+        return Err(VibexError::provider(
+            HELPER_UPSTREAM,
+            format!("Helper AI CLI `{agent_label}` stderr pipe was unavailable"),
+        ));
+    };
+
+    let wait_outcome = tokio::time::timeout(timeout, async {
+        let stdout_fut = async {
+            read_helper_stdout_bounded(stdout, max_stdout_bytes)
+                .await
+                .map_err(|err| match err {
+                    BoundedStdoutError::Overflow => HelperCliWaitError::StdoutTooLarge,
+                    BoundedStdoutError::Io(io_err) => HelperCliWaitError::Io(io_err),
+                })
+        };
+        let stderr_fut = async {
+            read_helper_stderr_truncated(stderr, max_stderr_bytes)
+                .await
+                .map_err(HelperCliWaitError::Io)
+        };
+        let status_fut = async { guard.child.wait().await.map_err(HelperCliWaitError::Io) };
+        tokio::try_join!(stdout_fut, stderr_fut, status_fut)
+    })
+    .await;
+
+    let (stdout_bytes, stderr_bytes, status) = match wait_outcome {
+        Ok(Ok(completed)) => completed,
+        Ok(Err(HelperCliWaitError::StdoutTooLarge)) => {
+            guard.kill_and_reap().await;
+            return Err(VibexError::provider(
                 HELPER_UPSTREAM,
                 format!(
-                    "failed to launch Helper AI CLI `{}`: {}",
-                    agent_id.as_str(),
-                    error
+                    "Helper AI CLI `{agent_label}` output exceeded maximum allowed size ({max_stdout_bytes} bytes)"
                 ),
-            )
-        })?;
+            ));
+        }
+        Ok(Err(HelperCliWaitError::Io(error))) => {
+            guard.kill_and_reap().await;
+            return Err(VibexError::provider(
+                HELPER_UPSTREAM,
+                format!("failed to launch Helper AI CLI `{agent_label}`: {error}"),
+            ));
+        }
+        Err(_) => {
+            guard.kill_and_reap().await;
+            return Err(VibexError::provider(
+                HELPER_TIMEOUT,
+                format!(
+                    "Helper AI CLI `{agent_label}` timed out after {}s",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+    };
 
-    if !output.status.success() {
-        let stderr = bounded(&String::from_utf8_lossy(&output.stderr));
+    if !status.success() {
+        guard.kill_and_reap().await;
+        let stderr = bounded(&String::from_utf8_lossy(&stderr_bytes));
         let detail = if stderr.is_empty() {
-            format!("exited with status {}", output.status)
+            format!("exited with status {status}")
         } else {
             stderr
         };
         return Err(VibexError::provider(
             HELPER_UPSTREAM,
-            format!("Helper AI CLI `{}` failed: {detail}", agent_id.as_str()),
+            format!("Helper AI CLI `{agent_label}` failed: {detail}"),
         ));
     }
 
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    guard.disarm();
+    let text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     if text.is_empty() {
         return Err(VibexError::provider(
             HELPER_EMPTY_REPLY,
-            format!(
-                "Helper AI CLI `{}` returned an empty reply",
-                agent_id.as_str()
-            ),
+            format!("Helper AI CLI `{agent_label}` returned an empty reply"),
         ));
     }
 
     Ok(HelperCompletion {
         text,
-        model: plan.effective_model,
+        model: plan.effective_model.clone(),
         input_tokens: None,
         output_tokens: None,
     })
@@ -759,3 +928,164 @@ fn bounded(value: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod process_group_tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn assert_pid_reaped(label: &str, pid: libc::pid_t) {
+        // SAFETY: signal 0 only probes process existence.
+        let rc = unsafe { libc::kill(pid, 0) };
+        let err = std::io::Error::last_os_error();
+        assert_eq!(rc, -1, "{label} PID {pid} must be terminated");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ESRCH),
+            "{label} PID {pid} must be reaped (ESRCH), got {err}"
+        );
+    }
+
+    fn read_wrapper_and_grandchild_pids(path: &std::path::Path) -> (libc::pid_t, libc::pid_t) {
+        let raw = std::fs::read_to_string(path)
+            .expect("wrapper script should have recorded wrapper and grandchild PIDs");
+        let mut parts = raw.split_whitespace();
+        let wrapper_pid: libc::pid_t = parts
+            .next()
+            .expect("wrapper pid")
+            .parse()
+            .expect("valid wrapper pid");
+        let grandchild_pid: libc::pid_t = parts
+            .next()
+            .expect("grandchild pid")
+            .parse()
+            .expect("valid grandchild pid");
+        assert!(wrapper_pid > 0 && grandchild_pid > 0 && wrapper_pid != grandchild_pid);
+        (wrapper_pid, grandchild_pid)
+    }
+
+    #[tokio::test]
+    async fn helper_cli_timeout_kills_and_reaps_grandchild_process_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let pids_tmp = temp.path().join("pids.tmp");
+        let pids_file = temp.path().join("pids.txt");
+        let wrapper = temp.path().join("slow-helper.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             sleep 60 &\n\
+             grandchild=$!\n\
+             printf '%s %s\\n' \"$$\" \"$grandchild\" > \"{}\"\n\
+             mv \"{}\" \"{}\"\n\
+             wait \"$grandchild\"\n",
+            pids_tmp.display(),
+            pids_tmp.display(),
+            pids_file.display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plan = AgentAccountHelperCommand {
+            program: wrapper.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            effective_model: "test:default".to_string(),
+        };
+        let err = run_agent_account_helper_command(
+            "test",
+            &plan,
+            Duration::from_millis(500),
+            MAX_HELPER_STDOUT_BYTES,
+            MAX_HELPER_STDERR_BYTES,
+        )
+        .await
+        .expect_err("timed-out helper CLI must fail");
+        assert_eq!(err.code, HELPER_TIMEOUT);
+
+        let (wrapper_pid, grandchild_pid) = read_wrapper_and_grandchild_pids(&pids_file);
+        assert_pid_reaped("wrapper", wrapper_pid);
+        assert_pid_reaped("grandchild", grandchild_pid);
+    }
+
+    #[tokio::test]
+    async fn helper_cli_runaway_stdout_aborts_promptly_and_kills_child_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let pids_tmp = temp.path().join("pids.tmp");
+        let pids_file = temp.path().join("pids.txt");
+        let wrapper = temp.path().join("runaway-stdout.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             sleep 60 &\n\
+             grandchild=$!\n\
+             printf '%s %s\\n' \"$$\" \"$grandchild\" > \"{}\"\n\
+             mv \"{}\" \"{}\"\n\
+             block=$(printf '%01024d' 0)\n\
+             while :; do\n\
+               printf '%s' \"$block\"\n\
+             done\n",
+            pids_tmp.display(),
+            pids_tmp.display(),
+            pids_file.display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plan = AgentAccountHelperCommand {
+            program: wrapper.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            effective_model: "test:default".to_string(),
+        };
+        let started = Instant::now();
+        let err = run_agent_account_helper_command(
+            "test",
+            &plan,
+            Duration::from_secs(30),
+            64 * 1024,
+            MAX_HELPER_STDERR_BYTES,
+        )
+        .await
+        .expect_err("oversized stdout must fail with HELPER_UPSTREAM");
+        assert_eq!(err.code, HELPER_UPSTREAM);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "runaway stdout must abort promptly without waiting for timeout (elapsed {:?})",
+            started.elapsed()
+        );
+
+        let (wrapper_pid, grandchild_pid) = read_wrapper_and_grandchild_pids(&pids_file);
+        assert_pid_reaped("wrapper", wrapper_pid);
+        assert_pid_reaped("grandchild", grandchild_pid);
+    }
+
+    #[tokio::test]
+    async fn helper_cli_drains_oversized_stderr_without_deadlock() {
+        let temp = tempfile::tempdir().unwrap();
+        let wrapper = temp.path().join("noisy-stderr.sh");
+        let script = "#!/bin/sh\n\
+            block=$(printf '%01024d' 0)\n\
+            i=0\n\
+            while [ \"$i\" -lt 128 ]; do\n\
+              printf '%s\\n' \"$block\" >&2\n\
+              i=$((i + 1))\n\
+            done\n\
+            printf 'clean answer\\n'\n";
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plan = AgentAccountHelperCommand {
+            program: wrapper.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            effective_model: "test:default".to_string(),
+        };
+        let completion = run_agent_account_helper_command(
+            "test",
+            &plan,
+            Duration::from_secs(10),
+            MAX_HELPER_STDOUT_BYTES,
+            MAX_HELPER_STDERR_BYTES,
+        )
+        .await
+        .expect("oversized stderr must be drained without deadlocking a valid stdout reply");
+        assert_eq!(completion.text, "clean answer");
+    }
+}

@@ -115,6 +115,23 @@ const BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID: &str = "bot:direct_topic_kickoff";
 const BOT_DIRECT_TOPIC_KICKOFF_FAILED_CODE: &str = "bot_direct_topic_kickoff_failed";
 const BOT_DIRECT_TOPIC_KICKOFF_FAILED_CORRELATION_ID: &str = "bot_direct_topic_kickoff_failed";
 
+/// Policy IDs that are exclusively dispatched under `BotInputAuthority::OwnerRoutine`.
+///
+/// Mixed-trust sources (such as `bot:github_steward_event`, `bot:peer_bot_handoff`,
+/// and `bot:remote_bot_room`) and strictly `InfoOnly` wakes (such as
+/// `bot:worker_wake` and `bot:peer_message`) are intentionally excluded so the
+/// timeline provenance fallback remains fail-closed.
+fn is_owner_routine_policy_id(policy_id: &str) -> bool {
+    policy_id == "scheduled_task"
+        || policy_id.starts_with("bot:routine")
+        || policy_id == BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID
+        || policy_id == BOT_FIRST_LOOK_GREETING_POLICY_ID
+        || matches!(
+            policy_id,
+            "bot:check_back" | "bot:quota_resume" | "bot:watch_pr_autofix" | "bot:watch_pr"
+        )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FailedCiIdentity {
     head_sha: Option<String>,
@@ -11362,9 +11379,7 @@ impl BotService {
                 BotInputAuthority::Owner
             }
             MessageProvenance::SystemContinuation { policy_id, .. }
-                if policy_id == "scheduled_task"
-                    || policy_id.starts_with("bot:routine")
-                    || policy_id == BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID =>
+                if is_owner_routine_policy_id(policy_id) =>
             {
                 BotInputAuthority::OwnerRoutine
             }
@@ -33952,5 +33967,106 @@ mod tests {
             "claimed colleague handoff must launch locally under Owner authority (captured: {:?})",
             captured_prompts.lock().unwrap().clone()
         );
+    }
+
+    #[tokio::test]
+    async fn active_turn_context_fallback_preserves_owner_routine_and_keeps_info_only() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            home_sid,
+            _message_submission,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        assert!(
+            bots.service
+                .active_turn_contexts
+                .lock()
+                .unwrap()
+                .get(&home_sid)
+                .is_none_or(Vec::is_empty),
+            "test must exercise the timeline provenance fallback with empty active_turn_contexts"
+        );
+
+        let owner_routine_policies = [
+            "bot:check_back",
+            "bot:quota_resume",
+            "bot:watch_pr_autofix",
+            "bot:watch_pr",
+            BOT_FIRST_LOOK_GREETING_POLICY_ID,
+            BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID,
+            "bot:routine",
+            "bot:routine:nightly",
+            "scheduled_task",
+        ];
+        for policy_id in owner_routine_policies {
+            {
+                let mut conn = bots.service.open().expect("open db");
+                TimelineRepository::append(
+                    &mut conn,
+                    &home_sid,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: format!("Routine trigger for {policy_id}"),
+                        attachments: Vec::new(),
+                        delivery: UserMessageDelivery::Prompt,
+                        provenance: MessageProvenance::SystemContinuation {
+                            policy_id: policy_id.to_string(),
+                            trigger_event_id: format!("evt-{policy_id}"),
+                        },
+                        mentions: Vec::new(),
+                    }),
+                    None,
+                    None,
+                    TimelineRedactionState::None,
+                )
+                .expect("append owner routine timeline item");
+            }
+            assert_eq!(
+                bots.active_turn_context(&home_sid).map(|(auth, _)| auth),
+                Some(BotInputAuthority::OwnerRoutine),
+                "timeline fallback must preserve OwnerRoutine for policy_id `{policy_id}`"
+            );
+        }
+
+        let info_only_policies = [
+            "bot:worker_wake",
+            "bot:peer_message",
+            "bot:peer_bot_consult",
+            "bot:peer_bot_handoff",
+            "bot:remote_bot_room",
+            "bot:remote_worker_wake",
+            "bot:github_steward_event",
+        ];
+        for policy_id in info_only_policies {
+            {
+                let mut conn = bots.service.open().expect("open db");
+                TimelineRepository::append(
+                    &mut conn,
+                    &home_sid,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: format!("Info-only trigger for {policy_id}"),
+                        attachments: Vec::new(),
+                        delivery: UserMessageDelivery::Prompt,
+                        provenance: MessageProvenance::SystemContinuation {
+                            policy_id: policy_id.to_string(),
+                            trigger_event_id: format!("evt-{policy_id}"),
+                        },
+                        mentions: Vec::new(),
+                    }),
+                    None,
+                    None,
+                    TimelineRedactionState::None,
+                )
+                .expect("append info-only timeline item");
+            }
+            assert_eq!(
+                bots.active_turn_context(&home_sid).map(|(auth, _)| auth),
+                Some(BotInputAuthority::InfoOnly),
+                "timeline fallback must keep InfoOnly strict for policy_id `{policy_id}`"
+            );
+        }
     }
 }
