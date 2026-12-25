@@ -23,14 +23,18 @@
 //! keep referencing managed worktrees that still live under the RC home, and
 //! the user keeps a working RC install to fall back to.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use vibex_core::{VibexError, VibexResult, unix_timestamp_ms};
 use vibex_db::{CURRENT_SCHEMA_VERSION, apply_migrations, current_schema_version, open_database};
 
 use crate::RC_HOME_DIRECTORY;
+
+static RC_IMPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Directory inside the target home that owns every import artifact.
 pub const RC_IMPORT_DIRECTORY: &str = ".rc-import";
@@ -571,21 +575,89 @@ fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> VibexResult<()
             "failed to encode the RC import record",
         )
     })?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, &bytes).map_err(|error| {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_directory(parent, "rc_import_directory_create_failed")?;
+    }
+    let (temporary, mut file) = create_unique_private_temp(path).map_err(|error| {
         storage_error(
             "rc_import_record_write_failed",
-            "failed to write the RC import record",
+            "failed to create the temporary RC import record",
             error,
         )
     })?;
-    fs::rename(&temporary, path).map_err(|error| {
-        storage_error(
+    let write_result = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(storage_error(
+            "rc_import_record_write_failed",
+            "failed to write the RC import record",
+            error,
+        ));
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(storage_error(
             "rc_import_record_write_failed",
             "failed to publish the RC import record",
             error,
-        )
-    })
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = File::open(parent).and_then(|directory| directory.sync_all());
+    }
+    Ok(())
+}
+
+fn create_unique_private_temp(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "RC import record path must include a file name",
+            )
+        })?;
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = RC_IMPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary RC import file",
+    ))
 }
 
 fn move_file(source: &Path, destination: &Path) -> VibexResult<()> {
@@ -825,5 +897,80 @@ mod tests {
         seed_rc_database(&target);
         let error = stage_rc_import(&target, &target).unwrap_err();
         assert_eq!(error.code, "rc_import_source_is_target");
+    }
+
+    #[test]
+    fn write_json_atomically_sets_0600_overwrites_safely_and_cleans_up_on_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let nested_dir = directory.path().join("nested").join("rc-state");
+        let path = nested_dir.join("prompt.json");
+
+        let initial = RcImportPromptRecord {
+            schema_version: RC_IMPORT_PROMPT_SCHEMA_VERSION.to_string(),
+            decision: RcImportPromptDecision::Declined,
+            source_home: "/tmp/rc-v1".to_string(),
+            decided_at_ms: 1,
+        };
+        write_json_atomically(&path, &initial).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Atomic overwrite of existing target.
+        let updated = RcImportPromptRecord {
+            schema_version: RC_IMPORT_PROMPT_SCHEMA_VERSION.to_string(),
+            decision: RcImportPromptDecision::Imported,
+            source_home: "/tmp/rc-v2".to_string(),
+            decided_at_ms: 2,
+        };
+        write_json_atomically(&path, &updated).unwrap();
+        let loaded: RcImportPromptRecord =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded.decision, RcImportPromptDecision::Imported);
+        assert_eq!(loaded.source_home, "/tmp/rc-v2");
+
+        // Writing directly to a `.json.tmp` target must not collide with its own temp file.
+        let tmp_named_target = nested_dir.join("record.json.tmp");
+        write_json_atomically(&tmp_named_target, &updated).unwrap();
+        assert!(tmp_named_target.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&tmp_named_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let has_tmp_after_success = fs::read_dir(&nested_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp_after_success,
+            "successful write_json_atomically must leave zero .tmp. files behind"
+        );
+
+        // Rename error (target is an existing directory) must clean up the unique sibling temp file.
+        let dir_target = nested_dir.join("existing-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        let error = write_json_atomically(&dir_target, &updated).unwrap_err();
+        assert_eq!(error.code, "rc_import_record_write_failed");
+
+        let has_tmp_after_error = fs::read_dir(&nested_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp_after_error,
+            "failed write_json_atomically must clean up its unique .tmp. file"
+        );
     }
 }

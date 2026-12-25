@@ -12,15 +12,25 @@
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 #[cfg(unix)]
+use std::io::{self, Read as _};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd as _;
+#[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
+#[cfg(unix)]
+use command_group::{CommandGroup as _, GroupChild};
 use tokio::sync::watch;
 use vibex_core::ShellEnvSource;
 
@@ -30,6 +40,16 @@ const SHELL_ENV_MARKER_START: &str = "__VIBEX_ENV_START__";
 const SHELL_ENV_MARKER_END: &str = "__VIBEX_ENV_END__";
 #[cfg(unix)]
 const SHELL_CAPTURE_TIMEOUT: Duration = Duration::from_secs(4);
+#[cfg(unix)]
+const SHELL_POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+#[cfg(unix)]
+const SHELL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(unix)]
+const SHELL_REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+#[cfg(unix)]
+const SHELL_STDOUT_POLL_INTERVAL_MS: libc::c_int = 15;
+#[cfg(unix)]
+const MAX_SHELL_ENV_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 const SESSION_NOISE_ENV_KEYS: &[&str] = &[
     "_",
@@ -345,7 +365,64 @@ fn is_interactive_shell_candidate(shell: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn run_shell_env_probe(shell: &str, flags: &[&str]) -> Option<BTreeMap<String, String>> {
+struct StdoutDrainState {
+    buf: Vec<u8>,
+    payload_start: Option<usize>,
+    saw_end_marker: bool,
+    eof: bool,
+}
+
+#[cfg(unix)]
+impl StdoutDrainState {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            payload_start: None,
+            saw_end_marker: false,
+            eof: false,
+        }
+    }
+
+    /// Appends up to `max_bytes` total buffered bytes while incrementally
+    /// detecting `SHELL_ENV_MARKER_START` followed by `SHELL_ENV_MARKER_END`.
+    /// Returns `true` on the transition where `saw_end_marker` becomes `true`.
+    fn push_chunk(&mut self, chunk: &[u8], max_bytes: usize) -> bool {
+        let prev_len = self.buf.len();
+        let remaining = max_bytes.saturating_sub(prev_len);
+        let to_copy = chunk.len().min(remaining);
+        if to_copy == 0 {
+            return false;
+        }
+        self.buf.extend_from_slice(&chunk[..to_copy]);
+        if self.saw_end_marker {
+            return false;
+        }
+
+        let start_marker = SHELL_ENV_MARKER_START.as_bytes();
+        if self.payload_start.is_none() {
+            let search_from = prev_len.saturating_sub(start_marker.len().saturating_sub(1));
+            if let Some(rel) = find_subslice(&self.buf[search_from..], start_marker) {
+                self.payload_start = Some(search_from + rel + start_marker.len());
+            }
+        }
+
+        if let Some(payload_start) = self.payload_start {
+            let end_marker = SHELL_ENV_MARKER_END.as_bytes();
+            let search_from = prev_len
+                .saturating_sub(end_marker.len().saturating_sub(1))
+                .max(payload_start);
+            if find_subslice(&self.buf[search_from..], end_marker).is_some() {
+                self.saw_end_marker = true;
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+#[cfg(unix)]
+fn build_shell_env_probe_command(shell: &str, flags: &[&str]) -> Command {
     let script =
         format!("printf '{SHELL_ENV_MARKER_START}'; env -0; printf '{SHELL_ENV_MARKER_END}'");
 
@@ -358,37 +435,196 @@ fn run_shell_env_probe(shell: &str, flags: &[&str]) -> Option<BTreeMap<String, S
         .stderr(Stdio::null())
         .env("TERM", "dumb");
 
-    // Strip AppImage variables so the login shell does not inherit AppImage
-    // loader overrides when launched from a Linux AppImage bundle.
-    for key in ["APPDIR", "APPIMAGE", "OWD", "LD_LIBRARY_PATH"] {
-        if env::var_os("APPIMAGE").is_some() {
+    // Strip AppImage mount-local paths and launcher markers so the login shell
+    // does not inherit AppImage loader overrides (`LD_LIBRARY_PATH`,
+    // `XDG_DATA_DIRS`, `QT_PLUGIN_PATH`, `PYTHONHOME`, etc.) when launched
+    // from a Linux AppImage bundle.
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    let sanitized_by_appdir = cfg!(target_os = "linux")
+        && env::var_os("APPDIR")
+            .map(PathBuf::from)
+            .is_some_and(|dir| dir.is_absolute());
+    if !sanitized_by_appdir && env::var_os("APPIMAGE").is_some() {
+        for key in ["APPDIR", "APPIMAGE", "OWD", "LD_LIBRARY_PATH"] {
             command.env_remove(key);
         }
     }
 
-    let mut child = command.spawn().ok()?;
-    let deadline = Instant::now() + SHELL_CAPTURE_TIMEOUT;
+    command
+}
+
+#[cfg(unix)]
+fn run_shell_env_probe(shell: &str, flags: &[&str]) -> Option<BTreeMap<String, String>> {
+    let command = build_shell_env_probe_command(shell, flags);
+    run_shell_env_probe_command(command, SHELL_CAPTURE_TIMEOUT, SHELL_POST_EXIT_DRAIN_GRACE)
+}
+
+#[cfg(unix)]
+fn run_shell_env_probe_command(
+    mut command: Command,
+    timeout: Duration,
+    post_exit_drain_grace: Duration,
+) -> Option<BTreeMap<String, String>> {
+    let mut child = command.group_spawn().ok()?;
+    let pgid = libc::pid_t::try_from(child.id()).ok();
+    let Some(stdout) = child.inner().stdout.take() else {
+        kill_and_reap_process_group(&mut child, pgid);
+        return None;
+    };
+
+    let drain_state = Arc::new((Mutex::new(StdoutDrainState::new()), Condvar::new()));
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reader_state = Arc::clone(&drain_state);
+    let reader_stop = Arc::clone(&stop_reader);
+    let Ok(reader_handle) = std::thread::Builder::new()
+        .name("vibex-shell-env-stdout".to_string())
+        .spawn(move || {
+            drain_stdout_bounded(
+                stdout,
+                reader_state,
+                reader_stop,
+                MAX_SHELL_ENV_OUTPUT_BYTES,
+            );
+        })
+    else {
+        kill_and_reap_process_group(&mut child, pgid);
+        return None;
+    };
+
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_status)) => break,
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    kill_and_reap_process_group(&mut child, pgid);
+                    stop_reader.store(true, Ordering::Release);
+                    let _ = reader_handle.join();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(15).min(remaining));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap_process_group(&mut child, pgid);
+                stop_reader.store(true, Ordering::Release);
+                let _ = reader_handle.join();
                 return None;
             }
         }
     }
 
-    let output = child.wait_with_output().ok()?;
-    parse_marked_nul_env(&output.stdout)
+    let (lock, cvar) = &*drain_state;
+    let drain_deadline = Instant::now() + post_exit_drain_grace;
+    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while !guard.eof && !guard.saw_end_marker {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (next_guard, wait_result) = cvar
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard = next_guard;
+        if wait_result.timed_out() {
+            break;
+        }
+    }
+    stop_reader.store(true, Ordering::Release);
+    let captured = std::mem::take(&mut guard.buf);
+    drop(guard);
+    let _ = reader_handle.join();
+
+    parse_marked_nul_env(&captured)
+}
+
+#[cfg(unix)]
+fn drain_stdout_bounded(
+    mut stdout: std::process::ChildStdout,
+    drain_state: Arc<(Mutex<StdoutDrainState>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    max_bytes: usize,
+) {
+    let (lock, cvar) = &*drain_state;
+    let fd = stdout.as_raw_fd();
+    let mut chunk = [0_u8; 8 * 1024];
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pollfd` points to one valid stack-allocated descriptor entry.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, SHELL_STDOUT_POLL_INTERVAL_MS) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.eof = true;
+            cvar.notify_all();
+            break;
+        }
+
+        if pollfd.revents & libc::POLLNVAL != 0 {
+            let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.eof = true;
+            cvar.notify_all();
+            break;
+        }
+
+        if pollfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+            continue;
+        }
+
+        match stdout.read(&mut chunk) {
+            Ok(0) => {
+                let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.eof = true;
+                cvar.notify_all();
+                break;
+            }
+            Ok(read) => {
+                let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.push_chunk(&chunk[..read], max_bytes) {
+                    cvar.notify_all();
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.eof = true;
+                cvar.notify_all();
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_and_reap_process_group(child: &mut GroupChild, pgid: Option<libc::pid_t>) {
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Some(pgid) = pgid {
+        let deadline = Instant::now() + SHELL_REAP_TIMEOUT;
+        while Instant::now() < deadline {
+            // SAFETY: signal 0 only checks whether any process in `-pgid` still exists.
+            let alive = unsafe { libc::kill(-pgid, 0) } == 0
+                || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(SHELL_REAP_POLL_INTERVAL);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -545,5 +781,229 @@ mod tests {
     fn fallback_snapshot_tags_fallback_source() {
         let snapshot = HostShellEnvSnapshot::from_process_env();
         assert_eq!(snapshot.source, ShellEnvSource::FallbackProcessEnv);
+    }
+
+    #[cfg(unix)]
+    struct PidCleanupGuard(Option<libc::pid_t>);
+
+    #[cfg(unix)]
+    impl Drop for PidCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                // SAFETY: terminating our own test helper grandchild on cleanup.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_is_gone_or_zombie(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only probes whether `pid` exists.
+        if unsafe { libc::kill(pid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                Ok(stat) => stat
+                    .rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.chars().next())
+                    .is_some_and(|state| matches!(state, 'Z' | 'X')),
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdout_drain_state_detects_split_markers_and_caps_buffer() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"banner\n");
+        payload.extend_from_slice(SHELL_ENV_MARKER_START.as_bytes());
+        payload.extend_from_slice(b"KEY=VALUE\0");
+        payload.extend_from_slice(SHELL_ENV_MARKER_END.as_bytes());
+        payload.extend_from_slice(b"trailing");
+
+        let mut state = StdoutDrainState::new();
+        let mut saw_transition = false;
+        for chunk in payload.chunks(3) {
+            if state.push_chunk(chunk, 1024) {
+                saw_transition = true;
+            }
+        }
+        assert!(saw_transition);
+        assert!(state.saw_end_marker);
+        let parsed = parse_marked_nul_env(&state.buf).expect("split markers should parse");
+        assert_eq!(parsed.get("KEY").map(String::as_str), Some("VALUE"));
+
+        let mut capped = StdoutDrainState::new();
+        capped.push_chunk(&[b'a'; 128], 64);
+        assert_eq!(capped.buf.len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_env_probe_drains_large_environment_exceeding_os_pipe_buffer() {
+        let mut command = build_shell_env_probe_command("/bin/sh", &["-c"]);
+        let value_chunk = "v".repeat(24 * 1024);
+        // 8 * 24 KiB = 192 KiB, well above Linux/macOS 16-64 KiB pipe buffers.
+        for index in 0..8 {
+            command.env(format!("VIBEX_LARGE_ENV_{index}"), &value_chunk);
+        }
+
+        let started = Instant::now();
+        let vars = run_shell_env_probe_command(
+            command,
+            Duration::from_secs(4),
+            SHELL_POST_EXIT_DRAIN_GRACE,
+        )
+        .expect("large environment should not deadlock pipe");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "large environment probe took too long: {:?}",
+            started.elapsed()
+        );
+        for index in 0..8 {
+            let key = format!("VIBEX_LARGE_ENV_{index}");
+            assert_eq!(
+                vars.get(&key).map(String::as_str),
+                Some(value_chunk.as_str()),
+                "missing or truncated {key}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_env_probe_returns_promptly_when_background_grandchild_holds_stdout() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let pid_file = temp_dir.path().join("bg.pid");
+        let pid_file_str = pid_file.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            "sleep 30 <&- >&1 & echo $! > '{pid_file_str}'; \
+             printf '{SHELL_ENV_MARKER_START}'; env -0; printf '{SHELL_ENV_MARKER_END}'"
+        );
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env("VIBEX_BG_DAEMON_SENTINEL", "captured_without_hang");
+
+        let started = Instant::now();
+        let vars = run_shell_env_probe_command(
+            command,
+            Duration::from_secs(4),
+            SHELL_POST_EXIT_DRAIN_GRACE,
+        );
+        let elapsed = started.elapsed();
+
+        let bg_pid = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<libc::pid_t>().ok());
+        let _cleanup = PidCleanupGuard(bg_pid);
+
+        let vars = vars.expect("probe should parse markers even while daemon holds stdout");
+        assert_eq!(
+            vars.get("VIBEX_BG_DAEMON_SENTINEL").map(String::as_str),
+            Some("captured_without_hang")
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "probe hung waiting on background grandchild stdout: {elapsed:?}"
+        );
+
+        // Also verify post-exit drain grace bounds exit when no end marker was emitted.
+        let pid_file_no_marker = temp_dir.path().join("bg-nomarker.pid");
+        let pid_file_no_marker_str = pid_file_no_marker.to_string_lossy().replace('\'', "'\\''");
+        let script_no_marker =
+            format!("sleep 30 <&- >&1 & echo $! > '{pid_file_no_marker_str}'; exit 0");
+        let mut command_no_marker = Command::new("/bin/sh");
+        command_no_marker
+            .args(["-c", &script_no_marker])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let started_no_marker = Instant::now();
+        let result_no_marker = run_shell_env_probe_command(
+            command_no_marker,
+            Duration::from_secs(4),
+            Duration::from_millis(120),
+        );
+        let elapsed_no_marker = started_no_marker.elapsed();
+
+        let bg_pid_no_marker = std::fs::read_to_string(&pid_file_no_marker)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<libc::pid_t>().ok());
+        let _cleanup_no_marker = PidCleanupGuard(bg_pid_no_marker);
+
+        assert!(result_no_marker.is_none());
+        assert!(
+            elapsed_no_marker < Duration::from_secs(2),
+            "post-exit drain grace failed to bound open stdout: {elapsed_no_marker:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_env_probe_timeout_kills_entire_process_group() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let pid_file = temp_dir.path().join("grandchild.pid");
+        let pid_file_str = pid_file.to_string_lossy().replace('\'', "'\\''");
+        let script = format!("sleep 30 <&- & echo $! > '{pid_file_str}'; wait");
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let started = Instant::now();
+        let result = run_shell_env_probe_command(
+            command,
+            Duration::from_millis(350),
+            SHELL_POST_EXIT_DRAIN_GRACE,
+        );
+        let elapsed = started.elapsed();
+
+        assert!(result.is_none(), "timed-out probe must return None");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timed-out probe took too long to kill and reap: {elapsed:?}"
+        );
+
+        let grandchild_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file should have been written before timeout")
+            .trim()
+            .parse()
+            .expect("valid grandchild pid");
+        let _cleanup = PidCleanupGuard(Some(grandchild_pid));
+
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        let mut gone = false;
+        while Instant::now() < wait_deadline {
+            if unix_pid_is_gone_or_zombie(grandchild_pid) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            gone,
+            "grandchild {grandchild_pid} survived process-group timeout kill"
+        );
     }
 }
