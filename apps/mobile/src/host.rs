@@ -363,7 +363,7 @@ pub fn sync_connection_service_language() {
 pub fn connection_service_copy() -> ConnectionServiceCopy {
     CONNECTION_SERVICE_COPY
         .get()
-        .and_then(|slot| slot.lock().ok().map(|guard| *guard))
+        .map(|slot| *slot.lock().unwrap_or_else(|error| error.into_inner()))
         .unwrap_or_default()
 }
 
@@ -467,9 +467,11 @@ pub fn set_camera_photo(path: &str) {
 
 /// Takes the camera photo path, if one is waiting.
 pub fn take_camera_photo() -> Option<String> {
-    CAMERA_PHOTO
-        .get()
-        .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))
+    CAMERA_PHOTO.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    })
 }
 
 /// Records that the host could not take a photo, and why.
@@ -486,9 +488,11 @@ pub fn set_camera_failure(reason: &str) {
 
 /// Takes the reason the camera host failed, if it did.
 pub fn take_camera_failure() -> Option<String> {
-    CAMERA_FAILURE
-        .get()
-        .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))
+    CAMERA_FAILURE.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    })
 }
 
 /// Queues the install of the update at `url`.
@@ -513,13 +517,18 @@ pub fn request_update_install(url: &str) {
     allow(dead_code, reason = "the Android host takes it")
 )]
 pub fn take_update_url() -> Option<String> {
-    UPDATE_URL
-        .get()
-        .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))
+    UPDATE_URL.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    })
 }
 
 /// Sentinel `action_id` used by native WebView bridges to forward `vibex:mcp_request` messages.
 pub const HTML_SHEET_MCP_REQUEST_ACTION: &str = "__vibex_mcp_request__";
+
+/// Maximum byte size accepted for a single WebView Sheet action or bridge reply payload (4 MiB).
+pub const MAX_HTML_SHEET_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Payload handed to the native iOS/Android host to open a Tier-2/3 sandboxed HTML or MCP App WebView Sheet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -577,9 +586,11 @@ pub fn request_html_sheet(request: HtmlSheetRequest) {
     allow(dead_code, reason = "polled by the iOS and Android shells")
 )]
 pub fn take_html_sheet_json() -> Option<String> {
-    HTML_SHEET_JSON
-        .get()
-        .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))
+    HTML_SHEET_JSON.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    })
 }
 
 /// Records an interactive action or MCP bridge request sent from the native sandboxed WebView Sheet.
@@ -588,7 +599,7 @@ pub fn take_html_sheet_json() -> Option<String> {
     allow(dead_code, reason = "invoked by iOS/Android WebView bridge callbacks")
 )]
 pub fn push_html_sheet_action(surface_id: &str, revision: u32, action_id: &str, values_json: &str) {
-    if surface_id.trim().is_empty() {
+    if surface_id.trim().is_empty() || values_json.len() > MAX_HTML_SHEET_PAYLOAD_BYTES {
         return;
     }
     let queue = HTML_SHEET_ACTIONS.get_or_init(|| Mutex::new(VecDeque::new()));
@@ -609,17 +620,20 @@ pub fn push_html_sheet_action(surface_id: &str, revision: u32, action_id: &str, 
 pub fn take_html_sheet_actions() -> Vec<HtmlSheetAction> {
     HTML_SHEET_ACTIONS
         .get()
-        .and_then(|slot| {
+        .map(|slot| {
             slot.lock()
-                .ok()
-                .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
+                .unwrap_or_else(|error| error.into_inner())
+                .drain(..)
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default()
 }
 
 /// Queues a bridge response to be delivered back into the open native WebView Sheet.
 pub fn push_html_sheet_bridge_reply(reply: HtmlSheetBridgeReply) {
-    if reply.request_id.trim().is_empty() {
+    if reply.request_id.trim().is_empty()
+        || reply.response_json.len() > MAX_HTML_SHEET_PAYLOAD_BYTES
+    {
         return;
     }
     let queue = HTML_SHEET_REPLIES.get_or_init(|| Mutex::new(VecDeque::new()));
@@ -638,10 +652,11 @@ pub fn push_html_sheet_bridge_reply(reply: HtmlSheetBridgeReply) {
 pub fn take_html_sheet_bridge_replies_json() -> Option<String> {
     let replies = HTML_SHEET_REPLIES
         .get()
-        .and_then(|slot| {
+        .map(|slot| {
             slot.lock()
-                .ok()
-                .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
+                .unwrap_or_else(|error| error.into_inner())
+                .drain(..)
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     if replies.is_empty() {
@@ -768,26 +783,29 @@ fn infer_mime_from_path(path: &str) -> &'static str {
 pub fn take_shared_attachments() -> Vec<SharedAttachment> {
     SHARED_ATTACHMENTS
         .get()
-        .and_then(|slot| {
-            slot.lock()
-                .ok()
-                .map(|mut items| std::mem::take(&mut *items))
+        .map(|slot| {
+            let mut items = slot.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *items)
         })
         .unwrap_or_default()
 }
 
 /// Takes the shared text, if one is waiting.
 pub fn take_shared_text() -> Option<String> {
-    SHARED_TEXT
-        .get()
-        .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))
+    SHARED_TEXT.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    })
 }
 
 /// The platform's name for this phone, if the host reported one.
 pub fn device_name() -> Option<String> {
-    DEVICE_NAME
-        .get()
-        .and_then(|slot| slot.lock().ok().and_then(|slot| slot.clone()))
+    DEVICE_NAME.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    })
 }
 
 /// Something the app asks the platform host to do.
@@ -972,10 +990,11 @@ pub fn push_voice_audio_clip(path: &str, label: &str, mime_type: &str) {
 pub fn take_voice_events() -> Vec<VoiceEvent> {
     VOICE_EVENTS
         .get()
-        .and_then(|slot| {
+        .map(|slot| {
             slot.lock()
-                .ok()
-                .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
+                .unwrap_or_else(|error| error.into_inner())
+                .drain(..)
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default()
 }
@@ -1026,10 +1045,11 @@ pub fn push_capsule_quick_ask(text: &str, new_session: bool) {
 pub fn take_capsule_quick_asks() -> Vec<CapsuleQuickAsk> {
     CAPSULE_QUICK_ASKS
         .get()
-        .and_then(|slot| {
+        .map(|slot| {
             slot.lock()
-                .ok()
-                .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
+                .unwrap_or_else(|error| error.into_inner())
+                .drain(..)
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default()
 }
@@ -1071,9 +1091,11 @@ pub fn request_capsule_open_session(session_id: Option<&str>) {
 /// Returns the pending session-open request from the floating capsule, if any.
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 pub fn take_capsule_open_session_request() -> Option<Option<String>> {
-    CAPSULE_OPEN_SESSION_REQUEST
-        .get()
-        .and_then(|slot| slot.lock().ok().and_then(|mut pending| pending.take()))
+    CAPSULE_OPEN_SESSION_REQUEST.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    })
 }
 
 /// Maximum queued host requests retained if no embedding shell drains them.
@@ -1715,5 +1737,111 @@ mod connection_service_tests {
         note_connection_wake();
         assert!(take_connection_wake());
         assert!(!take_connection_wake());
+    }
+}
+
+#[cfg(test)]
+mod html_sheet_hardening_tests {
+    use super::*;
+
+    fn poison_mutex<T>(mutex: &Mutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap_or_else(|error| error.into_inner());
+            panic!("intentional mutex poison for recovery test");
+        }));
+        assert!(mutex.is_poisoned());
+    }
+
+    #[test]
+    fn html_sheet_queues_recover_from_poisoned_mutexes() {
+        let _guard = host_queue_test_lock();
+        let _ = take_html_sheet_json();
+        let _ = take_html_sheet_actions();
+        let _ = take_html_sheet_bridge_replies_json();
+
+        let sheet_slot = HTML_SHEET_JSON.get_or_init(|| Mutex::new(None));
+        let actions_slot = HTML_SHEET_ACTIONS.get_or_init(|| Mutex::new(VecDeque::new()));
+        let replies_slot = HTML_SHEET_REPLIES.get_or_init(|| Mutex::new(VecDeque::new()));
+        poison_mutex(sheet_slot);
+        poison_mutex(actions_slot);
+        poison_mutex(replies_slot);
+
+        request_html_sheet(HtmlSheetRequest {
+            surface_id: "surf_poison".to_owned(),
+            revision: 3,
+            title: "Preview".to_owned(),
+            origin_label: "local".to_owned(),
+            html: "<p>ok</p>".to_owned(),
+        });
+        let sheet_json = take_html_sheet_json().expect("must recover HTML_SHEET_JSON after poison");
+        assert!(sheet_json.contains("surf_poison"));
+        assert_eq!(take_html_sheet_json(), None);
+
+        push_html_sheet_action("surf_poison", 3, "submit", r#"{"accepted":true}"#);
+        let actions = take_html_sheet_actions();
+        assert_eq!(
+            actions,
+            vec![HtmlSheetAction {
+                surface_id: "surf_poison".to_owned(),
+                revision: 3,
+                action_id: "submit".to_owned(),
+                values_json: r#"{"accepted":true}"#.to_owned(),
+            }]
+        );
+        assert!(take_html_sheet_actions().is_empty());
+
+        push_html_sheet_bridge_reply(HtmlSheetBridgeReply {
+            surface_id: "surf_poison".to_owned(),
+            request_id: "req_1".to_owned(),
+            response_json: r#"{"ok":true}"#.to_owned(),
+            open_url: None,
+        });
+        let replies_json = take_html_sheet_bridge_replies_json()
+            .expect("must recover HTML_SHEET_REPLIES after poison");
+        assert!(replies_json.contains("req_1"));
+        assert_eq!(take_html_sheet_bridge_replies_json(), None);
+    }
+
+    #[test]
+    fn html_sheet_action_and_reply_reject_payloads_exceeding_4_mib() {
+        let _guard = host_queue_test_lock();
+        let _ = take_html_sheet_actions();
+        let _ = take_html_sheet_bridge_replies_json();
+
+        assert_eq!(MAX_HTML_SHEET_PAYLOAD_BYTES, 4 * 1024 * 1024);
+
+        let oversized = "x".repeat(MAX_HTML_SHEET_PAYLOAD_BYTES + 1);
+        push_html_sheet_action("surf_guard", 1, "flood", &oversized);
+        assert!(
+            take_html_sheet_actions().is_empty(),
+            "action payload exceeding 4 MiB must be dropped"
+        );
+
+        let exact = "y".repeat(MAX_HTML_SHEET_PAYLOAD_BYTES);
+        push_html_sheet_action("surf_guard", 1, "boundary", &exact);
+        let accepted = take_html_sheet_actions();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].action_id, "boundary");
+        assert_eq!(accepted[0].values_json.len(), MAX_HTML_SHEET_PAYLOAD_BYTES);
+
+        push_html_sheet_bridge_reply(HtmlSheetBridgeReply {
+            surface_id: "surf_guard".to_owned(),
+            request_id: "req_oversized".to_owned(),
+            response_json: oversized,
+            open_url: None,
+        });
+        assert_eq!(
+            take_html_sheet_bridge_replies_json(),
+            None,
+            "bridge reply payload exceeding 4 MiB must be dropped"
+        );
+
+        push_html_sheet_bridge_reply(HtmlSheetBridgeReply {
+            surface_id: "surf_guard".to_owned(),
+            request_id: "req_ok".to_owned(),
+            response_json: exact,
+            open_url: None,
+        });
+        assert!(take_html_sheet_bridge_replies_json().is_some());
     }
 }

@@ -35,6 +35,8 @@ use crate::{SpeechError, SpeechResult};
 
 const DOWNLOAD_USER_AGENT: &str = "Vibex-Speech/0.1";
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_NO_PROGRESS_RETRIES: usize = 3;
 const RUNTIME_READY_MARKER: &str = ".ready";
 
@@ -624,6 +626,32 @@ impl SpeechModelStore {
     where
         F: FnMut(u64, u64),
     {
+        self.download_verified_file_with_idle_timeout(
+            url,
+            dest,
+            expected_size,
+            expected_sha256,
+            cancel,
+            DOWNLOAD_CHUNK_IDLE_TIMEOUT,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_verified_file_with_idle_timeout<F>(
+        &self,
+        url: &str,
+        dest: &Path,
+        expected_size: u64,
+        expected_sha256: &str,
+        cancel: &AtomicBool,
+        chunk_idle_timeout: Duration,
+        on_progress: &mut F,
+    ) -> SpeechResult<()>
+    where
+        F: FnMut(u64, u64),
+    {
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -645,11 +673,7 @@ impl SpeechModelStore {
         }
 
         let part = part_path(dest);
-        let client = reqwest::Client::builder()
-            .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-            .user_agent(DOWNLOAD_USER_AGENT)
-            .build()
-            .map_err(|e| SpeechError::Download(format!("HTTP client init failed: {e}")))?;
+        let client = download_http_client()?;
 
         let mut no_progress_attempts = 0usize;
         let mut best_written = 0u64;
@@ -657,15 +681,15 @@ impl SpeechModelStore {
             if cancel.load(Ordering::Acquire) {
                 return Err(SpeechError::Cancelled);
             }
-            let existing_len = tokio::fs::metadata(&part)
-                .await
+            let existing_len = check_part_path_regular(&part)
+                .await?
                 .map(|m| m.len())
                 .unwrap_or(0);
             if expected_size > 0 && existing_len > expected_size {
                 let _ = tokio::fs::remove_file(&part).await;
             }
-            let offset = tokio::fs::metadata(&part)
-                .await
+            let offset = check_part_path_regular(&part)
+                .await?
                 .map(|m| m.len())
                 .unwrap_or(0);
             if offset == expected_size && expected_size > 0 {
@@ -730,34 +754,17 @@ impl SpeechModelStore {
                 )));
             }
 
-            let mut file = if resuming {
-                tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&part)
-                    .await
-            } else {
-                tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&part)
-                    .await
-            }
-            .map_err(|e| SpeechError::Storage(format!("failed to open partial file: {e}")))?;
+            let mut file = open_part_file(&part, resuming).await?;
 
             on_progress(written, expected_size);
 
             let mut stream = response.bytes_stream();
             let mut stream_err: Option<String> = None;
-            while let Some(chunk_res) = stream.next().await {
-                if cancel.load(Ordering::Acquire) {
-                    let _ = file.flush().await;
-                    drop(file);
-                    return Err(SpeechError::Cancelled);
-                }
-                match chunk_res {
-                    Ok(chunk) => {
+            loop {
+                match next_chunk_with_timeout_and_cancel(&mut stream, cancel, chunk_idle_timeout)
+                    .await
+                {
+                    Ok(Some(Ok(chunk))) => {
                         let next_written = written.checked_add(chunk.len() as u64);
                         if expected_size > 0
                             && next_written.is_none_or(|total| total > expected_size)
@@ -782,8 +789,21 @@ impl SpeechModelStore {
                             expected_size,
                         );
                     }
-                    Err(err) => {
+                    Ok(Some(Err(err))) => {
                         stream_err = Some(err.to_string());
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(ChunkWaitError::Cancelled) => {
+                        let _ = file.flush().await;
+                        drop(file);
+                        return Err(SpeechError::Cancelled);
+                    }
+                    Err(ChunkWaitError::TimedOut) => {
+                        stream_err = Some(format!(
+                            "download stream stalled for {}s",
+                            chunk_idle_timeout.as_secs()
+                        ));
                         break;
                     }
                 }
@@ -835,8 +855,8 @@ impl SpeechModelStore {
             return Err(SpeechError::Cancelled);
         }
 
-        let actual_len = tokio::fs::metadata(&part)
-            .await
+        let actual_len = check_part_path_regular(&part)
+            .await?
             .map(|m| m.len())
             .unwrap_or(0);
         if actual_len != expected_size {
@@ -844,6 +864,16 @@ impl SpeechModelStore {
             return Err(SpeechError::Verification(format!(
                 "downloaded size mismatch (expected {expected_size} bytes, got {actual_len} bytes)"
             )));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            tokio::fs::set_permissions(&part, fs::Permissions::from_mode(0o600))
+                .await
+                .map_err(|e| {
+                    SpeechError::Storage(format!("failed to set partial file permissions: {e}"))
+                })?;
         }
 
         let part_for_hash = part.clone();
@@ -868,6 +898,123 @@ impl SpeechModelStore {
         on_progress(expected_size, expected_size);
         Ok(())
     }
+}
+
+fn download_http_client() -> SpeechResult<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .user_agent(DOWNLOAD_USER_AGENT)
+        .build()
+        .map_err(|e| SpeechError::Download(format!("HTTP client init failed: {e}")))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkWaitError {
+    Cancelled,
+    TimedOut,
+}
+
+async fn next_chunk_with_timeout_and_cancel<S, T>(
+    stream: &mut S,
+    cancel: &AtomicBool,
+    idle_timeout: Duration,
+) -> Result<Option<T>, ChunkWaitError>
+where
+    S: futures_util::Stream<Item = T> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + idle_timeout;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ChunkWaitError::Cancelled);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(ChunkWaitError::TimedOut);
+        }
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(DOWNLOAD_CANCEL_POLL_INTERVAL);
+        match tokio::time::timeout(step, stream.next()).await {
+            Ok(item) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ChunkWaitError::Cancelled);
+                }
+                return Ok(item);
+            }
+            Err(_) => {
+                // Poll slice elapsed; loop re-checks cancel flag and overall idle deadline.
+            }
+        }
+    }
+}
+
+async fn check_part_path_regular(part: &Path) -> SpeechResult<Option<fs::Metadata>> {
+    match tokio::fs::symlink_metadata(part).await {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(SpeechError::Storage(
+                    "refusing non-regular partial download path".into(),
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(SpeechError::Storage(format!(
+            "failed to inspect partial download path: {err}"
+        ))),
+    }
+}
+
+async fn open_part_file(part: &Path, resuming: bool) -> SpeechResult<tokio::fs::File> {
+    check_part_path_regular(part).await?;
+
+    let mut std_opts = OpenOptions::new();
+    if resuming {
+        std_opts.create(true).append(true);
+    } else {
+        std_opts.write(true).create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let file = tokio::fs::OpenOptions::from(std_opts)
+        .open(part)
+        .await
+        .map_err(|err| {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return SpeechError::Storage("refusing non-regular partial download path".into());
+            }
+            SpeechError::Storage(format!("failed to open partial file: {err}"))
+        })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = file.metadata().await.map_err(|e| {
+            SpeechError::Storage(format!("failed to inspect opened partial file: {e}"))
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(SpeechError::Storage(
+                "refusing non-regular partial download path".into(),
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|e| {
+                SpeechError::Storage(format!("failed to set partial file permissions: {e}"))
+            })?;
+    }
+
+    Ok(file)
 }
 
 fn normalize_lock_key(path: &Path) -> PathBuf {
@@ -1807,5 +1954,231 @@ mod tests {
             collect_tmp_entries(&rt_dir).is_empty(),
             "failed runtime ready marker rename must clean up sibling .tmp. files"
         );
+    }
+
+    #[test]
+    fn download_http_client_reuses_same_pooled_instance() {
+        let first = download_http_client().expect("init pooled client");
+        let second = download_http_client().expect("reuse pooled client");
+        assert!(
+            std::ptr::eq(first, second),
+            "download_http_client must return the same OnceLock-pooled reqwest::Client"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_chunked_download_aborts_promptly_on_cancel_and_on_idle_timeout() {
+        // 1. Cancel promptly wakes a stalled stream without waiting for the full 30s idle timeout.
+        let listener_cancel = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_cancel = listener_cancel.local_addr().unwrap();
+        let server_cancel = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener_cancel.accept().await else {
+                return;
+            };
+            let _req = read_http_request(&mut socket).await;
+            let header =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(b"4\r\npart\r\n").await;
+            let _ = socket.flush().await;
+            // Hold the TCP connection open indefinitely without sending more chunks.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path().join("home"));
+        let dest_cancel = store.model_path("stalled-cancel.gguf");
+        let expected_payload = vec![b'X'; 512];
+        let expected_sha = sha256_bytes(&expected_payload);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.store(true, Ordering::Release);
+        });
+
+        let started = tokio::time::Instant::now();
+        let err = store
+            .download_verified_file(
+                &format!("http://{addr_cancel}/model.gguf"),
+                &dest_cancel,
+                expected_payload.len() as u64,
+                &expected_sha,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .await
+            .expect_err("stalled stream must abort when cancelled");
+        assert!(
+            matches!(err, SpeechError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel polling took too long: {:?}",
+            started.elapsed()
+        );
+        server_cancel.abort();
+
+        // 2. Without cancel, an injectable short idle timeout aborts cleanly after bounded retries.
+        let listener_timeout = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_timeout = listener_timeout.local_addr().unwrap();
+        let server_timeout = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener_timeout.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut socket).await;
+                    if req.to_ascii_lowercase().contains("range: bytes=4-") {
+                        let header = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-511/512\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(header.as_bytes()).await;
+                    } else {
+                        let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(b"4\r\npart\r\n").await;
+                    }
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                });
+            }
+        });
+
+        let dest_timeout = store.model_path("stalled-timeout.gguf");
+        let never_cancel = AtomicBool::new(false);
+        let started_timeout = tokio::time::Instant::now();
+        let err = store
+            .download_verified_file_with_idle_timeout(
+                &format!("http://{addr_timeout}/model.gguf"),
+                &dest_timeout,
+                expected_payload.len() as u64,
+                &expected_sha,
+                &never_cancel,
+                Duration::from_millis(120),
+                &mut |_, _| {},
+            )
+            .await
+            .expect_err("stalled stream must time out");
+        match err {
+            SpeechError::Download(msg) => {
+                assert!(
+                    msg.contains("stalled"),
+                    "expected stall timeout diagnostic, got: {msg}"
+                );
+            }
+            other => panic!("expected SpeechError::Download, got {other:?}"),
+        }
+        assert!(
+            started_timeout.elapsed() < Duration::from_secs(6),
+            "idle timeout took too long: {:?}",
+            started_timeout.elapsed()
+        );
+        server_timeout.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_rejects_symlink_part_target_and_enforces_0600_permissions() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpeechModelStore::new(tmp.path().join("home"));
+        fs::create_dir_all(store.models_dir()).unwrap();
+
+        // 1. Pre-existing symlink at <dest>.part is rejected without touching symlink target.
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"do-not-clobber").unwrap();
+        let dest_symlink = store.model_path("symlink-part.gguf");
+        symlink(&victim, part_path(&dest_symlink)).unwrap();
+
+        let payload = b"GGUF-downloaded-model-bytes";
+        let digest = sha256_bytes(payload);
+        let cancel = AtomicBool::new(false);
+
+        let err = store
+            .download_verified_file(
+                "http://127.0.0.1:9/unused.gguf",
+                &dest_symlink,
+                payload.len() as u64,
+                &digest,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .await
+            .expect_err("symlink .part path must be rejected");
+        match err {
+            SpeechError::Storage(msg) => {
+                assert!(
+                    msg.contains("non-regular partial download path"),
+                    "unexpected storage error: {msg}"
+                );
+            }
+            other => panic!("expected SpeechError::Storage, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"do-not-clobber",
+            "symlink target must never be clobbered"
+        );
+        assert!(
+            fs::symlink_metadata(part_path(&dest_symlink))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "rejected symlink should not be followed or clobbered"
+        );
+
+        // Dangling symlink at <dest>.part is also rejected without creating its target.
+        let dangling_victim = tmp.path().join("dangling-victim.txt");
+        let dest_dangling = store.model_path("dangling-part.gguf");
+        symlink(&dangling_victim, part_path(&dest_dangling)).unwrap();
+        let err = store
+            .download_verified_file(
+                "http://127.0.0.1:9/unused.gguf",
+                &dest_dangling,
+                payload.len() as u64,
+                &digest,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .await
+            .expect_err("dangling symlink .part path must be rejected");
+        assert!(matches!(err, SpeechError::Storage(_)));
+        assert!(!dangling_victim.exists());
+
+        // 2. Normal download writes with 0600 permissions on Unix.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.to_vec();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _req = read_http_request(&mut socket).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&server_payload).await.unwrap();
+        });
+
+        let dest_ok = store.model_path("private-perms.gguf");
+        store
+            .download_verified_file(
+                &format!("http://{addr}/model.gguf"),
+                &dest_ok,
+                payload.len() as u64,
+                &digest,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&dest_ok).unwrap(), payload);
+        let mode = fs::metadata(&dest_ok).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "downloaded model file must have 0600 mode on Unix"
+        );
+        let _ = server.await;
     }
 }

@@ -70,8 +70,8 @@ pub fn snapshot() -> PhoneControlUiState {
     }
     let mut snapshot = state_slot()
         .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
     // The Kotlin side owns the stream lifecycle, so the flag it reports is the
     // authority for both fields; the cached state can lag a stop that happened
     // while no one was looking.
@@ -135,9 +135,9 @@ pub fn attach_transport(transport: Arc<dyn RemoteTransport>) {
             true,
         );
     }
-    if let Ok(mut guard) = transport_slot().lock() {
-        *guard = Some(Arc::clone(&transport));
-    }
+    *transport_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&transport));
     let handler_transport = Arc::clone(&transport);
     transport.set_device_rpc_handler(Some(Arc::new(move |request: RemoteDeviceRpcRequestV2| {
         handle_incoming_rpc(Arc::clone(&handler_transport), request);
@@ -148,20 +148,22 @@ pub fn attach_transport(transport: Arc<dyn RemoteTransport>) {
 /// Clears the active `RemoteTransport` binding when a session detaches.
 pub fn detach_transport() {
     live_stream_sender().clear();
-    if let Ok(mut guard) = transport_slot().lock()
-        && let Some(existing) = guard.take()
-    {
+    let existing = transport_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if let Some(existing) = existing {
         existing.set_device_rpc_handler(None);
         existing.set_phone_frame_ack_handler(None);
     }
     stop_stream_locally();
-    let should_end_remote = state_slot()
-        .lock()
-        .ok()
-        .map(|mut guard| {
-            if guard.self_test_active {
-                return false;
-            }
+    let should_end_remote = {
+        let mut guard = state_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if guard.self_test_active {
+            false
+        } else {
             let had_active = guard.display_active
                 || guard.active_session_id.is_some()
                 || guard.control_state != "idle"
@@ -171,8 +173,8 @@ pub fn detach_transport() {
             guard.foreground_app = None;
             guard.active_session_id = None;
             had_active
-        })
-        .unwrap_or(false);
+        }
+    };
     if should_end_remote {
         bump_revision();
         #[cfg(target_os = "android")]
@@ -194,9 +196,10 @@ fn stop_stream_locally() {
     if !STREAMING.swap(false, Ordering::AcqRel) {
         return;
     }
-    if let Ok(mut guard) = state_slot().lock() {
-        guard.streaming = false;
-    }
+    state_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .streaming = false;
     bump_revision();
     #[cfg(target_os = "android")]
     {
@@ -219,7 +222,10 @@ fn record_incoming_rpc_session(method: &str, session_id: Option<&str>, params: O
         .filter(|value| !value.is_empty());
 
     let mut changed = false;
-    if let Ok(mut guard) = state_slot().lock() {
+    {
+        let mut guard = state_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if method == "device.phone.session_end" {
             if guard.display_active
                 || guard.active_session_id.is_some()
@@ -297,7 +303,10 @@ fn handle_incoming_rpc(transport: Arc<dyn RemoteTransport>, request: RemoteDevic
 
 /// Called from Android JNI when Kotlin completes an incoming PC Agent RPC.
 pub fn on_rpc_response(request_id: String, envelope_json: String, jpeg_bytes: Option<Vec<u8>>) {
-    let transport = transport_slot().lock().ok().and_then(|guard| guard.clone());
+    let transport = transport_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
     let Some(transport) = transport else {
         return;
     };
@@ -395,17 +404,20 @@ fn emit_readiness_with_stream(streaming: bool) {
         REMOTE_CAPABILITY_ANDROID_VSCREEN_STREAM_V1,
         vscreen_stream_supported(),
     );
-    let Some(transport) = transport_slot().lock().ok().and_then(|guard| guard.clone()) else {
+    let Some(transport) = transport_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+    else {
         return;
     };
     if transport.state().state != RemoteConnectionState::Online {
         return;
     }
     let payload = {
-        let guard = match state_slot().lock() {
-            Ok(guard) => guard,
-            Err(_) => return,
-        };
+        let guard = state_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         serde_json::json!({
             "ready": guard.ready,
             "controlState": guard.control_state,
@@ -436,7 +448,10 @@ pub fn set_streaming(streaming: bool) {
         live_stream_sender().clear();
     }
     let stream_capable = vscreen_stream_supported();
-    if let Ok(mut guard) = state_slot().lock() {
+    {
+        let mut guard = state_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         guard.stream_capable = stream_capable;
         guard.streaming = streaming;
     }
@@ -489,20 +504,28 @@ impl<T> LatestLiveFrameQueue<T> {
             return;
         }
         let normalized_id = normalize_stream_id(stream_id);
-        if let Ok(mut guard) = self.pending.lock() {
-            *guard = Some(PendingLiveFrame {
-                target,
-                stream_id: normalized_id,
-                jpeg,
-            });
-        }
+        *self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(PendingLiveFrame {
+            target,
+            stream_id: normalized_id,
+            jpeg,
+        });
         self.notify.notify_one();
     }
 
     fn take_pending(&self) -> Option<(T, RemoteBinaryFrame)> {
-        let item = self.pending.lock().ok().and_then(|mut g| g.take())?;
+        let item = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()?;
         let sequence = {
-            let mut seq = self.sequence_state.lock().ok()?;
+            let mut seq = self
+                .sequence_state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             if seq.0.as_deref() != Some(item.stream_id.as_str()) {
                 seq.0 = Some(item.stream_id.clone());
                 seq.1 = 0;
@@ -515,19 +538,20 @@ impl<T> LatestLiveFrameQueue<T> {
     }
 
     fn clear(&self) {
-        if let Ok(mut guard) = self.pending.lock() {
-            *guard = None;
-        }
+        *self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 }
 
 impl<T: Clone> LatestLiveFrameQueue<T> {
     fn peek_meta(&self) -> Option<(T, String)> {
-        self.pending.lock().ok().and_then(|guard| {
-            guard
-                .as_ref()
-                .map(|item| (item.target.clone(), item.stream_id.clone()))
-        })
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|item| (item.target.clone(), item.stream_id.clone()))
     }
 
     async fn wait_for_pending_meta(&self) -> (T, String) {
@@ -575,7 +599,8 @@ impl LiveFrameFlowControl {
     }
 
     fn on_ack(&self, ack: RemotePhoneFrameAckV2) {
-        if let Ok(mut state) = self.state.lock() {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.stream_id.as_deref() == Some(ack.stream_id.as_str()) {
                 state.acked_sequence = state.acked_sequence.max(ack.sequence);
             } else {
@@ -589,18 +614,18 @@ impl LiveFrameFlowControl {
     }
 
     fn record_sent(&self, stream_id: &str, sequence: u64) {
-        if let Ok(mut state) = self.state.lock() {
-            state.last_sent_at = Some(Instant::now());
-            if state.stream_id.as_deref() != Some(stream_id) {
-                state.stream_id = Some(stream_id.to_string());
-                state.acked_sequence = 0;
-            }
-            state.sent_sequence = state.sent_sequence.max(sequence);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.last_sent_at = Some(Instant::now());
+        if state.stream_id.as_deref() != Some(stream_id) {
+            state.stream_id = Some(stream_id.to_string());
+            state.acked_sequence = 0;
         }
+        state.sent_sequence = state.sent_sequence.max(sequence);
     }
 
     fn reset(&self) {
-        if let Ok(mut state) = self.state.lock() {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.stream_id = None;
             state.sent_sequence = 0;
             state.acked_sequence = 0;
@@ -621,10 +646,11 @@ impl LiveFrameFlowControl {
         ack_timeout: Duration,
         legacy_relay_interval: Duration,
     ) -> bool {
-        let start_generation = match self.state.lock() {
-            Ok(state) => state.generation,
-            Err(_) => return false,
-        };
+        let start_generation = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .generation;
 
         if ack_enabled {
             let max_in_flight = if is_relay {
@@ -638,9 +664,7 @@ impl LiveFrameFlowControl {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 {
-                    let Ok(state) = self.state.lock() else {
-                        return false;
-                    };
+                    let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
                     if state.generation != start_generation {
                         return false;
                     }
@@ -659,17 +683,16 @@ impl LiveFrameFlowControl {
                     return self
                         .state
                         .lock()
-                        .map(|state| state.generation == start_generation)
-                        .unwrap_or(false);
+                        .unwrap_or_else(|error| error.into_inner())
+                        .generation
+                        == start_generation;
                 }
             }
         }
 
         if is_relay {
             let remaining = {
-                let Ok(state) = self.state.lock() else {
-                    return false;
-                };
+                let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
                 if state.generation != start_generation {
                     return false;
                 }
@@ -690,8 +713,9 @@ impl LiveFrameFlowControl {
                 return self
                     .state
                     .lock()
-                    .map(|state| state.generation == start_generation)
-                    .unwrap_or(false);
+                    .unwrap_or_else(|error| error.into_inner())
+                    .generation
+                    == start_generation;
             }
         }
 
@@ -830,7 +854,11 @@ pub fn on_stream_frame(stream_id: String, _sequence: u64, jpeg: Vec<u8>) {
     if jpeg.is_empty() {
         return;
     }
-    let Some(transport) = transport_slot().lock().ok().and_then(|guard| guard.clone()) else {
+    let Some(transport) = transport_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+    else {
         return;
     };
     let sender = live_stream_sender();
@@ -844,7 +872,10 @@ pub fn on_device_event(kind: String, payload_json: String) {
     if kind == "phone.readiness_changed" {
         update_cached_from_value(&payload);
     } else if kind == "phone.control_state_changed" {
-        if let Ok(mut guard) = state_slot().lock() {
+        {
+            let mut guard = state_slot()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             if let Some(cs) = payload.get("control_state").and_then(Value::as_str) {
                 guard.control_state = cs.to_owned();
             }
@@ -869,7 +900,10 @@ pub fn on_device_event(kind: String, payload_json: String) {
         }
         bump_revision();
     } else if kind == "phone.display_closed" {
-        if let Ok(mut guard) = state_slot().lock() {
+        {
+            let mut guard = state_slot()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             guard.display_active = false;
             guard.control_state = "idle".to_owned();
             guard.foreground_app = None;
@@ -879,7 +913,10 @@ pub fn on_device_event(kind: String, payload_json: String) {
         bump_revision();
     }
 
-    let transport = transport_slot().lock().ok().and_then(|guard| guard.clone());
+    let transport = transport_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
     if let Some(transport) = transport {
         let event = RemoteDeviceEventV2 {
             event_id: vibex_core::EventId::new(),
@@ -902,217 +939,217 @@ fn update_cached_from_json(json: &str) {
 }
 
 fn update_cached_from_value(v: &Value) {
-    if let Ok(mut guard) = state_slot().lock() {
-        let control_state = v
-            .get("control_state")
+    let mut guard = state_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let control_state = v
+        .get("control_state")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| guard.control_state.clone());
+    let self_test_active = v
+        .get("self_test_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(guard.self_test_active);
+    let raw_display_active = v
+        .get("display_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(guard.display_active);
+    let display_active = raw_display_active && (control_state != "idle" || self_test_active);
+    let foreground_app = if display_active && control_state != "idle" {
+        v.get("foreground_app")
+            .or_else(|| v.get("foreground_package"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| guard.control_state.clone());
-        let self_test_active = v
-            .get("self_test_active")
-            .and_then(Value::as_bool)
-            .unwrap_or(guard.self_test_active);
-        let raw_display_active = v
-            .get("display_active")
-            .and_then(Value::as_bool)
-            .unwrap_or(guard.display_active);
-        let display_active = raw_display_active && (control_state != "idle" || self_test_active);
-        let foreground_app = if display_active && control_state != "idle" {
-            v.get("foreground_app")
-                .or_else(|| v.get("foreground_package"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| guard.foreground_app.clone())
-        } else {
-            None
-        };
-        let became_inactive = (!display_active || control_state == "idle")
-            && (guard.display_active || guard.control_state != "idle");
-        let active_session_id = if became_inactive {
-            None
-        } else {
-            guard.active_session_id.clone()
-        };
+            .or_else(|| guard.foreground_app.clone())
+    } else {
+        None
+    };
+    let became_inactive = (!display_active || control_state == "idle")
+        && (guard.display_active || guard.control_state != "idle");
+    let active_session_id = if became_inactive {
+        None
+    } else {
+        guard.active_session_id.clone()
+    };
 
-        let next = PhoneControlUiState {
-            api_level: v
-                .get("api_level")
-                .or_else(|| v.get("android_api_level"))
-                .and_then(Value::as_u64)
-                .unwrap_or(guard.api_level as u64) as u32,
-            api_supported: v
-                .get("api_supported")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.api_supported),
-            enabled_by_user: v
-                .get("enabled_by_user")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.enabled_by_user),
-            auto_mute: v
-                .get("auto_mute")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.auto_mute),
-            privilege_mode: v
-                .get("privilege_mode")
-                .or_else(|| v.get("privilege"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| guard.privilege_mode.clone()),
-            privilege_ready: v
-                .get("privilege_ready")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.privilege_ready),
-            shizuku_alive: v
-                .get("shizuku_alive")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.shizuku_alive),
-            shizuku_granted: v
-                .get("shizuku_granted")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.shizuku_granted),
-            root_available: v
-                .get("root_available")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.root_available),
-            adb_paired: v
-                .get("adb_paired")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.adb_paired),
-            adb_pairing_active: v
-                .get("adb_pairing_active")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.adb_pairing_active),
-            adb_status_message: v
-                .get("adb_status_message")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            usb_debugging_enabled: v
-                .get("usb_debugging_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.usb_debugging_enabled),
-            local_adb_port_open: v
-                .get("local_adb_port_open")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.local_adb_port_open),
-            local_adb_authorized: v
-                .get("local_adb_authorized")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.local_adb_authorized),
-            local_adb_port: v
-                .get("local_adb_port")
-                .and_then(Value::as_u64)
-                .and_then(|port| u16::try_from(port).ok())
-                .unwrap_or(if guard.local_adb_port > 0 {
-                    guard.local_adb_port
-                } else {
-                    5555
-                }),
-            write_secure_settings_granted: v
-                .get("write_secure_settings_granted")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.write_secure_settings_granted),
-            overlay_ready: v
-                .get("overlay_ready")
-                .or_else(|| v.get("overlay_granted"))
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.overlay_ready),
-            accessibility_ready: v
-                .get("accessibility_ready")
-                .or_else(|| v.get("a11y_enabled"))
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.accessibility_ready),
-            accessibility_malfunctioning: v
-                .get("accessibility_malfunctioning")
-                .or_else(|| v.get("a11y_malfunctioning"))
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.accessibility_malfunctioning),
-            battery_unrestricted: v
-                .get("battery_unrestricted")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.battery_unrestricted),
-            ready: v
-                .get("ready")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.ready),
-            control_state,
-            display_active,
-            foreground_app,
-            active_session_id,
-            self_test_active,
-            blocked_app_count: v
-                .get("blocked_app_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(guard.blocked_app_count as u64) as u32,
-            read_only_app_count: v
-                .get("read_only_app_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(guard.read_only_app_count as u64)
-                as u32,
-            app_policies: v
-                .get("app_policies")
-                .and_then(Value::as_array)
-                .map(|rows| {
-                    rows.iter()
-                        .filter_map(|row| {
-                            Some(PhoneAppPolicyEntry {
-                                package_name: row.get("package_name")?.as_str()?.to_owned(),
-                                label: row
-                                    .get("label")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                                access_mode: row
-                                    .get("access_mode")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("allowed")
-                                    .to_owned(),
-                                is_default_blocked: row
-                                    .get("is_default_blocked")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
-                                is_overridden: row
-                                    .get("is_overridden")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
-                                locked: row.get("locked").and_then(Value::as_bool).unwrap_or(false),
-                                reason: row
-                                    .get("reason")
-                                    .and_then(Value::as_str)
-                                    .map(ToOwned::to_owned),
-                            })
+    let next = PhoneControlUiState {
+        api_level: v
+            .get("api_level")
+            .or_else(|| v.get("android_api_level"))
+            .and_then(Value::as_u64)
+            .unwrap_or(guard.api_level as u64) as u32,
+        api_supported: v
+            .get("api_supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.api_supported),
+        enabled_by_user: v
+            .get("enabled_by_user")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.enabled_by_user),
+        auto_mute: v
+            .get("auto_mute")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.auto_mute),
+        privilege_mode: v
+            .get("privilege_mode")
+            .or_else(|| v.get("privilege"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| guard.privilege_mode.clone()),
+        privilege_ready: v
+            .get("privilege_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.privilege_ready),
+        shizuku_alive: v
+            .get("shizuku_alive")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.shizuku_alive),
+        shizuku_granted: v
+            .get("shizuku_granted")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.shizuku_granted),
+        root_available: v
+            .get("root_available")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.root_available),
+        adb_paired: v
+            .get("adb_paired")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.adb_paired),
+        adb_pairing_active: v
+            .get("adb_pairing_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.adb_pairing_active),
+        adb_status_message: v
+            .get("adb_status_message")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        usb_debugging_enabled: v
+            .get("usb_debugging_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.usb_debugging_enabled),
+        local_adb_port_open: v
+            .get("local_adb_port_open")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.local_adb_port_open),
+        local_adb_authorized: v
+            .get("local_adb_authorized")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.local_adb_authorized),
+        local_adb_port: v
+            .get("local_adb_port")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(if guard.local_adb_port > 0 {
+                guard.local_adb_port
+            } else {
+                5555
+            }),
+        write_secure_settings_granted: v
+            .get("write_secure_settings_granted")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.write_secure_settings_granted),
+        overlay_ready: v
+            .get("overlay_ready")
+            .or_else(|| v.get("overlay_granted"))
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.overlay_ready),
+        accessibility_ready: v
+            .get("accessibility_ready")
+            .or_else(|| v.get("a11y_enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.accessibility_ready),
+        accessibility_malfunctioning: v
+            .get("accessibility_malfunctioning")
+            .or_else(|| v.get("a11y_malfunctioning"))
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.accessibility_malfunctioning),
+        battery_unrestricted: v
+            .get("battery_unrestricted")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.battery_unrestricted),
+        ready: v
+            .get("ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.ready),
+        control_state,
+        display_active,
+        foreground_app,
+        active_session_id,
+        self_test_active,
+        blocked_app_count: v
+            .get("blocked_app_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(guard.blocked_app_count as u64) as u32,
+        read_only_app_count: v
+            .get("read_only_app_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(guard.read_only_app_count as u64) as u32,
+        app_policies: v
+            .get("app_policies")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        Some(PhoneAppPolicyEntry {
+                            package_name: row.get("package_name")?.as_str()?.to_owned(),
+                            label: row
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            access_mode: row
+                                .get("access_mode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("allowed")
+                                .to_owned(),
+                            is_default_blocked: row
+                                .get("is_default_blocked")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            is_overridden: row
+                                .get("is_overridden")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            locked: row.get("locked").and_then(Value::as_bool).unwrap_or(false),
+                            reason: row
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
                         })
-                        .collect()
-                })
-                .unwrap_or_else(|| guard.app_policies.clone()),
-            stream_capable: v
-                .get("stream_capable")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.stream_capable),
-            streaming: v
-                .get("streaming")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.streaming),
-            capsule_enabled: v
-                .get("capsule_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.capsule_enabled),
-            capsule_auto_dock: v
-                .get("capsule_auto_dock")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.capsule_auto_dock),
-            capsule_hide_fullscreen: v
-                .get("capsule_hide_fullscreen")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.capsule_hide_fullscreen),
-            capsule_tile_enabled: v
-                .get("capsule_tile_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.capsule_tile_enabled),
-        };
-        if *guard != next {
-            *guard = next;
-            bump_revision();
-        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| guard.app_policies.clone()),
+        stream_capable: v
+            .get("stream_capable")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.stream_capable),
+        streaming: v
+            .get("streaming")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.streaming),
+        capsule_enabled: v
+            .get("capsule_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.capsule_enabled),
+        capsule_auto_dock: v
+            .get("capsule_auto_dock")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.capsule_auto_dock),
+        capsule_hide_fullscreen: v
+            .get("capsule_hide_fullscreen")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.capsule_hide_fullscreen),
+        capsule_tile_enabled: v
+            .get("capsule_tile_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.capsule_tile_enabled),
+    };
+    if *guard != next {
+        *guard = next;
+        bump_revision();
     }
 }
 
@@ -1138,12 +1175,10 @@ pub(crate) mod android_jni {
     }
 
     pub fn attach(vm: JavaVM, native_host_class: Global<JClass<'static>>) {
-        if let Ok(mut guard) = slot().lock() {
-            *guard = Some(BridgeHandle {
-                vm,
-                native_host_class,
-            });
-        }
+        *slot().lock().unwrap_or_else(|error| error.into_inner()) = Some(BridgeHandle {
+            vm,
+            native_host_class,
+        });
         if let Some(json) = get_status_json() {
             super::update_cached_from_json(&json);
         }
@@ -1155,10 +1190,7 @@ pub(crate) mod android_jni {
         params_json: &str,
         timeout_ms: i32,
     ) -> bool {
-        let guard = match slot().lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
+        let guard = slot().lock().unwrap_or_else(|error| error.into_inner());
         let Some(handle) = guard.as_ref() else {
             return false;
         };
@@ -1187,7 +1219,7 @@ pub(crate) mod android_jni {
     }
 
     pub fn get_status_json() -> Option<String> {
-        let guard = slot().lock().ok()?;
+        let guard = slot().lock().unwrap_or_else(|error| error.into_inner());
         let handle = guard.as_ref()?;
         let result: jni::errors::Result<Option<String>> = handle.vm.attach_current_thread(|env| {
             let ret = env.call_static_method(
@@ -1207,7 +1239,7 @@ pub(crate) mod android_jni {
     }
 
     pub fn handle_local_action(action: &str, arg: &str) -> Option<String> {
-        let guard = slot().lock().ok()?;
+        let guard = slot().lock().unwrap_or_else(|error| error.into_inner());
         let handle = guard.as_ref()?;
         let result: jni::errors::Result<Option<String>> = handle.vm.attach_current_thread(|env| {
             let j_action = env.new_string(action)?;
@@ -1229,9 +1261,7 @@ pub(crate) mod android_jni {
     }
 
     pub fn update_capsule_status(state: &str, summary: &str, session_id: &str) {
-        let Ok(guard) = slot().lock() else {
-            return;
-        };
+        let guard = slot().lock().unwrap_or_else(|error| error.into_inner());
         let Some(handle) = guard.as_ref() else {
             return;
         };
@@ -1527,5 +1557,61 @@ mod tests {
         assert_eq!(ended.control_state, "idle");
         assert_eq!(ended.foreground_app, None);
         assert_eq!(ended.active_session_id, None);
+    }
+
+    fn poison_mutex<T>(mutex: &Mutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap_or_else(|error| error.into_inner());
+            panic!("intentional poison for recovery test");
+        }));
+        assert!(mutex.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn live_frame_queue_and_flow_control_recover_from_poisoned_mutexes() {
+        let queue = LatestLiveFrameQueue::<u32>::new();
+        poison_mutex(&queue.pending);
+        poison_mutex(&queue.sequence_state);
+
+        queue.enqueue(7, "stream_recover".to_string(), vec![1, 2, 3]);
+        assert_eq!(
+            queue.peek_meta(),
+            Some((7, format!("{REMOTE_PHONE_STREAM_ID_PREFIX}stream_recover")))
+        );
+        let (target, frame) = queue
+            .take_pending()
+            .expect("queue must recover from poisoned pending and sequence_state locks");
+        assert_eq!(target, 7);
+        assert_eq!(frame.header.sequence, 1);
+        assert_eq!(frame.payload, vec![1, 2, 3]);
+
+        let flow = LiveFrameFlowControl::new();
+        poison_mutex(&flow.state);
+        let stream_id = format!("{REMOTE_PHONE_STREAM_ID_PREFIX}stream_recover");
+        assert!(
+            flow.wait_for_send_window(
+                &stream_id,
+                true,
+                true,
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            )
+            .await
+        );
+        flow.record_sent(&stream_id, 1);
+        flow.on_ack(RemotePhoneFrameAckV2 {
+            stream_id: stream_id.clone(),
+            sequence: 1,
+        });
+        assert!(
+            flow.wait_for_send_window(
+                &stream_id,
+                true,
+                true,
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            )
+            .await
+        );
     }
 }

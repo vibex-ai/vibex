@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -85,8 +87,9 @@ struct TerminalDimensions {
 
 pub fn run_terminal_feasibility() -> VibexResult<TerminalFeasibilityRun> {
     let manager = TerminalManager::with_raw_observation_capacity(128, RAW_OBSERVATION_CAPACITY);
+    let cwd = resolve_feasibility_cwd();
     let session = manager.create(
-        std::env::temp_dir(),
+        cwd,
         TerminalCreateRequest {
             workspace_id: WorkspaceId::new(),
             title: Some("terminal-feasibility".to_string()),
@@ -96,6 +99,7 @@ pub fn run_terminal_feasibility() -> VibexResult<TerminalFeasibilityRun> {
             cols: 80,
         },
     )?;
+    let _session_guard = FeasibilitySessionGuard::new(&manager, session.id.clone());
 
     manager.write_bytes(&session.id, echo_disable_command())?;
     thread::sleep(Duration::from_millis(150));
@@ -362,4 +366,208 @@ fn line_ending() -> &'static str {
 #[cfg(not(target_os = "windows"))]
 fn line_ending() -> &'static str {
     "\n"
+}
+
+struct FeasibilitySessionGuard<'a> {
+    manager: &'a TerminalManager,
+    terminal_id: vibex_core::TerminalId,
+}
+
+impl<'a> FeasibilitySessionGuard<'a> {
+    fn new(manager: &'a TerminalManager, terminal_id: vibex_core::TerminalId) -> Self {
+        Self {
+            manager,
+            terminal_id,
+        }
+    }
+}
+
+impl Drop for FeasibilitySessionGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.manager.kill(&self.terminal_id);
+    }
+}
+
+fn resolve_feasibility_cwd() -> PathBuf {
+    let tmpdir = std::env::var_os("TMPDIR");
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME");
+    resolve_feasibility_cwd_from(tmpdir.as_deref(), home.as_deref(), std::env::temp_dir())
+}
+
+fn non_empty_os_path(raw: Option<&OsStr>) -> Option<PathBuf> {
+    let value = raw?;
+    if value.is_empty() || value.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+fn ensure_feasibility_dir(path: &Path) -> bool {
+    if path.is_dir() {
+        return true;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    if builder.create(path).is_err() || !path.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    true
+}
+
+fn resolve_feasibility_cwd_from(
+    tmpdir: Option<&OsStr>,
+    home: Option<&OsStr>,
+    fallback: PathBuf,
+) -> PathBuf {
+    if let Some(dir) = non_empty_os_path(tmpdir)
+        && ensure_feasibility_dir(&dir)
+    {
+        return dir;
+    }
+    if let Some(home_dir) = non_empty_os_path(home) {
+        let home_tmp = home_dir.join("tmp");
+        if ensure_feasibility_dir(&home_tmp) {
+            return home_tmp;
+        }
+    }
+    fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TerminalCommandRequest;
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let base = resolve_feasibility_cwd();
+        let dir = base.join(format!(
+            "vibex-feasibility-test-{label}-{}-{}",
+            std::process::id(),
+            vibex_core::unix_timestamp_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create feasibility test root");
+        dir
+    }
+
+    #[test]
+    fn resolve_feasibility_cwd_prefers_tmpdir_then_home_tmp_then_fallback() {
+        let root = unique_test_dir("cwd");
+        let tmpdir_path = root.join("explicit-tmpdir");
+        let home_path = root.join("fake-home");
+        let fallback_path = root.join("fallback-tmp");
+        std::fs::create_dir_all(&home_path).unwrap();
+        std::fs::create_dir_all(&fallback_path).unwrap();
+
+        // 1. Prefers non-empty TMPDIR and creates it if missing.
+        let resolved_tmpdir = resolve_feasibility_cwd_from(
+            Some(tmpdir_path.as_os_str()),
+            Some(home_path.as_os_str()),
+            fallback_path.clone(),
+        );
+        assert_eq!(resolved_tmpdir, tmpdir_path);
+        assert!(resolved_tmpdir.is_dir());
+
+        // 2. Empty or whitespace TMPDIR falls back to $HOME/tmp, creating it with 0700 on Unix.
+        let resolved_home_tmp = resolve_feasibility_cwd_from(
+            Some(OsStr::new("   ")),
+            Some(home_path.as_os_str()),
+            fallback_path.clone(),
+        );
+        assert_eq!(resolved_home_tmp, home_path.join("tmp"));
+        assert!(resolved_home_tmp.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&resolved_home_tmp)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "$HOME/tmp created on demand must be 0700");
+        }
+
+        // 3. Falls back to fallback when TMPDIR and HOME are absent.
+        let resolved_fallback = resolve_feasibility_cwd_from(None, None, fallback_path.clone());
+        assert_eq!(resolved_fallback, fallback_path);
+
+        // 4. Unusable TMPDIR (a regular file) falls through to $HOME/tmp.
+        let blocking_file = root.join("not-a-dir");
+        std::fs::write(&blocking_file, b"file").unwrap();
+        let resolved_skip_file = resolve_feasibility_cwd_from(
+            Some(blocking_file.as_os_str()),
+            Some(home_path.as_os_str()),
+            fallback_path,
+        );
+        assert_eq!(resolved_skip_file, home_path.join("tmp"));
+
+        // Public wrapper resolves to an existing directory.
+        assert!(resolve_feasibility_cwd().is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn feasibility_session_guard_kills_and_removes_running_session_on_early_drop() {
+        let manager = TerminalManager::new();
+        let workspace_id = WorkspaceId::new();
+        let cwd = resolve_feasibility_cwd();
+
+        let session = manager
+            .create_command(
+                &cwd,
+                TerminalCommandRequest {
+                    workspace_id: workspace_id.clone(),
+                    title: Some("guard-test".to_string()),
+                    command: "sleep".to_string(),
+                    args: vec!["30".to_string()],
+                    cwd: None,
+                    env: Vec::new(),
+                    rows: 24,
+                    cols: 80,
+                },
+            )
+            .expect("spawn sleep session");
+        let terminal_id = session.id.clone();
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager.snapshot(&terminal_id).is_ok());
+
+        fn simulate_early_error(
+            manager: &TerminalManager,
+            terminal_id: vibex_core::TerminalId,
+        ) -> VibexResult<()> {
+            let _guard = FeasibilitySessionGuard::new(manager, terminal_id);
+            Err(feasibility_error("simulated_failure", "early return"))?;
+            Ok(())
+        }
+        let early_error = simulate_early_error(&manager, terminal_id.clone());
+        assert!(early_error.is_err());
+
+        assert_eq!(
+            manager.active_count(),
+            0,
+            "guard drop must kill the running terminal session"
+        );
+        assert!(
+            manager.snapshot(&terminal_id).is_err(),
+            "guard drop must remove the killed session from TerminalManager"
+        );
+        assert!(manager.list(&workspace_id).unwrap().is_empty());
+
+        // Dropping a guard for an already-killed session is safe and idempotent.
+        drop(FeasibilitySessionGuard::new(&manager, terminal_id));
+    }
 }

@@ -182,7 +182,7 @@ impl RemoteCache {
     /// One session's window, marking it recently used.
     pub(crate) fn load_timeline<T: DeserializeOwned>(&self, session_id: &str) -> Option<T> {
         let value = read_json(&self.timeline_path(session_id))?;
-        let _guard = self.index.lock().ok()?;
+        let _guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
         let mut index = self.read_index();
         let tick = next_use(&index);
         if let Some(entry) = index.get_mut(session_id) {
@@ -200,10 +200,7 @@ impl RemoteCache {
         value: &T,
     ) -> io::Result<Vec<String>> {
         let text = serde_json::to_vec(value).map_err(io::Error::other)?;
-        let _guard = self
-            .index
-            .lock()
-            .map_err(|_| io::Error::other("cache index lock poisoned"))?;
+        let _guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
         let mut index = self.read_index();
         ensure_private_dir(&self.root)?;
         ensure_private_dir(&self.root.join(TIMELINE_DIR))?;
@@ -253,9 +250,7 @@ impl RemoteCache {
     }
 
     pub(crate) fn remove_all(&self) {
-        let Ok(_guard) = self.index.lock() else {
-            return;
-        };
+        let _guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
         let _ = std::fs::remove_dir_all(&self.root);
     }
 
@@ -263,9 +258,7 @@ impl RemoteCache {
     /// longer lists a session (deleted while this phone was away) keeps no
     /// transcript of it.
     pub(crate) fn retain_timelines(&self, keep: impl Fn(&str) -> bool) {
-        let Ok(_guard) = self.index.lock() else {
-            return;
-        };
+        let _guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
         let mut index = self.read_index();
         let dropped = index
             .keys()
@@ -283,9 +276,7 @@ impl RemoteCache {
     }
 
     pub(crate) fn remove_timeline(&self, session_id: &str) {
-        let Ok(_guard) = self.index.lock() else {
-            return;
-        };
+        let _guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
         let mut index = self.read_index();
         if index.remove(session_id).is_some() {
             let _ = self.write_index(&index);
@@ -885,5 +876,47 @@ mod tests {
                 .exists(),
             "failed rename must remove its allocated .partial temp file"
         );
+    }
+
+    #[test]
+    fn timeline_operations_recover_from_poisoned_index_mutex() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache(&directory, 10, u64::MAX);
+        cache.save_timeline("session_initial", &window(16)).unwrap();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.index.lock().unwrap();
+            panic!("intentional index mutex poison");
+        }));
+        assert!(cache.index.is_poisoned());
+
+        assert_eq!(
+            cache.load_timeline::<String>("session_initial"),
+            Some(window(16))
+        );
+        assert!(
+            cache
+                .save_timeline("session_after_poison", &window(24))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            cache.load_timeline::<String>("session_after_poison"),
+            Some(window(24))
+        );
+
+        cache.retain_timelines(|id| id == "session_after_poison");
+        assert_eq!(cache.load_timeline::<String>("session_initial"), None);
+        assert_eq!(
+            cache.load_timeline::<String>("session_after_poison"),
+            Some(window(24))
+        );
+
+        cache.remove_timeline("session_after_poison");
+        assert_eq!(cache.load_timeline::<String>("session_after_poison"), None);
+
+        cache.save_timeline("session_final", &window(8)).unwrap();
+        cache.remove_all();
+        assert!(!directory.path().join("host").exists());
     }
 }

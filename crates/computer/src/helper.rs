@@ -32,7 +32,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
 use vibex_core::{ComputerApplication, ComputerScreenshot, ComputerUnavailableReason};
@@ -67,6 +67,11 @@ pub const HELPER_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 pub const HELPER_IDLE_RELEASE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How many times the client restarts a helper that died mid-session.
 const HELPER_RESTART_ATTEMPTS: usize = 1;
+/// Maximum size of one newline-delimited JSON-RPC reply line read from the
+/// helper child stdout (32 MiB, matching `driver_mcp`).
+const MAX_HELPER_REPLY_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Bounded wait while reaping a killed helper child process.
+const HELPER_TEARDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One helper request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1466,18 +1471,20 @@ impl HelperEngine {
                 )
                 .with_diagnostic("error", error.to_string())
             })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            ComputerError::process(
+        let Some(stdin) = child.stdin.take() else {
+            reap_helper_child(&mut child).await;
+            return Err(ComputerError::process(
                 codes::HELPER_FAILED,
                 "the computer-use helper has no request pipe",
-            )
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            ComputerError::process(
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            reap_helper_child(&mut child).await;
+            return Err(ComputerError::process(
                 codes::HELPER_FAILED,
                 "the computer-use helper has no reply pipe",
-            )
-        })?;
+            ));
+        };
         let mut connection = HelperConnection {
             child,
             stdin,
@@ -1491,8 +1498,20 @@ impl HelperEngine {
             method: methods::HELLO.to_string(),
             params: json!({ "token": self.token }),
         };
-        let reply = exchange(&mut connection, &hello, HELPER_REQUEST_TIMEOUT).await?;
-        reply.into_result()?;
+        let hello_timeout = self.timeout.min(HELPER_REQUEST_TIMEOUT);
+        let reply = match exchange(&mut connection, &hello, hello_timeout).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                teardown_helper_connection(connection).await;
+                *self.state.lock().await = HelperState::Exited;
+                return Err(error);
+            }
+        };
+        if let Err(error) = reply.into_result() {
+            teardown_helper_connection(connection).await;
+            *self.state.lock().await = HelperState::Exited;
+            return Err(error);
+        }
         *self.state.lock().await = HelperState::Ready;
         *guard = Some(connection);
         Ok(guard)
@@ -1522,7 +1541,9 @@ impl HelperEngine {
                     }
                 },
                 Err(error) => {
-                    *guard = None;
+                    if let Some(failed_connection) = guard.take() {
+                        teardown_helper_connection(failed_connection).await;
+                    }
                     *self.state.lock().await = HelperState::Exited;
                     if self.closed.load(std::sync::atomic::Ordering::SeqCst)
                         || attempt >= HELPER_RESTART_ATTEMPTS
@@ -1573,18 +1594,66 @@ impl HelperEngine {
     pub async fn shutdown(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut guard = self.connection.lock().await;
-        if let Some(connection) = guard.as_mut() {
+        if let Some(mut connection) = guard.take() {
             let request = HelperRequest {
                 id: u64::MAX,
                 method: methods::SHUTDOWN.to_string(),
                 params: Value::Null,
             };
-            let _ = exchange(connection, &request, Duration::from_secs(2)).await;
-            let _ = connection.child.start_kill();
-            let _ = connection.child.wait().await;
+            let _ = exchange(&mut connection, &request, Duration::from_secs(2)).await;
+            teardown_helper_connection(connection).await;
         }
-        *guard = None;
         *self.state.lock().await = HelperState::Exited;
+    }
+}
+
+async fn reap_helper_child(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(HELPER_TEARDOWN_WAIT_TIMEOUT, child.wait()).await;
+}
+
+async fn teardown_helper_connection(mut connection: HelperConnection) {
+    drop(connection.stdin);
+    drop(connection.stdout);
+    reap_helper_child(&mut connection.child).await;
+}
+
+async fn read_bounded_helper_line<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut total_read = 0usize;
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok(total_read);
+        }
+        let (to_take, found_newline) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let remaining = max_bytes.saturating_sub(total_read);
+        if to_take > remaining {
+            reader.consume(remaining);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the computer-use helper reply exceeded maximum frame size",
+            ));
+        }
+        buf.extend_from_slice(&available[..to_take]);
+        reader.consume(to_take);
+        total_read += to_take;
+        if found_newline {
+            return Ok(total_read);
+        }
     }
 }
 
@@ -1604,17 +1673,28 @@ async fn exchange(
     let exchange = async {
         connection.stdin.write_all(&encoded).await?;
         connection.stdin.flush().await?;
-        let mut line = String::new();
-        let read = connection.stdout.read_line(&mut line).await?;
+        let mut buf = Vec::new();
+        let read = read_bounded_helper_line(
+            &mut connection.stdout,
+            &mut buf,
+            MAX_HELPER_REPLY_LINE_BYTES,
+        )
+        .await?;
         if read == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "the helper closed its reply stream",
             ));
         }
-        Ok::<_, std::io::Error>(line)
+        std::str::from_utf8(&buf).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the helper returned invalid UTF-8: {error}"),
+            )
+        })?;
+        Ok::<_, std::io::Error>(buf)
     };
-    let line = tokio::time::timeout(timeout, exchange)
+    let buf = tokio::time::timeout(timeout, exchange)
         .await
         .map_err(|_| {
             ComputerError::process(
@@ -1630,6 +1710,13 @@ async fn exchange(
             )
             .with_diagnostic("error", error.to_string())
         })?;
+    let line = std::str::from_utf8(&buf).map_err(|error| {
+        ComputerError::process(
+            codes::HELPER_FAILED,
+            "the computer-use helper returned an unreadable reply",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
     serde_json::from_str::<HelperReply>(line.trim()).map_err(|error| {
         ComputerError::process(
             codes::HELPER_FAILED,
@@ -2646,5 +2733,176 @@ mod tests {
             "unexpected error: {}",
             error.message
         );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_helper_line_reads_normal_frames_and_rejects_oversized_lines() {
+        assert_eq!(MAX_HELPER_REPLY_LINE_BYTES, 32 * 1024 * 1024);
+
+        let stream = b"{\"id\":0,\"ok\":true}\n{\"id\":1,\"ok\":true}\n";
+        let mut reader = BufReader::with_capacity(8, &stream[..]);
+        let mut buf = Vec::new();
+
+        let n1 = read_bounded_helper_line(&mut reader, &mut buf, 128)
+            .await
+            .expect("first line should succeed");
+        assert_eq!(n1, 19);
+        assert_eq!(buf, b"{\"id\":0,\"ok\":true}\n");
+
+        buf.clear();
+        let n2 = read_bounded_helper_line(&mut reader, &mut buf, 128)
+            .await
+            .expect("second line should succeed");
+        assert_eq!(n2, 19);
+        assert_eq!(buf, b"{\"id\":1,\"ok\":true}\n");
+
+        buf.clear();
+        let n3 = read_bounded_helper_line(&mut reader, &mut buf, 128)
+            .await
+            .expect("EOF should return Ok(0)");
+        assert_eq!(n3, 0);
+
+        // Exact boundary fits; oversized newline-free stream fails with InvalidData without unbounded allocation.
+        let exact = b"abcd\n";
+        let mut exact_reader = BufReader::new(&exact[..]);
+        buf.clear();
+        assert_eq!(
+            read_bounded_helper_line(&mut exact_reader, &mut buf, 5)
+                .await
+                .expect("exact limit should succeed"),
+            5
+        );
+
+        let oversized_no_newline = vec![b'x'; 512];
+        let mut oversized_reader = BufReader::with_capacity(16, &oversized_no_newline[..]);
+        buf.clear();
+        let err = read_bounded_helper_line(&mut oversized_reader, &mut buf, 64)
+            .await
+            .expect_err("oversized newline-free frame must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            buf.len() <= 64,
+            "bounded reader allocated past cap: {} bytes",
+            buf.len()
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, body).expect("write helper test script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod helper test script");
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_reaped(pid: i32) {
+        assert!(
+            !process_is_alive(pid),
+            "helper child {pid} must not be alive"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let proc_stat = format!("/proc/{pid}/stat");
+            assert!(
+                !Path::new(&proc_stat).exists(),
+                "helper child {pid} must be reaped (no zombie at {proc_stat})"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_connection_kills_and_reaps_timed_out_and_rejected_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case 1: Helper stalls during initial HELLO handshake and times out.
+        let pid_file = dir.path().join("hello-timeout.pid");
+        let stall_script = dir.path().join("stall-hello.sh");
+        write_executable_script(
+            &stall_script,
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+
+        let helper =
+            HelperEngine::new(&stall_script, "token").with_timeout(Duration::from_millis(200));
+        let err = helper
+            .probe()
+            .await
+            .expect_err("stalled hello must time out");
+        assert_eq!(err.code, "computer_helper_timeout");
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("stalled helper should have recorded its pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        assert_pid_reaped(pid);
+
+        // Case 2: Helper replies to HELLO with unauthorized error and lingers if not killed/reaped.
+        let reject_pid_file = dir.path().join("hello-reject.pid");
+        let reject_script = dir.path().join("reject-hello.sh");
+        write_executable_script(
+            &reject_script,
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nIFS= read -r _line\nprintf '%s\\n' '{{\"id\":0,\"ok\":false,\"error\":{{\"code\":\"computer_helper_unauthorized\",\"message\":\"bad token\"}}}}'\nexec sleep 30\n",
+                reject_pid_file.display()
+            ),
+        );
+
+        let rejected =
+            HelperEngine::new(&reject_script, "token").with_timeout(Duration::from_millis(500));
+        let err = rejected
+            .probe()
+            .await
+            .expect_err("unauthorized hello must fail");
+        assert_eq!(err.code, "computer_helper_unauthorized");
+
+        let reject_pid: i32 = std::fs::read_to_string(&reject_pid_file)
+            .expect("rejected helper should have recorded its pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        assert_pid_reaped(reject_pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn call_kills_and_reaps_timed_out_helper_children_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let pids_file = dir.path().join("call-timeout.pids");
+        let script = dir.path().join("stall-call.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\necho $$ >> \"{}\"\nIFS= read -r _hello\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"result\":{{\"state\":\"ready\"}}}}'\nIFS= read -r _req\nexec sleep 30\n",
+                pids_file.display()
+            ),
+        );
+
+        let helper = HelperEngine::new(&script, "token").with_timeout(Duration::from_millis(200));
+        let err = helper
+            .probe()
+            .await
+            .expect_err("stalled call must time out after bounded restart");
+        assert_eq!(err.code, "computer_helper_timeout");
+
+        let pids: Vec<i32> = std::fs::read_to_string(&pids_file)
+            .expect("helper invocations should have recorded pids")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.trim().parse::<i32>().expect("valid pid"))
+            .collect();
+        assert_eq!(
+            pids.len(),
+            HELPER_RESTART_ATTEMPTS + 1,
+            "expected initial attempt plus configured restarts"
+        );
+        for pid in pids {
+            assert_pid_reaped(pid);
+        }
     }
 }

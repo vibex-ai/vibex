@@ -38,7 +38,12 @@ mod sidebar;
 pub mod theme_gen;
 mod usage;
 
-use std::{rc::Rc, time::Duration};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 use nsh_core::{
     element::{screen, stack},
@@ -137,8 +142,9 @@ fn native(registry: &mut Registry) {
 #[component]
 pub fn App() -> impl IntoElement {
     // The app's own data directory. A host that keeps no files for the app
-    // (the web) gets a temporary one, so the page still works there.
-    let data = data_dir().unwrap_or_else(|| std::env::temp_dir().join("vibex-mobile"));
+    // (the web) gets a user-private temporary directory so the page still works
+    // without touching shared world-writable `/tmp/vibex-mobile`.
+    let data = data_dir().unwrap_or_else(fallback_mobile_data_dir);
     // `nsh` writes `<support>/<app id>`, but this build replaces the GPUI
     // client in place and keeps the files it left one or two levels up. The
     // imports below look there too, and skip themselves once the new store
@@ -829,6 +835,144 @@ fn connection_key(
     (normalized, route_selection.clone())
 }
 
+fn non_empty_os_path(raw: Option<&OsStr>) -> Option<PathBuf> {
+    let value = raw?;
+    if value.is_empty() || value.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+#[cfg(unix)]
+fn current_unix_uid(home: Option<&Path>) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    #[cfg(target_os = "linux")]
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        return Some(meta.uid());
+    }
+    home.and_then(|dir| std::fs::metadata(dir).ok())
+        .map(|meta| meta.uid())
+}
+
+fn ensure_dir_exists(dir: &Path) -> bool {
+    if dir.is_dir() {
+        return true;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    if builder.create(dir).is_err() || !dir.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    true
+}
+
+fn ensure_private_mobile_dir(dir: &Path, expected_uid: Option<u32>) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                if let Some(uid) = expected_uid
+                    && meta.uid() != uid
+                {
+                    return false;
+                }
+                if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+                    return false;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = expected_uid;
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            if builder.create(dir).is_err() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+                    return false;
+                }
+            }
+            std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Resolves a user-private fallback data directory when `nsh_core::data_dir()`
+/// is unavailable, preferring `TMPDIR` -> `HOME/tmp` (`USERPROFILE/tmp` on
+/// Windows) -> `std::env::temp_dir()` and enforcing `0700` permissions on Unix.
+fn fallback_mobile_data_dir() -> PathBuf {
+    let tmpdir = std::env::var_os("TMPDIR");
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME");
+    let fallback = std::env::temp_dir();
+    fallback_mobile_data_dir_from(tmpdir.as_deref(), home.as_deref(), &fallback)
+}
+
+fn fallback_mobile_data_dir_from(
+    tmpdir: Option<&OsStr>,
+    home: Option<&OsStr>,
+    fallback_temp_dir: &Path,
+) -> PathBuf {
+    let home_path = non_empty_os_path(home);
+    let base = non_empty_os_path(tmpdir)
+        .filter(|dir| ensure_dir_exists(dir))
+        .or_else(|| {
+            home_path
+                .as_ref()
+                .map(|dir| dir.join("tmp"))
+                .filter(|dir| ensure_dir_exists(dir))
+        })
+        .unwrap_or_else(|| fallback_temp_dir.to_path_buf());
+
+    #[cfg(unix)]
+    let (uid, leaf) = {
+        let uid = current_unix_uid(home_path.as_deref());
+        let leaf = match uid {
+            Some(uid) => format!("vibex-mobile-{uid}"),
+            None => format!("vibex-mobile-{}", std::process::id()),
+        };
+        (uid, leaf)
+    };
+    #[cfg(not(unix))]
+    let (uid, leaf) = (None::<u32>, "vibex-mobile".to_owned());
+
+    let candidate = base.join(&leaf);
+    if ensure_private_mobile_dir(&candidate, uid) {
+        return candidate;
+    }
+    let unique = base.join(format!("{leaf}-{}", std::process::id()));
+    let _ = ensure_private_mobile_dir(&unique, uid);
+    unique
+}
+
 /// Owns the session service: built once per connected runtime, rebuilt when a
 /// connection attempt failed at construction or credentials/routes change,
 /// resumed when the app returns to the foreground.
@@ -1042,5 +1186,85 @@ mod tests {
             connection_key(&initial, &MobileRouteSelection::Auto),
             connection_key(&renamed, &MobileRouteSelection::Auto),
         );
+    }
+
+    #[test]
+    fn fallback_mobile_data_dir_prefers_tmpdir_then_home_tmp_with_0700_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        let explicit_tmpdir = root.path().join("explicit-tmpdir");
+        let fake_home = root.path().join("fake-home");
+        let fallback_tmp = root.path().join("fallback-tmp");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&fallback_tmp).unwrap();
+
+        // 1. Prefers non-empty TMPDIR over HOME/tmp and fallback.
+        let via_tmpdir = super::fallback_mobile_data_dir_from(
+            Some(explicit_tmpdir.as_os_str()),
+            Some(fake_home.as_os_str()),
+            &fallback_tmp,
+        );
+        assert!(via_tmpdir.starts_with(&explicit_tmpdir));
+        assert!(via_tmpdir.is_dir());
+
+        // 2. Empty/whitespace TMPDIR falls back to $HOME/tmp and creates a 0700 private dir.
+        let via_home = super::fallback_mobile_data_dir_from(
+            Some(std::ffi::OsStr::new("   ")),
+            Some(fake_home.as_os_str()),
+            &fallback_tmp,
+        );
+        let expected_home_tmp = fake_home.join("tmp");
+        assert!(via_home.starts_with(&expected_home_tmp));
+        assert!(via_home.is_dir());
+
+        // 3. Missing TMPDIR & HOME falls back to fallback_temp_dir with user-private subdir.
+        let via_fallback = super::fallback_mobile_data_dir_from(None, None, &fallback_tmp);
+        assert!(via_fallback.starts_with(&fallback_tmp));
+        assert!(via_fallback.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            for dir in [&via_tmpdir, &via_home, &via_fallback, &expected_home_tmp] {
+                let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "directory {dir:?} must have 0700 mode");
+            }
+            let leaf = via_fallback.file_name().unwrap().to_string_lossy();
+            assert_ne!(
+                leaf, "vibex-mobile",
+                "Unix fallback must use a user-private directory name rather than shared vibex-mobile"
+            );
+
+            // 4. Planted symlink at expected candidate is never followed.
+            let symlink_base = root.path().join("symlink-base");
+            std::fs::create_dir_all(&symlink_base).unwrap();
+            let victim_dir = root.path().join("victim-dir");
+            std::fs::create_dir_all(&victim_dir).unwrap();
+            std::fs::set_permissions(&victim_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let planted = symlink_base.join(leaf.as_ref());
+            symlink(&victim_dir, &planted).unwrap();
+
+            let safe_dir = super::fallback_mobile_data_dir_from(
+                Some(symlink_base.as_os_str()),
+                Some(fake_home.as_os_str()),
+                &fallback_tmp,
+            );
+            assert_ne!(safe_dir, planted, "must not reuse a planted symlink path");
+            assert!(
+                std::fs::symlink_metadata(&safe_dir)
+                    .unwrap()
+                    .file_type()
+                    .is_dir()
+            );
+            assert_eq!(
+                std::fs::metadata(&safe_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&victim_dir).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "symlink target directory must remain untouched"
+            );
+        }
     }
 }
