@@ -872,23 +872,50 @@ impl ManagementCenter {
 
         let preferred_locale = Some(crate::locale::current_locale().tag().to_owned());
         self.plugins.detail_task = Some(cx.spawn(async move |this, cx| {
+            // Phase 1: Resolve local installed plugin detail immediately (~1ms
+            // from SQLite + local disk) so installed plugin pages render
+            // instantaneously without blocking on remote README fetches.
+            let backend_local = backend.clone();
             let id_inst = plugin_id.clone();
-            let id_mkt = plugin_id.clone();
-            let result = management_off_thread(cx, async move {
-                let installed_res = backend
+            let local_res = management_off_thread(cx, async move {
+                Ok(backend_local
                     .plugin()
                     .get_plugin_detail(PluginDetailRequest { plugin_id: id_inst })
                     .await
-                    .ok();
-                let market_res = backend
+                    .ok())
+            })
+            .await;
+
+            if let Ok(inst) = local_res {
+                let mut still_selected = false;
+                let _ = this.update(cx, |this, cx| {
+                    if this.plugins.selected_detail_id.as_deref() != Some(plugin_id_str.as_str()) {
+                        return;
+                    }
+                    still_selected = true;
+                    let has_inst = inst.is_some();
+                    this.plugins.installed_detail = inst;
+                    if has_inst {
+                        this.plugins.detail_loading = false;
+                    }
+                    cx.notify();
+                });
+                if !still_selected {
+                    return;
+                }
+            }
+
+            // Phase 2: Hydrate marketplace metadata (stars, versions, cached
+            // localized README) in the background without blocking Phase 1.
+            let market_res = management_off_thread(cx, async move {
+                Ok(backend
                     .plugin()
                     .get_plugin_market_detail(PluginMarketDetailRequest {
-                        plugin_id: id_mkt,
+                        plugin_id,
                         preferred_locale,
                     })
                     .await
-                    .ok();
-                Ok((installed_res, market_res))
+                    .ok())
             })
             .await;
 
@@ -897,11 +924,10 @@ impl ManagementCenter {
                     return;
                 }
                 this.plugins.detail_loading = false;
-                if let Ok((inst, mkt)) = result {
-                    this.plugins.installed_detail = inst;
-                    if mkt.is_some() || this.plugins.market_detail.is_none() {
-                        this.plugins.market_detail = mkt;
-                    }
+                if let Ok(mkt) = market_res
+                    && (mkt.is_some() || this.plugins.market_detail.is_none())
+                {
+                    this.plugins.market_detail = mkt;
                 }
                 cx.notify();
             });

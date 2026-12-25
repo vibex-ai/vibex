@@ -56,9 +56,9 @@ pub const CURRENT_VIBEX_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default ordered static endpoints for the zero-server catalog & advisory feeds.
 pub const DEFAULT_PLUGIN_CATALOG_ENDPOINTS: &[&str] = &[
-    "https://plugins.vibex.ai/v1",
     "https://cdn.jsdelivr.net/gh/vibex-ai/vibex-plugins@dist",
     "https://raw.githubusercontent.com/vibex-ai/vibex-plugins/dist",
+    "https://plugins.vibex.ai/v1",
 ];
 
 const THEME_FILE_SCHEMA_VERSION: &str = "vibex-theme-file.v1";

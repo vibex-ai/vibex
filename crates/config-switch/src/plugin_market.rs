@@ -49,11 +49,30 @@ const MAX_SIGNATURE_BYTES: usize = 1024;
 const MAX_README_FETCH_BYTES: usize = 256 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ARCHIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SEARCH_LIMIT: usize = 50;
 const CATALOG_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
 const STALE_FALLBACK_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 const ADVISORY_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn shared_marketplace_http_client() -> VibexResult<&'static Client> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .user_agent("vibex-plugin-client/1.0")
+            .build()
+            .map_err(|err| format!("failed to initialize HTTP client: {err}"))
+    });
+    match res {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(remote_err("plugin_http_client_failed", msg.clone())),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MarketCacheKey {
@@ -76,22 +95,21 @@ struct CachedAdvisoriesEntry {
 }
 
 struct MarketCacheSlot {
-    catalog: Option<CachedCatalogEntry>,
-    advisories: Option<CachedAdvisoriesEntry>,
+    catalog: Mutex<Option<CachedCatalogEntry>>,
+    advisories: Mutex<Option<CachedAdvisoriesEntry>>,
 }
 
-fn market_cache_slot(key: &MarketCacheKey) -> Arc<Mutex<MarketCacheSlot>> {
-    static SLOTS: OnceLock<Mutex<HashMap<MarketCacheKey, Arc<Mutex<MarketCacheSlot>>>>> =
-        OnceLock::new();
+fn market_cache_slot(key: &MarketCacheKey) -> Arc<MarketCacheSlot> {
+    static SLOTS: OnceLock<Mutex<HashMap<MarketCacheKey, Arc<MarketCacheSlot>>>> = OnceLock::new();
     let map = SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .entry(key.clone())
         .or_insert_with(|| {
-            Arc::new(Mutex::new(MarketCacheSlot {
-                catalog: None,
-                advisories: None,
-            }))
+            Arc::new(MarketCacheSlot {
+                catalog: Mutex::new(None),
+                advisories: Mutex::new(None),
+            })
         })
         .clone()
 }
@@ -187,8 +205,15 @@ impl PluginConfigService {
         &self,
         req: PluginMarketSearchRequest,
     ) -> VibexResult<PluginMarketSearchResponse> {
-        let loaded = self.load_verified_catalog_cached(req.force_refresh)?;
-        let _ = self.refresh_advisories_and_quarantine_cached(req.force_refresh);
+        let force_refresh = req.force_refresh;
+        let loaded = std::thread::scope(|s| {
+            let adv_handle = s.spawn(|| {
+                let _ = self.refresh_advisories_and_quarantine_cached(force_refresh);
+            });
+            let cat_res = self.load_verified_catalog_cached(force_refresh);
+            let _ = adv_handle.join();
+            cat_res
+        })?;
 
         let query_lower = req.query.trim().to_ascii_lowercase();
         let publisher_filter = req
@@ -372,26 +397,32 @@ impl PluginConfigService {
             .map(prefer_cdn_raw_base)
             .or_else(|| readme_base.clone());
 
+        let readme_cache_dir = self.cache_root().join("readmes");
         let fetch_markdown_with_mirrors = |url: &str| -> Option<String> {
+            let url_digest = sha256_hex(url.as_bytes());
+            let cache_file = readme_cache_dir.join(format!("{}.md", &url_digest[..16]));
+            if let Ok(cached_raw) = fs::read_to_string(&cache_file)
+                && !cached_raw.trim().is_empty()
+            {
+                return Some(cached_raw);
+            }
             let candidates = raw_preview_mirror_bases(url);
             for candidate in candidates {
                 if let Ok(bytes) = self.fetch_public_bytes(&candidate, MAX_README_FETCH_BYTES) {
                     let raw = String::from_utf8_lossy(&bytes).into_owned();
-                    return Some(match preferred_image_base.as_deref() {
+                    let rendered = match preferred_image_base.as_deref() {
                         Some(base) => rewrite_markdown_relative_images(&raw, |rel| {
                             Some(format!("{base}/{rel}"))
                         }),
                         None => raw,
-                    });
+                    };
+                    let _ = fs::create_dir_all(&readme_cache_dir);
+                    let _ = fs::write(&cache_file, &rendered);
+                    return Some(rendered);
                 }
             }
             None
         };
-
-        let readme_markdown = item
-            .readme_url
-            .as_deref()
-            .and_then(fetch_markdown_with_mirrors);
 
         let mut readme_locales = BTreeMap::new();
         if let Some(pref) = req.preferred_locale.as_deref()
@@ -405,6 +436,16 @@ impl PluginConfigService {
         {
             readme_locales.insert(matched_key, md);
         }
+
+        // Only fetch the default English README when no localized README was
+        // requested or matched, avoiding a redundant network round-trip.
+        let readme_markdown = if readme_locales.is_empty() {
+            item.readme_url
+                .as_deref()
+                .and_then(fetch_markdown_with_mirrors)
+        } else {
+            None
+        };
 
         let screenshots: Vec<PluginResolvedScreenshot> = if !item.screenshots.is_empty() {
             item.screenshots
@@ -474,7 +515,22 @@ impl PluginConfigService {
             });
         }
 
-        let bytes = self.fetch_public_bytes(&icon_url, PLUGIN_MAX_ICON_BYTES as usize)?;
+        let mut last_err: Option<VibexError> = None;
+        let mut fetched_bytes: Option<Vec<u8>> = None;
+        for candidate in raw_preview_mirror_bases(&icon_url) {
+            match self.fetch_public_bytes(&candidate, PLUGIN_MAX_ICON_BYTES as usize) {
+                Ok(b) => {
+                    fetched_bytes = Some(b);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let bytes = fetched_bytes.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                remote_err("plugin_icon_fetch_failed", "failed fetching plugin icon")
+            })
+        })?;
         let mime = sniff_icon_mime(&bytes).ok_or_else(|| {
             VibexError::validation(
                 "plugin_icon_unsupported",
@@ -1391,8 +1447,8 @@ impl PluginConfigService {
     pub(crate) fn cached_market_entries(&self) -> Option<Vec<PluginMarketEntry>> {
         let slot = market_cache_slot(&self.market_cache_key());
         {
-            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = &guard.catalog {
+            let guard = slot.catalog.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = &*guard {
                 return Some(
                     cached
                         .doc
@@ -1736,9 +1792,9 @@ impl PluginConfigService {
 
     fn load_verified_catalog_cached(&self, force_refresh: bool) -> VibexResult<LoadedCatalog> {
         let slot = market_cache_slot(&self.market_cache_key());
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = slot.catalog.lock().unwrap_or_else(|e| e.into_inner());
         if !force_refresh
-            && let Some(cached) = &guard.catalog
+            && let Some(cached) = &*guard
             && cached.fetched_at.elapsed()
                 < if cached.stale {
                     STALE_FALLBACK_RETRY_BACKOFF
@@ -1750,6 +1806,30 @@ impl PluginConfigService {
                 doc: cached.doc.clone(),
                 stale: cached.stale,
             });
+        }
+
+        // On cold process startup, reuse a recently fetched & Ed25519-verified
+        // disk catalog (< CATALOG_MEMORY_CACHE_TTL old) immediately instead of
+        // blocking the first marketplace open on a network round-trip.
+        if !force_refresh
+            && guard.is_none()
+            && let Some(doc) = self
+                .read_verified_cache_if_fresh::<SignedCatalogDocument>(
+                    "catalog.v1.json",
+                    CATALOG_MEMORY_CACHE_TTL,
+                )
+            && doc.schema_version == PLUGIN_CATALOG_SCHEMA_VERSION
+        {
+            let stale = unix_timestamp_ms().saturating_sub(doc.generated_at_ms)
+                > PLUGIN_CATALOG_MAX_AGE_MS;
+            if !stale {
+                *guard = Some(CachedCatalogEntry {
+                    doc: doc.clone(),
+                    stale: false,
+                    fetched_at: Instant::now(),
+                });
+                return Ok(LoadedCatalog { doc, stale: false });
+            }
         }
 
         let mut last_error: Option<VibexError> = None;
@@ -1773,7 +1853,7 @@ impl PluginConfigService {
                     let _ = self.write_verified_cache("catalog.v1.json", &raw_json, &raw_sig);
                     let stale = unix_timestamp_ms().saturating_sub(doc.generated_at_ms)
                         > PLUGIN_CATALOG_MAX_AGE_MS;
-                    guard.catalog = Some(CachedCatalogEntry {
+                    *guard = Some(CachedCatalogEntry {
                         doc: doc.clone(),
                         stale,
                         fetched_at: Instant::now(),
@@ -1787,7 +1867,7 @@ impl PluginConfigService {
         }
 
         // Fall back to the last verified in-memory or on-disk cache if mirrors are unreachable.
-        if let Some(cached) = &guard.catalog {
+        if let Some(cached) = &*guard {
             return Ok(LoadedCatalog {
                 doc: cached.doc.clone(),
                 stale: true,
@@ -1796,7 +1876,7 @@ impl PluginConfigService {
         if let Ok(doc) = self.read_verified_cache::<SignedCatalogDocument>("catalog.v1.json")
             && doc.schema_version == PLUGIN_CATALOG_SCHEMA_VERSION
         {
-            guard.catalog = Some(CachedCatalogEntry {
+            *guard = Some(CachedCatalogEntry {
                 doc: doc.clone(),
                 stale: true,
                 fetched_at: Instant::now(),
@@ -1844,9 +1924,9 @@ impl PluginConfigService {
     ) -> VibexResult<PluginAdvisoryPollResult> {
         let slot = market_cache_slot(&self.market_cache_key());
         let advisories = {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = slot.advisories.lock().unwrap_or_else(|e| e.into_inner());
             if !force_refresh
-                && let Some(cached) = &guard.advisories
+                && let Some(cached) = &*guard
                 && cached.fetched_at.elapsed() < ADVISORY_MEMORY_CACHE_TTL
             {
                 cached.advisories.clone()
@@ -1874,7 +1954,7 @@ impl PluginConfigService {
                 if let Some(doc) = fetched_doc {
                     let mut conn = self.open_migrated_db()?;
                     PluginRepository::replace_advisories(&mut conn, &doc.advisories)?;
-                    guard.advisories = Some(CachedAdvisoriesEntry {
+                    *guard = Some(CachedAdvisoriesEntry {
                         advisories: doc.advisories.clone(),
                         fetched_at: Instant::now(),
                     });
@@ -1926,8 +2006,19 @@ impl PluginConfigService {
         sig_url: &str,
         max_bytes: usize,
     ) -> VibexResult<(Vec<u8>, Vec<u8>, T)> {
-        let json_bytes = self.fetch_public_bytes(json_url, max_bytes)?;
-        let sig_bytes = self.fetch_public_bytes(sig_url, MAX_SIGNATURE_BYTES)?;
+        let (json_res, sig_res) = std::thread::scope(|s| {
+            let sig_handle = s.spawn(|| self.fetch_public_bytes(sig_url, MAX_SIGNATURE_BYTES));
+            let json_res = self.fetch_public_bytes(json_url, max_bytes);
+            let sig_res = sig_handle.join().unwrap_or_else(|_| {
+                Err(remote_err(
+                    "plugin_http_fetch_failed",
+                    "signature fetch thread panicked",
+                ))
+            });
+            (json_res, sig_res)
+        });
+        let json_bytes = json_res?;
+        let sig_bytes = sig_res?;
         let sig_text = std::str::from_utf8(&sig_bytes).map_err(|_| {
             VibexError::permission(
                 "plugin_catalog_untrusted",
@@ -1942,6 +2033,20 @@ impl PluginConfigService {
             )
         })?;
         Ok((json_bytes, sig_bytes, parsed))
+    }
+
+    fn read_verified_cache_if_fresh<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        max_age: Duration,
+    ) -> Option<T> {
+        let path = self.cache_root().join(name);
+        let modified = fs::metadata(&path).ok()?.modified().ok()?;
+        let elapsed = modified.elapsed().ok()?;
+        if elapsed >= max_age {
+            return None;
+        }
+        self.read_verified_cache(name).ok()
     }
 
     fn write_verified_cache(&self, name: &str, json: &[u8], sig: &[u8]) -> VibexResult<()> {
@@ -1981,27 +2086,21 @@ impl PluginConfigService {
         timeout: Duration,
     ) -> VibexResult<Vec<u8>> {
         self.validate_outbound_url(raw_url)?;
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .timeout(timeout)
-            .user_agent("vibex-plugin-client/1.0")
-            .build()
-            .map_err(|err| {
-                remote_err(
-                    "plugin_http_client_failed",
-                    format!("failed to initialize HTTP client: {err}"),
-                )
-            })?;
+        let client = shared_marketplace_http_client()?;
 
         let mut current_url = raw_url.to_owned();
         for _hop in 0..=MAX_REDIRECT_HOPS {
             self.validate_outbound_url(&current_url)?;
-            let response = client.get(&current_url).send().map_err(|err| {
-                remote_err(
-                    "plugin_http_fetch_failed",
-                    format!("failed fetching marketplace resource: {err}"),
-                )
-            })?;
+            let response = client
+                .get(&current_url)
+                .timeout(timeout)
+                .send()
+                .map_err(|err| {
+                    remote_err(
+                        "plugin_http_fetch_failed",
+                        format!("failed fetching marketplace resource: {err}"),
+                    )
+                })?;
             let status = response.status();
             if status.is_redirection() {
                 let location = response
@@ -2191,7 +2290,6 @@ fn resolve_localized_readme_url(
 
 fn raw_preview_mirror_bases(raw_base: &str) -> Vec<String> {
     let trimmed = raw_base.trim_end_matches('/');
-    let mut bases = vec![trimmed.to_owned()];
     if let Some(rest) = trimmed.strip_prefix("https://raw.githubusercontent.com/") {
         let mut parts = rest.splitn(4, '/');
         if let (Some(owner), Some(repo), Some(git_ref), tail) =
@@ -2200,14 +2298,16 @@ fn raw_preview_mirror_bases(raw_base: &str) -> Vec<String> {
             && !repo.is_empty()
             && !git_ref.is_empty()
         {
-            let mut mirror = format!("https://cdn.jsdelivr.net/gh/{owner}/{repo}@{git_ref}");
+            let mut cdn = format!("https://cdn.jsdelivr.net/gh/{owner}/{repo}@{git_ref}");
             if let Some(subdir) = tail
                 && !subdir.is_empty()
             {
-                mirror.push('/');
-                mirror.push_str(subdir);
+                cdn.push('/');
+                cdn.push_str(subdir);
             }
-            bases.push(mirror);
+            // Prefer jsDelivr CDN first so icons/READMEs reuse the warm pooled
+            // HTTP/2 connection established during catalog loading.
+            return vec![cdn, trimmed.to_owned()];
         }
     } else if let Some(rest) = trimmed.strip_prefix("https://cdn.jsdelivr.net/gh/") {
         let mut parts = rest.splitn(3, '/');
@@ -2217,17 +2317,17 @@ fn raw_preview_mirror_bases(raw_base: &str) -> Vec<String> {
             && !repo.is_empty()
             && !git_ref.is_empty()
         {
-            let mut mirror = format!("https://raw.githubusercontent.com/{owner}/{repo}/{git_ref}");
+            let mut raw = format!("https://raw.githubusercontent.com/{owner}/{repo}/{git_ref}");
             if let Some(subdir) = tail
                 && !subdir.is_empty()
             {
-                mirror.push('/');
-                mirror.push_str(subdir);
+                raw.push('/');
+                raw.push_str(subdir);
             }
-            bases.push(mirror);
+            return vec![trimmed.to_owned(), raw];
         }
     }
-    bases
+    vec![trimmed.to_owned()]
 }
 
 fn highest_compatible_version(versions: &[PluginMarketVersionInfo]) -> Option<String> {
