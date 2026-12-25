@@ -11,12 +11,13 @@
 // so a prerelease would publish a package that claims to be a release while
 // the release page still calls it a candidate.
 
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createReadStream, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_FLAKE = "flake.nix";
@@ -26,6 +27,7 @@ const ARCHITECTURES = {
 };
 const REPOSITORY = "vibex-ai/vibex";
 const DEFAULT_BRANCH = "main";
+const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 // The bot identity that authors the bump and also has to be available to a
 // rebase, which runs `git commit` internally without the env the commit below
 // passes.
@@ -62,7 +64,8 @@ function parseArguments(argv) {
     repository: "",
     branch: DEFAULT_BRANCH,
     dryRun: false,
-    skipPush: false
+    skipPush: false,
+    selfTest: false
   };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
@@ -77,6 +80,7 @@ function parseArguments(argv) {
       case "--branch": values.branch = argv[++index] ?? ""; break;
       case "--dry-run": values.dryRun = true; break;
       case "--skip-push": values.skipPush = true; break;
+      case "--self-test": values.selfTest = true; break;
       case "--help": values.help = true; break;
       default: fail(`unexpected argument ${flag}`);
     }
@@ -87,7 +91,7 @@ function parseArguments(argv) {
   if (!values.repository) {
     values.repository = values.channel === "nightly" ? "vibex-ai/vibex-nightly" : REPOSITORY;
   }
-  if (!values.help && !values.version) fail("--version is required");
+  if (!values.help && !values.selfTest && !values.version) fail("--version is required");
   return values;
 }
 
@@ -104,21 +108,72 @@ function assertNightly(version) {
   }
 }
 
-function sha256Sri(file) {
-  return `sha256-${createHash("sha256").update(readFileSync(file)).digest("base64")}`;
+export async function sha256SriFile(file) {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of createReadStream(file)) {
+    bytes += chunk.byteLength;
+    hash.update(chunk);
+  }
+  if (bytes === 0) fail(`${file} is empty`);
+  return `sha256-${hash.digest("base64")}`;
 }
 
 function releaseAsset(version, arch) {
   return `vibex-${version}-linux-${arch}-deb.deb`;
 }
 
-async function download(url, destination) {
-  const response = await fetch(url, { redirect: "follow" });
-  if (!response.ok) fail(`cannot download ${url}: ${response.status} ${response.statusText}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length === 0) fail(`${url} answered with an empty body`);
-  writeFileSync(destination, bytes);
-  return bytes.length;
+export async function sha256Url(
+  url,
+  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, fetchImpl = fetch } = {}
+) {
+  const response = await fetchImpl(url, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    fail(`cannot download ${url}: ${response.status} ${response.statusText}`);
+  }
+  const contentLengthHeader = response.headers?.get("content-length");
+  const contentEncoding = response.headers?.get("content-encoding")?.trim().toLowerCase() ?? "";
+  let expectedBytes = null;
+  if (contentLengthHeader !== null && contentLengthHeader !== undefined && contentLengthHeader !== "") {
+    const trimmed = contentLengthHeader.trim();
+    if (!/^\d+$/u.test(trimmed)) {
+      await response.body?.cancel().catch(() => {});
+      fail(`${url} sent an invalid Content-Length header: ${contentLengthHeader}`);
+    }
+    expectedBytes = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(expectedBytes)) {
+      await response.body?.cancel().catch(() => {});
+      fail(`${url} sent an out-of-range Content-Length header: ${contentLengthHeader}`);
+    }
+  }
+
+  const hash = createHash("sha256");
+  let bytes = 0;
+  if (response.body) {
+    for await (const chunk of response.body) {
+      const data = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      bytes += data.byteLength;
+      hash.update(data);
+    }
+  } else {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    bytes = buffer.byteLength;
+    hash.update(buffer);
+  }
+
+  if (bytes === 0) fail(`${url} answered with an empty body`);
+  if (
+    expectedBytes !== null &&
+    (!contentEncoding || contentEncoding === "identity") &&
+    bytes !== expectedBytes
+  ) {
+    fail(`${url} truncated body: expected ${expectedBytes} bytes, received ${bytes}`);
+  }
+  return { sha256: `sha256-${hash.digest("base64")}`, bytes };
 }
 
 function run(command, args, options = {}) {
@@ -193,6 +248,149 @@ function push(branch, version, repoDir) {
   console.log(`pushed the ${version} flake bump to ${branch}`);
 }
 
+async function runSelfTest() {
+  const chunks = [
+    Buffer.from("vibex-nix-chunk-1-"),
+    Buffer.from("streaming-payload-"),
+    Buffer.from("chunk-3\n")
+  ];
+  const fullPayload = Buffer.concat(chunks);
+  const expectedSri = `sha256-${createHash("sha256").update(fullPayload).digest("base64")}`;
+
+  const server = createServer((req, res) => {
+    if (req.url === "/stream-chunked") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      let index = 0;
+      const sendNext = () => {
+        if (index < chunks.length) {
+          res.write(chunks[index++]);
+          setImmediate(sendNext);
+        } else {
+          res.end();
+        }
+      };
+      sendNext();
+      return;
+    }
+    if (req.url === "/stream-length") {
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(fullPayload.byteLength)
+      });
+      res.write(chunks[0]);
+      setImmediate(() => {
+        res.write(chunks[1]);
+        setImmediate(() => res.end(chunks[2]));
+      });
+      return;
+    }
+    if (req.url === "/empty") {
+      res.writeHead(200, { "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    if (req.url === "/slow-headers") {
+      return;
+    }
+    if (req.url === "/slow-body") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.write(chunks[0]);
+      return;
+    }
+    if (req.url === "/truncated") {
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": "100"
+      });
+      res.write("short-body", () => res.socket?.destroy());
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const chunked = await sha256Url(`${baseUrl}/stream-chunked`, { timeoutMs: 5_000 });
+    assert.equal(chunked.sha256, expectedSri);
+    assert.equal(chunked.bytes, fullPayload.byteLength);
+
+    const exact = await sha256Url(`${baseUrl}/stream-length`, { timeoutMs: 5_000 });
+    assert.equal(exact.sha256, expectedSri);
+    assert.equal(exact.bytes, fullPayload.byteLength);
+
+    await assert.rejects(
+      () => sha256Url(`${baseUrl}/empty`, { timeoutMs: 5_000 }),
+      /answered with an empty body/u
+    );
+
+    await assert.rejects(
+      () => sha256Url(`${baseUrl}/slow-headers`, { timeoutMs: 80 }),
+      (error) => error?.name === "TimeoutError" || error?.name === "AbortError"
+    );
+
+    await assert.rejects(
+      () => sha256Url(`${baseUrl}/slow-body`, { timeoutMs: 80 }),
+      (error) => error?.name === "TimeoutError" || error?.name === "AbortError"
+    );
+
+    await assert.rejects(() => sha256Url(`${baseUrl}/truncated`, { timeoutMs: 5_000 }));
+
+    // Verify explicit Content-Length mismatch detection even when a stream closes cleanly.
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/asset.deb", {
+          timeoutMs: 5_000,
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode("0123456789"));
+                  controller.close();
+                }
+              }),
+              { status: 200, headers: { "content-length": "100" } }
+            )
+        }),
+      /truncated body: expected 100 bytes, received 10/u
+    );
+
+    // Verify fallback to arrayBuffer() when response.body is null.
+    const fallback = await sha256Url("https://example.invalid/fallback.deb", {
+      timeoutMs: 5_000,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "content-length": String(fullPayload.byteLength) }),
+        body: null,
+        arrayBuffer: async () => fullPayload
+      })
+    });
+    assert.equal(fallback.sha256, expectedSri);
+    assert.equal(fallback.bytes, fullPayload.byteLength);
+
+    // Verify compressed Content-Encoding does not falsely trip Content-Length mismatch.
+    const decoded = await sha256Url("https://example.invalid/asset", {
+      timeoutMs: 5_000,
+      fetchImpl: async () =>
+        new Response(fullPayload, {
+          status: 200,
+          headers: { "content-encoding": "gzip", "content-length": "10" }
+        })
+    });
+    assert.equal(decoded.sha256, expectedSri);
+    assert.equal(decoded.bytes, fullPayload.byteLength);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolveClose) => server.close(resolveClose));
+  }
+
+  console.log("publish-nix self-test passed");
+}
+
 async function main() {
   const args = parseArguments(process.argv.slice(2));
   if (args.help) {
@@ -207,7 +405,12 @@ async function main() {
   --repository <owner/repo>  release source (default: ${REPOSITORY} or vibex-ai/vibex-nightly)
   --branch <name>            branch to commit the bump on (default: ${DEFAULT_BRANCH})
   --dry-run                  rewrite and verify, print the result, publish nothing
-  --skip-push                rewrite and verify without committing or pushing`);
+  --skip-push                rewrite and verify without committing or pushing
+  --self-test                run unit tests and exit`);
+    return;
+  }
+  if (args.selfTest) {
+    await runSelfTest();
     return;
   }
 
@@ -219,91 +422,89 @@ async function main() {
   }
 
   const repoDir = args.targetRepoDir ? resolve(ROOT, args.targetRepoDir) : ROOT;
-  const staging = mkdtempSync(join(tmpdir(), "vibex-nix-"));
   const hashes = {};
-  try {
-    for (const [system, arch] of Object.entries(ARCHITECTURES)) {
-      const name = releaseAsset(version, arch);
-      const local = args.archiveDir ? join(resolve(args.archiveDir), name) : join(staging, name);
-      if (args.archiveDir) {
-        if (!existsSync(local)) fail(`missing local archive ${local}`);
-      } else {
-        const url = `https://github.com/${args.repository}/releases/download/v${version}/${name}`;
-        const bytes = await download(url, local);
-        console.log(`downloaded ${name} (${bytes} bytes)`);
-      }
-      hashes[system] = sha256Sri(local);
+  for (const [system, arch] of Object.entries(ARCHITECTURES)) {
+    const name = releaseAsset(version, arch);
+    if (args.archiveDir) {
+      const local = join(resolve(args.archiveDir), name);
+      if (!existsSync(local)) fail(`missing local archive ${local}`);
+      hashes[system] = await sha256SriFile(local);
+    } else {
+      const url = `https://github.com/${args.repository}/releases/download/v${version}/${name}`;
+      const { sha256: digest, bytes } = await sha256Url(url);
+      console.log(`hashed ${name} (${bytes} bytes)`);
+      hashes[system] = digest;
     }
-
-    const flakePath = resolve(repoDir, args.flake);
-    const templatePath = args.sourceFlake ? resolve(ROOT, args.sourceFlake) : flakePath;
-    let source = readFileSync(templatePath, "utf8");
-    source = withReleaseRepository(source, args.repository);
-    source = withVersion(source, version);
-    for (const [system, hash] of Object.entries(hashes)) {
-      source = withHash(source, system, hash);
-    }
-    writeFileSync(flakePath, source);
-    console.log(`rewrote ${args.flake} for ${version}`);
-
-    const filesToStage = [args.flake];
-    if (args.sourceFlake) {
-      const sourceLock = join(dirname(templatePath), "flake.lock");
-      const targetLock = join(dirname(flakePath), "flake.lock");
-      if (existsSync(sourceLock) && !existsSync(targetLock)) {
-        writeFileSync(targetLock, readFileSync(sourceLock));
-      }
-      if (existsSync(targetLock)) {
-        filesToStage.push("flake.lock");
-      }
-    }
-
-    // Read the file back instead of trusting the replacements: a formatting
-    // change in the template must fail here rather than publish a flake that
-    // still names the previous release.
-    const written = readFileSync(flakePath, "utf8");
-    if (pinnedVersion(written) !== version) {
-      fail(`flake.nix reports ${pinnedVersion(written)} instead of ${version}`);
-    }
-    for (const [system, hash] of Object.entries(hashes)) {
-      if (!written.includes(`${system} = "${hash}";`)) {
-        fail(`flake.nix has no ${system} payload hash`);
-      }
-    }
-
-    if (args.dryRun || args.skipPush) {
-      console.log(args.dryRun ? "dry run: not publishing" : "skip-push: not publishing");
-      return;
-    }
-
-    // Explicit paths only so nothing else in the worktree can ride along.
-    run("git", ["add", ...filesToStage], { cwd: repoDir });
-    // A replayed workflow rewrites the same bytes a completed run already
-    // committed. `git commit` would then abort with "nothing to commit" and
-    // turn a successful replay into a failure, so an empty staged diff means
-    // the flake is already pinned and the push has nothing left to do.
-    if (run("git", ["diff", "--cached", "--name-only"], { cwd: repoDir }) === "") {
-      console.log(`${args.flake} already pins ${version}; nothing to publish`);
-      return;
-    }
-    const { name, email } = identity();
-    run("git", ["commit", "-m", `chore(nix): pin the flake to ${version}`], {
-      cwd: repoDir,
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: name,
-        GIT_AUTHOR_EMAIL: email,
-        GIT_COMMITTER_NAME: name,
-        GIT_COMMITTER_EMAIL: email
-      }
-    });
-    push(args.branch, version, repoDir);
-  } finally {
-    rmSync(staging, { recursive: true, force: true });
   }
+
+  const flakePath = resolve(repoDir, args.flake);
+  const templatePath = args.sourceFlake ? resolve(ROOT, args.sourceFlake) : flakePath;
+  let source = readFileSync(templatePath, "utf8");
+  source = withReleaseRepository(source, args.repository);
+  source = withVersion(source, version);
+  for (const [system, hash] of Object.entries(hashes)) {
+    source = withHash(source, system, hash);
+  }
+  writeFileSync(flakePath, source);
+  console.log(`rewrote ${args.flake} for ${version}`);
+
+  const filesToStage = [args.flake];
+  if (args.sourceFlake) {
+    const sourceLock = join(dirname(templatePath), "flake.lock");
+    const targetLock = join(dirname(flakePath), "flake.lock");
+    if (existsSync(sourceLock) && !existsSync(targetLock)) {
+      writeFileSync(targetLock, readFileSync(sourceLock));
+    }
+    if (existsSync(targetLock)) {
+      filesToStage.push("flake.lock");
+    }
+  }
+
+  // Read the file back instead of trusting the replacements: a formatting
+  // change in the template must fail here rather than publish a flake that
+  // still names the previous release.
+  const written = readFileSync(flakePath, "utf8");
+  if (pinnedVersion(written) !== version) {
+    fail(`flake.nix reports ${pinnedVersion(written)} instead of ${version}`);
+  }
+  for (const [system, hash] of Object.entries(hashes)) {
+    if (!written.includes(`${system} = "${hash}";`)) {
+      fail(`flake.nix has no ${system} payload hash`);
+    }
+  }
+
+  if (args.dryRun || args.skipPush) {
+    console.log(args.dryRun ? "dry run: not publishing" : "skip-push: not publishing");
+    return;
+  }
+
+  // Explicit paths only so nothing else in the worktree can ride along.
+  run("git", ["add", ...filesToStage], { cwd: repoDir });
+  // A replayed workflow rewrites the same bytes a completed run already
+  // committed. `git commit` would then abort with "nothing to commit" and
+  // turn a successful replay into a failure, so an empty staged diff means
+  // the flake is already pinned and the push has nothing left to do.
+  if (run("git", ["diff", "--cached", "--name-only"], { cwd: repoDir }) === "") {
+    console.log(`${args.flake} already pins ${version}; nothing to publish`);
+    return;
+  }
+  const { name, email } = identity();
+  run("git", ["commit", "-m", `chore(nix): pin the flake to ${version}`], {
+    cwd: repoDir,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: name,
+      GIT_AUTHOR_EMAIL: email,
+      GIT_COMMITTER_NAME: name,
+      GIT_COMMITTER_EMAIL: email
+    }
+  });
+  push(args.branch, version, repoDir);
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}

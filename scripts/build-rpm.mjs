@@ -63,10 +63,18 @@ function fieldValue(source, field) {
 }
 
 // The RPM version cannot carry the `-` that separates a prerelease suffix, so
-// the first hyphen becomes a `~`, which RPM orders below the final release. Any
+// the first hyphen before any `+` build metadata becomes a `~` (which RPM
+// orders below the final release) and any remaining hyphens become `_`. Any
 // other character rpmbuild rejects is surfaced instead of silently shipped.
-function rpmVersion(version) {
-  const normalized = version.replace(/^v/u, "").replace("-", "~");
+export function rpmVersion(version) {
+  const stripped = version.replace(/^v/u, "");
+  const plusIndex = stripped.indexOf("+");
+  const normalized =
+    plusIndex === -1
+      ? stripped.replace("-", "~").replaceAll("-", "_")
+      : `${stripped.slice(0, plusIndex).replace("-", "~").replaceAll("-", "_")}+${stripped
+          .slice(plusIndex + 1)
+          .replaceAll("-", "_")}`;
   if (!/^[0-9A-Za-z._~+]+$/u.test(normalized)) {
     fail(`cannot express version ${version} as an RPM version`);
   }
@@ -332,7 +340,7 @@ function main() {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     main();
   } catch (error) {

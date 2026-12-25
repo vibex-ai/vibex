@@ -32,66 +32,66 @@ fail() {
     exit 1
 }
 
-USER_NAME=""
-PUBLIC_KEY=""
-PORT="22"
-TOKEN=""
+TOKEN_STATE_ROOT=/var/lib/vibex
+LEGACY_TOKEN_MARKER=/var/lib/vibex/bootstrap-token-used
+TOKEN_STATE_DIR=/var/lib/vibex/bootstrap-tokens
+TOKEN_MARKER=""
 
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --user) [ "$#" -ge 2 ] || fail "--user needs a value"; USER_NAME="$2"; shift 2 ;;
-        --key) [ "$#" -ge 2 ] || fail "--key needs a value"; PUBLIC_KEY="$2"; shift 2 ;;
-        --port) [ "$#" -ge 2 ] || fail "--port needs a value"; PORT="$2"; shift 2 ;;
-        --token) [ "$#" -ge 2 ] || fail "--token needs a value"; TOKEN="$2"; shift 2 ;;
-        -h|--help) usage; exit 0 ;;
-        *) fail "unknown argument: $1" ;;
-    esac
-done
-
-[ "$(id -u)" -eq 0 ] || fail "run as root (for example: sudo sh vibex-bootstrap.sh ...)"
-[ -n "$PUBLIC_KEY" ] || fail "--key is required"
-[ -n "$USER_NAME" ] || fail "--user is required"
-case "$PORT" in
-    ''|*[!0-9]*) fail "--port must be numeric" ;;
-esac
-
-TOKEN_MARKER=/var/lib/vibex/bootstrap-token-used
-if [ -n "$TOKEN" ]; then
-    case "$TOKEN" in
+validate_bootstrap_token() {
+    token="$1"
+    case "$token" in
         v1.*.*) ;;
         *) fail "--token is not a Vibex bootstrap token" ;;
     esac
-    token_expiry="${TOKEN#v1.}"
-    token_expiry="${token_expiry%%.*}"
-    token_nonce="${TOKEN##*.}"
+    token_rest="${token#v1.}"
+    token_expiry="${token_rest%%.*}"
+    token_nonce="${token_rest#*.}"
     case "$token_expiry" in
         ''|*[!0-9]*) fail "--token expiry is invalid" ;;
     esac
+    case "$token_nonce" in
+        ''|*[!A-Za-z0-9_-]*) fail "--token nonce is invalid" ;;
+    esac
     [ "${#token_nonce}" -ge 16 ] || fail "--token nonce is too short"
+    [ "${#token_nonce}" -le 128 ] || fail "--token nonce is too long"
     now_ms=$(( $(date +%s) * 1000 ))
     [ "$token_expiry" -gt "$now_ms" ] || fail "--token has expired"
     [ "$token_expiry" -le $(( now_ms + 3600000 )) ] || fail "--token TTL is too long"
-    [ ! -e "$TOKEN_MARKER" ] || fail "this bootstrap token was already used"
-fi
+    TOKEN_MARKER="$TOKEN_STATE_DIR/$token_nonce"
+    if [ -e "$TOKEN_MARKER" ] || [ -L "$TOKEN_MARKER" ]; then
+        fail "this bootstrap token was already used"
+    fi
+    if [ -f "$LEGACY_TOKEN_MARKER" ] && [ "$(cat "$LEGACY_TOKEN_MARKER" 2>/dev/null || true)" = "$token" ]; then
+        fail "this bootstrap token was already used"
+    fi
+}
 
-case "$PUBLIC_KEY" in
-    *"$NL"*) fail "the public key must be a single line" ;;
-esac
-case "$PUBLIC_KEY" in
-    ssh-ed25519\ *|ssh-rsa\ *|ecdsa-sha2-*\ *|sk-ssh-ed25519@openssh.com\ *|sk-ecdsa-sha2-nistp256@openssh.com\ *)
-        ;;
-    *) fail "the value passed to --key does not look like an SSH public key" ;;
-esac
+record_bootstrap_token() {
+    token="$1"
+    [ -n "$TOKEN_MARKER" ] || fail "bootstrap token marker is unset"
+    install -d -m 700 "$TOKEN_STATE_ROOT"
+    install -d -m 700 "$TOKEN_STATE_DIR"
+    if [ -e "$TOKEN_MARKER" ] || [ -L "$TOKEN_MARKER" ]; then
+        fail "this bootstrap token was already used"
+    fi
+    (umask 077 && set -C && printf '%s\n' "$token" > "$TOKEN_MARKER")
+    chmod 600 "$TOKEN_MARKER"
+}
 
-id "$USER_NAME" >/dev/null 2>&1 || fail "user '$USER_NAME' does not exist"
-HOME_DIR="$(getent passwd "$USER_NAME" | cut -d: -f6)"
-[ -n "$HOME_DIR" ] && [ -d "$HOME_DIR" ] || fail "cannot resolve the home directory of '$USER_NAME'"
-GROUP_NAME="$(id -gn "$USER_NAME")"
-
-SSHD_BIN=""
-for candidate in /usr/sbin/sshd /usr/local/sbin/sshd; do
-    if [ -x "$candidate" ]; then SSHD_BIN="$candidate"; break; fi
-done
+append_authorized_key() {
+    authorized_keys="$1"
+    public_key="$2"
+    key_blob="$(printf '%s\n' "$public_key" | cut -d' ' -f2)"
+    if [ -z "$key_blob" ] || ! grep -qF -- "$key_blob" "$authorized_keys"; then
+        if [ -s "$authorized_keys" ]; then
+            last_byte="$(tail -c 1 "$authorized_keys"; printf x)"
+            if [ "$last_byte" != "${NL}x" ]; then
+                printf '\n' >> "$authorized_keys"
+            fi
+        fi
+        printf '%s vibex:desktop\n' "$public_key" >> "$authorized_keys"
+    fi
+}
 
 install_sshd() {
     if [ -n "$SSHD_BIN" ]; then
@@ -116,68 +116,115 @@ install_sshd() {
     fail "openssh-server was installed but sshd was not found"
 }
 
-install_sshd
+main() {
+    USER_NAME=""
+    PUBLIC_KEY=""
+    PORT="22"
+    TOKEN=""
 
-SSHD_USE_PAM="$("$SSHD_BIN" -T 2>/dev/null | awk '$1 == "usepam" {print $2; exit}' || true)"
-if [ "$SSHD_USE_PAM" != "yes" ] && command -v getent >/dev/null 2>&1; then
-    SHADOW_ENTRY="$(getent shadow "$USER_NAME" 2>/dev/null || true)"
-    SHADOW_HASH="${SHADOW_ENTRY#*:}"
-    SHADOW_HASH="${SHADOW_HASH%%:*}"
-    case "$SHADOW_HASH" in
-        '!'*|'*'*)
-            fail "account '$USER_NAME' is locked and this sshd does not use PAM; set a password or unlock the account"
-            ;;
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --user) [ "$#" -ge 2 ] || fail "--user needs a value"; USER_NAME="$2"; shift 2 ;;
+            --key) [ "$#" -ge 2 ] || fail "--key needs a value"; PUBLIC_KEY="$2"; shift 2 ;;
+            --port) [ "$#" -ge 2 ] || fail "--port needs a value"; PORT="$2"; shift 2 ;;
+            --token) [ "$#" -ge 2 ] || fail "--token needs a value"; TOKEN="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) fail "unknown argument: $1" ;;
+        esac
+    done
+
+    [ "$(id -u)" -eq 0 ] || fail "run as root (for example: sudo sh vibex-bootstrap.sh ...)"
+    [ -n "$PUBLIC_KEY" ] || fail "--key is required"
+    [ -n "$USER_NAME" ] || fail "--user is required"
+    case "$PORT" in
+        ''|*[!0-9]*) fail "--port must be numeric" ;;
     esac
-fi
 
-if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
-    ssh-keygen -A >/dev/null
-fi
-
-install -d -m 700 -o "$USER_NAME" -g "$GROUP_NAME" "$HOME_DIR/.ssh"
-AUTHORIZED_KEYS="$HOME_DIR/.ssh/authorized_keys"
-[ -e "$AUTHORIZED_KEYS" ] || : > "$AUTHORIZED_KEYS"
-chown "$USER_NAME:$GROUP_NAME" "$AUTHORIZED_KEYS"
-chmod 600 "$AUTHORIZED_KEYS"
-
-KEY_BLOB="$(printf '%s\n' "$PUBLIC_KEY" | cut -d' ' -f2)"
-if [ -z "$KEY_BLOB" ] || ! grep -qF "$KEY_BLOB" "$AUTHORIZED_KEYS"; then
-    printf '%s vibex:desktop\n' "$PUBLIC_KEY" >> "$AUTHORIZED_KEYS"
-fi
-
-mkdir -p /run/sshd
-if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl enable ssh >/dev/null 2>&1 || systemctl enable sshd >/dev/null 2>&1 || true
-    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || "$SSHD_BIN"
-elif command -v rc-service >/dev/null 2>&1; then
-    rc-update add sshd default >/dev/null 2>&1 || true
-    rc-service sshd restart 2>/dev/null || rc-service sshd start
-else
-    if [ -f /run/sshd.pid ] && kill -0 "$(cat /run/sshd.pid)" 2>/dev/null; then
-        :
-    else
-        "$SSHD_BIN"
+    if [ -n "$TOKEN" ]; then
+        validate_bootstrap_token "$TOKEN"
     fi
-fi
 
-ACTUAL_PORT="$PORT"
-if command -v "$SSHD_BIN" >/dev/null 2>&1; then
-    ACTUAL_PORT="$("$SSHD_BIN" -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)"
-    [ -n "$ACTUAL_PORT" ] || ACTUAL_PORT="$PORT"
-fi
+    case "$PUBLIC_KEY" in
+        *"$NL"*) fail "the public key must be a single line" ;;
+    esac
+    case "$PUBLIC_KEY" in
+        ssh-ed25519\ *|ssh-rsa\ *|ecdsa-sha2-*\ *|sk-ssh-ed25519@openssh.com\ *|sk-ecdsa-sha2-nistp256@openssh.com\ *)
+            ;;
+        *) fail "the value passed to --key does not look like an SSH public key" ;;
+    esac
 
-if [ -n "$TOKEN" ]; then
-    install -d -m 700 /var/lib/vibex
-    printf '%s\n' "$TOKEN" > "$TOKEN_MARKER"
-    chmod 600 "$TOKEN_MARKER"
-fi
+    id "$USER_NAME" >/dev/null 2>&1 || fail "user '$USER_NAME' does not exist"
+    HOME_DIR="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+    [ -n "$HOME_DIR" ] && [ -d "$HOME_DIR" ] || fail "cannot resolve the home directory of '$USER_NAME'"
+    GROUP_NAME="$(id -gn "$USER_NAME")"
 
-echo "vibex-bootstrap=ready"
-echo "user=$USER_NAME"
-echo "port=$ACTUAL_PORT"
-if [ -f /run/sshd.pid ]; then
-    echo "sshd_pid=$(cat /run/sshd.pid)"
-fi
-if [ -f /etc/ssh/ssh_host_ed25519_key.pub ]; then
-    echo "host_key_fingerprint=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')"
+    SSHD_BIN=""
+    for candidate in /usr/sbin/sshd /usr/local/sbin/sshd; do
+        if [ -x "$candidate" ]; then SSHD_BIN="$candidate"; break; fi
+    done
+
+    install_sshd
+
+    SSHD_USE_PAM="$("$SSHD_BIN" -T 2>/dev/null | awk '$1 == "usepam" {print $2; exit}' || true)"
+    if [ "$SSHD_USE_PAM" != "yes" ] && command -v getent >/dev/null 2>&1; then
+        SHADOW_ENTRY="$(getent shadow "$USER_NAME" 2>/dev/null || true)"
+        SHADOW_HASH="${SHADOW_ENTRY#*:}"
+        SHADOW_HASH="${SHADOW_HASH%%:*}"
+        case "$SHADOW_HASH" in
+            '!'*|'*'*)
+                fail "account '$USER_NAME' is locked and this sshd does not use PAM; set a password or unlock the account"
+                ;;
+        esac
+    fi
+
+    if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+        ssh-keygen -A >/dev/null
+    fi
+
+    install -d -m 700 -o "$USER_NAME" -g "$GROUP_NAME" "$HOME_DIR/.ssh"
+    AUTHORIZED_KEYS="$HOME_DIR/.ssh/authorized_keys"
+    [ -e "$AUTHORIZED_KEYS" ] || : > "$AUTHORIZED_KEYS"
+    chown "$USER_NAME:$GROUP_NAME" "$AUTHORIZED_KEYS"
+    chmod 600 "$AUTHORIZED_KEYS"
+
+    append_authorized_key "$AUTHORIZED_KEYS" "$PUBLIC_KEY"
+
+    mkdir -p /run/sshd
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl enable ssh >/dev/null 2>&1 || systemctl enable sshd >/dev/null 2>&1 || true
+        systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || "$SSHD_BIN"
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-update add sshd default >/dev/null 2>&1 || true
+        rc-service sshd restart 2>/dev/null || rc-service sshd start
+    else
+        if [ -f /run/sshd.pid ] && kill -0 "$(cat /run/sshd.pid)" 2>/dev/null; then
+            :
+        else
+            "$SSHD_BIN"
+        fi
+    fi
+
+    ACTUAL_PORT="$PORT"
+    if command -v "$SSHD_BIN" >/dev/null 2>&1; then
+        ACTUAL_PORT="$("$SSHD_BIN" -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)"
+        [ -n "$ACTUAL_PORT" ] || ACTUAL_PORT="$PORT"
+    fi
+
+    if [ -n "$TOKEN" ]; then
+        record_bootstrap_token "$TOKEN"
+    fi
+
+    echo "vibex-bootstrap=ready"
+    echo "user=$USER_NAME"
+    echo "port=$ACTUAL_PORT"
+    if [ -f /run/sshd.pid ]; then
+        echo "sshd_pid=$(cat /run/sshd.pid)"
+    fi
+    if [ -f /etc/ssh/ssh_host_ed25519_key.pub ]; then
+        echo "host_key_fingerprint=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')"
+    fi
+}
+
+if [ "${VIBEX_BOOTSTRAP_SOURCE_ONLY:-0}" != "1" ]; then
+    main "$@"
 fi

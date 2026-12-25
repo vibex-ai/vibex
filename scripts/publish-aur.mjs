@@ -10,13 +10,14 @@
 // release candidate would downgrade every Arch user; the prerelease guard and
 // the "never move backwards" comparison below both refuse that.
 
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { dirname } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_PACKAGE = "vibex-bin";
@@ -28,6 +29,7 @@ const AUR_RPC = "https://aur.archlinux.org/rpc/v5/info";
 const DEFAULT_REPOSITORY = "vibex-ai/vibex";
 const NIGHTLY_REPOSITORY = "vibex-ai/vibex-nightly";
 const LICENSE_REPOSITORY = "vibex-ai/vibex";
+const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 
 function fail(message) {
   throw new Error(message);
@@ -43,7 +45,8 @@ function parseArguments(argv) {
     archiveDir: "",
     pkgbuild: "",
     dryRun: false,
-    skipPush: false
+    skipPush: false,
+    selfTest: false
   };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
@@ -57,6 +60,7 @@ function parseArguments(argv) {
       case "--pkgbuild": values.pkgbuild = argv[++index] ?? ""; break;
       case "--dry-run": values.dryRun = true; break;
       case "--skip-push": values.skipPush = true; break;
+      case "--self-test": values.selfTest = true; break;
       case "--help": values.help = true; break;
       default: fail(`unexpected argument ${flag}`);
     }
@@ -73,7 +77,7 @@ function parseArguments(argv) {
   if (!values.pkgbuild) {
     values.pkgbuild = values.channel === "nightly" ? NIGHTLY_PKGBUILD : DEFAULT_PKGBUILD;
   }
-  if (!values.help && !values.version) fail("--version is required");
+  if (!values.help && !values.selfTest && !values.version) fail("--version is required");
   return values;
 }
 
@@ -115,8 +119,15 @@ function compareVersions(left, right) {
   return 0;
 }
 
-function sha256(file) {
-  return createHash("sha256").update(readFileSync(file)).digest("hex");
+export async function sha256File(file) {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of createReadStream(file)) {
+    bytes += chunk.byteLength;
+    hash.update(chunk);
+  }
+  if (bytes === 0) fail(`${file} is empty`);
+  return hash.digest("hex");
 }
 
 // `name=(\n  'value'\n  'value'\n)` — the PKGBUILD keeps one checksum array per
@@ -136,18 +147,70 @@ function releaseAsset(version, arch) {
   return `vibex-${version}-linux-${arch}-deb.deb`;
 }
 
-async function download(url, destination) {
-  const response = await fetch(url, { redirect: "follow" });
-  if (!response.ok) fail(`cannot download ${url}: ${response.status} ${response.statusText}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length === 0) fail(`${url} answered with an empty body`);
-  writeFileSync(destination, bytes);
-  return bytes.length;
+export async function sha256Url(
+  url,
+  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, fetchImpl = fetch } = {}
+) {
+  const response = await fetchImpl(url, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    fail(`cannot download ${url}: ${response.status} ${response.statusText}`);
+  }
+  const contentLengthHeader = response.headers?.get("content-length");
+  const contentEncoding = response.headers?.get("content-encoding")?.trim().toLowerCase() ?? "";
+  let expectedBytes = null;
+  if (contentLengthHeader !== null && contentLengthHeader !== undefined && contentLengthHeader !== "") {
+    const trimmed = contentLengthHeader.trim();
+    if (!/^\d+$/u.test(trimmed)) {
+      await response.body?.cancel().catch(() => {});
+      fail(`${url} sent an invalid Content-Length header: ${contentLengthHeader}`);
+    }
+    expectedBytes = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(expectedBytes)) {
+      await response.body?.cancel().catch(() => {});
+      fail(`${url} sent an out-of-range Content-Length header: ${contentLengthHeader}`);
+    }
+  }
+
+  const hash = createHash("sha256");
+  let bytes = 0;
+  if (response.body) {
+    for await (const chunk of response.body) {
+      const data = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      bytes += data.byteLength;
+      hash.update(data);
+    }
+  } else {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    bytes = buffer.byteLength;
+    hash.update(buffer);
+  }
+
+  if (bytes === 0) fail(`${url} answered with an empty body`);
+  if (
+    expectedBytes !== null &&
+    (!contentEncoding || contentEncoding === "identity") &&
+    bytes !== expectedBytes
+  ) {
+    fail(`${url} truncated body: expected ${expectedBytes} bytes, received ${bytes}`);
+  }
+  return { sha256: hash.digest("hex"), bytes };
 }
 
-async function currentAurVersion(packageName) {
-  const response = await fetch(`${AUR_RPC}?arg[]=${encodeURIComponent(packageName)}`);
-  if (!response.ok) fail(`AUR RPC answered ${response.status}`);
+async function currentAurVersion(
+  packageName,
+  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, fetchImpl = fetch } = {}
+) {
+  const response = await fetchImpl(`${AUR_RPC}?arg[]=${encodeURIComponent(packageName)}`, {
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    fail(`AUR RPC answered ${response.status}`);
+  }
   const payload = await response.json();
   const result = payload?.results?.[0];
   return result?.Version ?? null;
@@ -174,6 +237,149 @@ function runMakepkg(args, cwd) {
   return run("makepkg", args, { cwd });
 }
 
+async function runSelfTest() {
+  const chunks = [
+    Buffer.from("vibex-aur-chunk-1-"),
+    Buffer.from("streaming-payload-"),
+    Buffer.from("chunk-3\n")
+  ];
+  const fullPayload = Buffer.concat(chunks);
+  const expectedSha = createHash("sha256").update(fullPayload).digest("hex");
+
+  const server = createServer((req, res) => {
+    if (req.url === "/stream-chunked") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      let index = 0;
+      const sendNext = () => {
+        if (index < chunks.length) {
+          res.write(chunks[index++]);
+          setImmediate(sendNext);
+        } else {
+          res.end();
+        }
+      };
+      sendNext();
+      return;
+    }
+    if (req.url === "/stream-length") {
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(fullPayload.byteLength)
+      });
+      res.write(chunks[0]);
+      setImmediate(() => {
+        res.write(chunks[1]);
+        setImmediate(() => res.end(chunks[2]));
+      });
+      return;
+    }
+    if (req.url === "/empty") {
+      res.writeHead(200, { "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    if (req.url === "/slow-headers") {
+      return;
+    }
+    if (req.url === "/slow-body") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.write(chunks[0]);
+      return;
+    }
+    if (req.url === "/truncated") {
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": "100"
+      });
+      res.write("short-body", () => res.socket?.destroy());
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const chunked = await sha256Url(`${baseUrl}/stream-chunked`, { timeoutMs: 5_000 });
+    assert.equal(chunked.sha256, expectedSha);
+    assert.equal(chunked.bytes, fullPayload.byteLength);
+
+    const exact = await sha256Url(`${baseUrl}/stream-length`, { timeoutMs: 5_000 });
+    assert.equal(exact.sha256, expectedSha);
+    assert.equal(exact.bytes, fullPayload.byteLength);
+
+    await assert.rejects(
+      () => sha256Url(`${baseUrl}/empty`, { timeoutMs: 5_000 }),
+      /answered with an empty body/u
+    );
+
+    await assert.rejects(
+      () => sha256Url(`${baseUrl}/slow-headers`, { timeoutMs: 80 }),
+      (error) => error?.name === "TimeoutError" || error?.name === "AbortError"
+    );
+
+    await assert.rejects(
+      () => sha256Url(`${baseUrl}/slow-body`, { timeoutMs: 80 }),
+      (error) => error?.name === "TimeoutError" || error?.name === "AbortError"
+    );
+
+    await assert.rejects(() => sha256Url(`${baseUrl}/truncated`, { timeoutMs: 5_000 }));
+
+    // Verify explicit Content-Length mismatch detection even when a stream closes cleanly.
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/asset.deb", {
+          timeoutMs: 5_000,
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode("0123456789"));
+                  controller.close();
+                }
+              }),
+              { status: 200, headers: { "content-length": "100" } }
+            )
+        }),
+      /truncated body: expected 100 bytes, received 10/u
+    );
+
+    // Verify fallback to arrayBuffer() when response.body is null.
+    const fallback = await sha256Url("https://example.invalid/fallback.deb", {
+      timeoutMs: 5_000,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "content-length": String(fullPayload.byteLength) }),
+        body: null,
+        arrayBuffer: async () => fullPayload
+      })
+    });
+    assert.equal(fallback.sha256, expectedSha);
+    assert.equal(fallback.bytes, fullPayload.byteLength);
+
+    // Verify compressed Content-Encoding does not falsely trip Content-Length mismatch.
+    const decoded = await sha256Url("https://example.invalid/LICENSE", {
+      timeoutMs: 5_000,
+      fetchImpl: async () =>
+        new Response(fullPayload, {
+          status: 200,
+          headers: { "content-encoding": "gzip", "content-length": "10" }
+        })
+    });
+    assert.equal(decoded.sha256, expectedSha);
+    assert.equal(decoded.bytes, fullPayload.byteLength);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolveClose) => server.close(resolveClose));
+  }
+
+  console.log("publish-aur self-test passed");
+}
+
 async function main() {
   const args = parseArguments(process.argv.slice(2));
   if (args.help) {
@@ -187,7 +393,12 @@ async function main() {
   --archive-dir <dir>      use local .deb files instead of downloading them
   --pkgbuild <path>        PKGBUILD to rewrite (default: ${DEFAULT_PKGBUILD} or ${NIGHTLY_PKGBUILD})
   --dry-run                rewrite and verify, print the result, publish nothing
-  --skip-push              rewrite and verify without touching the AUR remote`);
+  --skip-push              rewrite and verify without touching the AUR remote
+  --self-test              run unit tests and exit`);
+    return;
+  }
+  if (args.selfTest) {
+    await runSelfTest();
     return;
   }
 
@@ -213,79 +424,79 @@ async function main() {
       : `AUR ${args.packageName} is new at ${pkgver}`
   );
 
-  const staging = mkdtempSync(join(tmpdir(), "vibex-aur-"));
   const archives = {};
-  try {
-    for (const arch of ARCHITECTURES) {
-      const name = releaseAsset(version, arch);
-      const local = args.archiveDir ? join(resolve(args.archiveDir), name) : join(staging, name);
-      if (args.archiveDir) {
-        if (!existsSync(local)) fail(`missing local archive ${local}`);
-      } else {
-        const url = `https://github.com/${args.repository}/releases/download/v${version}/${name}`;
-        const bytes = await download(url, local);
-        console.log(`downloaded ${name} (${bytes} bytes)`);
-      }
-      archives[arch] = { path: local, sha256: sha256(local) };
-    }
-
-    const license = join(staging, `vibex-${version}-LICENSE`);
+  for (const arch of ARCHITECTURES) {
+    const name = releaseAsset(version, arch);
     if (args.archiveDir) {
-      const provided = join(resolve(args.archiveDir), `vibex-${version}-LICENSE`);
-      if (!existsSync(provided)) fail(`missing local license copy ${provided}`);
-      writeFileSync(license, readFileSync(provided));
+      const local = join(resolve(args.archiveDir), name);
+      if (!existsSync(local)) fail(`missing local archive ${local}`);
+      archives[arch] = { path: local, sha256: await sha256File(local) };
     } else {
-      await download(
-        `https://raw.githubusercontent.com/${LICENSE_REPOSITORY}/${licenseRef}/LICENSE`,
-        license
-      );
+      const url = `https://github.com/${args.repository}/releases/download/v${version}/${name}`;
+      const { sha256: digest, bytes } = await sha256Url(url);
+      console.log(`hashed ${name} (${bytes} bytes)`);
+      archives[arch] = { sha256: digest };
     }
-    const licenseSha = sha256(license);
+  }
 
-    const pkgbuildPath = resolve(ROOT, args.pkgbuild);
-    let source = readFileSync(pkgbuildPath, "utf8");
-    if (/^_tag=.*$/mu.test(source)) {
-      source = source.replace(/^_tag=.*$/mu, `_tag=${version}`);
-    }
-    if (/^_license_ref=.*$/mu.test(source)) {
-      source = source.replace(/^_license_ref=.*$/mu, `_license_ref=${licenseRef}`);
-    }
-    source = source.replace(/^pkgver=.*$/mu, `pkgver=${pkgver}`);
-    source = source.replace(/^pkgrel=.*$/mu, "pkgrel=1");
-    for (const arch of ARCHITECTURES) {
-      source = replaceArray(source, `sha256sums_${arch}`, [archives[arch].sha256, licenseSha]);
-    }
-    writeFileSync(pkgbuildPath, source);
-    console.log(`rewrote ${args.pkgbuild} for ${pkgver}`);
+  let licenseSha;
+  if (args.archiveDir) {
+    const provided = join(resolve(args.archiveDir), `vibex-${version}-LICENSE`);
+    if (!existsSync(provided)) fail(`missing local license copy ${provided}`);
+    licenseSha = await sha256File(provided);
+  } else {
+    const { sha256: digest } = await sha256Url(
+      `https://raw.githubusercontent.com/${LICENSE_REPOSITORY}/${licenseRef}/LICENSE`
+    );
+    licenseSha = digest;
+  }
 
-    // .SRCINFO is what the AUR actually parses; a stale one hides the version
-    // bump from every AUR helper.
-    const srcinfo = runMakepkg(["--printsrcinfo"], dirname(pkgbuildPath));
-    // The checked-in template carries `SKIP` so a maintainer can dry-run it
-    // before the assets exist. That placeholder must never reach the AUR: a
-    // published `SKIP` would make every user's `makepkg` accept whatever bytes
-    // the release URL happens to serve.
-    if (/^\s*sha256sums_\w+ = SKIP$/mu.test(srcinfo)) {
-      fail("refusing to write a .SRCINFO that still carries a SKIP checksum");
-    }
-    for (const arch of ARCHITECTURES) {
-      if (!srcinfo.includes(archives[arch].sha256)) {
-        fail(`.SRCINFO has no ${arch} payload checksum`);
-      }
-    }
-    writeFileSync(join(dirname(pkgbuildPath), ".SRCINFO"), `${srcinfo}\n`);
-    if (packageVersionFromSrcinfo(srcinfo) !== pkgver) {
-      fail(`generated .SRCINFO reports ${packageVersionFromSrcinfo(srcinfo)} instead of ${pkgver}`);
-    }
-    console.log(`regenerated .SRCINFO for ${pkgver}`);
+  const pkgbuildPath = resolve(ROOT, args.pkgbuild);
+  let source = readFileSync(pkgbuildPath, "utf8");
+  if (/^_tag=.*$/mu.test(source)) {
+    source = source.replace(/^_tag=.*$/mu, `_tag=${version}`);
+  }
+  if (/^_license_ref=.*$/mu.test(source)) {
+    source = source.replace(/^_license_ref=.*$/mu, `_license_ref=${licenseRef}`);
+  }
+  source = source.replace(/^pkgver=.*$/mu, `pkgver=${pkgver}`);
+  source = source.replace(/^pkgrel=.*$/mu, "pkgrel=1");
+  for (const arch of ARCHITECTURES) {
+    source = replaceArray(source, `sha256sums_${arch}`, [archives[arch].sha256, licenseSha]);
+  }
+  writeFileSync(pkgbuildPath, source);
+  console.log(`rewrote ${args.pkgbuild} for ${pkgver}`);
 
-    if (args.dryRun || args.skipPush) {
-      console.log(args.dryRun ? "dry run: not publishing" : "skip-push: not publishing");
-      return;
+  // .SRCINFO is what the AUR actually parses; a stale one hides the version
+  // bump from every AUR helper.
+  const srcinfo = runMakepkg(["--printsrcinfo"], dirname(pkgbuildPath));
+  // The checked-in template carries `SKIP` so a maintainer can dry-run it
+  // before the assets exist. That placeholder must never reach the AUR: a
+  // published `SKIP` would make every user's `makepkg` accept whatever bytes
+  // the release URL happens to serve.
+  if (/^\s*sha256sums_\w+ = SKIP$/mu.test(srcinfo)) {
+    fail("refusing to write a .SRCINFO that still carries a SKIP checksum");
+  }
+  for (const arch of ARCHITECTURES) {
+    if (!srcinfo.includes(archives[arch].sha256)) {
+      fail(`.SRCINFO has no ${arch} payload checksum`);
     }
+  }
+  writeFileSync(join(dirname(pkgbuildPath), ".SRCINFO"), `${srcinfo}\n`);
+  if (packageVersionFromSrcinfo(srcinfo) !== pkgver) {
+    fail(`generated .SRCINFO reports ${packageVersionFromSrcinfo(srcinfo)} instead of ${pkgver}`);
+  }
+  console.log(`regenerated .SRCINFO for ${pkgver}`);
 
-    // Publishing is a clone-copy-commit-push of exactly the two files the AUR
-    // tracks. Anything else in the staging tree would be committed by accident.
+  if (args.dryRun || args.skipPush) {
+    console.log(args.dryRun ? "dry run: not publishing" : "skip-push: not publishing");
+    return;
+  }
+
+  // Publishing is a clone-copy-commit-push of exactly the two files the AUR
+  // tracks. Anything else in the staging tree would be committed by accident.
+  const staging = mkdtempSync(join(tmpdir(), "vibex-aur-"));
+  try {
     const checkout = join(staging, args.packageName);
     run("git", ["clone", `ssh://aur@aur.archlinux.org/${args.packageName}.git`, checkout]);
     for (const file of ["PKGBUILD", ".SRCINFO"]) {
@@ -313,7 +524,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}
