@@ -626,7 +626,7 @@ fn require_success(
 }
 
 async fn bounded_response(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
     limit: usize,
     code: &'static str,
 ) -> AppUpdateResult<Vec<u8>> {
@@ -639,14 +639,26 @@ async fn bounded_response(
             "the update response is too large",
         ));
     }
-    let bytes = response.bytes().await.map_err(network_error)?;
-    if bytes.len() > limit {
-        return Err(AppUpdateError::new(
-            code,
-            "the update response is too large",
-        ));
+    let initial_capacity = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .map(|length| length.min(limit).min(64 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        if bytes
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|total| total > limit)
+        {
+            return Err(AppUpdateError::new(
+                code,
+                "the update response is too large",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn network_error(error: reqwest::Error) -> AppUpdateError {
@@ -945,5 +957,145 @@ mod tests {
             .unwrap();
         assert_eq!(tokio::fs::read(&destination).await.unwrap(), body);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_response_aborts_oversized_chunked_stream_early() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+
+        let limit = 64 * 1024usize;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let tail_sent = Arc::new(AtomicBool::new(false));
+        let tail_sent_server = Arc::clone(&tail_sent);
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request_headers(&mut socket).await;
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+
+            // Write 3 chunks of 32 KiB (96 KiB > 64 KiB limit) and intentionally
+            // hold the stream open without sending the terminating chunk. A
+            // non-streaming `response.bytes().await` implementation would block
+            // forever waiting for the end of the stream.
+            let chunk = vec![b'a'; 32 * 1024];
+            let chunk_header = format!("{:x}\r\n", chunk.len());
+            for _ in 0..3 {
+                if socket.write_all(chunk_header.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            let _ = socket.flush().await;
+
+            if release_rx.await.is_ok() {
+                tail_sent_server.store(true, Ordering::SeqCst);
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{addr}/releases.atom"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.content_length(), None);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            bounded_response(response, limit, "app_update_feed_too_large"),
+        )
+        .await
+        .expect("bounded_response must abort before the chunked stream ends");
+
+        let error = outcome.unwrap_err();
+        assert_eq!(error.code, "app_update_feed_too_large");
+        assert_eq!(error.message, "the update response is too large");
+        assert!(
+            !tail_sent.load(Ordering::SeqCst),
+            "bounded_response returned before the server sent the remaining stream"
+        );
+
+        drop(release_tx);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_response_accepts_exact_limit_chunked_and_rejects_oversized_content_length() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+
+        let limit = 16 * 1024usize;
+        let expected: Vec<u8> = (0..limit).map(|i| (i % 251) as u8).collect();
+
+        // 1. Chunked response whose total equals `limit` succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_expected = expected.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request_headers(&mut socket).await;
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            for part in server_expected.chunks(4096) {
+                let header = format!("{:x}\r\n", part.len());
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(part).await.unwrap();
+                socket.write_all(b"\r\n").await.unwrap();
+            }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{addr}/exact"))
+            .send()
+            .await
+            .unwrap();
+        let bytes = bounded_response(response, limit, "app_update_manifest_too_large")
+            .await
+            .unwrap();
+        assert_eq!(bytes, expected);
+        server.await.unwrap();
+
+        // 2. Oversized Content-Length is rejected upfront before body bytes arrive.
+        let cl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cl_addr = cl_listener.local_addr().unwrap();
+        let (cl_release_tx, cl_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let cl_server = tokio::spawn(async move {
+            let (mut socket, _) = cl_listener.accept().await.unwrap();
+            read_request_headers(&mut socket).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                limit + 1
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            let _ = socket.flush().await;
+            let _ = cl_release_rx.await;
+        });
+
+        let cl_response = client
+            .get(format!("http://{cl_addr}/oversized-cl"))
+            .send()
+            .await
+            .unwrap();
+        let cl_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            bounded_response(cl_response, limit, "app_update_manifest_too_large"),
+        )
+        .await
+        .expect("oversized Content-Length must reject immediately")
+        .unwrap_err();
+        assert_eq!(cl_err.code, "app_update_manifest_too_large");
+
+        drop(cl_release_tx);
+        cl_server.await.unwrap();
     }
 }

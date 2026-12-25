@@ -74,6 +74,8 @@ const TELEGRAM_REACTION_EMOJI: &[&str] = &[
 /// binary is rarely what the user meant. The channel caps well below that so a
 /// paste of a disk image is rejected with a reason instead of timing out.
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// The largest JSON control-plane API response body accepted from Telegram.
+const MAX_IM_API_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 /// Whether a document is worth handing to the Agent.
 fn is_accepted_document(mime_type: &str) -> bool {
@@ -217,7 +219,7 @@ impl TelegramAdapter {
             return Err(ImError::AuthFailed);
         }
         let too_many_requests = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
         if too_many_requests || value.get("error_code").and_then(Value::as_i64) == Some(429) {
             return Err(ImError::RateLimited {
                 retry_after_ms: retry_after_ms(&value),
@@ -256,7 +258,7 @@ impl TelegramAdapter {
             return Err(ImError::AuthFailed);
         }
         let too_many_requests = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
         if too_many_requests || value.get("error_code").and_then(Value::as_i64) == Some(429) {
             return Err(ImError::RateLimited {
                 retry_after_ms: retry_after_ms(&value),
@@ -524,7 +526,7 @@ impl TelegramAdapter {
             return Err(ImError::AuthFailed);
         }
         let too_many_requests = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
         if too_many_requests || value.get("error_code").and_then(Value::as_i64) == Some(429) {
             return Err(ImError::RateLimited {
                 retry_after_ms: retry_after_ms(&value),
@@ -1002,6 +1004,32 @@ fn reaction_payload(emoji: &str) -> Option<Value> {
     TELEGRAM_REACTION_EMOJI
         .contains(&emoji)
         .then(|| json!([{ "type": "emoji", "emoji": emoji }]))
+}
+
+async fn read_bounded_json(mut response: reqwest::Response, max_bytes: usize) -> ImResult<Value> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(ImError::Transport);
+    }
+    let initial_capacity = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .map(|length| length.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response.chunk().await.map_err(|_| ImError::Transport)? {
+        if bytes
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|total| total > max_bytes)
+        {
+            return Err(ImError::Transport);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| ImError::Transport)
 }
 
 fn provider_error(value: &Value) -> ImError {
@@ -1613,5 +1641,147 @@ mod tests {
         .expect("adapter");
         assert!(no_mention_adapter.is_group_trigger("plain message").await);
         assert!(!no_mention_adapter.is_group_trigger("   ").await);
+    }
+
+    #[tokio::test]
+    async fn json_api_rejects_oversized_responses_and_preserves_status_handling() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::body::Body;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+
+        let streamed_bytes = Arc::new(AtomicUsize::new(0));
+        let streamed_bytes_handler = Arc::clone(&streamed_bytes);
+
+        let router = axum::Router::new()
+            .route(
+                "/bot123:test/getMe",
+                post(move || {
+                    let counter = Arc::clone(&streamed_bytes_handler);
+                    async move {
+                        let chunk = vec![b'a'; 256 * 1024];
+                        let total_chunks = 128_usize; // 32 MiB if not aborted
+                        let stream = futures_util::stream::unfold(0_usize, move |sent| {
+                            let counter = Arc::clone(&counter);
+                            let chunk = chunk.clone();
+                            async move {
+                                if sent >= total_chunks {
+                                    return None;
+                                }
+                                let piece = if sent == 0 {
+                                    let mut prefix =
+                                        br#"{"ok":true,"result":{"username":""#.to_vec();
+                                    prefix.extend_from_slice(&chunk);
+                                    prefix
+                                } else {
+                                    chunk
+                                };
+                                counter.fetch_add(piece.len(), Ordering::SeqCst);
+                                Some((Ok::<_, std::io::Error>(piece), sent + 1))
+                            }
+                        });
+                        (StatusCode::OK, Body::from_stream(stream)).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/bot123:test/getUpdates",
+                post(|| async {
+                    let declared = MAX_IM_API_JSON_BYTES + 1024;
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_LENGTH, declared.to_string())],
+                        vec![b' '; declared],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/bot123:test/sendPhoto",
+                post(|| async {
+                    let declared = MAX_IM_API_JSON_BYTES + 2048;
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_LENGTH, declared.to_string())],
+                        vec![b' '; declared],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/bot123:test/unauth",
+                post(|| async { (StatusCode::UNAUTHORIZED, "unauthorized").into_response() }),
+            )
+            .route(
+                "/bot123:test/forbidden",
+                post(|| async { (StatusCode::FORBIDDEN, "forbidden").into_response() }),
+            )
+            .route(
+                "/bot123:test/ratelimit",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        axum::Json(json!({
+                            "ok": false,
+                            "error_code": 429,
+                            "description": "Too Many Requests",
+                            "parameters": { "retry_after": 3 }
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+        let (api_base, server) = spawn_mock_telegram_server(router).await;
+        let adapter = adapter_with_base(api_base);
+
+        // Chunked > 4 MiB JSON response on `call()` aborts early as ImError::Transport.
+        let call_err = adapter
+            .call("getMe", json!({}))
+            .await
+            .expect_err("oversized chunked JSON response must fail");
+        assert!(matches!(call_err, ImError::Transport));
+        let produced = streamed_bytes.load(Ordering::SeqCst);
+        assert!(
+            produced > MAX_IM_API_JSON_BYTES && produced < 16 * 1024 * 1024,
+            "streaming JSON cap should abort near MAX_IM_API_JSON_BYTES without reading 32 MiB, produced={produced}"
+        );
+
+        // Oversized Content-Length JSON response on `get_updates()` fails as ImError::Transport.
+        let updates_err = adapter
+            .get_updates(None)
+            .await
+            .expect_err("oversized getUpdates JSON must fail");
+        assert!(matches!(updates_err, ImError::Transport));
+
+        // Oversized JSON response on `send_photo_multipart()` fails as ImError::Transport.
+        let target = ImTarget {
+            chat_id: "-100123".to_string(),
+            thread_key: String::new(),
+        };
+        let photo_err = adapter
+            .send_photo_multipart(&target, b"\x89PNG", "test.png", "cap", &[], false)
+            .await
+            .expect_err("oversized sendPhoto JSON must fail");
+        assert!(matches!(photo_err, ImError::Transport));
+
+        // Existing 401/403 AuthFailed and 429 RateLimited semantics remain intact.
+        assert!(matches!(
+            adapter.call("unauth", json!({})).await,
+            Err(ImError::AuthFailed)
+        ));
+        assert!(matches!(
+            adapter.call("forbidden", json!({})).await,
+            Err(ImError::AuthFailed)
+        ));
+        assert!(matches!(
+            adapter.call("ratelimit", json!({})).await,
+            Err(ImError::RateLimited {
+                retry_after_ms: 3_000
+            })
+        ));
+
+        server.abort();
     }
 }

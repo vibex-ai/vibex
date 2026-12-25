@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
@@ -16,6 +17,7 @@ pub const BACKUP_MANIFEST_SCHEMA_VERSION: &str = "vibex_backup.v1";
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
 pub const DATABASE_ARTIFACT_PATH: &str = "data/vibex.db";
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
+static BACKUP_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,6 +177,19 @@ pub fn create_backup(request: BackupCreateRequest) -> VibexResult<BackupCreateRe
     let conn = open_source_database_for_backup(&request.source_db_path)?;
     let source_schema_version = read_initialized_source_schema_version(&conn)?;
 
+    fs::create_dir_all(&request.backup_dir).map_err(|err| {
+        VibexError::storage(
+            "backup_directory_create_failed",
+            "failed to create backup directory",
+        )
+        .with_diagnostic("error", err.to_string())
+    })?;
+    restrict_unix_permissions(
+        &request.backup_dir,
+        0o700,
+        "backup_directory_permissions_failed",
+        "failed to restrict backup directory permissions",
+    )?;
     fs::create_dir_all(&data_dir).map_err(|err| {
         VibexError::storage(
             "backup_directory_create_failed",
@@ -182,6 +197,12 @@ pub fn create_backup(request: BackupCreateRequest) -> VibexResult<BackupCreateRe
         )
         .with_diagnostic("error", err.to_string())
     })?;
+    restrict_unix_permissions(
+        &data_dir,
+        0o700,
+        "backup_directory_permissions_failed",
+        "failed to restrict backup data directory permissions",
+    )?;
 
     checkpoint_source_wal_if_active(&conn)?;
     let vacuum_sql = format!(
@@ -193,6 +214,12 @@ pub fn create_backup(request: BackupCreateRequest) -> VibexResult<BackupCreateRe
         "failed to copy SQLite database into backup artifact",
     ))?;
     drop(conn);
+    restrict_unix_permissions(
+        &database_artifact_path,
+        0o600,
+        "backup_database_permissions_failed",
+        "failed to restrict backup database artifact permissions",
+    )?;
 
     let copied_schema_version = read_database_schema_version(&database_artifact_path)?;
     if copied_schema_version != source_schema_version {
@@ -570,13 +597,108 @@ fn write_manifest(path: &Path, manifest: &BackupManifest) -> VibexResult<()> {
         )
         .with_diagnostic("error", err.to_string())
     })?;
-    fs::write(path, json).map_err(|err| {
+    let (tmp_path, mut file) = create_unique_private_temp(path).map_err(|err| {
         VibexError::storage(
+            "backup_manifest_write_failed",
+            "failed to create temporary backup manifest",
+        )
+        .with_diagnostic("error", err.to_string())
+    })?;
+    let write_result = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VibexError::storage(
             "backup_manifest_write_failed",
             "failed to write backup manifest",
         )
-        .with_diagnostic("error", err.to_string())
-    })
+        .with_diagnostic("error", err.to_string()));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VibexError::storage(
+            "backup_manifest_write_failed",
+            "failed to publish backup manifest",
+        )
+        .with_diagnostic("error", err.to_string()));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = File::open(parent).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
+}
+
+fn create_unique_private_temp(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "backup manifest path must include a file name",
+            )
+        })?;
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = BACKUP_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(err);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary backup manifest file",
+    ))
+}
+
+#[cfg(unix)]
+fn restrict_unix_permissions(
+    path: &Path,
+    mode: u32,
+    code: &'static str,
+    message: &'static str,
+) -> VibexResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|err| VibexError::storage(code, message).with_diagnostic("error", err.to_string()))
+}
+
+#[cfg(not(unix))]
+fn restrict_unix_permissions(
+    _path: &Path,
+    _mode: u32,
+    _code: &'static str,
+    _message: &'static str,
+) -> VibexResult<()> {
+    Ok(())
 }
 
 fn open_source_database_for_backup(path: &Path) -> VibexResult<Connection> {
@@ -1435,5 +1557,122 @@ mod tests {
 
     fn test_root(name: &str) -> TestRoot {
         TestRoot::new(name)
+    }
+
+    #[test]
+    fn create_backup_restricts_unix_permissions_and_leaves_no_temp_files() {
+        let root = test_root("unix-permissions");
+        let source = root.join("source.db");
+        let backup_dir = root.join("backup");
+        run_smoke(&source).unwrap();
+
+        // Pre-create backup_dir with permissive permissions to verify create_backup tightens it.
+        fs::create_dir_all(&backup_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let created = create_backup(BackupCreateRequest {
+            source_db_path: source,
+            backup_dir: backup_dir.clone(),
+        })
+        .unwrap();
+        let data_dir = backup_dir.join("data");
+        let manifest_path = backup_dir.join(MANIFEST_FILE_NAME);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&created.database_artifact_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let has_tmp_files = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp_files,
+            "create_backup must leave zero .tmp. files behind"
+        );
+    }
+
+    #[test]
+    fn write_manifest_writes_atomically_with_private_permissions_and_cleans_up_on_error() {
+        let root = test_root("atomic-manifest");
+        let created = seeded_backup(&root);
+        let manifest_dir = root.join("atomic-dir");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        let manifest_path = manifest_dir.join(MANIFEST_FILE_NAME);
+
+        // Initial atomic write.
+        write_manifest(&manifest_path, &created.manifest).unwrap();
+        assert_eq!(read_manifest(&manifest_path).unwrap(), created.manifest);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Atomic overwrite of existing manifest.
+        let mut updated = created.manifest.clone();
+        updated.notes.push("updated-atomically".to_string());
+        write_manifest(&manifest_path, &updated).unwrap();
+        assert_eq!(read_manifest(&manifest_path).unwrap(), updated);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let has_tmp_after_success = fs::read_dir(&manifest_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp_after_success,
+            "successful write_manifest must leave zero .tmp. files behind"
+        );
+
+        // Rename failure (target path is an existing directory) must clean up its sibling temp file.
+        let dir_target = manifest_dir.join("existing-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        let err = write_manifest(&dir_target, &updated).unwrap_err();
+        assert_eq!(err.code, "backup_manifest_write_failed");
+
+        let has_tmp_after_error = fs::read_dir(&manifest_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp_after_error,
+            "failed write_manifest must clean up its unique .tmp. file"
+        );
     }
 }
