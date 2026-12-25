@@ -15,7 +15,7 @@
 //! the one thing it cannot find any other way.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use vibex_core::ImBindingId;
 
@@ -23,6 +23,9 @@ use vibex_core::ImBindingId;
 /// a new backlog. A runtime that keeps producing faster than the channel drains
 /// is one episode, however many readings it reports.
 const EPISODE_GAP_MS: i64 = 2 * 60 * 1000;
+/// Hard cap on tracked bindings in `State::noticed_ms` so deleted or ephemeral
+/// bindings cannot grow memory unboundedly.
+const MAX_NOTICED_BINDINGS: usize = 256;
 
 #[derive(Default)]
 struct State {
@@ -65,13 +68,19 @@ pub(crate) struct LagRecovery {
 }
 
 impl LagRecovery {
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Claims the drain and returns its generation.
     ///
     /// `None` means a drain already owns the backlog: the reading that just
     /// arrived is folded into it instead of starting a second drain that would
     /// compete for the same provider quota.
     pub(crate) fn try_begin(&self, now_ms: i64) -> Option<u64> {
-        let mut state = self.state.lock().expect("lag recovery lock");
+        let mut state = self.lock_state();
         state.note_lag(now_ms);
         if state.running.is_some() {
             state.another_round = true;
@@ -90,7 +99,7 @@ impl LagRecovery {
     /// `false` means the drain is done. A generation that no longer owns the
     /// slot reports `false` without touching it.
     pub(crate) fn finish_round(&self, generation: u64) -> bool {
-        let mut state = self.state.lock().expect("lag recovery lock");
+        let mut state = self.lock_state();
         if state.running != Some(generation) {
             return false;
         }
@@ -105,7 +114,7 @@ impl LagRecovery {
 
     /// Releases the slot of a drain that is stopping early.
     pub(crate) fn abandon(&self, generation: u64) {
-        let mut state = self.state.lock().expect("lag recovery lock");
+        let mut state = self.lock_state();
         if state.running == Some(generation) {
             state.release();
         }
@@ -118,10 +127,27 @@ impl LagRecovery {
     /// the send, not after: a provider that refuses the notice must not turn
     /// that into a retry loop.
     pub(crate) fn claim_notice(&self, binding_id: &ImBindingId, now_ms: i64) -> bool {
-        let mut state = self.state.lock().expect("lag recovery lock");
+        let mut state = self.lock_state();
         let told = state.noticed_ms.get(binding_id).copied();
         let due = told.is_none_or(|last| last < state.episode_started_ms);
         if due {
+            let episode_started_ms = state.episode_started_ms;
+            if state.noticed_ms.len() >= MAX_NOTICED_BINDINGS {
+                state
+                    .noticed_ms
+                    .retain(|_, &mut last| last >= episode_started_ms);
+                while state.noticed_ms.len() >= MAX_NOTICED_BINDINGS {
+                    let Some(oldest) = state
+                        .noticed_ms
+                        .iter()
+                        .min_by_key(|(_, last)| **last)
+                        .map(|(id, _)| id.clone())
+                    else {
+                        break;
+                    };
+                    state.noticed_ms.remove(&oldest);
+                }
+            }
             state.noticed_ms.insert(binding_id.clone(), now_ms);
         }
         due
@@ -205,5 +231,88 @@ mod tests {
         assert!(lag.claim_notice(&second, 1_000));
         assert!(!lag.claim_notice(&first, 2_000));
         assert!(!lag.claim_notice(&second, 2_000));
+    }
+
+    #[test]
+    fn noticed_ms_prunes_stale_entries_and_evicts_oldest_at_cap() {
+        let lag = LagRecovery::default();
+        let first_episode_start = 10_000;
+        let drain1 = lag.try_begin(first_episode_start).expect("first drain");
+        for offset in 0..MAX_NOTICED_BINDINGS {
+            let binding = ImBindingId::new();
+            assert!(lag.claim_notice(&binding, first_episode_start + offset as i64));
+        }
+        assert_eq!(lag.lock_state().noticed_ms.len(), MAX_NOTICED_BINDINGS);
+        assert!(!lag.finish_round(drain1));
+
+        // New episode: claiming once at >= MAX_NOTICED_BINDINGS prunes all stale
+        // entries from the prior episode instead of keeping them around.
+        let second_episode_start = first_episode_start + EPISODE_GAP_MS + 10_000;
+        let _drain2 = lag.try_begin(second_episode_start).expect("second drain");
+        let fresh_first = ImBindingId::new();
+        assert!(lag.claim_notice(&fresh_first, second_episode_start));
+        assert_eq!(
+            lag.lock_state().noticed_ms.len(),
+            1,
+            "stale entries older than episode_started_ms must be pruned"
+        );
+
+        // Fill the current episode past MAX_NOTICED_BINDINGS; map stays capped
+        // at MAX_NOTICED_BINDINGS and evicts the oldest timestamped entries.
+        let mut newest = fresh_first.clone();
+        for offset in 1..(MAX_NOTICED_BINDINGS + 20) {
+            let binding = ImBindingId::new();
+            assert!(lag.claim_notice(&binding, second_episode_start + offset as i64));
+            newest = binding;
+        }
+        let state = lag.lock_state();
+        assert_eq!(state.noticed_ms.len(), MAX_NOTICED_BINDINGS);
+        assert!(
+            !state.noticed_ms.contains_key(&fresh_first),
+            "oldest entry must be evicted once cap is reached"
+        );
+        assert!(state.noticed_ms.contains_key(&newest));
+    }
+
+    #[test]
+    fn lag_recovery_recovers_from_poisoned_mutex_including_drop_abandon() {
+        use std::sync::Arc;
+
+        struct AbandonOnDrop {
+            lag: Arc<LagRecovery>,
+            generation: u64,
+        }
+
+        impl Drop for AbandonOnDrop {
+            fn drop(&mut self) {
+                self.lag.abandon(self.generation);
+            }
+        }
+
+        let lag = Arc::new(LagRecovery::default());
+        let generation = lag.try_begin(1_000).expect("initial drain");
+
+        // Poison the mutex while an AbandonOnDrop guard is live on the stack;
+        // Drop runs during unwinding and must recover cleanly without aborting.
+        let lag_for_panic = Arc::clone(&lag);
+        let res = std::thread::spawn(move || {
+            let _guard = AbandonOnDrop {
+                lag: Arc::clone(&lag_for_panic),
+                generation,
+            };
+            let _lock = lag_for_panic.state.lock().expect("lock before panic");
+            panic!("simulated panic while holding lag recovery lock");
+        })
+        .join();
+        assert!(res.is_err());
+        assert!(lag.state.is_poisoned());
+
+        // Abandon ran during Drop and released the slot; subsequent operations succeed.
+        let next_gen = lag
+            .try_begin(2_000)
+            .expect("try_begin must recover poisoned lock and acquire freed slot");
+        let binding = ImBindingId::new();
+        assert!(lag.claim_notice(&binding, 2_000));
+        assert!(!lag.finish_round(next_gen));
     }
 }

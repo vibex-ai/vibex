@@ -7,8 +7,10 @@
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 use std::{
-    fs,
+    ffi::OsStr,
+    fs, io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -185,19 +187,19 @@ pub fn run_terminal_stress(soak_seconds: Option<u64>) -> VibexResult<TerminalStr
     let baseline = proc_sample();
     let mut peak = baseline;
 
-    let throughput = run_throughput(&manager, &workspace, &mut peak)?;
+    let throughput = run_throughput(&manager, workspace.path(), &mut peak)?;
     close_all(&manager, &mut peak)?;
-    let burst = run_burst(&manager, &workspace, &mut peak)?;
+    let burst = run_burst(&manager, workspace.path(), &mut peak)?;
     close_all(&manager, &mut peak)?;
-    let scrollback = run_scrollback(&manager, &workspace, &mut peak)?;
+    let scrollback = run_scrollback(&manager, workspace.path(), &mut peak)?;
     close_all(&manager, &mut peak)?;
-    let resize = run_resize(&manager, &workspace, &mut peak)?;
+    let resize = run_resize(&manager, workspace.path(), &mut peak)?;
     close_all(&manager, &mut peak)?;
-    let sequence_rebuild = run_sequence_rebuild(&manager, &workspace, &mut peak)?;
+    let sequence_rebuild = run_sequence_rebuild(&manager, workspace.path(), &mut peak)?;
     close_all(&manager, &mut peak)?;
-    let lifecycle = run_lifecycle(&manager, &workspace, &mut peak)?;
+    let lifecycle = run_lifecycle(&manager, workspace.path(), &mut peak)?;
     close_all(&manager, &mut peak)?;
-    let soak = run_soak(&manager, &workspace, requested_seconds, &mut peak)?;
+    let soak = run_soak(&manager, workspace.path(), requested_seconds, &mut peak)?;
     close_all(&manager, &mut peak)?;
 
     wait_for_no_children(baseline.child_count);
@@ -261,7 +263,6 @@ pub fn run_terminal_stress(soak_seconds: Option<u64>) -> VibexResult<TerminalStr
             environment_stored: false,
         },
     };
-    let _ = fs::remove_dir_all(&workspace);
     Ok(report)
 }
 
@@ -751,15 +752,147 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn stress_workspace() -> VibexResult<PathBuf> {
-    let path = std::env::temp_dir().join(format!("vibex-terminal-stress-{}", std::process::id()));
-    fs::create_dir_all(&path).map_err(|error| {
-        stress_error(
-            "terminal_stress_workspace_failed",
-            &format!("workspace setup failed: {error}"),
-        )
-    })?;
-    Ok(path)
+static STRESS_WORKSPACE_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_STRESS_WORKSPACE_ATTEMPTS: usize = 128;
+
+struct StressWorkspaceGuard {
+    path: PathBuf,
+}
+
+impl StressWorkspaceGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StressWorkspaceGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn ensure_private_home_tmp(home: &Path) -> Option<PathBuf> {
+    if !home.is_absolute() {
+        return None;
+    }
+    let home_meta = fs::symlink_metadata(home).ok()?;
+    if home_meta.file_type().is_symlink() || !home_meta.is_dir() {
+        return None;
+    }
+
+    let home_tmp = home.join("tmp");
+    match fs::symlink_metadata(&home_tmp) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            Some(home_tmp)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&home_tmp) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(_) => return None,
+            }
+            let meta = fs::symlink_metadata(&home_tmp).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&home_tmp, fs::Permissions::from_mode(0o700));
+            }
+            Some(home_tmp)
+        }
+        Err(_) => None,
+    }
+}
+
+fn resolve_stress_temp_parent_from(
+    tmpdir_env: Option<&OsStr>,
+    home_env: Option<&OsStr>,
+    fallback: PathBuf,
+) -> PathBuf {
+    if let Some(raw_tmpdir) = tmpdir_env.filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(raw_tmpdir);
+        if candidate.is_absolute() && fs::metadata(&candidate).is_ok_and(|meta| meta.is_dir()) {
+            return candidate;
+        }
+    }
+    if let Some(raw_home) = home_env.filter(|v| !v.is_empty())
+        && let Some(home_tmp) = ensure_private_home_tmp(&PathBuf::from(raw_home))
+    {
+        return home_tmp;
+    }
+    fallback
+}
+
+fn resolve_stress_temp_parent() -> PathBuf {
+    let tmpdir_env = std::env::var_os("TMPDIR");
+    let home_env = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    resolve_stress_temp_parent_from(
+        tmpdir_env.as_deref(),
+        home_env.as_deref(),
+        std::env::temp_dir(),
+    )
+}
+
+fn stress_workspace_in_with_seq(
+    parent: &Path,
+    seq_counter: &AtomicU64,
+) -> VibexResult<StressWorkspaceGuard> {
+    let pid = std::process::id();
+    for _ in 0..MAX_STRESS_WORKSPACE_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("vibex-terminal-stress-{pid}-{seq}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) =
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                    {
+                        let _ = fs::remove_dir_all(&path);
+                        return Err(stress_error(
+                            "terminal_stress_workspace_failed",
+                            &format!("workspace permissions setup failed: {error}"),
+                        ));
+                    }
+                }
+                return Ok(StressWorkspaceGuard { path });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(stress_error(
+                    "terminal_stress_workspace_failed",
+                    &format!("workspace setup failed: {error}"),
+                ));
+            }
+        }
+    }
+    Err(stress_error(
+        "terminal_stress_workspace_failed",
+        "workspace setup failed: could not allocate unique directory",
+    ))
+}
+
+fn stress_workspace() -> VibexResult<StressWorkspaceGuard> {
+    let parent = resolve_stress_temp_parent();
+    stress_workspace_in_with_seq(&parent, &STRESS_WORKSPACE_SEQ)
 }
 
 fn shell_path() -> String {
@@ -908,4 +1041,158 @@ fn platform_name() -> &'static str {
 
 fn architecture_name() -> &'static str {
     std::env::consts::ARCH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_stress_temp_parent_prefers_tmpdir_then_home_tmp_then_fallback() {
+        let root_guard = stress_workspace().expect("allocate test scratch dir");
+        let root = root_guard.path();
+
+        let custom_tmpdir = root.join("custom-tmpdir");
+        let fake_home = root.join("fake-home");
+        let fallback = root.join("fallback-tmp");
+        fs::create_dir(&custom_tmpdir).unwrap();
+        fs::create_dir(&fake_home).unwrap();
+        fs::create_dir(&fallback).unwrap();
+
+        // 1. Existing absolute TMPDIR wins over HOME/tmp and fallback.
+        let picked = resolve_stress_temp_parent_from(
+            Some(custom_tmpdir.as_os_str()),
+            Some(fake_home.as_os_str()),
+            fallback.clone(),
+        );
+        assert_eq!(picked, custom_tmpdir);
+
+        // 2. Unset/relative/nonexistent TMPDIR falls back to $HOME/tmp and creates it 0700 on Unix.
+        let missing_tmpdir = root.join("does-not-exist");
+        let picked = resolve_stress_temp_parent_from(
+            Some(missing_tmpdir.as_os_str()),
+            Some(fake_home.as_os_str()),
+            fallback.clone(),
+        );
+        let expected_home_tmp = fake_home.join("tmp");
+        assert_eq!(picked, expected_home_tmp);
+        assert!(expected_home_tmp.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::symlink_metadata(&expected_home_tmp)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "$HOME/tmp must be created with 0700 mode");
+        }
+
+        // Relative TMPDIR is ignored in favor of $HOME/tmp.
+        let picked = resolve_stress_temp_parent_from(
+            Some(OsStr::new("relative/tmp")),
+            Some(fake_home.as_os_str()),
+            fallback.clone(),
+        );
+        assert_eq!(picked, expected_home_tmp);
+
+        // 3. Symlinked $HOME/tmp is rejected and falls back to fallback temp dir.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let symlink_home = root.join("symlink-home");
+            let outside = root.join("outside");
+            fs::create_dir(&symlink_home).unwrap();
+            fs::create_dir(&outside).unwrap();
+            symlink(&outside, symlink_home.join("tmp")).unwrap();
+            let picked = resolve_stress_temp_parent_from(
+                None,
+                Some(symlink_home.as_os_str()),
+                fallback.clone(),
+            );
+            assert_eq!(picked, fallback);
+        }
+
+        // 4. Missing TMPDIR and HOME falls back to fallback temp dir.
+        let picked = resolve_stress_temp_parent_from(None, None, fallback.clone());
+        assert_eq!(picked, fallback);
+    }
+
+    #[test]
+    fn stress_workspace_creates_unique_0700_dirs_and_avoids_collisions() {
+        let first = stress_workspace().expect("first workspace");
+        let second = stress_workspace().expect("second workspace");
+        assert_ne!(
+            first.path(),
+            second.path(),
+            "repeated calls in the same process must allocate unique directories"
+        );
+        assert!(first.path().is_dir());
+        assert!(second.path().is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            for guard in [&first, &second] {
+                let meta = fs::symlink_metadata(guard.path()).unwrap();
+                assert!(!meta.file_type().is_symlink());
+                assert!(meta.is_dir());
+                assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            }
+
+            // Pre-plant a symlink at sequence 0 inside an isolated parent;
+            // stress_workspace_in_with_seq must skip it via EEXIST without following or clobbering it.
+            let parent = first.path();
+            let victim = second.path().join("victim");
+            fs::create_dir(&victim).unwrap();
+            let local_seq = AtomicU64::new(0);
+            let planted = parent.join(format!("vibex-terminal-stress-{}-0", std::process::id()));
+            symlink(&victim, &planted).unwrap();
+
+            let third = stress_workspace_in_with_seq(parent, &local_seq)
+                .expect("must skip planted symlink");
+            assert_eq!(
+                third.path(),
+                parent.join(format!("vibex-terminal-stress-{}-1", std::process::id()))
+            );
+            assert!(
+                fs::symlink_metadata(&planted)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::symlink_metadata(third.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[test]
+    fn stress_workspace_guard_cleans_up_directory_on_early_error_return() {
+        let leaked_path_probe = std::cell::RefCell::new(None::<PathBuf>);
+        let simulated_run = || -> VibexResult<()> {
+            let workspace = stress_workspace()?;
+            let dir_path = workspace.path().to_path_buf();
+            fs::write(dir_path.join("scratch.txt"), b"transient").unwrap();
+            assert!(dir_path.is_dir());
+            *leaked_path_probe.borrow_mut() = Some(dir_path);
+            Err(stress_error("simulated_early_failure", "boom"))?;
+            Ok(())
+        };
+
+        assert!(simulated_run().is_err());
+        let workspace_path = leaked_path_probe
+            .into_inner()
+            .expect("workspace path recorded before early ?");
+        assert!(
+            !workspace_path.exists(),
+            "StressWorkspaceGuard Drop must delete workspace on early ? return: {}",
+            workspace_path.display()
+        );
+    }
 }

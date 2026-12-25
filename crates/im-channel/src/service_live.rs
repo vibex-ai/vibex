@@ -35,6 +35,8 @@ const LIVE_POLL_MS: u64 = 400;
 const MAX_TURN_EDITS: u32 = 200;
 /// How long a finalizer waits for the worker to deliver before giving up.
 const LIVE_FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Threshold at which `live_slot` opportunistically prunes finished idle slots.
+const LIVE_TURNS_PRUNE_THRESHOLD: usize = 256;
 
 /// How a turn ended, from the live delivery's point of view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,7 +211,9 @@ impl LiveTurn {
 
 /// The next redraw the worker owes, if any.
 fn pending_draw(state: &Arc<Mutex<LiveTurn>>, now_ms: i64, ignore_gap: bool) -> Option<LiveDraw> {
-    let turn = state.lock().expect("live turn lock");
+    let turn = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !ignore_gap && turn.edits >= MAX_TURN_EDITS {
         return None;
     }
@@ -247,7 +251,19 @@ fn pending_draw(state: &Arc<Mutex<LiveTurn>>, now_ms: i64, ignore_gap: bool) -> 
 impl ImChannelService {
     /// The live turn for a binding, created on first use.
     fn live_slot(&self, binding: &ImBindingRecord) -> Arc<Mutex<LiveTurn>> {
-        let mut turns = self.inner.live_turns.lock().expect("live turn registry");
+        let mut turns = self
+            .inner
+            .live_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if turns.len() >= LIVE_TURNS_PRUNE_THRESHOLD && !turns.contains_key(&binding.binding_id) {
+            turns.retain(|_, slot| {
+                Arc::strong_count(slot) > 1 || {
+                    let turn = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    turn.worker_running || !turn.finished
+                }
+            });
+        }
         turns
             .entry(binding.binding_id.clone())
             .or_insert_with(|| {
@@ -269,7 +285,9 @@ impl ImChannelService {
     ) {
         let state = self.live_slot(binding);
         {
-            let mut turn = state.lock().expect("live turn lock");
+            let mut turn = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if turn.finished {
                 turn.reset(unix_timestamp_ms());
             }
@@ -300,7 +318,9 @@ impl ImChannelService {
     fn note_live_activity(self: &Arc<Self>, binding: &ImBindingRecord, label: Option<String>) {
         let state = self.live_slot(binding);
         {
-            let mut turn = state.lock().expect("live turn lock");
+            let mut turn = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if turn.finished {
                 turn.reset(unix_timestamp_ms());
             }
@@ -313,7 +333,9 @@ impl ImChannelService {
     pub(super) fn start_live_turn(self: &Arc<Self>, binding: &ImBindingRecord) {
         let state = self.live_slot(binding);
         {
-            let mut turn = state.lock().expect("live turn lock");
+            let mut turn = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if turn.finished {
                 turn.reset(unix_timestamp_ms());
             }
@@ -350,14 +372,20 @@ impl ImChannelService {
         watermark: i64,
     ) -> bool {
         let state = {
-            let turns = self.inner.live_turns.lock().expect("live turn registry");
+            let turns = self
+                .inner
+                .live_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             turns.get(&binding.binding_id).cloned()
         };
         let Some(state) = state else {
             return false;
         };
         {
-            let mut turn = state.lock().expect("live turn lock");
+            let mut turn = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             turn.finished = true;
             turn.outcome = Some(outcome);
             turn.watermark = watermark;
@@ -387,15 +415,22 @@ impl ImChannelService {
     }
 
     fn forget_live_turn(&self, binding_id: &ImBindingId) {
-        if let Ok(mut turns) = self.inner.live_turns.lock() {
-            turns.remove(binding_id);
-        }
+        let mut turns = self
+            .inner
+            .live_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        turns.remove(binding_id);
     }
 
     /// Stops a live turn whose turn was interrupted, leaving what it showed.
     pub(super) async fn stop_live_turn(self: &Arc<Self>, binding: &ImBindingRecord) {
         let has_turn = {
-            let turns = self.inner.live_turns.lock().expect("live turn registry");
+            let turns = self
+                .inner
+                .live_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             turns.contains_key(&binding.binding_id)
         };
         if has_turn {
@@ -433,7 +468,9 @@ impl ImChannelService {
             }
             let now = unix_timestamp_ms();
             let (finished, outcome, watermark, locale) = {
-                let turn = state.lock().expect("live turn lock");
+                let turn = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 (
                     turn.finished,
                     turn.outcome.clone(),
@@ -490,7 +527,9 @@ impl ImChannelService {
                 let result = self
                     .draw_live_message(binding, &outbox, message_id.as_deref(), &text)
                     .await;
-                let mut turn = state.lock().expect("live turn lock");
+                let mut turn = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 turn.edits = turn.edits.saturating_add(1);
                 let Some(run) = turn.runs.get_mut(index) else {
                     return;
@@ -519,7 +558,9 @@ impl ImChannelService {
                 let result = self
                     .draw_live_message(binding, &outbox, message_id.as_deref(), &text)
                     .await;
-                let mut turn = state.lock().expect("live turn lock");
+                let mut turn = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 turn.edits = turn.edits.saturating_add(1);
                 let Some(progress) = turn.progress.as_mut() else {
                     return;
@@ -595,7 +636,9 @@ impl ImChannelService {
         locale: ImLocale,
     ) {
         let (runs, progress_id) = {
-            let turn = state.lock().expect("live turn lock");
+            let turn = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             (
                 turn.runs.clone(),
                 turn.progress
@@ -979,6 +1022,174 @@ mod tests {
         assert!(
             !state.lock().unwrap().worker_running,
             "worker_running must reset to false when Weak::upgrade() returns None"
+        );
+    }
+
+    fn make_test_binding(channel_id: &ImChannelId) -> ImBindingRecord {
+        ImBindingRecord {
+            binding_id: ImBindingId::new(),
+            channel_id: channel_id.clone(),
+            external_chat_id: "-100123".to_string(),
+            thread_key: "main".to_string(),
+            thread_kind: None,
+            session_id: VibexSessionId::new(),
+            target_bot_id: None,
+            created_by_principal_id: None,
+            status: ImBindingStatus::Active,
+            last_delivered_sequence: 0,
+            title: None,
+            title_sync_enabled: false,
+            provider_payload_json: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    fn make_test_live_service() -> (tempfile::TempDir, Arc<ImChannelService>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = vibex_db::open_database(&db_path).expect("open db");
+        vibex_db::apply_migrations(&mut conn).expect("migrate");
+        let service = Arc::new(
+            ImChannelService::new(ImChannelServiceConfig {
+                db_path,
+                home_dir: dir.path().to_path_buf(),
+                agent: Arc::new(DummyLiveAgent),
+                telegram_api_base: None,
+                lark_api_base: None,
+                locale: None,
+            })
+            .expect("service"),
+        );
+        (dir, service)
+    }
+
+    #[test]
+    fn live_slot_prunes_finished_idle_slots_at_threshold_and_keeps_active_ones() {
+        let (_dir, service) = make_test_live_service();
+        let channel_id = ImChannelId::new();
+
+        let unfinished_id = ImBindingId::new();
+        let running_finished_id = ImBindingId::new();
+        let referenced_finished_id = ImBindingId::new();
+
+        let kept_external_ref = {
+            let mut turns = service
+                .inner
+                .live_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Insert 253 finished idle slots (should be pruned).
+            for _ in 0..(LIVE_TURNS_PRUNE_THRESHOLD - 3) {
+                let mut turn = LiveTurn::new(ImLocale::En, 0);
+                turn.finished = true;
+                turns.insert(ImBindingId::new(), Arc::new(Mutex::new(turn)));
+            }
+            // 1. Unfinished slot (must be kept).
+            turns.insert(
+                unfinished_id.clone(),
+                Arc::new(Mutex::new(LiveTurn::new(ImLocale::En, 0))),
+            );
+            // 2. Finished slot whose worker is still running (must be kept).
+            let mut running_turn = LiveTurn::new(ImLocale::En, 0);
+            running_turn.finished = true;
+            running_turn.worker_running = true;
+            turns.insert(
+                running_finished_id.clone(),
+                Arc::new(Mutex::new(running_turn)),
+            );
+            // 3. Finished idle slot with an external strong Arc reference (must be kept).
+            let mut ref_turn = LiveTurn::new(ImLocale::En, 0);
+            ref_turn.finished = true;
+            let ref_arc = Arc::new(Mutex::new(ref_turn));
+            let external = Arc::clone(&ref_arc);
+            turns.insert(referenced_finished_id.clone(), ref_arc);
+            assert_eq!(turns.len(), LIVE_TURNS_PRUNE_THRESHOLD);
+            external
+        };
+
+        let new_binding = make_test_binding(&channel_id);
+        let _new_slot = service.live_slot(&new_binding);
+
+        let turns = service
+            .inner
+            .live_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            turns.len(),
+            4,
+            "finished idle slots must be pruned once threshold is reached"
+        );
+        assert!(turns.contains_key(&unfinished_id));
+        assert!(turns.contains_key(&running_finished_id));
+        assert!(turns.contains_key(&referenced_finished_id));
+        assert!(turns.contains_key(&new_binding.binding_id));
+        drop(kept_external_ref);
+    }
+
+    #[tokio::test]
+    async fn live_turn_operations_recover_from_poisoned_registry_and_slot_mutexes() {
+        let (_dir, service) = make_test_live_service();
+        let channel_id = ImChannelId::new();
+        let binding = make_test_binding(&channel_id);
+
+        // Pre-create slot and poison both the slot mutex and the live_turns registry mutex.
+        let slot = service.live_slot(&binding);
+        let slot_for_panic = Arc::clone(&slot);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = slot_for_panic.lock().expect("slot lock");
+                panic!("poison live turn slot");
+            })
+            .join()
+            .is_err()
+        );
+        assert!(slot.is_poisoned());
+
+        let service_for_panic = Arc::clone(&service);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = service_for_panic
+                    .inner
+                    .live_turns
+                    .lock()
+                    .expect("registry lock");
+                panic!("poison live_turns registry");
+            })
+            .join()
+            .is_err()
+        );
+        assert!(service.inner.live_turns.is_poisoned());
+
+        // Operations across both poisoned locks must recover cleanly without panicking.
+        service.note_live_delta(&binding, &delta("hello", None), Some("m1"));
+        assert!(pending_draw(&slot, unix_timestamp_ms() + TEXT_EDIT_GAP_MS, false).is_some());
+        assert!(
+            service
+                .finish_live_turn(&binding, LiveOutcome::Answer("hello".to_string()), 0)
+                .await
+        );
+        // Slot must have been removed by forget_live_turn despite poisoned registry.
+        assert!(
+            !service
+                .inner
+                .live_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&binding.binding_id)
+        );
+
+        // stop_live_turn also recovers cleanly when the registry is poisoned.
+        service.start_live_turn(&binding);
+        service.stop_live_turn(&binding).await;
+        assert!(
+            !service
+                .inner
+                .live_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&binding.binding_id)
         );
     }
 }

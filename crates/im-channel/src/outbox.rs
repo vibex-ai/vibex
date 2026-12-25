@@ -51,6 +51,7 @@ impl OutboundPriority {
 }
 
 const RATE_LIMITER_PRUNE_THRESHOLD: usize = 128;
+const MAX_RATE_LIMITER_BUCKETS: usize = 4_096;
 
 /// A token bucket per chat id.
 ///
@@ -105,12 +106,30 @@ impl ChatRateLimiter {
     async fn acquire(&self, chat_id: &str) {
         loop {
             let wait = {
-                let mut buckets = self.buckets.lock().expect("rate limiter lock");
+                let mut buckets = self
+                    .buckets
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let now = std::time::Instant::now();
                 let capacity = self.capacity;
                 let refill = self.refill_per_second;
-                if buckets.len() >= self.prune_threshold {
+                if buckets.len() >= self.prune_threshold
+                    || (!buckets.contains_key(chat_id) && buckets.len() >= MAX_RATE_LIMITER_BUCKETS)
+                {
                     Self::prune_idle_buckets(&mut buckets, chat_id, now, capacity, refill);
+                }
+                if !buckets.contains_key(chat_id) {
+                    while buckets.len() >= MAX_RATE_LIMITER_BUCKETS {
+                        let Some(oldest_chat_id) = buckets
+                            .iter()
+                            .filter(|(id, _)| id.as_str() != chat_id)
+                            .min_by_key(|(_, bucket)| bucket.last_refill)
+                            .map(|(id, _)| id.clone())
+                        else {
+                            break;
+                        };
+                        buckets.remove(&oldest_chat_id);
+                    }
                 }
                 let bucket = buckets
                     .entry(chat_id.to_string())
@@ -277,7 +296,11 @@ impl Outbox {
     }
 
     async fn enqueue(&self, job: OutboxJob) -> ImResult<()> {
-        if let Ok(mut status) = self.status.lock() {
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             status.pending_outbox = status.pending_outbox.saturating_add(1);
         }
         self.tx.send(job).await.map_err(|_| ImError::Internal)
@@ -353,7 +376,10 @@ async fn deliver(
                     }
                     _ => Duration::from_millis(500_u64.saturating_mul(1_u64 << attempt.min(4))),
                 };
-                if let Ok(mut guard) = status.lock() {
+                {
+                    let mut guard = status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
                     guard.last_error = Some(vibex_core::ImChannelErrorView {
                         code: error.code().to_string(),
@@ -370,9 +396,9 @@ async fn deliver(
 }
 
 fn note_status(status: &Mutex<ImChannelStatus>, result: &ImResult<ImSentMessage>) {
-    let Ok(mut status) = status.lock() else {
-        return;
-    };
+    let mut status = status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     status.pending_outbox = status.pending_outbox.saturating_sub(1);
     status.generation = status.generation.saturating_add(1);
     match result {
@@ -632,5 +658,63 @@ mod tests {
         assert_eq!(status.pending_outbox, 0);
         assert_eq!(status.consecutive_failures, 1);
         assert!(status.last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_enforces_hard_cap_by_evicting_oldest_bucket() {
+        let limiter = ChatRateLimiter::new(2.0, 0.1);
+        let now = std::time::Instant::now();
+        let oldest_ts = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+        {
+            let mut buckets = limiter.buckets.lock().expect("buckets");
+            buckets.insert(
+                "oldest-throttled".to_string(),
+                Bucket {
+                    tokens: 0.0,
+                    last_refill: oldest_ts,
+                },
+            );
+            for idx in 1..MAX_RATE_LIMITER_BUCKETS {
+                buckets.insert(
+                    format!("throttled-{idx}"),
+                    Bucket {
+                        tokens: 0.0,
+                        last_refill: now,
+                    },
+                );
+            }
+            assert_eq!(buckets.len(), MAX_RATE_LIMITER_BUCKETS);
+        }
+
+        // Acquiring a brand-new chat id when all 4096 buckets are still depleted
+        // evicts the oldest entry and keeps total buckets bounded at 4096.
+        limiter.acquire("new-chat").await;
+        let buckets = limiter.buckets.lock().expect("buckets");
+        assert_eq!(buckets.len(), MAX_RATE_LIMITER_BUCKETS);
+        assert!(
+            !buckets.contains_key("oldest-throttled"),
+            "oldest bucket must be evicted at hard cap"
+        );
+        assert!(buckets.contains_key("new-chat"));
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_recovers_from_poisoned_mutex() {
+        let limiter = Arc::new(ChatRateLimiter::new(2.0, 4.0));
+        let limiter_for_panic = Arc::clone(&limiter);
+        let res = std::thread::spawn(move || {
+            let _guard = limiter_for_panic.buckets.lock().expect("lock before panic");
+            panic!("simulated rate limiter panic");
+        })
+        .join();
+        assert!(res.is_err());
+        assert!(limiter.buckets.is_poisoned());
+
+        limiter.acquire("after-poison").await;
+        let buckets = limiter
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(buckets.contains_key("after-poison"));
     }
 }

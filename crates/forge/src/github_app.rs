@@ -41,6 +41,10 @@ const TOKEN_REFRESH_MARGIN_MS: i64 = 5 * 60 * 1_000;
 const DEFAULT_INSTALLATION_TOKEN_TTL_MS: i64 = 55 * 60 * 1_000;
 /// HTTP timeout for GitHub App REST endpoints.
 const GITHUB_APP_HTTP_TIMEOUT_SECS: u64 = 20;
+/// TCP/TLS connect timeout for GitHub App REST endpoints.
+const GITHUB_APP_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Maximum same-origin HTTP redirect hops allowed for GitHub App REST requests.
+const GITHUB_APP_MAX_REDIRECTS: usize = 5;
 
 const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -339,6 +343,46 @@ async fn read_bounded_response_text(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn format_reqwest_error(prefix: &str, err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut detail = format!("{prefix}: {err}");
+    let mut source = err.source();
+    while let Some(cause) = source {
+        detail.push_str(": ");
+        detail.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    redact_text(&detail)
+}
+
+fn is_same_origin(origin: &reqwest::Url, next: &reqwest::Url) -> bool {
+    let Some(origin_host) = origin.host_str() else {
+        return false;
+    };
+    let Some(next_host) = next.host_str() else {
+        return false;
+    };
+    origin.scheme().eq_ignore_ascii_case(next.scheme())
+        && origin_host.eq_ignore_ascii_case(next_host)
+        && origin.port_or_known_default() == next.port_or_known_default()
+}
+
+fn github_app_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > GITHUB_APP_MAX_REDIRECTS {
+            return attempt.error("too many GitHub App API redirects");
+        }
+        let Some(origin) = attempt.previous().first() else {
+            return attempt.error("refused cross-origin GitHub App API redirect");
+        };
+        if is_same_origin(origin, attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("refused cross-origin GitHub App API redirect")
+        }
+    })
+}
+
 /// REST client for GitHub App verification, installation discovery, and token minting.
 #[derive(Clone)]
 pub struct GitHubAppClient {
@@ -356,9 +400,11 @@ impl Default for GitHubAppClient {
 impl GitHubAppClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(GITHUB_APP_HTTP_CONNECT_TIMEOUT_SECS))
             .timeout(Duration::from_secs(GITHUB_APP_HTTP_TIMEOUT_SECS))
+            .redirect(github_app_redirect_policy())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build GitHub App HTTP client");
         Self {
             http,
             base_url_override: None,
@@ -374,10 +420,14 @@ impl GitHubAppClient {
 
     fn cached_app_jwt(&self, app_id: u64, pem: &str, now_secs: i64) -> ForgeResult<String> {
         let key = (app_id, pem_sha256(pem));
-        if let Ok(mut guard) = self.jwt_cache.lock()
-            && let Some(jwt) = guard.get_valid(&key, now_secs)
         {
-            return Ok(jwt);
+            let mut guard = self
+                .jwt_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(jwt) = guard.get_valid(&key, now_secs) {
+                return Ok(jwt);
+            }
         }
         let jwt = sign_github_app_jwt(app_id, pem, now_secs)?;
         let entry = CachedSignedJwt {
@@ -385,7 +435,11 @@ impl GitHubAppClient {
             issued_at_secs: now_secs - JWT_IAT_BACKDATE_SECS,
             expires_at_secs: now_secs + JWT_EXPIRY_SECS,
         };
-        if let Ok(mut guard) = self.jwt_cache.lock() {
+        {
+            let mut guard = self
+                .jwt_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.insert(key, entry, now_secs);
         }
         Ok(jwt)
@@ -435,9 +489,7 @@ impl GitHubAppClient {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| {
-                ForgeError::Io(redact_text(&format!("GitHub App GET /app failed: {e}")))
-            })?;
+            .map_err(|e| ForgeError::Io(format_reqwest_error("GitHub App GET /app failed", &e)))?;
         let status = resp.status();
 
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -503,9 +555,10 @@ impl GitHubAppClient {
             .send()
             .await
             .map_err(|e| {
-                ForgeError::Io(redact_text(&format!(
-                    "GitHub App installation lookup failed: {e}"
-                )))
+                ForgeError::Io(format_reqwest_error(
+                    "GitHub App installation lookup failed",
+                    &e,
+                ))
             })?;
         let status = resp.status();
 
@@ -567,9 +620,10 @@ impl GitHubAppClient {
             .send()
             .await
             .map_err(|e| {
-                ForgeError::Io(redact_text(&format!(
-                    "GitHub App installation token request failed: {e}"
-                )))
+                ForgeError::Io(format_reqwest_error(
+                    "GitHub App installation token request failed",
+                    &e,
+                ))
             })?;
         let status = resp.status();
 
@@ -1563,5 +1617,220 @@ mod tests {
         assert!(auth_headers[0].starts_with("Bearer "));
         assert_eq!(auth_headers[0], auth_headers[1]);
         assert_eq!(auth_headers[1], auth_headers[2]);
+    }
+
+    #[test]
+    fn same_origin_check_allows_matching_origin_and_refuses_downgrades_or_cross_origin() {
+        let origin = reqwest::Url::parse("https://api.github.com/repos/old/repo/installation")
+            .expect("origin url");
+        assert!(is_same_origin(
+            &origin,
+            &reqwest::Url::parse("https://API.GITHUB.COM:443/repositories/42/installation")
+                .unwrap()
+        ));
+        // HTTPS -> HTTP downgrade must be refused.
+        assert!(!is_same_origin(
+            &origin,
+            &reqwest::Url::parse("http://api.github.com/repositories/42/installation").unwrap()
+        ));
+        // Cross-host redirect must be refused.
+        assert!(!is_same_origin(
+            &origin,
+            &reqwest::Url::parse("https://evil.example/repositories/42/installation").unwrap()
+        ));
+        // Port change must be refused.
+        assert!(!is_same_origin(
+            &origin,
+            &reqwest::Url::parse("https://api.github.com:8443/repositories/42/installation")
+                .unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn github_app_client_follows_same_origin_307_and_enforces_hop_cap() {
+        use std::io::{Read as _, Write as _};
+
+        let Some(pem) = generate_test_rsa_pem() else {
+            return;
+        };
+
+        // 1. Single same-origin 307 redirect on find_repo_installation succeeds.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server_handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&req_buf).into_owned());
+                let resp = if step == 0 {
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{addr}/repositories/777/installation\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    let body = r#"{"id":888,"permissions":{"contents":"write"}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            requests
+        });
+
+        let client = GitHubAppClient::with_base_url(format!("http://{addr}"));
+        let info = client
+            .find_repo_installation("github.com", 42, &pem, "old-org", "old-repo")
+            .await
+            .expect("same-origin 307 redirect must succeed");
+        assert_eq!(info.installation_id, 888);
+        let requests = server_handle.join().expect("server thread");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .lines()
+                .next()
+                .unwrap_or("")
+                .starts_with("GET /repositories/777/installation ")
+        );
+
+        // 2. Up to 5 same-origin hops succeed; 6th hop is refused.
+        for (hops, should_succeed) in [(5usize, true), (6usize, false)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let server_handle = std::thread::spawn(move || {
+                let expected_conns = if should_succeed { hops + 1 } else { hops };
+                for step in 0..expected_conns {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut req_buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let resp = if step < hops {
+                        format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{addr}/hop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            step + 1
+                        )
+                    } else {
+                        let body = r#"{"id":999,"permissions":{}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+
+            let client = GitHubAppClient::with_base_url(format!("http://{addr}"));
+            let res = client
+                .find_repo_installation("github.com", 42, &pem, "org", "repo")
+                .await;
+            let _ = server_handle.join();
+            if should_succeed {
+                assert_eq!(res.expect("5 hops must succeed").installation_id, 999);
+            } else {
+                let err = res.expect_err("6th hop must be rejected");
+                assert!(
+                    err.to_string()
+                        .contains("too many GitHub App API redirects"),
+                    "unexpected hop-limit error: {err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn github_app_client_refuses_cross_origin_redirects_without_contacting_target() {
+        let Some(pem) = generate_test_rsa_pem() else {
+            return;
+        };
+
+        for (status_line, code) in [("302 Found", 302u16), ("307 Temporary Redirect", 307u16)] {
+            let evil_listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind evil loopback");
+            let evil_addr = evil_listener.local_addr().expect("evil local addr");
+            evil_listener
+                .set_nonblocking(true)
+                .expect("set nonblocking");
+
+            let redirect_resp = format!(
+                "HTTP/1.1 {status_line}\r\nLocation: http://{evil_addr}/steal-jwt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            let (base_url, handle) = spawn_single_response_server(redirect_resp);
+
+            let client = GitHubAppClient::with_base_url(base_url);
+            let err = client
+                .find_repo_installation("github.com", 42, &pem, "vibex-ai", "vibex")
+                .await
+                .expect_err(&format!("cross-origin {code} redirect must be refused"));
+            let _ = handle.join();
+
+            assert!(
+                err.to_string()
+                    .contains("refused cross-origin GitHub App API redirect"),
+                "unexpected error for cross-origin {code}: {err}"
+            );
+            assert!(
+                matches!(
+                    evil_listener.accept(),
+                    Err(ref io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock
+                ),
+                "second origin must never be contacted or receive Authorization on cross-origin {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_app_jwt_cache_recovers_after_mutex_poisoning() {
+        let Some(pem) = generate_test_rsa_pem() else {
+            return;
+        };
+
+        let client = GitHubAppClient::new();
+        let cache_to_poison = Arc::clone(&client.jwt_cache);
+        let poison_res = std::thread::spawn(move || {
+            let _guard = cache_to_poison.lock().expect("lock before panic");
+            panic!("simulated jwt_cache panic");
+        })
+        .join();
+        assert!(poison_res.is_err());
+        assert!(client.jwt_cache.is_poisoned());
+
+        let t0 = 1_766_640_000_i64;
+        let first = client
+            .cached_app_jwt(404, &pem, t0)
+            .expect("cached_app_jwt must recover poisoned mutex");
+        // Calling 10s later should hit the recovered cache and return the exact same JWT
+        // (re-signing at t0 + 10 would produce a different `iat`/`exp` and different token).
+        let second = client
+            .cached_app_jwt(404, &pem, t0 + 10)
+            .expect("cached_app_jwt must keep caching after poison recovery");
+        assert_eq!(first, second);
     }
 }

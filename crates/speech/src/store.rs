@@ -39,6 +39,10 @@ const DOWNLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_NO_PROGRESS_RETRIES: usize = 3;
 const RUNTIME_READY_MARKER: &str = ".ready";
+const MAX_RUNTIME_ARCHIVE_ENTRIES: usize = 4_096;
+const MAX_RUNTIME_ARCHIVE_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RUNTIME_ARCHIVE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DIR_SCAN_ENTRIES: usize = 8_192;
 
 /// On-disk state of one curated GGUF speech model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1189,8 +1193,213 @@ pub fn sha256_file(path: &Path) -> SpeechResult<String> {
 }
 
 /// Safely extracts a `.tar.gz` archive into `dest_dir`, rejecting any absolute
-/// or parent-traversal (`..`) paths.
+/// or parent-traversal (`..`) paths, tar link entries, on-disk symlink ancestors
+/// or targets under `dest_dir`, and archives exceeding entry/byte budgets.
 fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> SpeechResult<()> {
+    extract_tar_gz_safely_with_limits(
+        archive_path,
+        dest_dir,
+        MAX_RUNTIME_ARCHIVE_ENTRIES,
+        MAX_RUNTIME_ARCHIVE_SINGLE_FILE_BYTES,
+        MAX_RUNTIME_ARCHIVE_TOTAL_BYTES,
+    )
+}
+
+fn ensure_dest_dir_not_symlink(dest_dir: &Path) -> SpeechResult<()> {
+    match fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SpeechError::Verification(format!(
+                    "refused symlink extraction destination `{}`",
+                    dest_dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(SpeechError::Verification(format!(
+                    "extraction destination `{}` is not a directory",
+                    dest_dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(SpeechError::Storage(format!(
+            "failed inspecting extraction destination `{}`: {err}",
+            dest_dir.display()
+        ))),
+    }
+}
+
+fn ensure_no_symlink_components(dest_dir: &Path, rel: &Path) -> SpeechResult<()> {
+    ensure_dest_dir_not_symlink(dest_dir)?;
+    let mut current = dest_dir.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(SpeechError::Verification(format!(
+                            "refused symlink path component `{}` under extraction destination",
+                            current.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(SpeechError::Storage(format!(
+                            "failed inspecting extraction path `{}`: {err}",
+                            current.display()
+                        )));
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SpeechError::Verification(format!(
+                    "refused unsafe tar entry path `{}`",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_dir_all_no_symlinks(dest_dir: &Path, rel: &Path) -> SpeechResult<()> {
+    ensure_dest_dir_not_symlink(dest_dir)?;
+    if matches!(fs::symlink_metadata(dest_dir), Err(ref err) if err.kind() == io::ErrorKind::NotFound)
+    {
+        fs::create_dir_all(dest_dir)
+            .map_err(|e| SpeechError::Storage(format!("failed creating extraction dir: {e}")))?;
+        ensure_dest_dir_not_symlink(dest_dir)?;
+    }
+
+    let mut current = dest_dir.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(SpeechError::Verification(format!(
+                            "refused symlink directory component `{}` under extraction destination",
+                            current.display()
+                        )));
+                    }
+                    Ok(meta) if !meta.is_dir() => {
+                        return Err(SpeechError::Verification(format!(
+                            "refused non-directory path component `{}` under extraction destination",
+                            current.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&current).map_err(|e| {
+                            SpeechError::Storage(format!("failed creating dir: {e}"))
+                        })?;
+                        let meta = fs::symlink_metadata(&current).map_err(|e| {
+                            SpeechError::Storage(format!(
+                                "failed verifying created dir `{}`: {e}",
+                                current.display()
+                            ))
+                        })?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(SpeechError::Verification(format!(
+                                "refused symlink directory component `{}` under extraction destination",
+                                current.display()
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        return Err(SpeechError::Storage(format!(
+                            "failed inspecting directory component `{}`: {err}",
+                            current.display()
+                        )));
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SpeechError::Verification(format!(
+                    "refused unsafe tar entry path `{}`",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_extracted_file_nofollow(target: &Path) -> SpeechResult<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(target).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return SpeechError::Verification(format!(
+                "refused symlink extraction target `{}`",
+                target.display()
+            ));
+        }
+        SpeechError::Storage(format!("failed creating file: {err}"))
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| SpeechError::Storage(format!("failed inspecting extracted file: {e}")))?;
+    if !meta.file_type().is_file() {
+        return Err(SpeechError::Verification(format!(
+            "refused non-regular extraction target `{}`",
+            target.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn copy_bounded_to_file(
+    reader: &mut dyn Read,
+    target: &Path,
+    rel: &Path,
+    entry_limit: u64,
+) -> SpeechResult<u64> {
+    let mut out = open_extracted_file_nofollow(target)?;
+    let mut limited = reader.take(entry_limit.saturating_add(1));
+    let copy_res = io::copy(&mut limited, &mut out);
+    drop(out);
+    let copied = match copy_res {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = fs::remove_file(target);
+            return Err(SpeechError::Storage(format!(
+                "failed extracting file `{}`: {err}",
+                rel.display()
+            )));
+        }
+    };
+    if copied > entry_limit {
+        let _ = fs::remove_file(target);
+        return Err(SpeechError::Verification(format!(
+            "runtime archive entry `{}` exceeded extraction byte limit ({entry_limit} bytes)",
+            rel.display()
+        )));
+    }
+    Ok(copied)
+}
+
+fn extract_tar_gz_safely_with_limits(
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_entries: usize,
+    max_single_file_bytes: u64,
+    max_total_bytes: u64,
+) -> SpeechResult<()> {
+    ensure_dest_dir_not_symlink(dest_dir)?;
+
     let file = File::open(archive_path)
         .map_err(|e| SpeechError::Storage(format!("failed to open runtime archive: {e}")))?;
     let gz = GzDecoder::new(file);
@@ -1199,7 +1408,17 @@ fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> SpeechResult<(
         .entries()
         .map_err(|e| SpeechError::Storage(format!("failed to read runtime archive: {e}")))?;
 
+    let mut entry_count = 0usize;
+    let mut total_bytes = 0u64;
+
     for entry_res in entries {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > max_entries {
+            return Err(SpeechError::Verification(format!(
+                "runtime archive exceeded maximum entry budget ({max_entries})"
+            )));
+        }
+
         let mut entry =
             entry_res.map_err(|e| SpeechError::Storage(format!("corrupt tar entry: {e}")))?;
         let rel = entry
@@ -1219,20 +1438,49 @@ fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> SpeechResult<(
                 rel.display()
             )));
         }
-        let target = dest_dir.join(&rel);
-        if entry.header().entry_type().is_dir() {
-            fs::create_dir_all(&target)
-                .map_err(|e| SpeechError::Storage(format!("failed creating dir: {e}")))?;
-        } else if entry.header().entry_type().is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    SpeechError::Storage(format!("failed creating parent dir: {e}"))
-                })?;
+
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(SpeechError::Verification(format!(
+                "refused unsafe tar link entry `{}`",
+                rel.display()
+            )));
+        }
+
+        if entry_type.is_dir() {
+            ensure_no_symlink_components(dest_dir, &rel)?;
+            create_dir_all_no_symlinks(dest_dir, &rel)?;
+        } else if entry_type.is_file() {
+            if !rel.components().any(|c| matches!(c, Component::Normal(_))) {
+                return Err(SpeechError::Verification(format!(
+                    "refused empty tar file entry path `{}`",
+                    rel.display()
+                )));
             }
-            let mut out = File::create(&target)
-                .map_err(|e| SpeechError::Storage(format!("failed creating file: {e}")))?;
-            io::copy(&mut entry, &mut out)
-                .map_err(|e| SpeechError::Storage(format!("failed extracting file: {e}")))?;
+            ensure_no_symlink_components(dest_dir, &rel)?;
+            let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+            create_dir_all_no_symlinks(dest_dir, rel_parent)?;
+            ensure_no_symlink_components(dest_dir, &rel)?;
+
+            let remaining_total = max_total_bytes.saturating_sub(total_bytes);
+            let declared_size = entry.size();
+            if declared_size > max_single_file_bytes {
+                return Err(SpeechError::Verification(format!(
+                    "runtime archive entry `{}` ({declared_size} bytes) exceeds single-file limit ({max_single_file_bytes} bytes)",
+                    rel.display()
+                )));
+            }
+            if declared_size > remaining_total {
+                return Err(SpeechError::Verification(format!(
+                    "runtime archive entry `{}` ({declared_size} bytes) exceeds total extraction limit ({max_total_bytes} bytes)",
+                    rel.display()
+                )));
+            }
+
+            let entry_limit = max_single_file_bytes.min(remaining_total);
+            let target = dest_dir.join(&rel);
+            let copied = copy_bounded_to_file(&mut entry, &target, &rel, entry_limit)?;
+            total_bytes = total_bytes.saturating_add(copied);
         }
     }
     Ok(())
@@ -1253,30 +1501,48 @@ pub fn find_transcribe_library_in_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 fn find_named_file_in_dir(dir: &Path, expected_filename: &str) -> Option<PathBuf> {
-    if !dir.is_dir() {
+    find_named_file_in_dir_with_limit(dir, expected_filename, MAX_DIR_SCAN_ENTRIES)
+}
+
+fn find_named_file_in_dir_with_limit(
+    dir: &Path,
+    expected_filename: &str,
+    max_entries: usize,
+) -> Option<PathBuf> {
+    let Ok(root_meta) = fs::symlink_metadata(dir) else {
+        return None;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return None;
     }
 
     let mut stack = vec![dir.to_path_buf()];
+    let mut visited = 0usize;
     while let Some(cur) = stack.pop() {
         let Ok(entries) = fs::read_dir(&cur) else {
             continue;
         };
         for entry in entries.flatten() {
-            if is_hidden_temp_marker_name(&entry.file_name()) {
+            if visited >= max_entries {
+                return None;
+            }
+            visited += 1;
+
+            let file_name = entry.file_name();
+            if is_hidden_temp_marker_name(&file_name) {
                 continue;
             }
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n == expected_filename)
-            {
-                return Some(path);
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
             }
-            if path.is_dir() {
-                stack.push(path);
+            if ft.is_file() && file_name.to_str().is_some_and(|n| n == expected_filename) {
+                return Some(entry.path());
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
             }
         }
     }
@@ -2180,5 +2446,258 @@ mod tests {
             "downloaded model file must have 0600 mode on Unix"
         );
         let _ = server.await;
+    }
+
+    #[test]
+    fn extract_tar_gz_safely_rejects_tar_symlink_and_hardlink_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Archive containing a tar symlink entry.
+        let symlink_archive_path = tmp.path().join("symlink.tar.gz");
+        {
+            let encoder = GzEncoder::new(Vec::new(), Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "evil-link", "/etc/passwd")
+                .unwrap();
+            let bytes = builder.into_inner().unwrap().finish().unwrap();
+            fs::write(&symlink_archive_path, bytes).unwrap();
+        }
+        let dest_symlink = tmp.path().join("out-symlink");
+        fs::create_dir_all(&dest_symlink).unwrap();
+        let err = extract_tar_gz_safely(&symlink_archive_path, &dest_symlink)
+            .expect_err("tar symlink entry must be rejected");
+        assert!(
+            matches!(err, SpeechError::Verification(ref msg) if msg.contains("link")),
+            "expected Verification error for symlink entry, got {err:?}"
+        );
+        assert!(fs::symlink_metadata(dest_symlink.join("evil-link")).is_err());
+
+        // 2. Archive containing a tar hardlink entry.
+        let hardlink_archive_path = tmp.path().join("hardlink.tar.gz");
+        {
+            let encoder = GzEncoder::new(Vec::new(), Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            let mut file_header = tar::Header::new_gnu();
+            file_header.set_size(4);
+            file_header.set_mode(0o644);
+            file_header.set_cksum();
+            builder
+                .append_data(&mut file_header, "real.bin", &b"data"[..])
+                .unwrap();
+            let mut link_header = tar::Header::new_gnu();
+            link_header.set_entry_type(tar::EntryType::Link);
+            link_header.set_size(0);
+            link_header.set_cksum();
+            builder
+                .append_link(&mut link_header, "hard.bin", "real.bin")
+                .unwrap();
+            let bytes = builder.into_inner().unwrap().finish().unwrap();
+            fs::write(&hardlink_archive_path, bytes).unwrap();
+        }
+        let dest_hardlink = tmp.path().join("out-hardlink");
+        fs::create_dir_all(&dest_hardlink).unwrap();
+        let err = extract_tar_gz_safely(&hardlink_archive_path, &dest_hardlink)
+            .expect_err("tar hardlink entry must be rejected");
+        assert!(
+            matches!(err, SpeechError::Verification(ref msg) if msg.contains("link")),
+            "expected Verification error for hardlink entry, got {err:?}"
+        );
+        assert!(fs::symlink_metadata(dest_hardlink.join("hard.bin")).is_err());
+    }
+
+    #[test]
+    fn extract_tar_gz_safely_enforces_entry_single_file_and_total_byte_budgets() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Single-file cap exceeded.
+        let single_archive = tmp.path().join("single-big.tar.gz");
+        fs::write(
+            &single_archive,
+            build_test_runtime_tar_gz("lib/big.so", &[b'X'; 65]),
+        )
+        .unwrap();
+        let dest_single = tmp.path().join("out-single");
+        let err = extract_tar_gz_safely_with_limits(&single_archive, &dest_single, 16, 64, 256)
+            .expect_err("single-file cap breach must fail");
+        assert!(matches!(err, SpeechError::Verification(_)));
+        assert!(!dest_single.join("lib/big.so").exists());
+
+        // 2. Cumulative total byte cap exceeded across multiple smaller files.
+        let total_archive = tmp.path().join("total-big.tar.gz");
+        {
+            let encoder = GzEncoder::new(Vec::new(), Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            for idx in 0..3 {
+                let payload = vec![b'Y'; 40];
+                let mut header = tar::Header::new_gnu();
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("chunk-{idx}.bin"), payload.as_slice())
+                    .unwrap();
+            }
+            let bytes = builder.into_inner().unwrap().finish().unwrap();
+            fs::write(&total_archive, bytes).unwrap();
+        }
+        let dest_total = tmp.path().join("out-total");
+        let err = extract_tar_gz_safely_with_limits(&total_archive, &dest_total, 16, 64, 100)
+            .expect_err("total byte cap breach must fail");
+        assert!(matches!(err, SpeechError::Verification(_)));
+        assert!(!dest_total.join("chunk-2.bin").exists());
+
+        // 3. Entry-count cap exceeded.
+        let entries_archive = tmp.path().join("many-entries.tar.gz");
+        {
+            let encoder = GzEncoder::new(Vec::new(), Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            for idx in 0..5 {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(1);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("f-{idx}.txt"), &b"a"[..])
+                    .unwrap();
+            }
+            let bytes = builder.into_inner().unwrap().finish().unwrap();
+            fs::write(&entries_archive, bytes).unwrap();
+        }
+        let dest_entries = tmp.path().join("out-entries");
+        let err = extract_tar_gz_safely_with_limits(&entries_archive, &dest_entries, 4, 64, 256)
+            .expect_err("entry count cap breach must fail");
+        assert!(matches!(err, SpeechError::Verification(_)));
+
+        // 4. Streaming copy removes partial output file when stream exceeds byte limit.
+        let partial_target = tmp.path().join("partial.bin");
+        let oversized_stream = vec![b'Z'; 65];
+        let mut cursor = io::Cursor::new(oversized_stream);
+        let err = copy_bounded_to_file(&mut cursor, &partial_target, Path::new("partial.bin"), 64)
+            .expect_err("streaming copy exceeding limit must fail");
+        assert!(matches!(err, SpeechError::Verification(_)));
+        assert!(
+            !partial_target.exists(),
+            "partial output file must be removed on size-cap error"
+        );
+
+        // 5. Production extract_tar_gz_safely rejects header exceeding 256 MiB single-file budget.
+        let prod_oversized = tmp.path().join("prod-oversized.tar.gz");
+        {
+            let mut header = tar::Header::new_gnu();
+            header.set_path("huge.bin").unwrap();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_size(MAX_RUNTIME_ARCHIVE_SINGLE_FILE_BYTES + 1);
+            header.set_cksum();
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(header.as_bytes()).unwrap();
+            encoder.write_all(&[0u8; 1024]).unwrap();
+            let bytes = encoder.finish().unwrap();
+            fs::write(&prod_oversized, bytes).unwrap();
+        }
+        let dest_prod = tmp.path().join("out-prod");
+        let err = extract_tar_gz_safely(&prod_oversized, &dest_prod)
+            .expect_err("archive exceeding 256 MiB single-file limit must fail");
+        assert!(matches!(err, SpeechError::Verification(_)));
+        assert!(!dest_prod.join("huge.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_gz_safely_rejects_symlink_dest_ancestor_and_target() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("runtime.tar.gz");
+        fs::write(
+            &archive,
+            build_test_runtime_tar_gz("nested/libtranscribe.so", b"safe-payload"),
+        )
+        .unwrap();
+
+        // 1. Symlinked dest_dir is rejected.
+        let real_outside = tmp.path().join("real-outside");
+        fs::create_dir_all(&real_outside).unwrap();
+        let symlink_dest = tmp.path().join("symlink-dest");
+        symlink(&real_outside, &symlink_dest).unwrap();
+        let err = extract_tar_gz_safely(&archive, &symlink_dest)
+            .expect_err("symlinked dest_dir must be rejected");
+        assert!(matches!(err, SpeechError::Verification(_)));
+        assert!(!real_outside.join("nested/libtranscribe.so").exists());
+
+        // 2. Symlinked ancestor directory inside dest_dir is rejected.
+        let dest_ancestor = tmp.path().join("dest-ancestor");
+        fs::create_dir_all(&dest_ancestor).unwrap();
+        let escaped_dir = tmp.path().join("escaped-dir");
+        fs::create_dir_all(&escaped_dir).unwrap();
+        symlink(&escaped_dir, dest_ancestor.join("nested")).unwrap();
+        let err = extract_tar_gz_safely(&archive, &dest_ancestor)
+            .expect_err("symlinked ancestor dir under dest_dir must be rejected");
+        assert!(matches!(err, SpeechError::Verification(_)));
+        assert!(!escaped_dir.join("libtranscribe.so").exists());
+
+        // 3. Symlinked target file inside dest_dir is rejected without clobbering target.
+        let dest_target = tmp.path().join("dest-target");
+        fs::create_dir_all(dest_target.join("nested")).unwrap();
+        let victim = tmp.path().join("victim.so");
+        fs::write(&victim, b"original-victim").unwrap();
+        symlink(&victim, dest_target.join("nested/libtranscribe.so")).unwrap();
+        let err = extract_tar_gz_safely(&archive, &dest_target)
+            .expect_err("symlinked target file under dest_dir must be rejected");
+        assert!(matches!(err, SpeechError::Verification(_)));
+        assert_eq!(fs::read(&victim).unwrap(), b"original-victim");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_named_file_in_dir_survives_symlink_cycles_and_enforces_entry_budget() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("scan-root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+
+        // Create self-referential symlink cycle (`ln -s . loop`) and a sibling target file.
+        symlink(".", root.join("loop")).unwrap();
+        symlink(&root, root.join("sub/back-to-root")).unwrap();
+        let target_file = root.join("sub/libtranscribe.so");
+        fs::write(&target_file, b"binary").unwrap();
+
+        // Must terminate cleanly without looping and find the real sibling file.
+        let found = find_named_file_in_dir(&root, "libtranscribe.so");
+        assert_eq!(found, Some(target_file.clone()));
+
+        // Symlinked root dir itself is refused.
+        let symlink_root = tmp.path().join("symlink-root");
+        symlink(&root, &symlink_root).unwrap();
+        assert_eq!(
+            find_named_file_in_dir(&symlink_root, "libtranscribe.so"),
+            None
+        );
+
+        // Symlinked file matching the expected name is ignored.
+        let symlink_file_dir = tmp.path().join("symlink-file-only");
+        fs::create_dir_all(&symlink_file_dir).unwrap();
+        symlink(&target_file, symlink_file_dir.join("libtranscribe.so")).unwrap();
+        assert_eq!(
+            find_named_file_in_dir(&symlink_file_dir, "libtranscribe.so"),
+            None
+        );
+
+        // Visited-entry budget caps scanning cleanly on large trees.
+        let crowded = tmp.path().join("crowded");
+        fs::create_dir_all(&crowded).unwrap();
+        for idx in 0..20 {
+            fs::write(crowded.join(format!("decoy-{idx}.txt")), b"x").unwrap();
+        }
+        assert_eq!(
+            find_named_file_in_dir_with_limit(&crowded, "missing.so", 5),
+            None
+        );
     }
 }
