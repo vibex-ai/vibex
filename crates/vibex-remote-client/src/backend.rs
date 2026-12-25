@@ -292,14 +292,8 @@ fn remote_inline_image_path_and_mime(
     {
         return None;
     }
-    let path = if let Ok(url) = url::Url::parse(uri)
-        && url.scheme() == "file"
-    {
-        url.to_file_path()
-            .ok()
-            .or_else(|| uri.strip_prefix("file://").map(std::path::PathBuf::from))?
-    } else if let Some(stripped) = uri.strip_prefix("file://") {
-        std::path::PathBuf::from(stripped)
+    let path = if let Some(decoded) = vibex_core::local_path_from_file_uri(uri) {
+        decoded
     } else if std::path::Path::new(uri).is_absolute() {
         std::path::PathBuf::from(uri)
     } else {

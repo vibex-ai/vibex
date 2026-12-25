@@ -1970,8 +1970,10 @@ pub fn host_local_image_attachment_mime(attachment: &MessageAttachment) -> Optio
     {
         return None;
     }
-    let path_part = if has_ascii_prefix_ignore_case(uri, b"file://") {
-        &uri[7..]
+    let decoded_uri;
+    let path_part = if let Some(decoded) = crate::local_path_string_from_file_uri(uri) {
+        decoded_uri = decoded;
+        decoded_uri.as_str()
     } else if uri.starts_with('/') || uri.starts_with("\\\\") {
         uri
     } else {

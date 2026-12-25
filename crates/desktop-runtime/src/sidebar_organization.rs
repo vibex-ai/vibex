@@ -2277,10 +2277,8 @@ mod materialization_tests {
             .uri
             .as_deref()
             .expect("image attachment should have materialized file URI");
-        let path_str = uri
-            .strip_prefix("file://")
+        let path = vibex_core::local_path_from_file_uri(uri)
             .expect("materialized URI should be a file:// URI");
-        let path = PathBuf::from(path_str);
         assert!(
             path.starts_with(home.path().join("clipboard-attachments")),
             "expected file inside clipboard-attachments, got {}",

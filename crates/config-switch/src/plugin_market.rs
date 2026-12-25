@@ -1045,10 +1045,7 @@ impl PluginConfigService {
         source_uri: &str,
     ) -> VibexResult<PluginInstallPlan> {
         let trimmed = source_uri.trim();
-        let local_path = trimmed
-            .strip_prefix("file://")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(trimmed));
+        let local_path = vibex_core::decode_file_uri_or_path(trimmed);
         let (manifest, source_kind, trust_tier) = if local_path.is_dir() {
             let report = self.check_local_plugin(&local_path)?;
             let manifest = report.manifest.ok_or_else(|| {
@@ -1118,10 +1115,7 @@ impl PluginConfigService {
 
         if let Some(source_uri) = req.source_uri.as_deref() {
             let trimmed = source_uri.trim();
-            let local_path = trimmed
-                .strip_prefix("file://")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(trimmed));
+            let local_path = vibex_core::decode_file_uri_or_path(trimmed);
             if local_path.is_dir() {
                 return self.attach_local_plugin(PluginLocalAttachRequest {
                     directory: local_path.to_string_lossy().into_owned(),

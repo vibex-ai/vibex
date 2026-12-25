@@ -4902,26 +4902,26 @@ fn inline_token_activator(
                     && !target.starts_with("http://")
                     && !target.starts_with("https://")
                 {
-                    let path = target.strip_prefix("file://").unwrap_or(target);
-                    on_open_files();
-                    on_open_file(path, None);
-                    tab.set(WorkbenchTab::Files);
-                    pager.open(ShellPage::Workbench);
+                    let path = vibex_ui::decode_file_uri_or_str(target);
+                    if !path.is_empty() {
+                        on_open_files();
+                        on_open_file(&path, None);
+                        tab.set(WorkbenchTab::Files);
+                        pager.open(ShellPage::Workbench);
+                    }
                 }
             }
             InlineTokenKind::File => {
                 if bot_banner.with_untracked(Option::is_some) {
                     return;
                 }
-                let path = token
-                    .target
-                    .trim()
-                    .strip_prefix("file://")
-                    .or_else(|| token.target.trim().strip_prefix("vibex://file/"))
-                    .unwrap_or(token.target.trim());
+                let trimmed = token.target.trim();
+                let path = vibex_ui::local_path_string_from_file_uri(trimmed)
+                    .or_else(|| trimmed.strip_prefix("vibex://file/").map(str::to_string))
+                    .unwrap_or_else(|| trimmed.to_string());
                 if !path.is_empty() {
                     on_open_files();
-                    on_open_file(path, None);
+                    on_open_file(&path, None);
                     tab.set(WorkbenchTab::Files);
                     pager.open(ShellPage::Workbench);
                 }

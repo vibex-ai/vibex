@@ -410,34 +410,7 @@ pub fn normalize_local_file_path(destination: &str) -> String {
     }
 
     let decoded = if is_file_url(trimmed) {
-        if let Ok(parsed) = url::Url::parse(trimmed)
-            && parsed.scheme().eq_ignore_ascii_case("file")
-        {
-            let host = parsed.host_str().unwrap_or_default();
-            let decoded_path = percent_encoding::percent_decode_str(parsed.path())
-                .decode_utf8_lossy()
-                .into_owned();
-            if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
-                decoded_path
-            } else {
-                format!("//{host}{decoded_path}")
-            }
-        } else {
-            let without_scheme = trimmed.get(5..).unwrap_or_default();
-            let without_slashes = without_scheme.strip_prefix("//").unwrap_or(without_scheme);
-            let without_host = without_slashes
-                .strip_prefix("localhost/")
-                .or_else(|| without_slashes.strip_prefix("LOCALHOST/"))
-                .map(|rest| format!("/{rest}"))
-                .unwrap_or_else(|| without_slashes.to_string());
-            let before_fragment = without_host
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(&without_host);
-            percent_encoding::percent_decode_str(before_fragment)
-                .decode_utf8_lossy()
-                .into_owned()
-        }
+        vibex_core::local_path_string_from_file_uri(trimmed).unwrap_or_default()
     } else {
         let before_fragment = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
         if before_fragment.contains('%') {

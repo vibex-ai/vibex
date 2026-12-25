@@ -194,7 +194,7 @@ fn extract_markdown_link_line(url: &str) -> Option<u32> {
     }
 
     let without_frag = url.split(['?', '#']).next().unwrap_or(url);
-    let rest = without_frag.strip_prefix("file://").unwrap_or(without_frag);
+    let rest = vibex_ui::decode_file_uri_or_str(without_frag);
     let mut parts = rest.rsplit(':');
     let last = parts.next()?;
     let last_num = last.parse::<u32>().ok()?;
@@ -654,6 +654,23 @@ mod tests {
             MarkdownLinkTarget::LocalPath {
                 path: "/repo/src/lib.rs".to_owned(),
                 line: Some(18),
+            }
+        );
+        assert_eq!(
+            classify_markdown_link(
+                "file://localhost/repo/My%20Docs/%E6%96%87%E6%A1%A3.md#L10-L20",
+                None
+            ),
+            MarkdownLinkTarget::LocalPath {
+                path: "/repo/My Docs/文档.md".to_owned(),
+                line: Some(10),
+            }
+        );
+        assert_eq!(
+            classify_markdown_link("file:///C:/Users/Alice/My%20File.rs:42:8", None),
+            MarkdownLinkTarget::LocalPath {
+                path: "C:/Users/Alice/My File.rs".to_owned(),
+                line: Some(42),
             }
         );
         assert_eq!(

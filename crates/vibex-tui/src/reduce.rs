@@ -5592,14 +5592,12 @@ impl App {
                 Outcome::effects(vec![])
             }
             InlineTokenKind::File | InlineTokenKind::Image => {
-                let path = token
-                    .target
-                    .trim()
-                    .strip_prefix("file://")
-                    .or_else(|| token.target.trim().strip_prefix("vibex://file/"))
-                    .unwrap_or(token.target.trim());
+                let trimmed = token.target.trim();
+                let path = vibex_core::local_path_string_from_file_uri(trimmed)
+                    .or_else(|| trimmed.strip_prefix("vibex://file/").map(str::to_string))
+                    .unwrap_or_else(|| trimmed.to_string());
                 let text = if !path.is_empty() {
-                    path.to_string()
+                    path
                 } else {
                     token.label.clone()
                 };

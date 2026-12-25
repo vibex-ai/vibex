@@ -5422,16 +5422,10 @@ async fn read_attachment_bytes(
 }
 
 fn resolve_local_attachment_path(uri: &str) -> VibexResult<PathBuf> {
-    if uri.starts_with("file://") {
-        if let Ok(parsed) = url::Url::parse(uri)
-            && let Ok(path) = parsed.to_file_path()
+    if vibex_core::is_file_uri(uri) {
+        if let Some(path) = vibex_core::local_path_from_file_uri(uri)
+            && path.is_absolute()
         {
-            return Ok(path);
-        }
-        let raw_path = uri.strip_prefix("file://").unwrap_or(uri);
-        let decoded = String::from_utf8_lossy(&percent_decode_bytes(raw_path)).into_owned();
-        let path = PathBuf::from(decoded);
-        if path.is_absolute() {
             return Ok(path);
         }
         return Err(VibexError::validation(

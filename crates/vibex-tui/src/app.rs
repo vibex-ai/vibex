@@ -9464,21 +9464,7 @@ impl AppOptions {
 /// clipboard: surrounding quotes, a `file://` URL, backslash-escaped spaces,
 /// and a `~` home prefix.
 fn pasted_path(line: &str) -> String {
-    let mut text = line.trim();
-    if let Some(rest) = text
-        .strip_prefix("file://")
-        .or_else(|| text.strip_prefix("file:"))
-    {
-        text = rest;
-        // `file:///Users/me/a.png` keeps its leading slash; `file://host/path`
-        // does not name anything on this machine and is left to fail.
-        if let Some(unescaped) = text.strip_prefix('/')
-            && text.starts_with("//")
-        {
-            text = unescaped;
-        }
-    }
-    let text = text.trim();
+    let text = line.trim();
     let text = text
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
@@ -9487,6 +9473,14 @@ fn pasted_path(line: &str) -> String {
                 .and_then(|rest| rest.strip_suffix('\''))
         })
         .unwrap_or(text);
+    if let Some(decoded) = vibex_core::local_path_string_from_file_uri(text) {
+        // `file://host/path` names another machine, which has no file here.
+        return if decoded.starts_with("\\\\") {
+            String::new()
+        } else {
+            decoded
+        };
+    }
     // A shell escapes a space in a drag-and-dropped path; nobody types the
     // backslashes themselves, so unescaping them is never wrong here.
     let unescaped = text.replace("\\ ", " ");
@@ -11019,6 +11013,26 @@ mod tests {
         assert_eq!(
             App::image_paths_from_paste(&url),
             vec![plain.display().to_string()]
+        );
+        let encoded_spaces_url = format!("file://{}", display.replace(' ', "%20"));
+        assert_eq!(
+            App::image_paths_from_paste(&encoded_spaces_url),
+            vec![display.clone()]
+        );
+        let localhost_url = format!("file://localhost{}", plain.display());
+        assert_eq!(
+            App::image_paths_from_paste(&localhost_url),
+            vec![plain.display().to_string()]
+        );
+        let cjk = directory.path().join("中文 截图.png");
+        std::fs::write(&cjk, b"png").unwrap();
+        let cjk_url = format!(
+            "file://{}/%E4%B8%AD%E6%96%87%20%E6%88%AA%E5%9B%BE.png",
+            directory.path().display()
+        );
+        assert_eq!(
+            App::image_paths_from_paste(&cjk_url),
+            vec![cjk.display().to_string()]
         );
         // A `file://host/path` names another machine, which has no file here.
         assert!(App::image_paths_from_paste("file://elsewhere/tmp/a.png").is_empty());

@@ -24,6 +24,7 @@ pub mod elicitation;
 pub mod error;
 pub mod event;
 pub mod file;
+pub mod file_uri;
 pub mod forge;
 pub mod git;
 pub mod goal;
@@ -269,6 +270,10 @@ pub use file::{
     FileEncoding, FileEntryKind, FileLineEnding, FileMutationRequest, FilePreviewKind,
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
     FileTreeRequest, FileWriteRequest,
+};
+pub use file_uri::{
+    decode_file_uri_or_path, decode_file_uri_or_str, is_file_uri, local_path_from_file_uri,
+    local_path_string_from_file_uri,
 };
 pub use forge::*;
 pub use git::{

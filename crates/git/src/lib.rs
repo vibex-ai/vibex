@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use fs2::FileExt as _;
 use serde::Serialize;
@@ -29,6 +30,9 @@ mod identity;
 pub use identity::*;
 
 const MAX_DIFF_BYTES: usize = 512 * 1024;
+const DIFF_STREAM_CEILING_BYTES: usize = MAX_DIFF_BYTES + 64 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+const GIT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HISTORY_LIMIT: u32 = 100;
 const DEFAULT_HISTORY_LIMIT: u32 = 50;
 const MAX_HISTORY_SEARCH_SCAN: u32 = 10_000;
@@ -191,6 +195,13 @@ fn git_command() -> Command {
         |key| std::env::var_os(key),
         app_dir.as_deref(),
     );
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+fn git_read_command() -> Command {
+    let mut command = git_command();
+    command.env("GIT_OPTIONAL_LOCKS", "0");
     command
 }
 
@@ -306,7 +317,7 @@ pub fn status(
     let detached = branch.is_none();
     let short_commit = run_git_optional(&root, &["rev-parse", "--short", "HEAD"])?
         .map(|value| value.trim().to_string());
-    let porcelain = run_git(
+    let porcelain = run_git_read(
         &root,
         // `-z` is load-bearing: the line-based porcelain format C-quotes any
         // path containing spaces or non-ASCII bytes, which would leave the
@@ -342,14 +353,14 @@ pub fn status(
 pub fn diff(repo_path: impl AsRef<Path>, request: &GitDiffRequest) -> VibexResult<GitDiffResponse> {
     let root = repo_root(repo_path.as_ref())?;
     validate_git_path(&request.path)?;
-    let raw = if request.staged {
-        run_git(&root, &["diff", "--staged", "--", &request.path])?
+    let (raw, capped) = if request.staged {
+        run_git_diff_bounded(&root, &["diff", "--staged", "--", &request.path], false)?
     } else if is_untracked(&root, &request.path)? {
         run_git_no_index_for_untracked(&root, &request.path)?
     } else {
-        run_git(&root, &["diff", "--", &request.path])?
+        run_git_diff_bounded(&root, &["diff", "--", &request.path], false)?
     };
-    let (diff, truncated) = truncate_diff(raw);
+    let (diff, truncated) = truncate_diff_capped(raw, capped);
     Ok(GitDiffResponse {
         workspace_id: request.workspace_id.clone(),
         path: request.path.clone(),
@@ -448,7 +459,7 @@ pub fn history(
         args.push(ref_name.to_string());
     }
     let authors = history_authors(&root, ref_name, all_branches)?;
-    let output = run_git_owned(&root, &args)?;
+    let output = run_git_read_owned(&root, &args)?;
     let mut commits = parse_history_output(&output)?;
     let scan_exhausted = requires_local_scan && commits.len() as u32 >= command_limit;
     if let Some(query) = query {
@@ -492,7 +503,7 @@ pub fn commit_detail(
 ) -> VibexResult<GitCommitDetail> {
     let root = repo_root(repo_path.as_ref())?;
     validate_commitish(&request.commit_hash)?;
-    let summary_output = run_git_owned(
+    let summary_output = run_git_read_owned(
         &root,
         &[
             "show".to_string(),
@@ -506,7 +517,7 @@ pub fn commit_detail(
     let (summary, body) = parse_commit_detail_header(&summary_output)?;
     let files = commit_file_changes(&root, &request.commit_hash)?;
     let (patch, patch_truncated) = if request.include_patch {
-        let raw = run_git_owned(
+        let (raw, capped) = run_git_diff_bounded_owned(
             &root,
             &[
                 "show".to_string(),
@@ -516,8 +527,9 @@ pub fn commit_detail(
                 "--find-renames".to_string(),
                 request.commit_hash.clone(),
             ],
+            false,
         )?;
-        let (patch, truncated) = truncate_diff(raw);
+        let (patch, truncated) = truncate_diff_capped(raw, capped);
         (Some(patch), truncated)
     } else {
         (None, false)
@@ -549,7 +561,7 @@ pub fn blame(
     args.push("--".to_string());
     args.push(request.path.clone());
 
-    let output = run_git_owned(&root, &args)?;
+    let output = run_git_read_owned_lossy(&root, &args)?;
     let lines = parse_blame_output(&output)?;
     let truncated = truncated_by_range || lines.len() as u32 >= MAX_BLAME_LINES;
     Ok(GitBlameResponse {
@@ -687,7 +699,7 @@ pub fn worktree_list(
 ) -> VibexResult<GitWorktreeListResponse> {
     let root = repo_root(repo_path.as_ref())?;
     let repository_identity = repository_identity(&root)?;
-    let output = run_git(&root, &["worktree", "list", "--porcelain"])?;
+    let output = run_git_read(&root, &["worktree", "list", "--porcelain"])?;
     let mut worktrees = parse_worktree_list(&output);
     for worktree in &mut worktrees {
         worktree.path_identity = Some(canonical_path_identity(&worktree.path));
@@ -1112,7 +1124,7 @@ pub fn worktree_rebase_scene_matches(
 pub fn worktree_dirty_fingerprint(repo_path: impl AsRef<Path>) -> VibexResult<String> {
     let root = repo_root(repo_path.as_ref())?;
     let head = resolve_head(&root)?;
-    let porcelain = run_git_owned(
+    let porcelain = run_git_read_owned(
         &root,
         &[
             "status".to_string(),
@@ -1136,7 +1148,7 @@ pub fn worktree_merge_summary(
     let root = repo_root(repo_path.as_ref())?;
     validate_commitish(target_head)?;
     validate_commitish(source_head)?;
-    let commit_count = run_git_owned(
+    let commit_count = run_git_read_owned(
         &root,
         &[
             "rev-list".to_string(),
@@ -1153,7 +1165,7 @@ pub fn worktree_merge_summary(
         )
         .with_diagnostic("error", error.to_string())
     })?;
-    let numstat = run_git_owned(
+    let numstat = run_git_read_owned(
         &root,
         &[
             "diff".to_string(),
@@ -1209,7 +1221,7 @@ pub fn unpushed_commit_count(
     else {
         return Ok(None);
     };
-    let count = run_git_owned(
+    let count = run_git_read_owned(
         &root,
         &[
             "rev-list".to_string(),
@@ -1237,7 +1249,7 @@ pub fn active_git_operation(repo_path: impl AsRef<Path>) -> VibexResult<Option<S
     if run_git_optional(&root, &["rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"])?.is_some() {
         return Ok(Some("cherry_pick".to_string()));
     }
-    let git_dir = run_git(&root, &["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = run_git_read(&root, &["rev-parse", "--absolute-git-dir"])?;
     let git_dir = PathBuf::from(git_dir.trim());
     if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
         return Ok(Some("rebase".to_string()));
@@ -1258,7 +1270,7 @@ pub fn worktree_conflicts(
     repo_path: impl AsRef<Path>,
 ) -> VibexResult<Vec<GitWorktreeConflictFile>> {
     let root = repo_root(repo_path.as_ref())?;
-    let output = run_git_owned(
+    let output = run_git_read_owned(
         &root,
         &["ls-files".to_string(), "-u".to_string(), "-z".to_string()],
     )?;
@@ -2197,7 +2209,7 @@ pub fn stash_detail(
 
     let files = stash_file_changes(&root, &entry.reference)?;
     let (patch, patch_truncated) = if request.include_patch {
-        let raw = run_git_owned(
+        let (raw, capped) = run_git_diff_bounded_owned(
             &root,
             &[
                 "-c".to_string(),
@@ -2210,8 +2222,9 @@ pub fn stash_detail(
                 "--find-renames".to_string(),
                 entry.reference.clone(),
             ],
+            false,
         )?;
-        let (patch, truncated) = truncate_diff(raw);
+        let (patch, truncated) = truncate_diff_capped(raw, capped);
         (Some(patch), truncated)
     } else {
         (None, false)
@@ -2227,7 +2240,7 @@ pub fn stash_detail(
 }
 
 fn stash_file_changes(root: &Path, stash_ref: &str) -> VibexResult<Vec<GitCommitFileChange>> {
-    let numstat = run_git_owned(
+    let numstat = run_git_read_owned(
         root,
         &[
             "-c".to_string(),
@@ -2241,7 +2254,7 @@ fn stash_file_changes(root: &Path, stash_ref: &str) -> VibexResult<Vec<GitCommit
             stash_ref.to_string(),
         ],
     )?;
-    let name_status = run_git_owned(
+    let name_status = run_git_read_owned(
         root,
         &[
             "-c".to_string(),
@@ -2293,7 +2306,7 @@ fn validate_optional_stash_ref(value: Option<&str>) -> VibexResult<Option<&str>>
 }
 
 fn stash_list_entries(root: &Path) -> VibexResult<Vec<GitStashEntry>> {
-    let output = run_git_owned(
+    let output = run_git_read_owned(
         root,
         &[
             "stash".to_string(),
@@ -2380,7 +2393,7 @@ fn ensure_git_repo(repo_path: &Path) -> VibexResult<()> {
         );
     }
 
-    let output = git_command()
+    let output = git_read_command()
         .arg("-C")
         .arg(repo_path)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -2404,7 +2417,7 @@ fn ensure_git_repo(repo_path: &Path) -> VibexResult<()> {
 fn repo_root(repo_path: &Path) -> VibexResult<PathBuf> {
     ensure_git_repo(repo_path)?;
     Ok(PathBuf::from(
-        run_git(repo_path, &["rev-parse", "--show-toplevel"])?.trim(),
+        run_git_read(repo_path, &["rev-parse", "--show-toplevel"])?.trim(),
     ))
 }
 
@@ -2461,7 +2474,7 @@ fn expand_untracked_directory(root: &Path, raw_path: &str) -> Vec<GitChange> {
     };
     // `-z` keeps every path unquoted and new-line separated even when a
     // repository contains quoted or newline-bearing names.
-    let Ok(output) = git_command()
+    let Ok(output) = git_read_command()
         .arg("-C")
         .arg(root)
         .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
@@ -2511,7 +2524,7 @@ fn status_numstat(root: &Path) -> VibexResult<HashMap<String, (u32, u32)>> {
     let mut stats = HashMap::new();
     merge_status_numstat(
         &mut stats,
-        &run_git_owned(
+        &run_git_read_owned(
             root,
             &[
                 "-c".to_string(),
@@ -2525,7 +2538,7 @@ fn status_numstat(root: &Path) -> VibexResult<HashMap<String, (u32, u32)>> {
     );
     merge_status_numstat(
         &mut stats,
-        &run_git_owned(
+        &run_git_read_owned(
             root,
             &[
                 "-c".to_string(),
@@ -2633,7 +2646,7 @@ fn change_kind(x: char, y: char) -> GitChangeKind {
 }
 
 fn conflict_has_stage(root: &Path, path: &str, expected_stage: u8) -> VibexResult<bool> {
-    let output = run_git_owned(
+    let output = run_git_read_owned(
         root,
         &[
             "ls-files".to_string(),
@@ -2816,7 +2829,7 @@ fn verify_same_repository(left: &Path, right: &Path) -> VibexResult<()> {
 }
 
 fn rebase_state_value(root: &Path, name: &str) -> VibexResult<Option<String>> {
-    let git_dir = PathBuf::from(run_git(root, &["rev-parse", "--absolute-git-dir"])?.trim());
+    let git_dir = PathBuf::from(run_git_read(root, &["rev-parse", "--absolute-git-dir"])?.trim());
     for directory in ["rebase-merge", "rebase-apply"] {
         let path = git_dir.join(directory).join(name);
         match std::fs::read_to_string(&path) {
@@ -2838,7 +2851,7 @@ fn rebase_state_value(root: &Path, name: &str) -> VibexResult<Option<String>> {
 fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> VibexResult<bool> {
     validate_commitish(ancestor)?;
     validate_commitish(descendant)?;
-    let output = git_command()
+    let output = git_read_command()
         .arg("-C")
         .arg(root)
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
@@ -2859,7 +2872,7 @@ fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> VibexResult<boo
 }
 
 fn is_untracked(root: &Path, path: &str) -> VibexResult<bool> {
-    let porcelain = run_git(
+    let porcelain = run_git_read(
         root,
         &[
             "-c",
@@ -2874,7 +2887,7 @@ fn is_untracked(root: &Path, path: &str) -> VibexResult<bool> {
 }
 
 fn has_staged_changes(root: &Path) -> VibexResult<bool> {
-    let output = git_command()
+    let output = git_read_command()
         .arg("-C")
         .arg(root)
         .args(["diff", "--staged", "--quiet"])
@@ -3393,7 +3406,7 @@ fn history_authors(
     } else if let Some(ref_name) = ref_name {
         args.push(ref_name.to_string());
     }
-    let output = run_git_owned(root, &args)?;
+    let output = run_git_read_owned(root, &args)?;
     let mut authors = Vec::new();
     for record in output.trim_end_matches('\x1e').split('\x1e') {
         if record.trim().is_empty() {
@@ -3474,7 +3487,7 @@ fn parse_commit_detail_header(output: &str) -> VibexResult<(GitCommitSummary, Op
 }
 
 fn commit_file_changes(root: &Path, commit_hash: &str) -> VibexResult<Vec<GitCommitFileChange>> {
-    let numstat = run_git_owned(
+    let numstat = run_git_read_owned(
         root,
         &[
             "-c".to_string(),
@@ -3489,7 +3502,7 @@ fn commit_file_changes(root: &Path, commit_hash: &str) -> VibexResult<Vec<GitCom
             commit_hash.to_string(),
         ],
     )?;
-    let name_status = run_git_owned(
+    let name_status = run_git_read_owned(
         root,
         &[
             "-c".to_string(),
@@ -3600,7 +3613,7 @@ fn parse_blame_output(output: &str) -> VibexResult<Vec<GitBlameLine>> {
 }
 
 fn list_branches(root: &Path) -> VibexResult<Vec<GitBranchSummary>> {
-    let output = run_git(
+    let output = run_git_read(
         root,
         &[
             "for-each-ref",
@@ -3679,7 +3692,7 @@ fn list_branches(root: &Path) -> VibexResult<Vec<GitBranchSummary>> {
 }
 
 fn list_remotes(root: &Path) -> VibexResult<Vec<GitRemoteSummary>> {
-    let output = run_git(root, &["remote", "-v"])?;
+    let output = run_git_read(root, &["remote", "-v"])?;
     let mut by_name: HashMap<String, GitRemoteSummary> = HashMap::new();
     for line in output.lines() {
         let mut fields = line.split_whitespace();
@@ -3756,7 +3769,7 @@ fn parse_worktree_list(output: &str) -> Vec<GitWorktreeSummary> {
 }
 
 fn ahead_behind(root: &Path, local: &str, upstream: &str) -> VibexResult<(u32, u32)> {
-    let output = run_git_owned(
+    let output = run_git_read_owned(
         root,
         &[
             "rev-list".to_string(),
@@ -3935,7 +3948,7 @@ fn validate_commitish(value: &str) -> VibexResult<()> {
 fn validate_existing_commitish(root: &Path, value: &str) -> VibexResult<()> {
     validate_commitish(value)?;
     let verify_ref = format!("{value}^{{commit}}");
-    let output = git_command()
+    let output = git_read_command()
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--verify", &verify_ref])
@@ -3963,7 +3976,7 @@ fn validate_existing_commitish(root: &Path, value: &str) -> VibexResult<()> {
 
 fn validate_branch_name(root: &Path, value: &str) -> VibexResult<()> {
     validate_ref_arg(value)?;
-    let output = git_command()
+    let output = git_read_command()
         .arg("-C")
         .arg(root)
         .args(["check-ref-format", "--branch", value])
@@ -4002,6 +4015,319 @@ fn validate_ref_arg(value: &str) -> VibexResult<()> {
         .with_diagnostic("ref", value));
     }
     Ok(())
+}
+
+struct BoundedCommandOutput {
+    status: Option<ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_capped: bool,
+}
+
+enum StdoutReadOutcome {
+    Complete(std::io::Result<Vec<u8>>),
+    Capped(Vec<u8>),
+}
+
+fn wait_child_until(child: &mut std::process::Child, deadline: Instant) -> VibexResult<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(VibexError::process(
+                        "git_command_timed_out",
+                        "git command timed out",
+                    ));
+                }
+                let sleep_for = (deadline - now).min(Duration::from_millis(5));
+                std::thread::sleep(sleep_for);
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(
+                    VibexError::process("git_wait_failed", "failed to wait for git")
+                        .with_diagnostic("error", err.to_string()),
+                );
+            }
+        }
+    }
+}
+
+fn run_command_with_timeout_and_cap(
+    command: &mut Command,
+    max_stdout_bytes: Option<usize>,
+    timeout: Duration,
+) -> VibexResult<BoundedCommandOutput> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn().map_err(|err| {
+        VibexError::process("git_spawn_failed", "failed to spawn git")
+            .with_diagnostic("error", err.to_string())
+    })?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| VibexError::process("git_spawn_failed", "failed to capture git stdout"))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| VibexError::process("git_spawn_failed", "failed to capture git stderr"))?;
+
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<StdoutReadOutcome>();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) => {
+                    let _ = stdout_tx.send(StdoutReadOutcome::Complete(Ok(buf)));
+                    return;
+                }
+                Ok(n) => {
+                    if let Some(ceiling) = max_stdout_bytes {
+                        let remaining = ceiling.saturating_sub(buf.len());
+                        if n > remaining {
+                            buf.extend_from_slice(&chunk[..remaining]);
+                            // Close read end promptly so the child stops producing output.
+                            drop(stdout_pipe);
+                            let _ = stdout_tx.send(StdoutReadOutcome::Capped(buf));
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    } else {
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = stdout_tx.send(StdoutReadOutcome::Complete(Err(err)));
+                    return;
+                }
+            }
+        }
+    });
+
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stderr_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_STDERR_BYTES {
+                        let keep = n.min(MAX_STDERR_BYTES - buf.len());
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = stderr_tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let outcome = match stdout_rx.recv_timeout(timeout) {
+        Ok(outcome) => outcome,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(
+                VibexError::process("git_command_timed_out", "git command timed out")
+                    .with_diagnostic("timeoutMs", timeout.as_millis().to_string()),
+            );
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(VibexError::process(
+                "git_stdout_read_failed",
+                "failed to read git stdout",
+            ));
+        }
+    };
+
+    match outcome {
+        StdoutReadOutcome::Capped(stdout) => {
+            let _ = child.kill();
+            let status = child.wait().ok();
+            let _ = stdout_handle.join();
+            let stderr = match stderr_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(bytes) => {
+                    let _ = stderr_handle.join();
+                    bytes
+                }
+                Err(_) => Vec::new(),
+            };
+            Ok(BoundedCommandOutput {
+                status,
+                stdout,
+                stderr,
+                stdout_capped: true,
+            })
+        }
+        StdoutReadOutcome::Complete(read_result) => {
+            let stdout = read_result.map_err(|err| {
+                let _ = child.kill();
+                let _ = child.wait();
+                VibexError::process("git_stdout_read_failed", "failed to read git stdout")
+                    .with_diagnostic("error", err.to_string())
+            })?;
+            let status = wait_child_until(&mut child, deadline)?;
+            let _ = stdout_handle.join();
+            let stderr = match stderr_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(bytes) => {
+                    let _ = stderr_handle.join();
+                    bytes
+                }
+                Err(_) => Vec::new(),
+            };
+            Ok(BoundedCommandOutput {
+                status: Some(status),
+                stdout,
+                stderr,
+                stdout_capped: false,
+            })
+        }
+    }
+}
+
+fn run_git_read(root: &Path, args: &[&str]) -> VibexResult<String> {
+    let mut command = git_read_command();
+    command.arg("-C").arg(root).args(args);
+    let output = run_command_with_timeout_and_cap(&mut command, None, GIT_READ_TIMEOUT)?;
+    let status = output.status;
+    if !status.is_some_and(|s| s.success()) {
+        return Err(git_command_error_from_parts(
+            "git_command_failed",
+            "git command failed",
+            status,
+            &output.stdout,
+            &output.stderr,
+        )
+        .with_diagnostic("args", args.join(" ")));
+    }
+    String::from_utf8(output.stdout).map_err(|err| {
+        VibexError::process("git_output_not_utf8", "git output was not valid UTF-8")
+            .with_diagnostic("error", err.to_string())
+    })
+}
+
+fn run_git_read_owned(root: &Path, args: &[String]) -> VibexResult<String> {
+    let mut command = git_read_command();
+    command.arg("-C").arg(root).args(args);
+    let output = run_command_with_timeout_and_cap(&mut command, None, GIT_READ_TIMEOUT)?;
+    let status = output.status;
+    if !status.is_some_and(|s| s.success()) {
+        return Err(git_command_error_from_parts(
+            "git_command_failed",
+            "git command failed",
+            status,
+            &output.stdout,
+            &output.stderr,
+        )
+        .with_diagnostic("args", args.join(" ")));
+    }
+    String::from_utf8(output.stdout).map_err(|err| {
+        VibexError::process("git_output_not_utf8", "git output was not valid UTF-8")
+            .with_diagnostic("error", err.to_string())
+    })
+}
+
+fn run_git_read_owned_lossy(root: &Path, args: &[String]) -> VibexResult<String> {
+    let mut command = git_read_command();
+    command.arg("-C").arg(root).args(args);
+    let output = run_command_with_timeout_and_cap(&mut command, None, GIT_READ_TIMEOUT)?;
+    let status = output.status;
+    if !status.is_some_and(|s| s.success()) {
+        return Err(git_command_error_from_parts(
+            "git_command_failed",
+            "git command failed",
+            status,
+            &output.stdout,
+            &output.stderr,
+        )
+        .with_diagnostic("args", args.join(" ")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_git_diff_bounded_command(
+    mut command: Command,
+    allow_exit_one: bool,
+    error_code: &'static str,
+    error_message: &'static str,
+    args_diag: Option<String>,
+) -> VibexResult<(String, bool)> {
+    let output = run_command_with_timeout_and_cap(
+        &mut command,
+        Some(DIFF_STREAM_CEILING_BYTES),
+        GIT_READ_TIMEOUT,
+    )?;
+    if output.stdout_capped {
+        return Ok((String::from_utf8_lossy(&output.stdout).into_owned(), true));
+    }
+    let exit_ok = match output.status.and_then(|s| s.code()) {
+        Some(0) => true,
+        Some(1) => allow_exit_one,
+        _ => false,
+    };
+    if !exit_ok {
+        let mut err = git_command_error_from_parts(
+            error_code,
+            error_message,
+            output.status,
+            &output.stdout,
+            &output.stderr,
+        );
+        if let Some(args) = args_diag {
+            err = err.with_diagnostic("args", args);
+        }
+        return Err(err);
+    }
+    Ok((String::from_utf8_lossy(&output.stdout).into_owned(), false))
+}
+
+fn run_git_diff_bounded(
+    root: &Path,
+    args: &[&str],
+    allow_exit_one: bool,
+) -> VibexResult<(String, bool)> {
+    let mut command = git_read_command();
+    command.arg("-C").arg(root).args(args);
+    run_git_diff_bounded_command(
+        command,
+        allow_exit_one,
+        "git_command_failed",
+        "git command failed",
+        Some(args.join(" ")),
+    )
+}
+
+fn run_git_diff_bounded_owned(
+    root: &Path,
+    args: &[String],
+    allow_exit_one: bool,
+) -> VibexResult<(String, bool)> {
+    let mut command = git_read_command();
+    command.arg("-C").arg(root).args(args);
+    run_git_diff_bounded_command(
+        command,
+        allow_exit_one,
+        "git_command_failed",
+        "git command failed",
+        Some(args.join(" ")),
+    )
 }
 
 fn run_git_owned(root: &Path, args: &[String]) -> VibexResult<String> {
@@ -4053,17 +4379,11 @@ fn run_git(root: &Path, args: &[&str]) -> VibexResult<String> {
 }
 
 fn run_git_optional(root: &Path, args: &[&str]) -> VibexResult<Option<String>> {
-    let output = git_command()
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .map_err(|err| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", err.to_string())
-        })?;
+    let mut command = git_read_command();
+    command.arg("-C").arg(root).args(args);
+    let output = run_command_with_timeout_and_cap(&mut command, None, GIT_READ_TIMEOUT)?;
 
-    if !output.status.success() {
+    if !output.status.is_some_and(|s| s.success()) {
         return Ok(None);
     }
 
@@ -4095,33 +4415,25 @@ fn run_git_paths(root: &Path, args: &[&str], paths: &[String]) -> VibexResult<St
     })
 }
 
-fn run_git_no_index_for_untracked(root: &Path, path: &str) -> VibexResult<String> {
+fn run_git_no_index_for_untracked(root: &Path, path: &str) -> VibexResult<(String, bool)> {
     let null_path = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let output = git_command()
+    let mut command = git_read_command();
+    command
         .arg("-C")
         .arg(root)
-        .args(["diff", "--no-index", "--", null_path, path])
-        .output()
-        .map_err(|err| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", err.to_string())
-        })?;
-    match output.status.code() {
-        Some(0) | Some(1) => String::from_utf8(output.stdout).map_err(|err| {
-            VibexError::process("git_output_not_utf8", "git output was not valid UTF-8")
-                .with_diagnostic("error", err.to_string())
-        }),
-        _ => Err(git_command_error(
-            "git_untracked_diff_failed",
-            "failed to create untracked file diff",
-            &output,
-        )),
-    }
+        .args(["diff", "--no-index", "--", null_path, path]);
+    run_git_diff_bounded_command(
+        command,
+        true,
+        "git_untracked_diff_failed",
+        "failed to create untracked file diff",
+        None,
+    )
 }
 
-fn git_command_failure_detail(output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+fn git_command_failure_detail_bytes(stdout: &[u8], stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(stdout).trim().to_string();
     let detail = if !stderr.is_empty() {
         // `git push --porcelain` writes per-ref rejection reasons (`!\t...`)
         // to stdout while stderr holds transport/hook prose. Keep any
@@ -4141,10 +4453,33 @@ fn git_command_failure_detail(output: &Output) -> String {
     detail.chars().take(2000).collect()
 }
 
+fn git_command_failure_detail(output: &Output) -> String {
+    git_command_failure_detail_bytes(&output.stdout, &output.stderr)
+}
+
 fn git_command_error(code: &'static str, message: &'static str, output: &Output) -> VibexError {
+    git_command_error_from_parts(
+        code,
+        message,
+        Some(output.status),
+        &output.stdout,
+        &output.stderr,
+    )
+}
+
+fn git_command_error_from_parts(
+    code: &'static str,
+    message: &'static str,
+    status: Option<ExitStatus>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> VibexError {
+    let status_text = status
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "terminated".to_string());
     VibexError::process(code, message)
-        .with_diagnostic("status", output.status.to_string())
-        .with_diagnostic("stderr", git_command_failure_detail(output))
+        .with_diagnostic("status", status_text)
+        .with_diagnostic("stderr", git_command_failure_detail_bytes(stdout, stderr))
 }
 
 fn validate_paths(paths: &[String]) -> VibexResult<Vec<String>> {
@@ -4194,6 +4529,11 @@ fn validate_git_path(path: &str) -> VibexResult<()> {
         }
     }
     Ok(())
+}
+
+fn truncate_diff_capped(diff: String, capped: bool) -> (String, bool) {
+    let (truncated_text, was_truncated) = truncate_diff(diff);
+    (truncated_text, was_truncated || capped)
 }
 
 fn truncate_diff(diff: String) -> (String, bool) {
@@ -7293,5 +7633,251 @@ mod tests {
         assert!(!final_content.contains("line 19 edited\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_command_sets_terminal_prompt_zero_and_read_command_sets_optional_locks_zero() {
+        let base_envs: HashMap<String, String> = git_command()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            base_envs.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+        assert!(!base_envs.contains_key("GIT_OPTIONAL_LOCKS"));
+
+        let read_envs: HashMap<String, String> = git_read_command()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            read_envs.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            read_envs.get("GIT_OPTIONAL_LOCKS").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn diff_huge_untracked_and_tracked_files_caps_stdout_memory_and_truncates() {
+        let dir = temp_repo("huge-bounded-diff");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo_with_commit(&dir, "tracked.txt", "seed\n", "initial");
+
+        // > 3 MiB (> 6x MAX_DIFF_BYTES) of line-oriented text.
+        let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+        let payload = line.repeat(50 * 1024);
+        assert!(payload.len() > 3 * 1024 * 1024);
+
+        // 1. Untracked file: bounded streaming helper must cap raw bytes read
+        //    to DIFF_STREAM_CEILING_BYTES and mark capped == true.
+        std::fs::write(dir.join("huge_untracked.txt"), &payload).unwrap();
+        let (raw_untracked, capped) =
+            run_git_no_index_for_untracked(&dir, "huge_untracked.txt").unwrap();
+        assert!(capped, "huge untracked diff should hit stream byte cap");
+        assert!(
+            raw_untracked.len() <= DIFF_STREAM_CEILING_BYTES,
+            "raw untracked diff exceeded stream ceiling: {} > {}",
+            raw_untracked.len(),
+            DIFF_STREAM_CEILING_BYTES
+        );
+
+        let ws = WorkspaceId::new();
+        let untracked_diff = diff(
+            &dir,
+            &GitDiffRequest {
+                workspace_id: ws.clone(),
+                path: "huge_untracked.txt".into(),
+                staged: false,
+            },
+        )
+        .unwrap();
+        assert!(untracked_diff.truncated);
+        assert!(untracked_diff.diff.len() <= MAX_DIFF_BYTES);
+        assert!(untracked_diff.diff.starts_with("diff --git"));
+
+        // 2. Tracked unstaged + staged huge file diffs must also bound memory
+        //    and report truncated == true.
+        std::fs::write(dir.join("tracked.txt"), &payload).unwrap();
+        let unstaged_diff = diff(
+            &dir,
+            &GitDiffRequest {
+                workspace_id: ws.clone(),
+                path: "tracked.txt".into(),
+                staged: false,
+            },
+        )
+        .unwrap();
+        assert!(unstaged_diff.truncated);
+        assert!(unstaged_diff.diff.len() <= MAX_DIFF_BYTES);
+
+        run_raw(&dir, &["add", "tracked.txt"]).unwrap();
+        let staged_diff = diff(
+            &dir,
+            &GitDiffRequest {
+                workspace_id: ws,
+                path: "tracked.txt".into(),
+                staged: true,
+            },
+        )
+        .unwrap();
+        assert!(staged_diff.truncated);
+        assert!(staged_diff.diff.len() <= MAX_DIFF_BYTES);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_non_utf8_tracked_and_untracked_files_decodes_lossily() {
+        let dir = temp_repo("non-utf8-diff");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo_with_commit(&dir, "legacy.txt", "before\n", "initial");
+
+        // GBK bytes for "中文" (\xd6\xd0\xce\xc4) plus invalid UTF-8 bytes (\xff\xfe),
+        // without NUL bytes so git treats the file as text rather than binary.
+        let non_utf8_bytes: &[u8] = b"header\nlegacy \xd6\xd0\xce\xc4 \xff\xfe tail\n";
+        let ws = WorkspaceId::new();
+
+        // 1. Untracked non-UTF-8 file.
+        std::fs::write(dir.join("untracked_gbk.txt"), non_utf8_bytes).unwrap();
+        let untracked = diff(
+            &dir,
+            &GitDiffRequest {
+                workspace_id: ws.clone(),
+                path: "untracked_gbk.txt".into(),
+                staged: false,
+            },
+        )
+        .unwrap();
+        assert!(untracked.diff.contains("header"));
+        assert!(untracked.diff.contains("tail"));
+        assert!(untracked.diff.contains('\u{FFFD}'));
+
+        // 2. Tracked unstaged non-UTF-8 modification.
+        std::fs::write(dir.join("legacy.txt"), non_utf8_bytes).unwrap();
+        let unstaged = diff(
+            &dir,
+            &GitDiffRequest {
+                workspace_id: ws.clone(),
+                path: "legacy.txt".into(),
+                staged: false,
+            },
+        )
+        .unwrap();
+        assert!(unstaged.diff.contains("tail"));
+        assert!(unstaged.diff.contains('\u{FFFD}'));
+
+        // 3. Staged non-UTF-8 modification.
+        run_raw(&dir, &["add", "legacy.txt"]).unwrap();
+        let staged = diff(
+            &dir,
+            &GitDiffRequest {
+                workspace_id: ws.clone(),
+                path: "legacy.txt".into(),
+                staged: true,
+            },
+        )
+        .unwrap();
+        assert!(staged.diff.contains("tail"));
+        assert!(staged.diff.contains('\u{FFFD}'));
+
+        // 4. Commit detail patch on a commit containing non-UTF-8 content.
+        run_raw(&dir, &["commit", "-m", "commit non-utf8"]).unwrap();
+        let head = run_git(&dir, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let detail = commit_detail(
+            &dir,
+            &GitCommitDetailRequest {
+                workspace_id: ws,
+                commit_hash: head,
+                include_patch: true,
+            },
+        )
+        .unwrap();
+        let patch = detail.patch.as_deref().unwrap_or_default();
+        assert!(patch.contains("tail"));
+        assert!(patch.contains('\u{FFFD}'));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_read_only_git_status_does_not_contend_on_or_leave_index_lock() {
+        let dir = temp_repo("optional-locks");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo_with_commit(&dir, "a.txt", "one\n", "initial");
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+
+        let index_lock = dir.join(".git").join("index.lock");
+
+        // 1. Even while a concurrent mutation holds `.git/index.lock`, parallel
+        //    read-only `git_status` calls must succeed because GIT_OPTIONAL_LOCKS=0.
+        std::fs::write(&index_lock, b"held-by-concurrent-commit").unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let repo = dir.clone();
+                std::thread::spawn(move || git_status(&repo))
+            })
+            .collect();
+        for handle in handles {
+            let summary = handle
+                .join()
+                .unwrap()
+                .expect("read-only git_status should succeed even while .git/index.lock is held");
+            assert!(summary.dirty);
+            assert_eq!(summary.unstaged_count, 1);
+        }
+
+        // 2. When no lock is held, concurrent `git_status` calls must succeed
+        //    and leave no `.git/index.lock` behind.
+        std::fs::remove_file(&index_lock).unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let repo = dir.clone();
+                std::thread::spawn(move || git_status(&repo))
+            })
+            .collect();
+        for handle in handles {
+            let summary = handle.join().unwrap().unwrap();
+            assert!(summary.dirty);
+        }
+        assert!(
+            !index_lock.exists(),
+            "read-only git_status must not leave .git/index.lock behind"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_command_timeout_kills_hung_subprocess() {
+        let mut command = Command::new("sleep");
+        command.arg("10");
+        let start = Instant::now();
+        let err = run_command_with_timeout_and_cap(&mut command, None, Duration::from_millis(50))
+            .err()
+            .expect("hung subprocess should time out");
+        assert_eq!(err.code, "git_command_timed_out");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout should terminate promptly, took {:?}",
+            start.elapsed()
+        );
     }
 }

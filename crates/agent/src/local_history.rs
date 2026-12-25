@@ -4576,8 +4576,7 @@ fn parse_cursor_store(database: &Path) -> Result<(Value, CursorExtract), String>
             }
             9 => {
                 if let Some(uri) = value.string().filter(|value| !value.trim().is_empty()) {
-                    extract.workspace =
-                        Some(uri.strip_prefix("file://").unwrap_or(uri).to_string());
+                    extract.workspace = Some(vibex_core::decode_file_uri_or_str(uri));
                 }
             }
             14 => {

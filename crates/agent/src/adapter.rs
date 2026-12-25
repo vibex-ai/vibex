@@ -325,8 +325,8 @@ fn write_data_url_attachment(
 }
 
 fn local_path_from_attachment_uri(uri: &str) -> Option<PathBuf> {
-    if let Some(path) = uri.strip_prefix("file://") {
-        return Some(PathBuf::from(path));
+    if let Some(path) = vibex_core::local_path_from_file_uri(uri) {
+        return Some(path);
     }
 
     let path = Path::new(uri);
@@ -940,5 +940,23 @@ mod tests {
         );
         assert_eq!(materialized[0].mime_type.as_deref(), Some("image/png"));
         assert!(materialized[0].is_image());
+    }
+
+    #[test]
+    fn decodes_rfc8089_file_uri_attachments_with_spaces_cjk_localhost_and_windows_drives() {
+        assert_eq!(
+            local_path_from_attachment_uri(
+                "file:///Users/alice/My%20Screenshots/%E6%88%AA%E5%9B%BE.png"
+            ),
+            Some(PathBuf::from("/Users/alice/My Screenshots/截图.png"))
+        );
+        assert_eq!(
+            local_path_from_attachment_uri("file://localhost/tmp/my%20file.txt"),
+            Some(PathBuf::from("/tmp/my file.txt"))
+        );
+        assert_eq!(
+            local_path_from_attachment_uri("file:///C:/Users/Alice/My%20Docs/notes.md"),
+            Some(PathBuf::from("C:/Users/Alice/My Docs/notes.md"))
+        );
     }
 }
