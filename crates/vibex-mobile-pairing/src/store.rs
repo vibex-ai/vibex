@@ -9,14 +9,19 @@
 //! store written by a newer build is refused rather than silently misread.
 
 use std::{
+    borrow::Cow,
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
 use vibex_backend::{BackendError, BackendResult};
 
 use crate::pairing::MobileCredentialBundle;
+
+static NEXT_TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The version of the store file this build writes and reads.
 pub const PAIRING_STORE_SCHEMA_VERSION: &str = "vibex-mobile-pairing-store.v1";
@@ -97,25 +102,54 @@ impl PairingStore {
         })?;
         json.push(b'\n');
 
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             fs::create_dir_all(parent).map_err(|error| write_error(&error))?;
         }
-        // Write next to the target and rename, so a crash cannot truncate the
-        // credentials already saved.
-        let temporary = self.path.with_extension("json.tmp");
-        fs::write(&temporary, &json).map_err(|error| write_error(&error))?;
+
+        // Write to a unique sibling temp file, fsync it, and atomically rename
+        // it into place without pre-deleting `self.path`, so a crash or power
+        // loss cannot lose existing credentials.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
             // A bearer grant: the owner reads it, nobody else does.
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-                .map_err(|error| write_error(&error))?;
+            options.mode(0o600);
         }
-        // Windows cannot rename over an existing file.
-        if self.path.exists() {
-            fs::remove_file(&self.path).map_err(|error| write_error(&error))?;
+
+        let (temporary, mut temp_file) =
+            create_unique_temp_file(&self.path, &options).map_err(|error| write_error(&error))?;
+
+        let write_result = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                temp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            temp_file.write_all(&json)?;
+            temp_file.sync_all()?;
+            Ok(())
+        })();
+
+        // Close the file handle before renaming or cleaning up on error.
+        drop(temp_file);
+
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temporary);
+            return Err(write_error(&error));
         }
-        fs::rename(&temporary, &self.path).map_err(|error| write_error(&error))
+
+        if let Err(error) = fs::rename(&temporary, &self.path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(write_error(&error));
+        }
+
+        Ok(())
     }
 
     /// Adds or replaces the runtime with the same host id, at the front.
@@ -165,6 +199,44 @@ impl PairingStore {
         runtimes.retain(|runtime| runtime.host_id() != host_id);
         self.save(&runtimes)?;
         Ok(runtimes)
+    }
+}
+
+fn unique_sibling_temp_path(path: &Path) -> PathBuf {
+    let seq = NEXT_TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(Cow::Borrowed("pairing.json"));
+    let temp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => parent.join(temp_name),
+        None => PathBuf::from(temp_name),
+    }
+}
+
+fn create_unique_temp_file(
+    path: &Path,
+    options: &fs::OpenOptions,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    const MAX_ATTEMPTS: usize = 16;
+    let mut attempt = 0;
+    loop {
+        let candidate = unique_sibling_temp_path(path);
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -422,6 +494,60 @@ mod tests {
         let _ = fs::remove_dir_all(directory);
     }
 
+    fn tmp_siblings(directory: &Path) -> Vec<PathBuf> {
+        fs::read_dir(directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn repeated_overwrites_preserve_credentials_atomically_and_leave_no_temp_files() {
+        let (store, directory) = store();
+        for generation in 0..5 {
+            let mut runtime = bundle("desktop");
+            runtime.display_name = Some(format!("Desktop Gen {generation}"));
+            store.save(&[runtime]).unwrap();
+
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(
+                loaded[0].display_name.as_deref(),
+                Some(format!("Desktop Gen {generation}").as_str())
+            );
+            assert!(
+                tmp_siblings(&directory).is_empty(),
+                "save must not leave sibling .tmp files behind"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(store.path()).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn save_cleans_up_temp_file_when_target_is_blocked_by_a_directory() {
+        let (store, directory) = store();
+        fs::create_dir_all(store.path()).unwrap();
+
+        let error = store.save(&[bundle("desktop")]).unwrap_err();
+        assert_eq!(error.code, "mobile_pairing_store_write_failed");
+        assert!(
+            store.path().is_dir(),
+            "save must not delete the existing path before atomic rename"
+        );
+        assert!(
+            tmp_siblings(&directory).is_empty(),
+            "failed save must clean up its sibling .tmp file"
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_store_is_owner_only() {
@@ -429,7 +555,7 @@ mod tests {
         let (store, directory) = store();
         store.upsert(bundle("desktop")).unwrap();
         let mode = fs::metadata(store.path()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0);
+        assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(directory);
     }
 }

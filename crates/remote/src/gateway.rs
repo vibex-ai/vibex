@@ -259,8 +259,8 @@ impl RemoteGatewayTlsIdentity {
 }
 
 /// Per-peer limits for the unauthenticated surface of a listener. The peer is
-/// the connecting socket address, or the first `X-Forwarded-For` hop when the
-/// configuration trusts its reverse proxy.
+/// the connecting socket address, or the rightmost `X-Forwarded-For` hop when
+/// the configuration trusts its reverse proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteGatewayPeerLimits {
     /// Requests per window to `/api/v2/info`, pairing, and ticket endpoints.
@@ -3234,16 +3234,31 @@ impl PeerRateLimiter {
     }
 }
 
+fn parse_forwarded_entry(value: &str) -> Option<IpAddr> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 64 {
+        return None;
+    }
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    // `host:port` is not what the header is specified to carry, but a proxy
+    // that emits it should not silently disable the limit for that request.
+    value.parse::<SocketAddr>().ok().map(|addr| addr.ip())
+}
+
 fn peer_key_for_request(config: &RemoteGatewayConfig, request: &Request<Body>) -> PeerKey {
+    // Only the immediate reverse proxy's entry is trustworthy, which is the
+    // rightmost hop whether the proxy appends or replaces the header.
     if config.trust_forwarded_headers
         && let Some(forwarded) = request
             .headers()
-            .get("x-forwarded-for")
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
-            .map(str::trim)
-            .filter(|value| !value.is_empty() && value.len() <= 64)
-            .and_then(|value| value.parse::<IpAddr>().ok())
+            .and_then(|value| value.rsplit(',').next())
+            .and_then(parse_forwarded_entry)
     {
         return PeerKey(forwarded.to_string());
     }
@@ -12190,23 +12205,15 @@ mod tests {
     #[test]
     fn forwarded_client_addresses_are_only_trusted_behind_a_proxy() {
         let mut config = RemoteGatewayConfig::default();
-        let request = HttpRequest::get("/api/v2/info")
-            .header("x-forwarded-for", "203.0.113.9, 10.0.0.2")
+        let mut request = HttpRequest::get("/api/v2/info")
+            .header("x-forwarded-for", "203.0.113.9, 198.51.100.42")
             .body(Body::empty())
             .unwrap();
         assert_eq!(
             peer_key_for_request(&config, &request),
             PeerKey("unknown".to_string())
         );
-        config.trust_forwarded_headers = true;
-        assert_eq!(
-            peer_key_for_request(&config, &request),
-            PeerKey("203.0.113.9".to_string())
-        );
-        let mut request = HttpRequest::get("/api/v2/info")
-            .header("x-forwarded-for", "not-an-address")
-            .body(Body::empty())
-            .unwrap();
+
         request
             .extensions_mut()
             .insert(axum::extract::ConnectInfo::<SocketAddr>(
@@ -12215,7 +12222,82 @@ mod tests {
         assert_eq!(
             peer_key_for_request(&config, &request),
             PeerKey("192.0.2.7".to_string()),
-            "an unparseable forwarded value falls back to the socket peer"
+            "X-Forwarded-For is ignored altogether when trust_forwarded_headers is false"
+        );
+
+        config.trust_forwarded_headers = true;
+        assert_eq!(
+            peer_key_for_request(&config, &request),
+            PeerKey("198.51.100.42".to_string()),
+            "multi-hop X-Forwarded-For uses the rightmost proxy-appended IP, not the spoofed leftmost IP"
+        );
+
+        let multi_header_request = HttpRequest::get("/api/v2/info")
+            .header("x-forwarded-for", "203.0.113.9")
+            .header("x-forwarded-for", "198.51.100.42")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            peer_key_for_request(&config, &multi_header_request),
+            PeerKey("198.51.100.42".to_string()),
+            "multiple X-Forwarded-For headers use the last proxy-appended header"
+        );
+
+        let ipv4_port_request = HttpRequest::get("/api/v2/info")
+            .header("x-forwarded-for", "203.0.113.9, 198.51.100.42:443")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            peer_key_for_request(&config, &ipv4_port_request),
+            PeerKey("198.51.100.42".to_string()),
+            "IPv4 host:port entries are parsed to their IP address"
+        );
+
+        let ipv6_port_request = HttpRequest::get("/api/v2/info")
+            .header("x-forwarded-for", "203.0.113.9, [2001:db8::1]:8443")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            peer_key_for_request(&config, &ipv6_port_request),
+            PeerKey("2001:db8::1".to_string()),
+            "IPv6 [host]:port entries are parsed to their IP address"
+        );
+
+        let oversized_hop = "1".repeat(65);
+        for malformed in [
+            "not-an-address",
+            "203.0.113.9, not-an-address",
+            "203.0.113.9, ",
+            oversized_hop.as_str(),
+        ] {
+            let mut request = HttpRequest::get("/api/v2/info")
+                .header("x-forwarded-for", malformed)
+                .body(Body::empty())
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo::<SocketAddr>(
+                    "192.0.2.7:51000".parse().unwrap(),
+                ));
+            assert_eq!(
+                peer_key_for_request(&config, &request),
+                PeerKey("192.0.2.7".to_string()),
+                "malformed rightmost forwarded value `{malformed}` falls back to ConnectInfo"
+            );
+        }
+
+        let mut missing_header_request = HttpRequest::get("/api/v2/info")
+            .body(Body::empty())
+            .unwrap();
+        missing_header_request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo::<SocketAddr>(
+                "192.0.2.7:51000".parse().unwrap(),
+            ));
+        assert_eq!(
+            peer_key_for_request(&config, &missing_header_request),
+            PeerKey("192.0.2.7".to_string()),
+            "an absent forwarded header falls back to ConnectInfo"
         );
     }
 
