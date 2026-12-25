@@ -7,9 +7,18 @@
 // build scripts so compiled binaries, packages, and `Cargo.lock` agree on the
 // exact Nightly version.
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -89,32 +98,65 @@ export function updateCargoLock(lockSource, memberNames, newVersion) {
   return rewritten.join(eol);
 }
 
-function updateJsonVersion(filePath, newVersion) {
+let atomicWriteCounter = 0;
+
+function writeFileAtomically(filePath, content) {
+  const dir = dirname(filePath);
+  const base = basename(filePath);
+  mkdirSync(dir, { recursive: true });
+  let tmpPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = atomicWriteCounter++;
+    const candidate = join(dir, `.${base}.tmp.${process.pid}.${Date.now()}.${seq}`);
+    try {
+      writeFileSync(candidate, content, { encoding: "utf8", flag: "wx" });
+      tmpPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tmpPath) {
+    fail(`could not allocate unique temporary file for ${filePath}`);
+  }
+  try {
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
+
+function transformJsonVersion(filePath, newVersion) {
   const original = readFileSync(filePath, "utf8");
   const pattern = /("version"\s*:\s*)"[^"]+"/u;
   if (!pattern.test(original)) fail(`${filePath} is missing a "version" field`);
-  writeFileSync(filePath, original.replace(pattern, `$1"${newVersion}"`), "utf8");
+  return { filePath, content: original.replace(pattern, `$1"${newVersion}"`) };
 }
 
-function updatePackagerToml(filePath, newVersion) {
+function transformPackagerToml(filePath, newVersion) {
   const original = readFileSync(filePath, "utf8");
   const pattern = /^(version\s*=\s*)"[^"]+"/mu;
   if (!pattern.test(original)) fail(`${filePath} is missing top-level version`);
-  writeFileSync(filePath, original.replace(pattern, `$1"${newVersion}"`), "utf8");
+  return { filePath, content: original.replace(pattern, `$1"${newVersion}"`) };
 }
 
-function updateIosProjectYml(filePath, newVersion) {
+function transformIosProjectYml(filePath, newVersion) {
   const original = readFileSync(filePath, "utf8");
   const pattern = /^(\s*MARKETING_VERSION:\s*)"[^"]+"/mu;
   if (!pattern.test(original)) fail(`${filePath} is missing MARKETING_VERSION`);
-  writeFileSync(filePath, original.replace(pattern, `$1"${newVersion}"`), "utf8");
+  return { filePath, content: original.replace(pattern, `$1"${newVersion}"`) };
 }
 
-function updateAndroidGradle(filePath, newVersion) {
+function transformAndroidGradle(filePath, newVersion) {
   const original = readFileSync(filePath, "utf8");
   const pattern = /(def\s+vibexVersionName\s*=\s*project\.findProperty\('vibexVersion'\)\s*\?:\s*)'[^']+'/u;
   if (!pattern.test(original)) fail(`${filePath} is missing vibexVersionName fallback`);
-  writeFileSync(filePath, original.replace(pattern, `$1'${newVersion}'`), "utf8");
+  return { filePath, content: original.replace(pattern, `$1'${newVersion}'`) };
 }
 
 export function injectNightlyVersion(rootDir, version) {
@@ -122,26 +164,40 @@ export function injectNightlyVersion(rootDir, version) {
   const rootCargoPath = join(rootDir, "Cargo.toml");
   const members = parseWorkspaceMembers(readFileSync(rootCargoPath, "utf8"));
   const memberNames = new Set();
+  const plannedWrites = [];
 
+  // Phase 1: read, validate, and transform every manifest in memory first so a
+  // missing or malformed field in any later file leaves the workspace untouched.
   for (const member of members) {
     const manifestPath = join(rootDir, member, "Cargo.toml");
     const updated = updateCargoPackageToml(readFileSync(manifestPath, "utf8"), version);
     memberNames.add(updated.packageName);
-    writeFileSync(manifestPath, updated.content, "utf8");
+    plannedWrites.push({ filePath: manifestPath, content: updated.content });
   }
 
   const lockPath = join(rootDir, "Cargo.lock");
   const updatedLock = updateCargoLock(readFileSync(lockPath, "utf8"), memberNames, version);
-  writeFileSync(lockPath, updatedLock, "utf8");
+  plannedWrites.push({ filePath: lockPath, content: updatedLock });
 
-  updateJsonVersion(join(rootDir, "package.json"), version);
-  updatePackagerToml(join(rootDir, "apps", "desktop", "Packager.stable.toml"), version);
-  updateJsonVersion(join(rootDir, "apps", "mobile", "nsh.json"), version);
-  updateIosProjectYml(join(rootDir, "apps", "mobile", "ios", "project.yml"), version);
-  updateAndroidGradle(
-    join(rootDir, "apps", "mobile", "android", "app", "build.gradle"),
-    version
+  plannedWrites.push(transformJsonVersion(join(rootDir, "package.json"), version));
+  plannedWrites.push(
+    transformPackagerToml(join(rootDir, "apps", "desktop", "Packager.stable.toml"), version)
   );
+  plannedWrites.push(transformJsonVersion(join(rootDir, "apps", "mobile", "nsh.json"), version));
+  plannedWrites.push(
+    transformIosProjectYml(join(rootDir, "apps", "mobile", "ios", "project.yml"), version)
+  );
+  plannedWrites.push(
+    transformAndroidGradle(
+      join(rootDir, "apps", "mobile", "android", "app", "build.gradle"),
+      version
+    )
+  );
+
+  // Phase 2: commit all validated manifests atomically via unique sibling temp files.
+  for (const { filePath, content } of plannedWrites) {
+    writeFileAtomically(filePath, content);
+  }
 
   return { memberCount: memberNames.size };
 }
@@ -169,69 +225,86 @@ function assert(condition, message) {
   if (!condition) fail(`self-test failed: ${message}`);
 }
 
+function findTmpFiles(dir) {
+  const matches = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.name.includes(".tmp.")) matches.push(fullPath);
+    if (entry.isDirectory()) matches.push(...findTmpFiles(fullPath));
+  }
+  return matches;
+}
+
+function populateSandboxWorkspace(sandbox, { gradleContent } = {}) {
+  mkdirSync(join(sandbox, "apps", "desktop"), { recursive: true });
+  mkdirSync(join(sandbox, "apps", "mobile", "ios"), { recursive: true });
+  mkdirSync(join(sandbox, "apps", "mobile", "android", "app"), { recursive: true });
+  mkdirSync(join(sandbox, "crates", "core"), { recursive: true });
+
+  writeFileSync(
+    join(sandbox, "Cargo.toml"),
+    `[workspace]\nmembers = [\n  "apps/desktop",\n  "crates/core",\n]\n`
+  );
+  writeFileSync(
+    join(sandbox, "apps", "desktop", "Cargo.toml"),
+    `[package]\nname = "vibex-desktop"\nversion = "0.1.14"\n\n[dependencies]\nfoo = { version = "0.1.14" }\n`
+  );
+  writeFileSync(
+    join(sandbox, "crates", "core", "Cargo.toml"),
+    `[package]\nname = "vibex-core"\nversion = "0.1.14"\n`
+  );
+  writeFileSync(
+    join(sandbox, "Cargo.lock"),
+    [
+      "version = 4",
+      "",
+      "[[package]]",
+      'name = "external-crate"',
+      'version = "0.1.14"',
+      'source = "registry+https://github.com/rust-lang/crates.io-index"',
+      "",
+      "[[package]]",
+      'name = "vibex-core"',
+      'version = "0.1.14"',
+      "",
+      "[[package]]",
+      'name = "vibex-desktop"',
+      'version = "0.1.14"',
+      ""
+    ].join("\n")
+  );
+  writeFileSync(join(sandbox, "package.json"), '{\n  "name": "vibex",\n  "version": "0.1.14"\n}\n');
+  writeFileSync(
+    join(sandbox, "apps", "desktop", "Packager.stable.toml"),
+    'name = "vibex-desktop"\nversion = "0.1.14"\nidentifier = "dev.vibex.desktop"\n'
+  );
+  writeFileSync(
+    join(sandbox, "apps", "mobile", "nsh.json"),
+    '{\n  "name": "Vibex",\n  "version": "0.1.14"\n}\n'
+  );
+  writeFileSync(
+    join(sandbox, "apps", "mobile", "ios", "project.yml"),
+    'settings:\n  base:\n    MARKETING_VERSION: "0.1.14"\n'
+  );
+  writeFileSync(
+    join(sandbox, "apps", "mobile", "android", "app", "build.gradle"),
+    gradleContent ??
+      "def vibexVersionName = project.findProperty('vibexVersion') ?: '0.1.14'\n"
+  );
+}
+
 function runSelfTest() {
-  const tmpBase = join(homedir(), "tmp");
+  const tmpBase = process.env.TMPDIR || join(homedir(), "tmp");
   mkdirSync(tmpBase, { recursive: true });
   const sandbox = mkdtempSync(join(tmpBase, "vibex-inject-nightly-"));
+  const atomicFailureSandbox = mkdtempSync(join(tmpBase, "vibex-inject-nightly-fail-"));
   try {
-    mkdirSync(join(sandbox, "apps", "desktop"), { recursive: true });
-    mkdirSync(join(sandbox, "apps", "mobile", "ios"), { recursive: true });
-    mkdirSync(join(sandbox, "apps", "mobile", "android", "app"), { recursive: true });
-    mkdirSync(join(sandbox, "crates", "core"), { recursive: true });
-
-    writeFileSync(
-      join(sandbox, "Cargo.toml"),
-      `[workspace]\nmembers = [\n  "apps/desktop",\n  "crates/core",\n]\n`
-    );
-    writeFileSync(
-      join(sandbox, "apps", "desktop", "Cargo.toml"),
-      `[package]\nname = "vibex-desktop"\nversion = "0.1.14"\n\n[dependencies]\nfoo = { version = "0.1.14" }\n`
-    );
-    writeFileSync(
-      join(sandbox, "crates", "core", "Cargo.toml"),
-      `[package]\nname = "vibex-core"\nversion = "0.1.14"\n`
-    );
-    writeFileSync(
-      join(sandbox, "Cargo.lock"),
-      [
-        "version = 4",
-        "",
-        "[[package]]",
-        'name = "external-crate"',
-        'version = "0.1.14"',
-        'source = "registry+https://github.com/rust-lang/crates.io-index"',
-        "",
-        "[[package]]",
-        'name = "vibex-core"',
-        'version = "0.1.14"',
-        "",
-        "[[package]]",
-        'name = "vibex-desktop"',
-        'version = "0.1.14"',
-        ""
-      ].join("\n")
-    );
-    writeFileSync(join(sandbox, "package.json"), '{\n  "name": "vibex",\n  "version": "0.1.14"\n}\n');
-    writeFileSync(
-      join(sandbox, "apps", "desktop", "Packager.stable.toml"),
-      'name = "vibex-desktop"\nversion = "0.1.14"\nidentifier = "dev.vibex.desktop"\n'
-    );
-    writeFileSync(
-      join(sandbox, "apps", "mobile", "nsh.json"),
-      '{\n  "name": "Vibex",\n  "version": "0.1.14"\n}\n'
-    );
-    writeFileSync(
-      join(sandbox, "apps", "mobile", "ios", "project.yml"),
-      'settings:\n  base:\n    MARKETING_VERSION: "0.1.14"\n'
-    );
-    writeFileSync(
-      join(sandbox, "apps", "mobile", "android", "app", "build.gradle"),
-      "def vibexVersionName = project.findProperty('vibexVersion') ?: '0.1.14'\n"
-    );
+    populateSandboxWorkspace(sandbox);
 
     const version = "0.1.15-nightly.3.20261215";
     const summary = injectNightlyVersion(sandbox, version);
     assert(summary.memberCount === 2, "updated both workspace members");
+    assert(findTmpFiles(sandbox).length === 0, "no .tmp. leftovers after successful injection");
 
     const desktopCargo = readFileSync(join(sandbox, "apps", "desktop", "Cargo.toml"), "utf8");
     assert(desktopCargo.includes(`version = "${version}"`), "desktop package version updated");
@@ -268,6 +341,56 @@ function runSelfTest() {
       "Android build.gradle fallback updated"
     );
 
+    // Upfront all-or-nothing validation: a malformed later file (build.gradle)
+    // must fail cleanly without mutating any earlier manifests or leaving .tmp. files.
+    populateSandboxWorkspace(atomicFailureSandbox, {
+      gradleContent: "// missing vibexVersionName fallback\n"
+    });
+    const trackedPaths = [
+      join(atomicFailureSandbox, "apps", "desktop", "Cargo.toml"),
+      join(atomicFailureSandbox, "crates", "core", "Cargo.toml"),
+      join(atomicFailureSandbox, "Cargo.lock"),
+      join(atomicFailureSandbox, "package.json"),
+      join(atomicFailureSandbox, "apps", "desktop", "Packager.stable.toml"),
+      join(atomicFailureSandbox, "apps", "mobile", "nsh.json"),
+      join(atomicFailureSandbox, "apps", "mobile", "ios", "project.yml")
+    ];
+    const originals = new Map(trackedPaths.map((p) => [p, readFileSync(p, "utf8")]));
+
+    let failedOnMalformedGradle = false;
+    try {
+      injectNightlyVersion(atomicFailureSandbox, version);
+    } catch (error) {
+      failedOnMalformedGradle =
+        error instanceof Error && error.message.includes("vibexVersionName");
+    }
+    assert(failedOnMalformedGradle, "malformed build.gradle must fail upfront validation");
+    for (const [trackedPath, before] of originals) {
+      assert(
+        readFileSync(trackedPath, "utf8") === before,
+        `upfront validation failure must not mutate ${trackedPath}`
+      );
+    }
+    assert(
+      findTmpFiles(atomicFailureSandbox).length === 0,
+      "upfront validation failure must leave zero .tmp. files"
+    );
+
+    // Atomic write rename failure must clean up its temporary sibling file.
+    const occupiedDir = join(atomicFailureSandbox, "occupied-target");
+    mkdirSync(occupiedDir, { recursive: true });
+    let renameFailed = false;
+    try {
+      writeFileAtomically(occupiedDir, "should-fail\n");
+    } catch {
+      renameFailed = true;
+    }
+    assert(renameFailed, "atomic write over a directory must fail");
+    assert(
+      findTmpFiles(atomicFailureSandbox).length === 0,
+      "failed atomic rename must clean up .tmp. files"
+    );
+
     let rejected = false;
     try {
       assertNightlyVersion("0.1.15");
@@ -288,6 +411,7 @@ function runSelfTest() {
     console.log("inject-nightly-version self-test passed");
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
+    rmSync(atomicFailureSandbox, { recursive: true, force: true });
   }
 }
 

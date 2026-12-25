@@ -65,7 +65,8 @@ function readelf(args) {
     return execFileSync("readelf", args, {
       encoding: "utf8",
       env: { ...process.env, LC_ALL: "C" },
-      maxBuffer: 64 * 1024 * 1024
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 30_000
     });
   } catch (error) {
     fail(`readelf ${args.join(" ")} failed: ${error.message}`);

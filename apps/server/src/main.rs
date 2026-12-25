@@ -1,9 +1,10 @@
 use std::error::Error;
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,102 @@ struct ServerStateGuard {
     pid: u32,
 }
 
+static SERVER_STATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn rename_server_state_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_server_state_atomic(path: &Path, encoded: &[u8]) -> Result<(), VibexError> {
+    write_server_state_atomic_with_counter(path, encoded, &SERVER_STATE_TMP_SEQ)
+}
+
+fn write_server_state_atomic_with_counter(
+    path: &Path,
+    encoded: &[u8],
+    tmp_seq: &AtomicU64,
+) -> Result<(), VibexError> {
+    let write_failed = || {
+        VibexError::storage(
+            "server_state_write_failed",
+            "the runtime state could not be written",
+        )
+    };
+    let commit_failed = || {
+        VibexError::storage(
+            "server_state_commit_failed",
+            "the runtime state could not be committed",
+        )
+    };
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err(write_failed());
+    };
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if file
+                        .set_permissions(fs::Permissions::from_mode(0o600))
+                        .is_err()
+                    {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(write_failed());
+                    }
+                }
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(write_failed()),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(write_failed());
+    };
+
+    let write_result = file.write_all(encoded).and_then(|()| file.sync_all());
+    drop(file);
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(write_failed());
+    }
+
+    if rename_server_state_replacing(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(commit_failed());
+    }
+
+    Ok(())
+}
+
 impl ServerStateGuard {
     fn install(config: &DesktopRuntimeConfig, port: u16) -> Result<Self, VibexError> {
         let pid = std::process::id();
@@ -72,28 +169,14 @@ impl ServerStateGuard {
                 "the runtime state directory could not be created",
             )
         })?;
-        let path = server_state_path(config);
-        let temporary = path.with_extension("json.tmp");
         let encoded = serde_json::to_vec(&state).map_err(|_| {
             VibexError::storage(
                 "server_state_encode_failed",
                 "the runtime state could not be encoded",
             )
         })?;
-        fs::write(&temporary, encoded).map_err(|_| {
-            VibexError::storage(
-                "server_state_write_failed",
-                "the runtime state could not be written",
-            )
-        })?;
-        #[cfg(windows)]
-        let _ = fs::remove_file(&path);
-        fs::rename(&temporary, &path).map_err(|_| {
-            VibexError::storage(
-                "server_state_commit_failed",
-                "the runtime state could not be committed",
-            )
-        })?;
+        let path = server_state_path(config);
+        write_server_state_atomic(&path, &encoded)?;
         Ok(Self { path, pid })
     }
 }
@@ -2378,5 +2461,121 @@ mod tests {
             .unwrap(),
             Command::Home(HomeCommand::EnsureGateway { json: true })
         ));
+    }
+
+    #[test]
+    fn server_state_guard_install_writes_atomically_with_private_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let home_dir = temp.path().join("home");
+        let config = DesktopRuntimeConfig::isolated_preview(home_dir.clone());
+        let state_path = server_state_path(&config);
+
+        {
+            let _guard = ServerStateGuard::install(&config, 8765).unwrap();
+            let raw = fs::read(&state_path).unwrap();
+            let parsed: ServerState = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(parsed.pid, std::process::id());
+            assert_eq!(parsed.port, 8765);
+            assert_eq!(parsed.version, VERSION);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "server-state.json must be owner-only 0600");
+            }
+
+            let leftovers: Vec<_> = fs::read_dir(&home_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "unexpected temp files left behind: {leftovers:?}"
+            );
+        }
+
+        assert!(
+            !state_path.exists(),
+            "dropping ServerStateGuard should clean up its own server-state.json"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_state_atomic_write_refuses_to_traverse_planted_tmp_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home_dir = temp.path().join("home");
+        fs::create_dir_all(&home_dir).unwrap();
+        let victim = temp.path().join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+
+        let state_path = home_dir.join(SERVER_STATE_FILE);
+        let pid = std::process::id();
+        let planted_tmp = home_dir.join(format!(".{SERVER_STATE_FILE}.tmp.{pid}.0"));
+        symlink(&victim, &planted_tmp).unwrap();
+
+        let counter = AtomicU64::new(0);
+        write_server_state_atomic_with_counter(&state_path, br#"{"ok":true}"#, &counter).unwrap();
+
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"untouched",
+            "planted .tmp symlink target must never be modified"
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), br#"{"ok":true}"#);
+        let mode = fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(
+            counter.load(Ordering::Relaxed) >= 2,
+            "create_new retry loop should have skipped the planted seq=0 symlink"
+        );
+
+        // If every retry slot is occupied by a symlink, fail cleanly without
+        // modifying any target or leaving new files behind.
+        let blocked_dir = temp.path().join("blocked");
+        fs::create_dir_all(&blocked_dir).unwrap();
+        for seq in 0..64u64 {
+            let slot = blocked_dir.join(format!(".{SERVER_STATE_FILE}.tmp.{pid}.{seq}"));
+            symlink(&victim, &slot).unwrap();
+        }
+        let blocked_state = blocked_dir.join(SERVER_STATE_FILE);
+        let err = write_server_state_atomic_with_counter(
+            &blocked_state,
+            br#"{"ok":false}"#,
+            &AtomicU64::new(0),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "server_state_write_failed");
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        assert!(!blocked_state.exists());
+    }
+
+    #[test]
+    fn server_state_guard_cleans_up_temp_file_when_rename_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let home_dir = temp.path().join("home");
+        let config = DesktopRuntimeConfig::isolated_preview(home_dir.clone());
+        let state_path = server_state_path(&config);
+        fs::create_dir_all(&state_path).unwrap();
+
+        let err = match ServerStateGuard::install(&config, 8765) {
+            Ok(_) => panic!("installing over a directory must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "server_state_commit_failed");
+
+        let leftovers: Vec<_> = fs::read_dir(&home_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "rename failure must clean up temporary sibling files: {leftovers:?}"
+        );
     }
 }

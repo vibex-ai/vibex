@@ -17,9 +17,10 @@
 //! in-turn background command, subagent, or tool call.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -2593,17 +2594,130 @@ fn read_antigravity_log_append(path: &Path, offset: &mut u64) -> Option<Vec<u8>>
     Some(buf)
 }
 
+static CAPTURE_FILE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static ONBOARDING_URL_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn rename_capture_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn write_private_capture_file_atomic(
+    dst_path: &Path,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    write_private_capture_file_atomic_with_counter(dst_path, contents, &CAPTURE_FILE_TMP_SEQ)
+}
+
+pub(crate) fn write_private_capture_file_atomic_with_counter(
+    dst_path: &Path,
+    contents: &[u8],
+    tmp_seq: &AtomicU64,
+) -> std::io::Result<()> {
+    let Some(parent) = dst_path.parent() else {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "capture file path has no parent directory",
+        ));
+    };
+    if !parent.is_dir() {
+        return Err(std::io::Error::new(
+            ErrorKind::NotFound,
+            "capture directory does not exist",
+        ));
+    }
+    let Some(file_name) = dst_path.file_name().and_then(|name| name.to_str()) else {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "capture file path has no valid file name",
+        ));
+    };
+    let tmp_stem = file_name.trim_start_matches('.');
+    let tmp_stem = if tmp_stem.is_empty() {
+        file_name
+    } else {
+        tmp_stem
+    };
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{tmp_stem}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(error);
+                    }
+                }
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "could not allocate unique temporary capture file",
+        ));
+    };
+
+    let write_result = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = rename_capture_file_replacing(&tmp_path, dst_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
+}
+
 fn write_captured_onboarding_url(capture_dir: &Path, url: &str) {
+    write_captured_onboarding_url_at_stamp(capture_dir, url, vibex_core::unix_timestamp_ms());
+}
+
+fn write_captured_onboarding_url_at_stamp(capture_dir: &Path, url: &str, stamp: i64) {
     if !capture_dir.is_dir() {
         return;
     }
     let pid = std::process::id();
-    let stamp = vibex_core::unix_timestamp_ms();
-    let tmp_path = capture_dir.join(format!(".agy_onboarding_{pid}_{stamp}.tmp"));
-    let dst_path = capture_dir.join(format!("agy_onboarding_{pid}_{stamp}.url"));
-    if std::fs::write(&tmp_path, format!("{url}\n")).is_ok() {
-        let _ = std::fs::rename(&tmp_path, &dst_path);
-    }
+    let seq = ONBOARDING_URL_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dst_path = capture_dir.join(format!("agy_onboarding_{pid}_{stamp}_{seq}.url"));
+    let payload = format!("{url}\n");
+    let _ = write_private_capture_file_atomic(&dst_path, payload.as_bytes());
 }
 
 fn validated_external_browser_url(url: &str) -> Option<&str> {
@@ -2718,8 +2832,8 @@ pub(crate) fn spawn_antigravity_1_5_32_onboarding_workaround(
     if let Some(dir) = capture_dir.as_ref()
         && dir.is_dir()
     {
-        let _ = std::fs::write(
-            dir.join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER),
+        let _ = write_private_capture_file_atomic(
+            &dir.join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER),
             b"1",
         );
     }
@@ -5127,6 +5241,145 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ECHILD),
             "expected ECHILD proving reaper thread already waited on child pid {pid}"
+        );
+    }
+
+    #[test]
+    fn captured_onboarding_urls_and_marker_are_distinct_and_private() {
+        let dir = TempDir::new().unwrap();
+        let stamp = 1_700_000_000_000i64;
+        let first_url = "http://127.0.0.1:57659/onboarding?state=first&useWebSocket=false";
+        let second_url = "http://127.0.0.1:57659/onboarding?state=second&useWebSocket=false";
+
+        write_captured_onboarding_url_at_stamp(dir.path(), first_url, stamp);
+        write_captured_onboarding_url_at_stamp(dir.path(), second_url, stamp);
+
+        let marker_path = dir
+            .path()
+            .join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER);
+        write_private_capture_file_atomic(&marker_path, b"1").unwrap();
+
+        let mut url_entries: Vec<(String, String)> = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp."),
+                "unexpected temporary file left in capture dir: {name}"
+            );
+            if name.starts_with("agy_onboarding_") && name.ends_with(".url") {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = std::fs::metadata(entry.path())
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o600, "captured OAuth URL {name} must be 0600");
+                }
+                let content = std::fs::read_to_string(entry.path())
+                    .unwrap()
+                    .trim()
+                    .to_string();
+                url_entries.push((name, content));
+            }
+        }
+
+        assert_eq!(
+            url_entries.len(),
+            2,
+            "same-millisecond onboarding captures must not collide: {url_entries:?}"
+        );
+        let urls: HashSet<&str> = url_entries.iter().map(|(_, url)| url.as_str()).collect();
+        assert!(urls.contains(first_url));
+        assert!(urls.contains(second_url));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let marker_mode = std::fs::metadata(&marker_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(marker_mode, 0o600, "onboarding marker must be 0600");
+        }
+        assert_eq!(std::fs::read(&marker_path).unwrap(), b"1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captured_file_atomic_write_refuses_symlink_traversal() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let temp = TempDir::new().unwrap();
+        let capture_dir = temp.path().join("capture");
+        std::fs::create_dir_all(&capture_dir).unwrap();
+        let victim = temp.path().join("victim.txt");
+        std::fs::write(&victim, b"secret-untouched").unwrap();
+
+        let dst_path = capture_dir.join("agy_onboarding_target.url");
+        let pid = std::process::id();
+        let planted_tmp = capture_dir.join(format!(".agy_onboarding_target.url.tmp.{pid}.0"));
+        symlink(&victim, &planted_tmp).unwrap();
+
+        let counter = AtomicU64::new(0);
+        write_private_capture_file_atomic_with_counter(
+            &dst_path,
+            b"https://accounts.google.com/o/oauth2/auth?state=abc\n",
+            &counter,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"secret-untouched");
+        assert_eq!(
+            std::fs::read_to_string(&dst_path).unwrap(),
+            "https://accounts.google.com/o/oauth2/auth?state=abc\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&dst_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(counter.load(Ordering::Relaxed) >= 2);
+
+        // Replacing a symlink at the destination path must swap the directory
+        // entry atomically without modifying the symlink target.
+        let victim2 = temp.path().join("victim2.txt");
+        std::fs::write(&victim2, b"still-untouched").unwrap();
+        let dst_link = capture_dir.join("agy_onboarding_link.url");
+        symlink(&victim2, &dst_link).unwrap();
+        write_private_capture_file_atomic(&dst_link, b"https://example.com/auth\n").unwrap();
+        assert_eq!(std::fs::read(&victim2).unwrap(), b"still-untouched");
+        assert!(
+            !std::fs::symlink_metadata(&dst_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::metadata(&dst_link).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn captured_file_atomic_write_cleans_up_temp_file_on_rename_error() {
+        let dir = TempDir::new().unwrap();
+        let blocked_dst = dir.path().join("agy_onboarding_blocked.url");
+        std::fs::create_dir_all(&blocked_dst).unwrap();
+
+        let err = write_private_capture_file_atomic(&blocked_dst, b"https://example.com/auth\n")
+            .unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::NotFound);
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "rename error must clean up temporary sibling files: {leftovers:?}"
         );
     }
 }

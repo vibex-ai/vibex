@@ -9,6 +9,9 @@
 // Usage: node scripts/release-body.test.mjs
 
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 import {
   buildReleaseBody,
@@ -16,7 +19,8 @@ import {
   parseGeneratedNotes,
   parseNotesSections,
   renderClosing,
-  renderDownloads
+  renderDownloads,
+  writeOutputAtomically
 } from "./release-body.mjs";
 
 const NOTES = [
@@ -276,5 +280,45 @@ assert.ok(
   nightlyBody.includes("https://github.com/vibex-ai/vibex/compare/aaaaaaaaaaaa...bbbbbbbbbbbb"),
   "nightly comparison link must point to the source repository"
 );
+
+// Atomic output staging creates/overwrites target files cleanly and removes its
+// sibling temp file when the final rename fails.
+const tmpBase = process.env.TMPDIR || join(homedir(), "tmp");
+mkdirSync(tmpBase, { recursive: true });
+const atomicSandbox = mkdtempSync(join(tmpBase, "vibex-release-body-"));
+try {
+  const nestedDir = join(atomicSandbox, "nested");
+  const targetPath = join(nestedDir, "release-body.md");
+
+  writeOutputAtomically(targetPath, "first-body\n");
+  assert.equal(readFileSync(targetPath, "utf8"), "first-body\n", "atomic output create failed");
+  assert.equal(
+    readdirSync(nestedDir).filter((name) => name.includes(".tmp.")).length,
+    0,
+    "atomic output create left temporary files behind"
+  );
+
+  writeOutputAtomically(targetPath, "second-body\n");
+  assert.equal(readFileSync(targetPath, "utf8"), "second-body\n", "atomic output overwrite failed");
+  assert.equal(
+    readdirSync(nestedDir).filter((name) => name.includes(".tmp.")).length,
+    0,
+    "atomic output overwrite left temporary files behind"
+  );
+
+  const occupiedTarget = join(nestedDir, "occupied-dir");
+  mkdirSync(occupiedTarget, { recursive: true });
+  assert.throws(
+    () => writeOutputAtomically(occupiedTarget, "should-fail\n"),
+    "renaming over an existing directory must fail"
+  );
+  assert.equal(
+    readdirSync(nestedDir).filter((name) => name.includes(".tmp.")).length,
+    0,
+    "failed atomic output rename must clean up temporary sibling files"
+  );
+} finally {
+  rmSync(atomicSandbox, { recursive: true, force: true });
+}
 
 console.log("release-body self-test passed");

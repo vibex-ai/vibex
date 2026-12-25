@@ -4732,11 +4732,10 @@ impl AuthBrowserOutputCapture {
         }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp_path = self.capture_dir.join(format!(".acp_{pid}_{seq}.tmp"));
         let dst_path = self.capture_dir.join(format!("acp_{pid}_{seq}.url"));
-        if std::fs::write(&tmp_path, format!("{url}\n")).is_ok() {
-            let _ = std::fs::rename(&tmp_path, &dst_path);
-        }
+        let payload = format!("{url}\n");
+        let _ =
+            crate::antigravity::write_private_capture_file_atomic(&dst_path, payload.as_bytes());
     }
 }
 
@@ -59443,6 +59442,50 @@ for line in sys.stdin:
         );
 
         let _ = std::fs::remove_dir_all(&capture_dir);
+    }
+
+    #[test]
+    fn auth_browser_output_capture_writes_0600_files_and_cleans_up_on_rename_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let capture = AuthBrowserOutputCapture::from_env_overlays(&[(
+            VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV.to_string(),
+            temp.path().to_string_lossy().into_owned(),
+        )])
+        .expect("capture should activate");
+
+        capture.write_captured_url(
+            "https://accounts.google.com/o/oauth2/v2/auth?state=s1&code_challenge=c1",
+        );
+        let pid = std::process::id();
+        let first_file = temp.path().join(format!("acp_{pid}_0.url"));
+        assert_eq!(
+            std::fs::read_to_string(&first_file).unwrap(),
+            "https://accounts.google.com/o/oauth2/v2/auth?state=s1&code_challenge=c1\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&first_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "captured acp URL file must be 0600");
+        }
+
+        // Occupy the next sequence destination with a directory so rename fails
+        // and verify no `.tmp.` files are leaked.
+        let blocked_dst = temp.path().join(format!("acp_{pid}_1.url"));
+        std::fs::create_dir_all(&blocked_dst).unwrap();
+        capture.write_captured_url(
+            "https://accounts.google.com/o/oauth2/v2/auth?state=s2&code_challenge=c2",
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "rename failure in AuthBrowserOutputCapture must clean up temp files: {leftovers:?}"
+        );
     }
 
     #[test]

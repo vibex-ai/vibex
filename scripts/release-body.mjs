@@ -49,10 +49,12 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
+  rmSync,
   statSync,
   writeFileSync
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -96,12 +98,46 @@ function fail(message) {
   throw new Error(message);
 }
 
+let atomicWriteCounter = 0;
+
+export function writeOutputAtomically(outputPath, content) {
+  const dir = dirname(outputPath);
+  const base = basename(outputPath);
+  mkdirSync(dir, { recursive: true });
+  let tmpPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = atomicWriteCounter++;
+    const candidate = join(dir, `.${base}.tmp.${process.pid}.${Date.now()}.${seq}`);
+    try {
+      writeFileSync(candidate, content, { encoding: "utf8", flag: "wx" });
+      tmpPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tmpPath) {
+    fail(`could not allocate unique temporary file for ${outputPath}`);
+  }
+  try {
+    renameSync(tmpPath, outputPath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
+
 function git(argumentsList, cwd = ROOT) {
   return execFileSync("git", argumentsList, {
     cwd,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "pipe"]
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 30_000
   }).trim();
 }
 
@@ -590,8 +626,7 @@ function main(argv) {
     return;
   }
   const output = resolve(ROOT, options.output);
-  mkdirSync(dirname(output), { recursive: true });
-  writeFileSync(output, body);
+  writeOutputAtomically(output, body);
   console.log(`release body written to ${options.output}`);
 }
 

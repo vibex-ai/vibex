@@ -1,10 +1,13 @@
 //! Codex ACP extension, fork and stable runtime-home contracts.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
+use tokio::process::Command;
 use vibex_core::{ProviderProfileId, VibexError, VibexResult, VibexSessionId};
 
 use crate::{
@@ -187,33 +190,103 @@ pub struct CodexAcpSmokeResult {
     pub started: bool,
 }
 
-pub async fn run_codex_agent_acp_smoke(prompt: Option<String>) -> VibexResult<CodexAcpSmokeResult> {
-    let workspace_path = crate::resolve_agent_smoke_workspace("codex-acp", "direct")?;
-    let command =
-        std::env::var("VIBEX_CODEX_ACP_COMMAND").unwrap_or_else(|_| "codex-acp".to_string());
-    let mut version_command = Command::new(&command);
-    version_command.arg("--version");
-    crate::process_environment::sanitize_inherited_appimage_environment(&mut version_command);
-    let output = version_command.output().map_err(|error| {
+const CODEX_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const CODEX_VERSION_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
+
+async fn read_bounded_probe_stdout(
+    mut stdout: tokio::process::ChildStdout,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    (&mut stdout)
+        .take(limit as u64)
+        .read_to_end(&mut captured)
+        .await?;
+    let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+    Ok(captured)
+}
+
+async fn probe_codex_acp_version(command: &str, timeout: Duration) -> VibexResult<Option<String>> {
+    let mut version_command = Command::new(command);
+    version_command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    crate::process_environment::sanitize_inherited_appimage_environment(
+        version_command.as_std_mut(),
+    );
+    let mut child =
+        crate::process_environment::spawn_acp_tokio_command(version_command).map_err(|error| {
+            VibexError::process(
+                "codex_acp_binary_missing",
+                "Codex ACP adapter was not found",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    let stdout = child.stdout.take();
+    let outcome = tokio::time::timeout(timeout, async {
+        let stdout_fut = async {
+            match stdout {
+                Some(stdout) => {
+                    read_bounded_probe_stdout(stdout, CODEX_VERSION_PROBE_MAX_STDOUT_BYTES).await
+                }
+                None => Ok(Vec::new()),
+            }
+        };
+        tokio::join!(child.wait(), stdout_fut)
+    })
+    .await;
+
+    let (status_result, stdout_result) = match outcome {
+        Ok(results) => results,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(VibexError::process(
+                "codex_acp_version_probe_failed",
+                "Codex ACP adapter version probe timed out",
+            )
+            .with_diagnostic("timeoutMs", timeout.as_millis().to_string()));
+        }
+    };
+
+    let status = status_result.map_err(|error| {
         VibexError::process(
-            "codex_acp_binary_missing",
-            "Codex ACP adapter was not found",
+            "codex_acp_version_probe_failed",
+            "Codex ACP adapter version probe failed",
         )
         .with_diagnostic("error", error.to_string())
     })?;
-    if !output.status.success() {
+    if !status.success() {
         return Err(VibexError::process(
             "codex_acp_version_probe_failed",
             "Codex ACP adapter version probe failed",
         ));
     }
+    let stdout_bytes = stdout_result.map_err(|error| {
+        VibexError::process(
+            "codex_acp_version_probe_failed",
+            "Codex ACP adapter version probe failed",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    Ok(String::from_utf8(stdout_bytes)
+        .ok()
+        .map(|value| bounded(value, 512)))
+}
+
+pub async fn run_codex_agent_acp_smoke(prompt: Option<String>) -> VibexResult<CodexAcpSmokeResult> {
+    let workspace_path = crate::resolve_agent_smoke_workspace("codex-acp", "direct")?;
+    let command =
+        std::env::var("VIBEX_CODEX_ACP_COMMAND").unwrap_or_else(|_| "codex-acp".to_string());
+    let version_output = probe_codex_acp_version(&command, CODEX_VERSION_PROBE_TIMEOUT).await?;
     Ok(CodexAcpSmokeResult {
         command,
         workspace_path,
         prompt: prompt.unwrap_or_else(|| "Reply with a Codex ACP smoke marker.".to_string()),
-        version_output: String::from_utf8(output.stdout)
-            .ok()
-            .map(|value| bounded(value, 512)),
+        version_output,
         started: true,
     })
 }
@@ -374,6 +447,80 @@ mod tests {
                 assert!(patch.text.contains("+after"), "{}", patch.text);
             }
             other => panic!("expected file operation, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_version_probe_reports_missing_binary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("does-not-exist-codex-acp");
+        let err = probe_codex_acp_version(missing.to_str().unwrap(), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "codex_acp_binary_missing");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_version_probe_handles_success_failure_and_timeout() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Instant;
+
+        fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // Successful `--version` probe.
+        let ok_script = write_script(
+            dir.path(),
+            "codex-ok.sh",
+            "#!/bin/sh\nif [ \"$1\" != \"--version\" ]; then exit 2; fi\nprintf 'codex-acp 1.2.3\\n'\n",
+        );
+        let version = probe_codex_acp_version(ok_script.to_str().unwrap(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(version.as_deref(), Some("codex-acp 1.2.3"));
+
+        // Non-zero exit status fails with `codex_acp_version_probe_failed`.
+        let fail_script = write_script(dir.path(), "codex-fail.sh", "#!/bin/sh\nexit 1\n");
+        let fail_err =
+            probe_codex_acp_version(fail_script.to_str().unwrap(), Duration::from_secs(5))
+                .await
+                .unwrap_err();
+        assert_eq!(fail_err.code, "codex_acp_version_probe_failed");
+
+        // Hanging probe times out quickly and kills/reaps the child.
+        let pid_file = dir.path().join("hang.pid");
+        let hang_script = write_script(
+            dir.path(),
+            "codex-hang.sh",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let started = Instant::now();
+        let timeout_err =
+            probe_codex_acp_version(hang_script.to_str().unwrap(), Duration::from_millis(250))
+                .await
+                .unwrap_err();
+        assert_eq!(timeout_err.code, "codex_acp_version_probe_failed");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hanging version probe should time out promptly, elapsed={:?}",
+            started.elapsed()
+        );
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>()
+        {
+            // SAFETY: signal 0 only checks process existence.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!alive, "timed-out probe child pid {pid} must be killed");
         }
     }
 }

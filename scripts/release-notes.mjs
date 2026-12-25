@@ -22,8 +22,8 @@
 //   node scripts/release-notes.mjs --version 0.2.0 --check
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -44,13 +44,47 @@ function fail(message) {
   throw new Error(message);
 }
 
+let atomicWriteCounter = 0;
+
+function writeFileAtomically(filePath, content) {
+  const dir = dirname(filePath);
+  const base = basename(filePath);
+  mkdirSync(dir, { recursive: true });
+  let tmpPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = atomicWriteCounter++;
+    const candidate = join(dir, `.${base}.tmp.${process.pid}.${Date.now()}.${seq}`);
+    try {
+      writeFileSync(candidate, content, { encoding: "utf8", flag: "wx" });
+      tmpPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tmpPath) {
+    fail(`could not allocate unique temporary file for ${filePath}`);
+  }
+  try {
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
+
 function git(argumentsList, fallback) {
   try {
     return execFileSync("git", argumentsList, {
       cwd: ROOT,
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"]
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 30_000
     }).trim();
   } catch {
     if (fallback !== undefined) return fallback;
@@ -158,7 +192,13 @@ function openPullRequests(from) {
         "--jq",
         `.[] | select(.mergedAt >= "${since}") | "\\(.number)\t\\(.title)\t\\(.author.login)"`
       ],
-      { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024 }
+      {
+        cwd: ROOT,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: 30_000
+      }
     ).trim();
     return output === "" ? [] : output.split("\n");
   } catch {
@@ -267,8 +307,7 @@ function scaffold(version, brief) {
   // subjects and internal paths, and an HTML comment would smuggle it into the
   // published page. It is written beside the notes under `target/` instead.
   const contextPath = resolve(ROOT, "target", "release-notes", `context-v${version}.md`);
-  mkdirSync(dirname(contextPath), { recursive: true });
-  writeFileSync(contextPath, `${brief}\n`);
+  writeFileAtomically(contextPath, `${brief}\n`);
 
   const document = [
     `# Vibex v${version} Release Notes`,
@@ -291,7 +330,14 @@ function scaffold(version, brief) {
     ""
   ].join("\n");
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, document);
+  try {
+    writeFileSync(path, document, { encoding: "utf8", flag: "wx" });
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "EEXIST") {
+      fail(`${path} already exists; edit it instead of regenerating it`);
+    }
+    throw error;
+  }
   return { path, contextPath };
 }
 
@@ -333,8 +379,7 @@ function main(argv) {
 
   if (options.context) {
     const path = resolve(ROOT, options.context);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${brief}\n`);
+    writeFileAtomically(path, `${brief}\n`);
     console.log(`release brief written to ${options.context}`);
     return;
   }
