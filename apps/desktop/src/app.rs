@@ -20381,6 +20381,7 @@ impl VibexWorkbench {
         }
 
         self.child_agent_panel_active = false;
+        self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
         self.computer_panel_active = true;
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
@@ -20863,6 +20864,7 @@ impl VibexWorkbench {
 
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
+        self.plugin_slots.deactivate_right_rail(cx);
         self.phone_panel_active = true;
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
@@ -77326,6 +77328,7 @@ impl VibexWorkbench {
         }
         self.child_agent_panel_active = true;
         self.computer_panel_active = false;
+        self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
@@ -77434,6 +77437,7 @@ impl VibexWorkbench {
             && !self.child_agent_panel_active
             && !self.computer_panel_active
             && !self.phone_panel_active
+            && self.plugin_slots.active_right_rail.is_none()
             && current_mode == mode
         {
             self.close_right_rail(cx);
@@ -77652,6 +77656,7 @@ impl VibexWorkbench {
                         && !self.child_agent_panel_active
                         && !self.computer_panel_active
                         && !self.phone_panel_active
+                        && self.plugin_slots.active_right_rail.is_none()
                         && active_mode == RightRailMode::Files,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -77669,6 +77674,7 @@ impl VibexWorkbench {
                             && !self.child_agent_panel_active
                             && !self.computer_panel_active
                             && !self.phone_panel_active
+                            && self.plugin_slots.active_right_rail.is_none()
                             && active_mode == RightRailMode::Git,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {

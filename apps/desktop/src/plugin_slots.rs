@@ -2044,7 +2044,11 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn close_plugin_slot(&mut self, key: &PluginSlotKey, cx: &mut Context<Self>) {
+        let was_active_right_rail = self.plugin_slots.active_right_rail.as_ref() == Some(key);
         self.plugin_slots.dispose_slot_mount(key, cx);
+        if was_active_right_rail {
+            self.set_right_rail_panel_visible(false, cx);
+        }
         cx.notify();
     }
 
