@@ -822,15 +822,14 @@ pub use vibex_use::{
     VIBEX_USE_ROOT_EXECUTION_BUDGET, VIBEX_USE_SERVER_NAME, VIBEX_USE_SUMMARY_CHARS,
     VIBEX_USE_TITLE_CHARS, VIBEX_USE_WIRE_SERVER_ID, VibexUseActor, VibexUseBudgetPolicy,
     VibexUseBudgetPreset, VibexUseBudgetSettings, VibexUseCapabilitySnapshot, VibexUseDelivery,
-    VibexUseGroupSummary, VibexUseMention, VibexUseMentionKind, VibexUseOperation,
-    VibexUseOperationResource, VibexUseOperationState, VibexUsePresentationCapability, VibexUseRef,
-    VibexUseResourceKind, VibexUseRuntimeOption, VibexUseScope, VibexUseSendDelivery,
-    VibexUseDynamicToolFuture, VibexUseSessionSummary, VibexUseTool, VibexUseToolDefinition,
-    VibexUseToolFuture,
-    VibexUseToolHost, VibexUseUnavailableReason, VibexUseWorkspaceOption, WaitOutcome,
-    WaitResponse, bounded_chars, codes as vibex_use_codes, fence_untrusted_approval, optional_bool,
-    optional_string, parse_optional_ref, parse_ref, required_string, vibex_use_route_note,
-    vibex_use_tool_definitions,
+    VibexUseDynamicToolFuture, VibexUseGroupSummary, VibexUseMention, VibexUseMentionKind,
+    VibexUseOperation, VibexUseOperationResource, VibexUseOperationState,
+    VibexUsePresentationCapability, VibexUseRef, VibexUseResourceKind, VibexUseRuntimeOption,
+    VibexUseScope, VibexUseSendDelivery, VibexUseSessionSummary, VibexUseTool,
+    VibexUseToolDefinition, VibexUseToolFuture, VibexUseToolHost, VibexUseUnavailableReason,
+    VibexUseWorkspaceOption, WaitOutcome, WaitResponse, bounded_chars, codes as vibex_use_codes,
+    fence_untrusted_approval, optional_bool, optional_string, parse_optional_ref, parse_ref,
+    required_string, vibex_use_route_note, vibex_use_tool_definitions,
 };
 pub use workbench::{WorkbenchPanel, WorkbenchTabKind};
 pub use workspace::{

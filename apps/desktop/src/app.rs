@@ -20305,7 +20305,11 @@ impl VibexWorkbench {
         let workspace_source_session = bot_active_session
             .as_ref()
             .and_then(|(_, reg)| *reg)
-            .or_else(|| (!on_new_session_home).then(|| self.selected_session()).flatten());
+            .or_else(|| {
+                (!on_new_session_home)
+                    .then(|| self.selected_session())
+                    .flatten()
+            });
 
         let active_workspace = if on_new_session_home {
             self.new_session_target_workspace().map(|ws| {
@@ -53410,8 +53414,8 @@ impl VibexWorkbench {
             }
             self.right_rail_overlay_open = !self.last_visibility.right_rail_docked
                 && self.ui_state.workbench.right_rail_visible;
-            self.preview_overlay_open = !self.last_visibility.preview_docked
-                && self.ui_state.workbench.preview_visible;
+            self.preview_overlay_open =
+                !self.last_visibility.preview_docked && self.ui_state.workbench.preview_visible;
         }
         if let (Some(backend), Some(session)) = (
             self.backend.clone(),
@@ -65862,12 +65866,7 @@ impl VibexWorkbench {
 
     fn preview_terminal_target(
         &self,
-    ) -> Option<(
-        vibex_core::WorkspaceId,
-        String,
-        WorkspaceMode,
-        ProjectId,
-    )> {
+    ) -> Option<(vibex_core::WorkspaceId, String, WorkspaceMode, ProjectId)> {
         if self.new_session_open {
             return self.new_session_target_workspace().map(|workspace| {
                 (
@@ -76664,9 +76663,9 @@ impl VibexWorkbench {
         _cx: &Context<Self>,
     ) -> WorkbenchAutoCollapseState {
         let preview_fullscreen = self.preview_fullscreen_active;
-        let agent_workbench_active =
-            !(self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode)
-                && self.ui_state.workbench.active_tab == "agent";
+        let agent_workbench_active = !(self.ui_state.bot_sidebar.enabled
+            && self.bot_shell.bot_mode)
+            && self.ui_state.workbench.active_tab == "agent";
         let management_open = self.ui_state.workbench.active_tab == "management";
         let usage_open = self.ui_state.workbench.active_tab == "usage";
         let forge_open = self.ui_state.workbench.active_tab == "forge";
@@ -78328,22 +78327,18 @@ impl VibexWorkbench {
                                 })
                                 .into_any_element()
                         }
-                        RightRailActivity::ChildAgents => {
-                            right_rail_activity_button(
-                                "activity-child-agents",
-                                Icon::new(IconName::Bot),
-                            )
-                            .tooltip(locale::text(
-                                "Child Agent timelines",
-                                "子 Agent 时间线",
-                                "子 Agent 時間線",
-                            ))
-                            .selected(panel_open && self.child_agent_panel_active)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.toggle_child_agent_panel(cx)),
-                            )
-                            .into_any_element()
-                        }
+                        RightRailActivity::ChildAgents => right_rail_activity_button(
+                            "activity-child-agents",
+                            Icon::new(IconName::Bot),
+                        )
+                        .tooltip(locale::text(
+                            "Child Agent timelines",
+                            "子 Agent 时间线",
+                            "子 Agent 時間線",
+                        ))
+                        .selected(panel_open && self.child_agent_panel_active)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_child_agent_panel(cx)))
+                        .into_any_element(),
                         RightRailActivity::SideChat => {
                             let menu_entity = cx.weak_entity();
                             let delete_side_chat_id = side_chat_session_id.clone();
@@ -78360,9 +78355,11 @@ impl VibexWorkbench {
                                         locale::text("Side Chat", "侧聊", "側聊")
                                     })
                                     .selected(side_chat_active)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_side_chat_for_selected(window, cx)
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.toggle_side_chat_for_selected(window, cx)
+                                        },
+                                    )),
                                 )
                                 .context_menu(move |menu, _, _| {
                                     let toggle_entity = menu_entity.clone();
@@ -124431,9 +124428,8 @@ impl VibexWorkbench {
         );
         let preview_fullscreen = placement.fullscreen;
         let preview_docked = placement.docked;
-        let right_rail_docked = visibility.right_rail_docked
-            && self.right_rail_panel_open()
-            && agent_open;
+        let right_rail_docked =
+            visibility.right_rail_docked && self.right_rail_panel_open() && agent_open;
         let sidebar_width = self.sidebar_panel_width(visibility);
         let preview_width = self.preview_panel_width(visibility);
         let right_rail_width = self.right_rail_panel_width(visibility);
@@ -154539,7 +154535,10 @@ mod tests {
         );
 
         let initial = resolved_right_rail_bar_order(&[], &[todo.clone(), focus.clone()]);
-        assert_eq!(initial.last(), Some(&RightRailBarItem::Plugin(focus.clone())));
+        assert_eq!(
+            initial.last(),
+            Some(&RightRailBarItem::Plugin(focus.clone()))
+        );
 
         // Dragging a plugin before Files places it between Editor and Files.
         let moved_ids = reordered_right_rail_bar_ids(
@@ -158624,7 +158623,9 @@ mod tests {
         assert!(activity_bar.contains("let child_agents_available = !self.new_session_open"));
         assert!(activity_bar.contains("let side_chat_session_id = (!self.new_session_open)"));
         assert!(activity_bar.contains("let computer_available = !self.new_session_open"));
-        assert!(activity_bar.contains("!self.new_session_open && self.selected_session_phone_device_id().is_some()"));
+        assert!(activity_bar.contains(
+            "!self.new_session_open && self.selected_session_phone_device_id().is_some()"
+        ));
 
         let new_session_panel = source
             .split_once("    fn render_new_session_panel(")

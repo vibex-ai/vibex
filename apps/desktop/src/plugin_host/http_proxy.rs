@@ -130,8 +130,9 @@ pub async fn execute_plugin_http_request(
         .unwrap_or("GET")
         .trim()
         .to_ascii_uppercase();
-    let method = Method::from_bytes(method_str.as_bytes())
-        .map_err(|_| format!("validation/invalid_method: unsupported HTTP method `{method_str}`"))?;
+    let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| {
+        format!("validation/invalid_method: unsupported HTTP method `{method_str}`")
+    })?;
 
     if !is_http_request_allowed(grants, host, &method_str, parsed.path()) {
         return Err(format!(

@@ -298,7 +298,10 @@ pub async fn run_plugin_oauth_connect(
         let basic = BASE64_STANDARD.encode(format!("{client_id}:{secret}"));
         request = request.header(reqwest::header::AUTHORIZATION, format!("Basic {basic}"));
         let mut body = serde_json::Map::new();
-        body.insert("grant_type".to_owned(), Value::String("authorization_code".to_owned()));
+        body.insert(
+            "grant_type".to_owned(),
+            Value::String("authorization_code".to_owned()),
+        );
         body.insert("code".to_owned(), Value::String(code));
         body.insert("redirect_uri".to_owned(), Value::String(redirect_uri));
         if let Some(verifier) = &pkce_verifier {
@@ -392,13 +395,23 @@ fn resolve_client_id(
     plugin_id: &PluginId,
     oauth: &PluginOAuthContribution,
 ) -> Result<String, String> {
-    if let Some(key) = oauth.client_id_setting.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(val) = service.resolve_plugin_template_string(plugin_id, &format!("${{setting:{key}}}"))
+    if let Some(key) = oauth
+        .client_id_setting
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(val) =
+            service.resolve_plugin_template_string(plugin_id, &format!("${{setting:{key}}}"))
         && !val.trim().is_empty()
     {
         return Ok(val.trim().to_owned());
     }
-    if let Some(default_id) = oauth.default_client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(default_id) = oauth
+        .default_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return Ok(default_id.to_owned());
     }
     Err(format!(
@@ -408,8 +421,19 @@ fn resolve_client_id(
 }
 
 fn extract_oauth_account_label(json: &Value) -> Option<String> {
-    for key in ["workspace_name", "team_name", "account_name", "email", "login"] {
-        if let Some(s) = json.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+    for key in [
+        "workspace_name",
+        "team_name",
+        "account_name",
+        "email",
+        "login",
+    ] {
+        if let Some(s) = json
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(s.to_owned());
         }
     }

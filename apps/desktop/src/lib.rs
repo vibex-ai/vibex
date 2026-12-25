@@ -82,8 +82,7 @@ pub const DEFAULT_HEIGHT: u32 = 780;
 pub const MIN_WIDTH: u32 = 360;
 pub const MIN_HEIGHT: u32 = 620;
 
-static SAFE_MODE_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static SAFE_MODE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Enables emergency safe mode (`--safe-mode` / `VIBEX_SAFE_MODE=1`), which
 /// skips loading third-party plugin themes, visual effects, `nsh(js)` views,

@@ -497,7 +497,10 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .get("path")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            if let Some(rel) = requested_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            if let Some(rel) = requested_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 && !vibex_core::is_safe_plugin_relative_path(rel)
             {
                 call.reject("permission/plugin_capability_denied: unsafe workspace relative path");
@@ -743,12 +746,9 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
             let active_ws = active_workspace_snapshot(ctx);
             let is_local_authority = ctx.home_dir.is_some() || ctx.backend.is_none();
             if let Some(ws) = &active_ws {
-                if let Err((code, message)) = validate_workspace_relative_path(
-                    is_local_authority,
-                    true,
-                    Some(ws),
-                    &rel_path,
-                ) {
+                if let Err((code, message)) =
+                    validate_workspace_relative_path(is_local_authority, true, Some(ws), &rel_path)
+                {
                     call.reject(format!("{code}: {message}"));
                     return;
                 }
@@ -1109,7 +1109,11 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 call.reject("validation/missing_call_id: `callId` string is required");
                 return;
             };
-            let ok = call.data().get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let ok = call
+                .data()
+                .get("ok")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let outcome = if ok {
                 Ok(call.data().get("result").cloned().unwrap_or(Value::Null))
             } else {
@@ -1281,7 +1285,9 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .filter(|s| !s.is_empty())
                 .map(|s| s.chars().take(80).collect::<String>())
             else {
-                call.reject("validation/missing_command_title: non-empty `title` string is required");
+                call.reject(
+                    "validation/missing_command_title: non-empty `title` string is required",
+                );
                 return;
             };
             ctx.emit_ui_action(PluginUiHostAction::RegisterCommand {
@@ -1575,7 +1581,8 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 );
                 return;
             };
-            let (Some(home), Some(handle)) = (ctx.home_dir.clone(), ctx.tokio_handle.clone()) else {
+            let (Some(home), Some(handle)) = (ctx.home_dir.clone(), ctx.tokio_handle.clone())
+            else {
                 call.reject("capability/runtime_unavailable: local OAuth host is unavailable");
                 return;
             };

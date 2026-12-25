@@ -17949,66 +17949,66 @@ impl CodeWorkbench {
                                     );
                                 }
                                 menu.item(
-                                        PopupMenuItem::new(locale::text(
-                                            "New terminal",
-                                            "新建终端",
-                                            "新增終端",
-                                        ))
-                                        .icon(IconName::SquareTerminal)
-                                        .disabled(!terminal_available)
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                let _ = terminal_entity.update(cx, |this, cx| {
-                                                    this.request_new_preview_terminal(
-                                                        window.window_handle(),
-                                                        Some(terminal_pane_id.clone()),
-                                                        None,
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        ),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "New browser",
-                                            "新建浏览器",
-                                            "新增瀏覽器",
-                                        ))
-                                        .icon(IconName::Globe)
-                                        .disabled(!browser_available)
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                let _ = browser_entity.update(cx, |this, cx| {
-                                                    this.open_browser_new_tab(
-                                                        Some(browser_pane_id.clone()),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        ),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "Open file",
-                                            "打开文件",
-                                            "開啟檔案",
-                                        ))
-                                        .icon(IconName::File)
-                                        .disabled(!file_browser_available)
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                let _ = file_entity.update(cx, |this, cx| {
-                                                    this.open_preview_file_picker(
-                                                        Some(file_pane_id.clone()),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        ),
-                                    )
+                                    PopupMenuItem::new(locale::text(
+                                        "New terminal",
+                                        "新建终端",
+                                        "新增終端",
+                                    ))
+                                    .icon(IconName::SquareTerminal)
+                                    .disabled(!terminal_available)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = terminal_entity.update(cx, |this, cx| {
+                                                this.request_new_preview_terminal(
+                                                    window.window_handle(),
+                                                    Some(terminal_pane_id.clone()),
+                                                    None,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(locale::text(
+                                        "New browser",
+                                        "新建浏览器",
+                                        "新增瀏覽器",
+                                    ))
+                                    .icon(IconName::Globe)
+                                    .disabled(!browser_available)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = browser_entity.update(cx, |this, cx| {
+                                                this.open_browser_new_tab(
+                                                    Some(browser_pane_id.clone()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(locale::text(
+                                        "Open file",
+                                        "打开文件",
+                                        "開啟檔案",
+                                    ))
+                                    .icon(IconName::File)
+                                    .disabled(!file_browser_available)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = file_entity.update(cx, |this, cx| {
+                                                this.open_preview_file_picker(
+                                                    Some(file_pane_id.clone()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ),
+                                )
                             }),
                     )
                     // The strip's own actions stay pinned to its end, so the

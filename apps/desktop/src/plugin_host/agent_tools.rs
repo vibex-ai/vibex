@@ -197,7 +197,9 @@ impl PluginAgentToolBridge {
             .cloned();
 
         if let Some(channel) = live_channel
-            && channel.send("agent.tool.invoke", invoke_payload.clone()).is_ok()
+            && channel
+                .send("agent.tool.invoke", invoke_payload.clone())
+                .is_ok()
         {
             match tokio::time::timeout(AGENT_TOOL_CALL_TIMEOUT, rx).await {
                 Ok(Ok(Ok(val))) => return Ok(Some(val)),
@@ -221,7 +223,12 @@ impl PluginAgentToolBridge {
         // work even before the user opens the plugin's UI panel!
         self.pending.remove(&call_id);
         let outcome = self
-            .invoke_via_headless_worker(&target.plugin_id, &target.raw_tool_name, &target.tool_name, arguments)
+            .invoke_via_headless_worker(
+                &target.plugin_id,
+                &target.raw_tool_name,
+                &target.tool_name,
+                arguments,
+            )
             .await?;
         Ok(Some(outcome))
     }
@@ -246,11 +253,9 @@ impl PluginAgentToolBridge {
         };
         let svc = PluginConfigService::new(&home, home.join("vibex.db"));
         let installed_list = svc.list_installed_plugins()?;
-        let Some(plugin) = installed_list
-            .plugins
-            .into_iter()
-            .find(|p| p.plugin_id == *plugin_id && p.lifecycle_state == PluginLifecycleState::Enabled)
-        else {
+        let Some(plugin) = installed_list.plugins.into_iter().find(|p| {
+            p.plugin_id == *plugin_id && p.lifecycle_state == PluginLifecycleState::Enabled
+        }) else {
             return Err(VibexError::validation(
                 "plugin_not_enabled",
                 format!("plugin `{plugin_id}` is not enabled"),
@@ -259,9 +264,7 @@ impl PluginAgentToolBridge {
         let Some(primary_view) = plugin.manifest.contributes.views.first() else {
             return Err(VibexError::validation(
                 "plugin_tool_no_entry",
-                format!(
-                    "plugin `{plugin_id}` declares agentTools without a JS view entry bundle"
-                ),
+                format!("plugin `{plugin_id}` declares agentTools without a JS view entry bundle"),
             ));
         };
         let Some(install_dir) = svc.resolve_plugin_install_dir(plugin_id)? else {
@@ -275,7 +278,10 @@ impl PluginAgentToolBridge {
         let bundle_bytes = fs::read(&entry_path).map_err(|err| {
             VibexError::storage(
                 "plugin_bundle_read_failed",
-                format!("failed to read plugin bundle `{}`: {err}", primary_view.entry),
+                format!(
+                    "failed to read plugin bundle `{}`: {err}",
+                    primary_view.entry
+                ),
             )
         })?;
 
@@ -305,7 +311,11 @@ impl PluginAgentToolBridge {
 
         let host_channel = HostChannel::new();
         let kv_store = Arc::new(PluginKvStore::open(Some(&home), plugin_id));
-        let backend = self.backend.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let backend = self
+            .backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let tokio_handle = self
             .tokio_handle
             .read()
@@ -346,15 +356,14 @@ impl PluginAgentToolBridge {
             host: host_channel.clone(),
             ..EngineConfig::new(bundle)
         };
-        let _engine = Engine::start(config, || ApproxTextEngine, HeadlessNullSink).map_err(
-            |err| {
+        let _engine =
+            Engine::start(config, || ApproxTextEngine, HeadlessNullSink).map_err(|err| {
                 self.pending.remove(&call_id);
                 VibexError::process(
                     "plugin_headless_worker_failed",
                     format!("failed to start sandboxed plugin worker: {err}"),
                 )
-            },
-        )?;
+            })?;
 
         // Give QuickJS module top-level `host.on("agent.tool.invoke", ...)` a
         // brief settle window before dispatching the call.
@@ -417,7 +426,11 @@ impl PluginAgentToolRuntime for PluginAgentToolBridge {
     ) -> VibexUseDynamicToolFuture<'a> {
         // Clone lightweight Arc-backed state via a thin wrapper because
         // `invoke_exposed_tool` needs owned `'static`-free borrowing cleanly.
-        let home_dir = self.home_dir.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let home_dir = self
+            .home_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let shared = self.shared.clone();
         let diagnostics = self.diagnostics.clone();
         let policy_ceiling = self.policy_ceiling.clone();
@@ -427,7 +440,11 @@ impl PluginAgentToolRuntime for PluginAgentToolBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let backend = self.backend.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let backend = self
+            .backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let tokio_handle = self
             .tokio_handle
             .read()

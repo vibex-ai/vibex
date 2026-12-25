@@ -17,9 +17,9 @@ use sha2::{Digest, Sha256};
 use tar::Archive;
 use vibex_core::{
     CURRENT_NSH_RUNTIME_VERSION, InstalledPlugin, McpServer, McpServerEnvEntry,
-    McpServerHeaderEntry, McpServerId, McpServerScopeKind, McpServerStatus,
-    McpServerTransportKind, PLUGIN_IDLE_SUGGESTION_MS, PLUGIN_MAX_EXTRACTED_BYTES,
-    PLUGIN_MAX_FILES, PLUGIN_MAX_SINGLE_FILE_BYTES, PLUGIN_MAX_THEME_EXTRACTED_BYTES,
+    McpServerHeaderEntry, McpServerId, McpServerScopeKind, McpServerStatus, McpServerTransportKind,
+    PLUGIN_IDLE_SUGGESTION_MS, PLUGIN_MAX_EXTRACTED_BYTES, PLUGIN_MAX_FILES,
+    PLUGIN_MAX_SINGLE_FILE_BYTES, PLUGIN_MAX_THEME_EXTRACTED_BYTES,
     PLUGIN_THEME_ALLOWED_ICON_SLOTS, PLUGIN_THEME_MAX_DECORATIONS, PluginActionKind,
     PluginActionStatus, PluginAdvisory, PluginAutoUpdatePolicy, PluginAutoUpdateRequest,
     PluginBatchIdsRequest, PluginBatchResult, PluginCategory, PluginCheckFinding,
@@ -1652,10 +1652,7 @@ pub(crate) fn ensure_vibex_compatible(manifest: &PluginManifest) -> VibexResult<
             format!(
                 "plugin `{}` requires nsh runtime {} (current host embeds {})",
                 manifest.id,
-                manifest
-                    .nsh_runtime_version
-                    .as_deref()
-                    .unwrap_or("unknown"),
+                manifest.nsh_runtime_version.as_deref().unwrap_or("unknown"),
                 CURRENT_NSH_RUNTIME_VERSION
             ),
         ));
