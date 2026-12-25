@@ -400,17 +400,32 @@ impl ComputerEngine for VirtualDesktopEngine {
     }
 }
 
+#[allow(dead_code)]
+fn bmp_layout(width: u32, height: u32) -> (usize, usize, usize, u32, u32) {
+    let row_stride = ((width as usize).saturating_mul(3).saturating_add(3)) & !3;
+    let pixel_bytes = row_stride.saturating_mul(height as usize);
+    let file_size = 54usize.saturating_add(pixel_bytes);
+    let file_size_u32 = u32::try_from(file_size).unwrap_or(u32::MAX);
+    let pixel_bytes_u32 = u32::try_from(pixel_bytes).unwrap_or(u32::MAX);
+    (
+        row_stride,
+        pixel_bytes,
+        file_size,
+        file_size_u32,
+        pixel_bytes_u32,
+    )
+}
+
 /// Encodes bottom-up 24-bit BGR pixel rows (each row padded to a 4-byte
 /// stride) into an uncompressed Windows BMP container (`image/bmp`).
 #[allow(dead_code)]
 pub(crate) fn encode_bgr24_bmp(width: u32, height: u32, padded_bgr_rows: &[u8]) -> Vec<u8> {
-    let row_stride = ((width * 3) + 3) & !3;
-    let pixel_bytes = (row_stride as usize) * (height as usize);
-    let file_size = 54usize + pixel_bytes;
+    let (_row_stride, pixel_bytes, file_size, file_size_u32, pixel_bytes_u32) =
+        bmp_layout(width, height);
     let mut out = Vec::with_capacity(file_size);
     // BITMAPFILEHEADER (14 bytes)
     out.extend_from_slice(b"BM");
-    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&file_size_u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&54u32.to_le_bytes());
@@ -421,7 +436,7 @@ pub(crate) fn encode_bgr24_bmp(width: u32, height: u32, padded_bgr_rows: &[u8]) 
     out.extend_from_slice(&1u16.to_le_bytes()); // planes
     out.extend_from_slice(&24u16.to_le_bytes()); // bpp
     out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&pixel_bytes_u32.to_le_bytes());
     out.extend_from_slice(&2835i32.to_le_bytes()); // ~72 DPI
     out.extend_from_slice(&2835i32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
@@ -442,6 +457,7 @@ mod linux_impl {
 
     const DISPLAY_START: u32 = 89;
     const DISPLAY_END: u32 = 120;
+    const MAX_XVFB_BIND_ATTEMPTS: usize = 4;
     const LIGHTWEIGHT_WMS: &[&str] = &[
         "openbox",
         "fluxbox",
@@ -451,24 +467,15 @@ mod linux_impl {
         "matchbox-window-manager",
     ];
 
-    pub(super) fn start(state_dir: &Path) -> Result<Option<VirtualDesktop>, String> {
-        let Some(xvfb_path) = lookup_on_path("Xvfb") else {
-            return Ok(None);
-        };
-        let Some(display_num) = pick_free_display(DISPLAY_START, DISPLAY_END) else {
-            return Err("no free X11 display number found for Xvfb".to_string());
-        };
-        std::fs::create_dir_all(state_dir)
-            .map_err(|error| format!("failed to prepare virtual desktop directory: {error}"))?;
-        let display = format!(":{display_num}");
-        let screen = format!("{VIRTUAL_DESKTOP_WIDTH}x{VIRTUAL_DESKTOP_HEIGHT}x24");
-        let mut xvfb_command = Command::new(&xvfb_path);
+    pub(super) fn build_xvfb_command(xvfb_path: &Path, display: &str, screen: &str) -> Command {
+        let mut xvfb_command = Command::new(xvfb_path);
+        vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut xvfb_command);
         xvfb_command
             .args([
-                display.as_str(),
+                display,
                 "-screen",
                 "0",
-                screen.as_str(),
+                screen,
                 "-ac",
                 "+extension",
                 "GLX",
@@ -478,50 +485,129 @@ mod linux_impl {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut xvfb = vibex_core::process_environment::spawn_std_command_with_parent_death_signal(
-            xvfb_command,
-        )
-        .map_err(|error| format!("failed to start Xvfb on {display}: {error}"))?;
+        xvfb_command
+    }
 
-        let x11_socket = PathBuf::from(format!("/tmp/.X11-unix/X{display_num}"));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !x11_socket.exists() {
-            if let Ok(Some(status)) = xvfb.try_wait() {
-                return Err(format!("Xvfb exited early on {display} ({status})"));
+    pub(super) fn build_xsetroot_command(xsetroot_path: &Path, display: &str) -> Command {
+        let mut xsetroot_command = Command::new(xsetroot_path);
+        vibex_core::process_environment::sanitize_inherited_appimage_environment(
+            &mut xsetroot_command,
+        );
+        xsetroot_command
+            .args(["-solid", "#18181b"])
+            .env("DISPLAY", display)
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        xsetroot_command
+    }
+
+    pub(super) fn build_wm_command(wm_path: &Path, display: &str) -> Command {
+        let mut wm_command = Command::new(wm_path);
+        vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut wm_command);
+        wm_command
+            .env("DISPLAY", display)
+            .env("XDG_SESSION_TYPE", "x11")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        wm_command
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_xvfb_on_free_display<FSpawn, FReady>(
+        start: u32,
+        end: u32,
+        max_attempts: usize,
+        is_free: impl Fn(u32) -> bool,
+        mut spawn_xvfb: FSpawn,
+        mut is_ready: FReady,
+        ready_timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<(u32, std::process::Child), String>
+    where
+        FSpawn: FnMut(u32) -> Result<std::process::Child, String>,
+        FReady: FnMut(u32) -> bool,
+    {
+        let mut last_error: Option<String> = None;
+        for display_num in (start..=end)
+            .filter(|&display_num| is_free(display_num))
+            .take(max_attempts)
+        {
+            let display = format!(":{display_num}");
+            let mut xvfb = spawn_xvfb(display_num)?;
+            let deadline = Instant::now() + ready_timeout;
+            let mut early_exit_error = None;
+            loop {
+                if let Ok(Some(status)) = xvfb.try_wait() {
+                    let _ = xvfb.wait();
+                    early_exit_error = Some(format!("Xvfb exited early on {display} ({status})"));
+                    break;
+                }
+                if is_ready(display_num) {
+                    if let Ok(Some(status)) = xvfb.try_wait() {
+                        let _ = xvfb.wait();
+                        early_exit_error =
+                            Some(format!("Xvfb exited early on {display} ({status})"));
+                    }
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = xvfb.kill();
+                    let _ = xvfb.wait();
+                    return Err(format!("timed out waiting for Xvfb socket on {display}"));
+                }
+                std::thread::sleep(poll_interval);
             }
-            if Instant::now() >= deadline {
-                let _ = xvfb.kill();
-                let _ = xvfb.wait();
-                return Err(format!("timed out waiting for Xvfb socket on {display}"));
+            if let Some(error) = early_exit_error {
+                last_error = Some(error);
+                continue;
             }
-            std::thread::sleep(Duration::from_millis(40));
+            return Ok((display_num, xvfb));
         }
+
+        Err(last_error.unwrap_or_else(|| "no free X11 display number found for Xvfb".to_string()))
+    }
+
+    pub(super) fn start(state_dir: &Path) -> Result<Option<VirtualDesktop>, String> {
+        let Some(xvfb_path) = lookup_on_path("Xvfb") else {
+            return Ok(None);
+        };
+        std::fs::create_dir_all(state_dir)
+            .map_err(|error| format!("failed to prepare virtual desktop directory: {error}"))?;
+        let screen = format!("{VIRTUAL_DESKTOP_WIDTH}x{VIRTUAL_DESKTOP_HEIGHT}x24");
+        let (display_num, xvfb) = start_xvfb_on_free_display(
+            DISPLAY_START,
+            DISPLAY_END,
+            MAX_XVFB_BIND_ATTEMPTS,
+            is_display_free,
+            |display_num| {
+                let display = format!(":{display_num}");
+                let xvfb_command = build_xvfb_command(&xvfb_path, &display, &screen);
+                vibex_core::process_environment::spawn_std_command_with_parent_death_signal(
+                    xvfb_command,
+                )
+                .map_err(|error| format!("failed to start Xvfb on {display}: {error}"))
+            },
+            |display_num| Path::new(&format!("/tmp/.X11-unix/X{display_num}")).exists(),
+            Duration::from_secs(3),
+            Duration::from_millis(40),
+        )?;
+        let display = format!(":{display_num}");
 
         // Paint a clean dark slate backdrop so an empty virtual desktop looks
         // intentional inside the preview window.
         if let Some(xsetroot) = lookup_on_path("xsetroot") {
-            let _ = Command::new(xsetroot)
-                .args(["-solid", "#18181b"])
-                .env("DISPLAY", &display)
-                .env_remove("WAYLAND_DISPLAY")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = build_xsetroot_command(&xsetroot, &display).status();
         }
 
         // Start a lightweight window manager when one is installed so launched
         // apps get decorations, stacking, and EWMH active-window tracking.
         let wm = LIGHTWEIGHT_WMS.iter().find_map(|name| {
             let path = lookup_on_path(name)?;
-            let mut wm_command = Command::new(path);
-            wm_command
-                .env("DISPLAY", &display)
-                .env("XDG_SESSION_TYPE", "x11")
-                .env_remove("WAYLAND_DISPLAY")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            let wm_command = build_wm_command(&path, &display);
             vibex_core::process_environment::spawn_std_command_with_parent_death_signal(wm_command)
                 .ok()
         });
@@ -557,11 +643,9 @@ mod linux_impl {
         }))
     }
 
-    pub(super) fn pick_free_display(start: u32, end: u32) -> Option<u32> {
-        (start..=end).find(|display_num| {
-            !Path::new(&format!("/tmp/.X11-unix/X{display_num}")).exists()
-                && !Path::new(&format!("/tmp/.X{display_num}-lock")).exists()
-        })
+    fn is_display_free(display_num: u32) -> bool {
+        !Path::new(&format!("/tmp/.X11-unix/X{display_num}")).exists()
+            && !Path::new(&format!("/tmp/.X{display_num}-lock")).exists()
     }
 
     fn lookup_on_path(command: &str) -> Option<PathBuf> {
@@ -1068,8 +1152,8 @@ mod windows_impl {
                 DeleteDC(win_dc);
             }
 
-            let row_stride = ((width * 3) + 3) & !3;
-            let mut buffer = vec![0u8; (row_stride as usize) * (height as usize)];
+            let row_stride = ((width as usize).saturating_mul(3).saturating_add(3)) & !3;
+            let mut buffer = vec![0u8; row_stride.saturating_mul(height as usize)];
             let mut bmi = BitmapInfoHeader {
                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                 bi_width: width as i32,
@@ -1077,7 +1161,7 @@ mod windows_impl {
                 bi_planes: 1,
                 bi_bit_count: 24,
                 bi_compression: 0,
-                bi_size_image: buffer.len() as u32,
+                bi_size_image: u32::try_from(buffer.len()).unwrap_or(u32::MAX),
                 bi_x_pels_per_meter: 0,
                 bi_y_pels_per_meter: 0,
                 bi_clr_used: 0,
@@ -1136,6 +1220,132 @@ mod tests {
         assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 2);
         assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()), 2);
         assert_eq!(u16::from_le_bytes(bmp[28..30].try_into().unwrap()), 24);
+    }
+
+    #[test]
+    fn bgr24_bmp_avoids_u32_overflow_and_saturates_header_fields() {
+        // Widths that overflow `width * 3` in u32 must not panic or wrap when height == 0.
+        for width in [u32::MAX, (u32::MAX / 3) + 1] {
+            let bmp = encode_bgr24_bmp(width, 0, &[]);
+            assert_eq!(bmp.len(), 54);
+            assert_eq!(u32::from_le_bytes(bmp[2..6].try_into().unwrap()), 54);
+            assert_eq!(u32::from_le_bytes(bmp[34..38].try_into().unwrap()), 0);
+        }
+
+        // Dimensions whose byte count exceeds u32::MAX clamp header fields to u32::MAX.
+        let (_stride, pixel_bytes, file_size, file_size_u32, pixel_bytes_u32) =
+            bmp_layout(65_536, 65_536);
+        assert!(pixel_bytes > u32::MAX as usize);
+        assert!(file_size > u32::MAX as usize);
+        assert_eq!(file_size_u32, u32::MAX);
+        assert_eq!(pixel_bytes_u32, u32::MAX);
+    }
+
+    #[test]
+    fn linux_virtual_desktop_sanitizes_appimage_env_for_xvfb_xsetroot_and_wm() {
+        let source = include_str!("virtual_desktop.rs");
+        let prod_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            prod_source
+                .matches("sanitize_inherited_appimage_environment")
+                .count()
+                >= 3,
+            "Xvfb, xsetroot, and window manager builders must all sanitize AppImage env"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let xvfb =
+                linux_impl::build_xvfb_command(Path::new("/usr/bin/Xvfb"), ":99", "1280x800x24");
+            let xsetroot =
+                linux_impl::build_xsetroot_command(Path::new("/usr/bin/xsetroot"), ":99");
+            let wm = linux_impl::build_wm_command(Path::new("/usr/bin/openbox"), ":99");
+            assert_eq!(xvfb.get_program(), "/usr/bin/Xvfb");
+            assert_eq!(xsetroot.get_program(), "/usr/bin/xsetroot");
+            assert_eq!(wm.get_program(), "/usr/bin/openbox");
+            assert!(
+                wm.get_envs()
+                    .any(|(k, v)| k == "DISPLAY" && v == Some(std::ffi::OsStr::new(":99")))
+            );
+            assert!(
+                wm.get_envs()
+                    .any(|(k, v)| k == "WAYLAND_DISPLAY" && v.is_none())
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xvfb_retries_subsequent_free_display_after_early_exit() {
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        let mut attempted = Vec::new();
+        let (display_num, mut child) = linux_impl::start_xvfb_on_free_display(
+            89,
+            95,
+            4,
+            |d| d != 90,
+            |d| {
+                attempted.push(d);
+                let script = if d == 89 { "exit 1" } else { "sleep 30" };
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|err| err.to_string())
+            },
+            |d| d == 91,
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+        )
+        .expect("should recover on second free display");
+
+        assert_eq!(attempted, vec![89, 91]);
+        assert_eq!(display_num, 91);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Exhausting all attempts reports the early exit error.
+        let mut failed_attempts = Vec::new();
+        let exhausted = linux_impl::start_xvfb_on_free_display(
+            89,
+            95,
+            4,
+            |_| true,
+            |d| {
+                failed_attempts.push(d);
+                Command::new("/bin/sh")
+                    .args(["-c", "exit 1"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|err| err.to_string())
+            },
+            |_| false,
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+        )
+        .expect_err("exhausted bind attempts must fail");
+        assert_eq!(failed_attempts, vec![89, 90, 91, 92]);
+        assert!(exhausted.contains("Xvfb exited early"), "{exhausted}");
+
+        // No free display returns a clear error.
+        let no_display = linux_impl::start_xvfb_on_free_display(
+            89,
+            90,
+            4,
+            |_| false,
+            |_| unreachable!("must not spawn when no display is free"),
+            |_| false,
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+        )
+        .expect_err("no free display must fail");
+        assert!(no_display.contains("no free X11 display"), "{no_display}");
     }
 
     #[cfg(target_os = "linux")]

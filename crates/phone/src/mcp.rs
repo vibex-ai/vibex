@@ -708,8 +708,13 @@ impl PhoneMcpHandler {
 
         let mut action_params = serde_json::Map::new();
         // Resolve `node_id` against the latest observation when provided.
-        if let Some(node_id) = args.get("node_id").and_then(Value::as_u64) {
-            let node_id = node_id as u32;
+        if let Some(node_id_val) = args.get("node_id").filter(|val| !val.is_null()) {
+            let node_id = node_id_val
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    PhoneError::invalid_argument("`node_id` must be a non-negative 32-bit integer")
+                })?;
             let (cx, cy) = self
                 .policy
                 .resolve_node_center(&device.device_id, &session.agent_session_id, node_id)
@@ -2171,5 +2176,103 @@ mod tests {
                 .unwrap();
         assert_eq!(presented_json["presented"]["moved_to_main"], json!(true));
         assert_eq!(presented_json["presented"]["parked"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn tool_act_rejects_out_of_range_and_non_u32_node_id() {
+        let driver = Arc::new(MockPhoneDriver::with_default_device("dev-node", "Pixel 9"));
+        let policy = Arc::new(PhonePolicy::new());
+        let handler = PhoneMcpHandler::new(driver.clone(), policy.clone());
+        let s1 = session("agent-node-id");
+
+        let launched = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_launch_app",
+                        "arguments": { "package_name": "com.example.notes" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(launched["result"]["isError"], false);
+
+        // Populate snapshot containing node_id == 1 so truncation of u32::MAX + 2 would
+        // otherwise resolve and tap node 1 silently.
+        let obs = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "phone_observe", "arguments": {} }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(obs["result"]["isError"], false);
+
+        let wrapped_to_one = u64::from(u32::MAX) + 2;
+        for (req_id, bad_args) in [
+            (3, json!({ "action": "tap", "node_id": wrapped_to_one })),
+            (
+                4,
+                json!({ "action": "tap", "node_id": -1, "x": 100, "y": 200 }),
+            ),
+            (5, json!({ "action": "tap", "node_id": "1" })),
+            (6, json!({ "action": "tap", "node_id": 1.5 })),
+        ] {
+            let res = handler
+                .handle_message(
+                    &s1,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "phone_act",
+                            "arguments": bad_args
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res["result"]["isError"], true, "id={req_id} must fail");
+            let text = res["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("INVALID_ARGUMENT"), "id={req_id}: {text}");
+            assert!(
+                text.contains("non-negative 32-bit integer"),
+                "id={req_id}: {text}"
+            );
+        }
+        assert!(
+            driver.recorded_actions().is_empty(),
+            "invalid node_id calls must never dispatch to the device"
+        );
+
+        // Explicit `node_id: null` with explicit coordinates remains accepted.
+        let null_node = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_act",
+                        "arguments": { "action": "tap", "node_id": null, "x": 120, "y": 240 }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(null_node["result"]["isError"], false);
+        assert_eq!(driver.recorded_actions().len(), 1);
     }
 }

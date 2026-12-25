@@ -27,6 +27,14 @@ pub const COMPUTER_MCP_ENDPOINT_ENV: &str = "VIBEX_COMPUTER_MCP_ENDPOINT";
 /// Environment variable carrying the session-scoped bearer token.
 pub const COMPUTER_MCP_TOKEN_ENV: &str = "VIBEX_COMPUTER_MCP_TOKEN";
 
+fn build_loopback_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|error| format!("failed to build the computer MCP HTTP client: {error}"))
+}
+
 /// Runs the stdio bridge until stdin closes.
 pub fn run_computer_mcp_stdio() -> Result<(), String> {
     let endpoint = std::env::var(COMPUTER_MCP_ENDPOINT_ENV)
@@ -40,10 +48,7 @@ pub fn run_computer_mcp_stdio() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| format!("failed to start the computer MCP runtime: {error}"))?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|error| format!("failed to build the computer MCP HTTP client: {error}"))?;
+    let client = build_loopback_client()?;
 
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -107,5 +112,15 @@ mod tests {
         // Drifting one side is how every browser tool call once answered 401.
         assert_eq!(COMPUTER_MCP_ENDPOINT_ENV, "VIBEX_COMPUTER_MCP_ENDPOINT");
         assert_eq!(COMPUTER_MCP_TOKEN_ENV, "VIBEX_COMPUTER_MCP_TOKEN");
+    }
+
+    #[test]
+    fn loopback_http_client_disables_proxy() {
+        assert!(build_loopback_client().is_ok());
+        let prod_source = include_str!("stdio.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        assert!(prod_source.contains(".no_proxy()"));
     }
 }

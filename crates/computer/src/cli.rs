@@ -15,7 +15,8 @@
 //! Screenshots are written to a private file and their base64 is stripped, so a
 //! CLI transcript stays readable and small.
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -217,6 +218,69 @@ fn usage_error(message: &str) -> ComputerError {
         .with_recovery_hint(USAGE.split('\n').next().unwrap_or_default())
 }
 
+fn non_empty_env_path(value: OsString) -> Option<PathBuf> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str()
+        && text.trim().is_empty()
+    {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+fn resolve_cli_home_from(
+    vibex_home: Option<OsString>,
+    user_home: Option<OsString>,
+    user_profile: Option<OsString>,
+    fallback_temp_dir: &Path,
+) -> (PathBuf, bool) {
+    if let Some(path) = vibex_home.and_then(non_empty_env_path) {
+        return (path, false);
+    }
+    if let Some(home) = user_home
+        .and_then(non_empty_env_path)
+        .or_else(|| user_profile.and_then(non_empty_env_path))
+    {
+        return (home.join(".vibex").join("tmp").join("vibex-computer"), true);
+    }
+    (fallback_temp_dir.join("vibex-computer"), true)
+}
+
+#[cfg(unix)]
+fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(directory)?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)
+}
+
+fn resolve_cli_home() -> PathBuf {
+    let (path, is_fallback) = resolve_cli_home_from(
+        std::env::var_os(CLI_HOME_ENV),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        &std::env::temp_dir(),
+    );
+    if is_fallback {
+        let _ = create_private_dir(&path);
+    }
+    path
+}
+
+fn build_loopback_client() -> Result<reqwest::Client, ComputerError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|error| ComputerError::process("computer_cli_client", error.to_string()))
+}
+
 /// Runs one CLI invocation against the runtime endpoint.
 pub fn run(arguments: &[String]) -> Result<String, ComputerError> {
     let invocation = parse(arguments)?;
@@ -236,18 +300,12 @@ pub fn run(arguments: &[String]) -> Result<String, ComputerError> {
             format!("{CLI_TOKEN_ENV} is not set"),
         )
     })?;
-    let home = std::env::var(CLI_HOME_ENV)
-        .ok()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("vibex-computer"));
+    let home = resolve_cli_home();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| ComputerError::process("computer_cli_runtime", error.to_string()))?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|error| ComputerError::process("computer_cli_client", error.to_string()))?;
+    let client = build_loopback_client()?;
     let mut message = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -457,5 +515,68 @@ mod tests {
     fn only_a_computer_token_prefix_is_reported() {
         assert_eq!(token_prefix("ctok_session_x"), "ctok");
         assert_eq!(token_prefix("btok_session_x"), "<unknown>");
+    }
+
+    #[test]
+    fn cli_home_prefers_vibex_home_then_user_private_tmp_before_system_temp() {
+        let sys_tmp = Path::new("/shared/tmp");
+
+        assert_eq!(
+            resolve_cli_home_from(
+                Some(OsString::from("/custom/vibex")),
+                Some(OsString::from("/home/alice")),
+                None,
+                sys_tmp,
+            ),
+            (PathBuf::from("/custom/vibex"), false)
+        );
+
+        // Unset or empty VIBEX_HOME falls back to ~/.vibex/tmp/vibex-computer.
+        for empty in [None, Some(OsString::from("")), Some(OsString::from("   "))] {
+            assert_eq!(
+                resolve_cli_home_from(empty, Some(OsString::from("/home/alice")), None, sys_tmp),
+                (PathBuf::from("/home/alice/.vibex/tmp/vibex-computer"), true)
+            );
+        }
+
+        // Windows USERPROFILE works when HOME is absent.
+        assert_eq!(
+            resolve_cli_home_from(None, None, Some(OsString::from("C:/Users/alice")), sys_tmp),
+            (
+                PathBuf::from("C:/Users/alice/.vibex/tmp/vibex-computer"),
+                true
+            )
+        );
+
+        // Only when neither VIBEX_HOME nor HOME/USERPROFILE is set do we use system temp.
+        assert_eq!(
+            resolve_cli_home_from(None, None, None, sys_tmp),
+            (PathBuf::from("/shared/tmp/vibex-computer"), true)
+        );
+    }
+
+    #[test]
+    fn private_cli_fallback_directory_and_loopback_client_are_hardened() {
+        let base = tempfile::tempdir().unwrap();
+        let fallback = base
+            .path()
+            .join(".vibex")
+            .join("tmp")
+            .join("vibex-computer");
+        create_private_dir(&fallback).expect("create private fallback dir");
+        assert!(fallback.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fallback.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        assert!(build_loopback_client().is_ok());
+        let prod_source = include_str!("cli.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        assert!(prod_source.contains(".no_proxy()"));
     }
 }

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::engine::{EngineCapabilities, parse_version_triple};
@@ -32,6 +32,9 @@ use crate::error::{ComputerError, ComputerResult, codes};
 
 /// Deadline for the initial MCP `initialize` + `tools/list` handshake.
 pub(crate) const MCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum size of one newline-delimited JSON-RPC frame read from the
+/// persistent `cua-driver` MCP child stdout (32 MiB).
+pub(crate) const MAX_DRIVER_MCP_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Result of parsing `cua-driver manifest` (read-only, no daemon required).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -517,23 +520,42 @@ impl PersistentMcpClient {
         })?;
 
         let read_reply = async {
-            let mut buf = String::new();
+            let mut buf = Vec::new();
             loop {
                 buf.clear();
-                let read = self.stdout.read_line(&mut buf).await.map_err(|error| {
-                    ComputerError::process(
-                        codes::HELPER_FAILED,
-                        "could not read reply from the desktop driver MCP transport",
-                    )
-                    .with_diagnostic("error", error.to_string())
-                })?;
+                let read = match read_bounded_json_line(
+                    &mut self.stdout,
+                    &mut buf,
+                    MAX_DRIVER_MCP_LINE_BYTES,
+                )
+                .await
+                {
+                    Ok(read) => read,
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                        return Err(ComputerError::process(
+                            codes::HELPER_FAILED,
+                            "desktop driver MCP reply exceeded maximum frame size",
+                        )
+                        .with_diagnostic("max_bytes", MAX_DRIVER_MCP_LINE_BYTES.to_string()));
+                    }
+                    Err(error) => {
+                        return Err(ComputerError::process(
+                            codes::HELPER_FAILED,
+                            "could not read reply from the desktop driver MCP transport",
+                        )
+                        .with_diagnostic("error", error.to_string()));
+                    }
+                };
                 if read == 0 {
                     return Err(ComputerError::process(
                         codes::HELPER_FAILED,
                         "the desktop driver MCP transport closed before answering",
                     ));
                 }
-                let trimmed = buf.trim();
+                let Ok(text) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                let trimmed = text.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -556,6 +578,45 @@ impl PersistentMcpClient {
                 )
                 .with_diagnostic("method", method)
             })?
+    }
+}
+
+async fn read_bounded_json_line<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut total_read = 0usize;
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok(total_read);
+        }
+        let (to_take, found_newline) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let remaining = max_bytes.saturating_sub(total_read);
+        if to_take > remaining {
+            reader.consume(remaining);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "desktop driver MCP reply exceeded maximum frame size",
+            ));
+        }
+        buf.extend_from_slice(&available[..to_take]);
+        reader.consume(to_take);
+        total_read += to_take;
+        if found_newline {
+            return Ok(total_read);
+        }
     }
 }
 
@@ -680,5 +741,53 @@ mod tests {
         };
         assert_eq!(structured.unwrap()["code"], "background_unavailable");
         assert!(text.contains("background delivery unavailable"));
+    }
+
+    #[tokio::test]
+    async fn bounded_json_line_reads_normal_frames_and_rejects_oversized_lines() {
+        assert_eq!(MAX_DRIVER_MCP_LINE_BYTES, 32 * 1024 * 1024);
+
+        let stream = b"{\"jsonrpc\":\"2.0\",\"id\":1}\n{\"jsonrpc\":\"2.0\",\"id\":2}\n";
+        let mut reader = BufReader::with_capacity(8, &stream[..]);
+        let mut buf = Vec::new();
+
+        let n1 = read_bounded_json_line(&mut reader, &mut buf, 128)
+            .await
+            .expect("first line should succeed");
+        assert_eq!(n1, 25);
+        assert_eq!(buf, b"{\"jsonrpc\":\"2.0\",\"id\":1}\n");
+
+        buf.clear();
+        let n2 = read_bounded_json_line(&mut reader, &mut buf, 128)
+            .await
+            .expect("second line should succeed");
+        assert_eq!(n2, 25);
+        assert_eq!(buf, b"{\"jsonrpc\":\"2.0\",\"id\":2}\n");
+
+        buf.clear();
+        let n3 = read_bounded_json_line(&mut reader, &mut buf, 128)
+            .await
+            .expect("EOF should return Ok(0)");
+        assert_eq!(n3, 0);
+
+        // Exact boundary fits; one byte over fails with InvalidData without exceeding the cap.
+        let exact = b"abcd\n";
+        let mut exact_reader = BufReader::new(&exact[..]);
+        buf.clear();
+        assert_eq!(
+            read_bounded_json_line(&mut exact_reader, &mut buf, 5)
+                .await
+                .expect("exact limit should succeed"),
+            5
+        );
+
+        let oversized_no_newline = vec![b'x'; 256];
+        let mut oversized_reader = BufReader::with_capacity(16, &oversized_no_newline[..]);
+        buf.clear();
+        let err = read_bounded_json_line(&mut oversized_reader, &mut buf, 64)
+            .await
+            .expect_err("oversized line must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(buf.len() <= 64, "buffer grew past cap: {} bytes", buf.len());
     }
 }
