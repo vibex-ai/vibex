@@ -17,7 +17,10 @@
 //! shape the reference implementations converged on. The directory is `0700`,
 //! the file `0600`, the payload is stripped from the JSON, and the files expire.
 
+use std::ffi::OsString;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vibex_core::{
     COMPUTER_MAX_SCREENSHOT_BYTES, COMPUTER_SCREENSHOT_FILE_TTL_MS, COMPUTER_SCREENSHOT_MIN_SCALE,
@@ -213,22 +216,85 @@ fn restrict_directory(_directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)
-}
+static PRIVATE_FILE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(not(unix))]
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "private file path must include a file name",
+        )
+    })?;
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = PRIVATE_FILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(error);
+                    }
+                }
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique temporary screenshot file",
+        ));
+    };
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    let rename_result = match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && path.is_file() =>
+        {
+            std::fs::remove_file(path).and_then(|()| std::fs::rename(&tmp_path, path))
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = rename_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Minimal base64 decoder for the CLI file path.
@@ -248,13 +314,26 @@ pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
     if filtered.is_empty() {
         return None;
     }
-    let mut output = Vec::with_capacity(filtered.len() / 4 * 3);
+    let data = match filtered.iter().position(|&byte| byte == b'=') {
+        Some(first_pad) => {
+            let pad_slice = &filtered[first_pad..];
+            if pad_slice.len() > 2
+                || !filtered.len().is_multiple_of(4)
+                || !pad_slice.iter().all(|&byte| byte == b'=')
+            {
+                return None;
+            }
+            &filtered[..first_pad]
+        }
+        None => &filtered[..],
+    };
+    if data.is_empty() || data.len() % 4 == 1 {
+        return None;
+    }
+    let mut output = Vec::with_capacity(data.len() / 4 * 3 + (data.len() % 4).saturating_sub(1));
     let mut buffer = 0u32;
     let mut bits = 0u32;
-    for byte in filtered {
-        if byte == b'=' {
-            break;
-        }
+    for &byte in data {
         let value = lookup[byte as usize];
         if value == 255 {
             return None;
@@ -375,6 +454,154 @@ mod tests {
     fn invalid_base64_is_an_error_rather_than_a_partial_file() {
         let home = tempfile::tempdir().unwrap();
         assert!(write_screenshot_file(home.path(), "x", "not base64!", 0).is_err());
+    }
+
+    #[test]
+    fn write_private_file_overwrites_0644_with_0600_and_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shot.img");
+        std::fs::write(&target, b"old-content").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        write_private_file(&target, b"new-private-content").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-private-content");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "overwriting an existing 0644 file must tighten it to 0600"
+            );
+        }
+
+        let tmp_entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            tmp_entries.is_empty(),
+            "no temporary files should remain after a successful write: {tmp_entries:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_replaces_symlink_without_writing_through_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let link = dir.path().join("shot.img");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        write_private_file(&link, b"replacement").unwrap();
+
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"untouched",
+            "atomic rename must replace the symlink instead of writing through it"
+        );
+        let metadata = std::fs::symlink_metadata(&link).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&link).unwrap(), b"replacement");
+
+        let tmp_entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(tmp_entries.is_empty());
+    }
+
+    #[test]
+    fn write_private_file_cleans_up_temp_file_on_rename_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("cannot-replace-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+
+        assert!(
+            write_private_file(&target_dir, b"payload").is_err(),
+            "renaming a file over a directory must fail"
+        );
+
+        let tmp_entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            tmp_entries.is_empty(),
+            "rename failure must clean up the temporary sibling file: {tmp_entries:?}"
+        );
+    }
+
+    #[test]
+    fn write_private_file_creates_missing_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b").join("shot.img");
+        write_private_file(&nested, b"nested").unwrap();
+        assert_eq!(std::fs::read(&nested).unwrap(), b"nested");
+    }
+
+    #[test]
+    fn decode_base64_accepts_valid_padded_and_unpadded_inputs() {
+        assert_eq!(decode_base64("QQ=="), Some(b"A".to_vec()));
+        assert_eq!(decode_base64("QQ"), Some(b"A".to_vec()));
+        assert_eq!(decode_base64("QUI="), Some(b"AB".to_vec()));
+        assert_eq!(decode_base64("QUI"), Some(b"AB".to_vec()));
+        assert_eq!(decode_base64("QUJD"), Some(b"ABC".to_vec()));
+        assert_eq!(decode_base64("Zml4dHVyZQ=="), Some(b"fixture".to_vec()));
+        assert_eq!(
+            decode_base64("iVBORw0KGgo="),
+            Some(vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
+        );
+        assert_eq!(decode_base64("QU\nJD\r\nQQ== "), Some(b"ABCA".to_vec()));
+    }
+
+    #[test]
+    fn decode_base64_rejects_mid_stream_padding_excess_padding_and_invalid_lengths() {
+        for invalid in [
+            "",
+            "   \r\n\t ",
+            "=",
+            "==",
+            "===",
+            "====",
+            "A",
+            "QUJDA",
+            "A=",
+            "A==",
+            "A===",
+            "QQ=",
+            "QUJ==",
+            "QUJD=",
+            "QUJD==",
+            "QUJDA===",
+            "QUJD====",
+            "QU==QUJD",
+            "QU=D",
+            "Q=JD",
+            "=QUJ",
+            "QU!D",
+        ] {
+            assert_eq!(
+                decode_base64(invalid),
+                None,
+                "expected decode_base64({invalid:?}) to return None"
+            );
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@
 //! per-file human approval and the `data:` URL, because one approved file must
 //! not turn into a directory a page can read.
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -34,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tokio::net::TcpListener;
@@ -212,6 +213,7 @@ impl LocalPreviewServer {
 /// cannot tell a wrong token from a missing file, and a traversal attempt
 /// reveals nothing about the directory.
 async fn serve_document(
+    method: Method,
     State(state): State<PreviewState>,
     UrlPath(path): UrlPath<String>,
 ) -> Response {
@@ -225,40 +227,114 @@ async fn serve_document(
     let Some(requested) = normalized_request(relative) else {
         return not_found();
     };
-    let content_type = content_type_for(&requested);
     let root = Arc::clone(&state.root);
-    let resolved = tokio::task::spawn_blocking(move || resolve_file(&root, &requested))
-        .await
-        .ok()
-        .flatten();
-    let Some(file) = resolved else {
-        return not_found();
-    };
-    let Ok(metadata) = std::fs::metadata(&file) else {
-        return not_found();
-    };
-    if metadata.len() > PREVIEW_MAX_FILE_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "preview file is too large").into_response();
+    let read_body = method != Method::HEAD;
+    let prepared =
+        tokio::task::spawn_blocking(move || prepare_preview_file(&root, &requested, read_body))
+            .await
+            .unwrap_or(PreparedPreview::NotFound);
+    match prepared {
+        PreparedPreview::NotFound => not_found(),
+        PreparedPreview::PayloadTooLarge => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "preview file is too large").into_response()
+        }
+        PreparedPreview::Ready {
+            content_type,
+            content_length,
+            body,
+        } => {
+            let body = if read_body {
+                Body::from(body)
+            } else {
+                Body::empty()
+            };
+            let mut response = Response::new(body);
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
     }
-    let read = tokio::task::spawn_blocking(move || std::fs::read(&file))
-        .await
-        .ok()
-        .and_then(Result::ok);
-    let Some(bytes) = read else {
-        return not_found();
+}
+
+enum PreparedPreview {
+    NotFound,
+    PayloadTooLarge,
+    Ready {
+        content_type: &'static str,
+        content_length: u64,
+        body: Vec<u8>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedReadError {
+    Io,
+    TooLarge,
+}
+
+fn prepare_preview_file(root: &Path, relative: &str, read_body: bool) -> PreparedPreview {
+    let Some(resolved) = resolve_file(root, relative) else {
+        return PreparedPreview::NotFound;
     };
-    let mut response = Response::new(Body::from(bytes));
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    response
+    let Ok(file) = std::fs::File::open(&resolved) else {
+        return PreparedPreview::NotFound;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return PreparedPreview::NotFound;
+    };
+    if !metadata.is_file() {
+        return PreparedPreview::NotFound;
+    }
+    let file_len = metadata.len();
+    if file_len > PREVIEW_MAX_FILE_BYTES {
+        return PreparedPreview::PayloadTooLarge;
+    }
+    let content_type = content_type_for(&resolved);
+    if !read_body {
+        return PreparedPreview::Ready {
+            content_type,
+            content_length: file_len,
+            body: Vec::new(),
+        };
+    }
+    match read_file_bounded(file, file_len, PREVIEW_MAX_FILE_BYTES) {
+        Ok(bytes) => {
+            let content_length = bytes.len() as u64;
+            PreparedPreview::Ready {
+                content_type,
+                content_length,
+                body: bytes,
+            }
+        }
+        Err(BoundedReadError::TooLarge) => PreparedPreview::PayloadTooLarge,
+        Err(BoundedReadError::Io) => PreparedPreview::NotFound,
+    }
+}
+
+fn read_file_bounded(
+    file: std::fs::File,
+    size_hint: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let mut bytes = Vec::with_capacity(usize::try_from(size_hint.min(max_bytes)).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| BoundedReadError::Io)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(bytes)
 }
 
 /// Normalizes a request path, refusing anything this server must not resolve.
@@ -298,8 +374,11 @@ fn resolve_file(root: &Path, relative: &str) -> Option<PathBuf> {
         return None;
     }
     if resolved.is_dir() {
-        let index = resolved.join(PREVIEW_INDEX_FILE);
-        return index.is_file().then_some(index);
+        let canonical_index = resolved.join(PREVIEW_INDEX_FILE).canonicalize().ok()?;
+        if !canonical_index.starts_with(root) {
+            return None;
+        }
+        return canonical_index.is_file().then_some(canonical_index);
     }
     resolved.is_file().then_some(resolved)
 }
@@ -323,8 +402,9 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// The list is deliberately closed: a preview needs documents, styles, scripts,
 /// images, fonts and media, and anything else is an opaque download rather than
 /// something the browser may guess at.
-fn content_type_for(path: &str) -> &'static str {
-    let extension = Path::new(path)
+fn content_type_for(path: impl AsRef<Path>) -> &'static str {
+    let extension = path
+        .as_ref()
         .extension()
         .and_then(|extension| extension.to_str())
         .map(str::to_ascii_lowercase);
@@ -523,6 +603,155 @@ mod tests {
         assert_eq!(content_type_for("logo.svg"), "image/svg+xml");
         assert_eq!(content_type_for("font.woff2"), "font/woff2");
         assert_eq!(content_type_for("archive.bin"), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn a_directory_request_without_trailing_slash_serves_html_content_type() {
+        let dir = temp_dir();
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        let html = "<h1>hello subdir</h1>";
+        std::fs::write(dir.path().join("subdir").join("index.html"), html).unwrap();
+        let (server, _task) = spawn_server(dir.path().to_path_buf());
+
+        let response = reqwest::get(format!("{}/subdir", server.origin()))
+            .await
+            .expect("the preview server answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("text/html; charset=utf-8"))
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH),
+            Some(&HeaderValue::from(html.len() as u64))
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        assert_eq!(
+            response.headers().get(header::X_CONTENT_TYPE_OPTIONS),
+            Some(&HeaderValue::from_static("nosniff"))
+        );
+        assert_eq!(response.text().await.unwrap(), html);
+    }
+
+    #[tokio::test]
+    async fn a_directory_index_symlink_outside_root_is_refused() {
+        #[cfg(unix)]
+        {
+            let dir = temp_dir();
+            std::fs::create_dir(dir.path().join("subdir")).unwrap();
+            let outside = temp_dir();
+            std::fs::write(outside.path().join("secret.html"), "secret-outside").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.html"),
+                dir.path().join("subdir").join("index.html"),
+            )
+            .unwrap();
+            let (server, _task) = spawn_server(dir.path().to_path_buf());
+
+            for suffix in ["subdir", "subdir/"] {
+                let (status, body) = body_of(&format!("{}/{suffix}", server.origin())).await;
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "{suffix} must not escape root via subdir/index.html symlink"
+                );
+                assert!(!body.contains("secret-outside"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn head_requests_return_content_length_without_reading_body_and_enforce_size_limit() {
+        let dir = temp_dir();
+        let html = "<!doctype html><p>head test</p>";
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        std::fs::write(dir.path().join("index.html"), html).unwrap();
+        std::fs::write(dir.path().join("subdir").join("index.html"), html).unwrap();
+
+        let exact_max = dir.path().join("exact-max.bin");
+        std::fs::File::create(&exact_max)
+            .and_then(|file| file.set_len(PREVIEW_MAX_FILE_BYTES))
+            .unwrap();
+
+        let too_large = dir.path().join("too-large.bin");
+        std::fs::File::create(&too_large)
+            .and_then(|file| file.set_len(PREVIEW_MAX_FILE_BYTES + 1))
+            .unwrap();
+
+        // Direct check that `prepare_preview_file` with `read_body = false`
+        // skips loading the 64 MiB payload into RAM.
+        let canonical_root = dir.path().canonicalize().unwrap();
+        match prepare_preview_file(&canonical_root, "exact-max.bin", false) {
+            PreparedPreview::Ready {
+                content_type,
+                content_length,
+                body,
+            } => {
+                assert_eq!(content_type, "application/octet-stream");
+                assert_eq!(content_length, PREVIEW_MAX_FILE_BYTES);
+                assert!(body.is_empty(), "HEAD must not read file body bytes");
+            }
+            _ => panic!("expected Ready for exact-max.bin HEAD"),
+        }
+
+        let (server, _task) = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::Client::new();
+
+        for suffix in ["index.html", "subdir"] {
+            let response = client
+                .head(format!("{}/{suffix}", server.origin()))
+                .send()
+                .await
+                .expect("HEAD response");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE),
+                Some(&HeaderValue::from_static("text/html; charset=utf-8"))
+            );
+            assert_eq!(
+                response.headers().get(header::CONTENT_LENGTH),
+                Some(&HeaderValue::from(html.len() as u64))
+            );
+            assert!(response.bytes().await.unwrap().is_empty());
+        }
+
+        let max_response = client
+            .head(format!("{}/exact-max.bin", server.origin()))
+            .send()
+            .await
+            .expect("HEAD response for exact-max.bin");
+        assert_eq!(max_response.status(), StatusCode::OK);
+        assert_eq!(
+            max_response.headers().get(header::CONTENT_LENGTH),
+            Some(&HeaderValue::from(PREVIEW_MAX_FILE_BYTES))
+        );
+        assert!(max_response.bytes().await.unwrap().is_empty());
+
+        let too_large_response = client
+            .head(format!("{}/too-large.bin", server.origin()))
+            .send()
+            .await
+            .expect("HEAD response for too-large.bin");
+        assert_eq!(too_large_response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn bounded_read_rejects_files_that_grow_past_the_limit() {
+        let dir = temp_dir();
+        let path = dir.path().join("growing.bin");
+        std::fs::write(&path, vec![b'x'; 32]).unwrap();
+
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            read_file_bounded(file, 0, 16),
+            Err(BoundedReadError::TooLarge)
+        );
+
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(read_file_bounded(file, 32, 32).unwrap().len(), 32);
     }
 
     #[test]
