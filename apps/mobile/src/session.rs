@@ -1768,6 +1768,10 @@ impl SessionService {
                 let service = self.clone();
                 Rc::new(move |id: &str, name: &str| service.rename_folder(id, name))
             },
+            on_archive_folder: {
+                let service = self.clone();
+                Rc::new(move |id: &str| service.archive_folder(id))
+            },
             on_delete_folder: {
                 let service = self.clone();
                 Rc::new(move |id: &str| service.delete_folder(id))
@@ -1775,6 +1779,10 @@ impl SessionService {
             on_rename_group: {
                 let service = self.clone();
                 Rc::new(move |id: &str, name: &str| service.rename_group(id, name))
+            },
+            on_archive_group: {
+                let service = self.clone();
+                Rc::new(move |id: &str| service.archive_group(id))
             },
             on_delete_group: {
                 let service = self.clone();
@@ -12684,6 +12692,41 @@ impl SessionService {
         );
     }
 
+    fn archive_folder(&self, id: &str) {
+        let mut view = SidebarOrganizationView::from_remote(&self.sidebar_snapshot.borrow());
+        let Some(archived) = view.organization.archive_folder(id, unix_timestamp_ms()) else {
+            return;
+        };
+        let folder_set: BTreeSet<String> = archived.archived_folder_ids.iter().cloned().collect();
+        let group_set: BTreeSet<String> = archived.archived_group_ids.iter().cloned().collect();
+        let session_set: BTreeSet<String> = archived.session_ids.iter().cloned().collect();
+        let mut optimistic = self.sidebar_snapshot.borrow().clone();
+        optimistic.folders.retain(|f| !folder_set.contains(&f.id));
+        optimistic.groups.retain(|g| !group_set.contains(&g.id));
+        optimistic
+            .collapsed_folder_ids
+            .retain(|fid| !folder_set.contains(fid));
+        optimistic
+            .collapsed_group_ids
+            .retain(|gid| !group_set.contains(gid));
+        optimistic.placements.retain(|p| match p.item.kind {
+            RemoteSidebarItemKind::Folder => !folder_set.contains(&p.item.id),
+            RemoteSidebarItemKind::Group => !group_set.contains(&p.item.id),
+            RemoteSidebarItemKind::Session => !session_set.contains(&p.item.id),
+            RemoteSidebarItemKind::Project => true,
+        });
+        self.archive_sidebar_container(
+            RemoteSidebarOrganizationMutation::ArchiveFolder {
+                folder_id: id.to_owned(),
+            },
+            RemoteSidebarOrganizationMutation::DeleteFolder {
+                folder_id: id.to_owned(),
+            },
+            optimistic,
+            archived.session_ids,
+        );
+    }
+
     fn delete_folder(&self, id: &str) {
         let folder_id = id.to_owned();
         self.optimistic_sidebar_mutation(
@@ -12800,6 +12843,110 @@ impl SessionService {
             group_id: id.to_owned(),
             session_ids: members.to_vec(),
         });
+    }
+
+    fn archive_group(&self, id: &str) {
+        let mut view = SidebarOrganizationView::from_remote(&self.sidebar_snapshot.borrow());
+        let Some(archived) = view.organization.archive_group(id, unix_timestamp_ms()) else {
+            return;
+        };
+        let group_id = id.to_owned();
+        let session_set: BTreeSet<String> = archived.session_ids.iter().cloned().collect();
+        let mut optimistic = self.sidebar_snapshot.borrow().clone();
+        optimistic.groups.retain(|g| g.id != group_id);
+        optimistic
+            .collapsed_group_ids
+            .retain(|gid| gid != &group_id);
+        optimistic.placements.retain(|p| match p.item.kind {
+            RemoteSidebarItemKind::Group => p.item.id != group_id,
+            RemoteSidebarItemKind::Session => !session_set.contains(&p.item.id),
+            RemoteSidebarItemKind::Folder | RemoteSidebarItemKind::Project => true,
+        });
+        self.archive_sidebar_container(
+            RemoteSidebarOrganizationMutation::ArchiveGroup {
+                group_id: group_id.clone(),
+            },
+            RemoteSidebarOrganizationMutation::DeleteGroup { group_id },
+            optimistic,
+            archived.session_ids,
+        );
+    }
+
+    fn archive_sidebar_container(
+        &self,
+        primary_mutation: RemoteSidebarOrganizationMutation,
+        fallback_mutation: RemoteSidebarOrganizationMutation,
+        optimistic: RemoteSidebarOrganizationSnapshot,
+        session_ids: Vec<String>,
+    ) {
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.drop_sessions(&session_ids);
+        self.project_sidebar_snapshot(&optimistic, false, false);
+        let service = self.clone();
+        let backend = self.backend.clone();
+        Owner::detached().run(move || {
+            spawn(async move {
+                let sidebar_result = match service
+                    .submit_sidebar_with_op(primary_mutation, None, None)
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(error) if Self::is_unsupported_archive_container_error(&error) => {
+                        service
+                            .submit_sidebar_with_op(fallback_mutation, None, None)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                if !service.alive.get() {
+                    return;
+                }
+                if let Err(error) = sidebar_result {
+                    service.reproject_sidebar_snapshot();
+                    service.reload_sessions().await;
+                    service.fail(&error);
+                    return;
+                }
+                let mut any_failed = false;
+                for id in session_ids {
+                    let Ok(session_id) = VibexSessionId::parse(id.as_str()) else {
+                        continue;
+                    };
+                    let call = backend.clone();
+                    let result = crate::runtime::handle()
+                        .spawn(async move {
+                            call.archive_session(MutationRequest::new(session_id)).await
+                        })
+                        .await;
+                    if !service.alive.get() {
+                        return;
+                    }
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            any_failed = true;
+                            service.fail(&error);
+                        }
+                        Err(error) => {
+                            any_failed = true;
+                            service.fail(&BackendError::failed(
+                                "session_archive_task_failed",
+                                format!("archiving the session did not finish: {error}"),
+                            ));
+                        }
+                    }
+                }
+                if any_failed {
+                    service.reload_sessions().await;
+                }
+            });
+        });
+    }
+
+    fn is_unsupported_archive_container_error(error: &BackendError) -> bool {
+        let message = error.message.to_ascii_lowercase();
+        let code = error.code.to_ascii_lowercase();
+        message.contains("unknown variant") || code.contains("unknown_variant")
     }
 
     fn delete_group(&self, id: &str) {
@@ -13019,18 +13166,40 @@ impl SessionService {
 
     /// Removes a session row and opens the next one when it was the active.
     fn drop_session(&self, id: &str) {
+        self.drop_sessions(&[id.to_owned()]);
+    }
+
+    /// Removes multiple session rows at once, opening the first remaining
+    /// session only if one of the dropped rows was active.
+    fn drop_sessions(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let dropped: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
         self.sessions
-            .update(|sessions| sessions.retain(|s| s.id != id));
+            .update(|sessions| sessions.retain(|s| !dropped.contains(s.id.as_str())));
         self.session_records
-            .update(|sessions| sessions.retain(|session| session.id.as_str() != id));
-        self.drafts.borrow_mut().remove(id);
-        self.synced_desktop_drafts.borrow_mut().remove(id);
-        self.attachment_drafts.borrow_mut().remove(id);
+            .update(|sessions| sessions.retain(|session| !dropped.contains(session.id.as_str())));
+        {
+            let mut drafts = self.drafts.borrow_mut();
+            let mut synced = self.synced_desktop_drafts.borrow_mut();
+            let mut attachments = self.attachment_drafts.borrow_mut();
+            for id in ids {
+                drafts.remove(id);
+                synced.remove(id);
+                attachments.remove(id);
+            }
+        }
         self.persist_drafts();
         self.pinned
-            .update(|pinned| pinned.retain(|candidate| candidate != id));
+            .update(|pinned| pinned.retain(|candidate| !dropped.contains(candidate.as_str())));
         self.persist_pins();
-        if self.active.get_untracked().as_deref() != Some(id) {
+        if !self
+            .active
+            .get_untracked()
+            .as_deref()
+            .is_some_and(|active| dropped.contains(active))
+        {
             return;
         }
         match self.sessions.get_untracked().first().map(|s| s.id.clone()) {

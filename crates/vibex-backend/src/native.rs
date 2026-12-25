@@ -1575,9 +1575,11 @@ impl SidebarBackend for NativeBackend {
             // nothing about the tree.
             let sessions = match &mutation {
                 RemoteSidebarOrganizationMutation::SetFolderCollapsed { .. }
+                | RemoteSidebarOrganizationMutation::ArchiveFolder { .. }
                 | RemoteSidebarOrganizationMutation::SetProjectCollapsed { .. }
                 | RemoteSidebarOrganizationMutation::SetWorkspaceCollapsed { .. }
                 | RemoteSidebarOrganizationMutation::SetGroupCollapsed { .. }
+                | RemoteSidebarOrganizationMutation::ArchiveGroup { .. }
                 | RemoteSidebarOrganizationMutation::SetScheduledSend { .. }
                 | RemoteSidebarOrganizationMutation::SetQueuedSend { .. }
                 | RemoteSidebarOrganizationMutation::RemoveQueuedSend { .. }
@@ -1795,6 +1797,23 @@ impl SidebarBackend for NativeBackend {
             }
             view.apply_to_desktop_ui_state(&mut state);
             store.save(&state).map_err(sidebar_state_error)?;
+            let sessions_to_archive = match &mutation {
+                RemoteSidebarOrganizationMutation::ArchiveFolder { folder_id } => view
+                    .organization
+                    .archived_folder_descendant_session_ids(folder_id),
+                RemoteSidebarOrganizationMutation::ArchiveGroup { group_id } => view
+                    .organization
+                    .archived_groups
+                    .get(group_id)
+                    .map(|archived| archived.group.member_session_ids.clone())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            for session_id in sessions_to_archive {
+                if let Ok(parsed) = VibexSessionId::parse(&session_id) {
+                    let _ = runtime.agent().manager().archive_session(&parsed).await;
+                }
+            }
             // Answer with the arrangement as it now reads, not with the one
             // this call happened to hold: saving normalizes, and a snapshot
             // carrying a pre-normalization revision would be refused as stale

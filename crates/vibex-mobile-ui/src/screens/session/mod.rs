@@ -716,8 +716,10 @@ pub struct SessionHost {
     pub on_close_folder: Action,
     pub on_create_folder: Action,
     pub on_rename_folder: FolderNameAction,
+    pub on_archive_folder: Rc<dyn Fn(&str)>,
     pub on_delete_folder: Rc<dyn Fn(&str)>,
     pub on_rename_group: FolderNameAction,
+    pub on_archive_group: Rc<dyn Fn(&str)>,
     pub on_delete_group: Rc<dyn Fn(&str)>,
     pub on_set_group_members: CreateGroupAction,
     pub on_set_group_pinned: SessionToggle,
@@ -11758,13 +11760,20 @@ fn folder_menu(
     on_new_session: Rc<dyn Fn(&SidebarRowView)>,
 ) -> Menu {
     let id = row.id.clone();
-    let days = host.sidebar_sections.with_untracked(|sections| {
+    let section = host.sidebar_sections.with_untracked(|sections| {
         sections
             .iter()
             .find(|section| section.kind == SidebarSectionKind::Folder && section.id == id)
-            .and_then(|section| section.auto_archive_after_days)
+            .cloned()
     });
-    let menu = Menu::at(anchor)
+    let days = section
+        .as_ref()
+        .and_then(|section| section.auto_archive_after_days);
+    let has_project_scope = section
+        .as_ref()
+        .is_some_and(|section| section.project_id.is_some())
+        || row.project_id.is_some();
+    let mut menu = Menu::at(anchor)
         .entry(MenuEntry::new(
             icon!("message-square"),
             new_chat_in_folder_label(&row.title),
@@ -11795,7 +11804,7 @@ fn folder_menu(
             },
         ))
         .entry(MenuEntry::new(
-            icon!("package"),
+            icon!("clock"),
             format!(
                 "{} · {}",
                 copy::text("Scheduled archive", "定时归档", "定時封存"),
@@ -11806,6 +11815,15 @@ fn folder_menu(
                 move || sheets.archive.set(Some(id.clone()))
             },
         ));
+    if has_project_scope {
+        let archive = host.on_archive_folder.clone();
+        let archive_id = id.clone();
+        menu = menu.entry(MenuEntry::new(
+            icon!("package"),
+            copy::text("Archive folder", "归档文件夹", "封存資料夾"),
+            move || archive(&archive_id),
+        ));
+    }
     menu.entry(
         MenuEntry::new(
             icon!("trash-2"),
@@ -11916,6 +11934,19 @@ fn group_menu(
                     sheets.members_selected.set(members.clone());
                     sheets.members.set(Some(id.clone()));
                 }
+            },
+        ))
+        .entry(MenuEntry::new(
+            icon!("package"),
+            copy::text(
+                "Archive group and its sessions",
+                "归档会话组及其会话",
+                "封存會話組及其會話",
+            ),
+            {
+                let archive = host.on_archive_group.clone();
+                let archive_id = id.clone();
+                move || archive(&archive_id)
             },
         ))
         .entry(

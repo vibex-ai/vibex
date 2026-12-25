@@ -6480,6 +6480,12 @@ pub enum RemoteSidebarOrganizationMutation {
     DeleteFolder {
         folder_id: String,
     },
+    /// Archives a project-scoped folder together with its nested subfolders,
+    /// session groups, and sessions. Root-level folders (without `project_id`)
+    /// are rejected.
+    ArchiveFolder {
+        folder_id: String,
+    },
     SetFolderCollapsed {
         folder_id: String,
         collapsed: bool,
@@ -6590,6 +6596,10 @@ pub enum RemoteSidebarOrganizationMutation {
     },
     /// Dissolves a group. The member sessions stay; only the group row goes.
     DeleteGroup {
+        group_id: String,
+    },
+    /// Archives a session group together with all of its member sessions.
+    ArchiveGroup {
         group_id: String,
     },
     /// Replaces a group's membership. An empty list dissolves the group.

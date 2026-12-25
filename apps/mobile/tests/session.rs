@@ -1469,8 +1469,10 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_close_folder: Rc::new(move || folder_open.set(false)),
         on_create_folder: Rc::new(|| {}),
         on_rename_folder: Rc::new(|_, _| {}),
+        on_archive_folder: Rc::new(|_| {}),
         on_delete_folder: Rc::new(|_| {}),
         on_rename_group: Rc::new(|_, _| {}),
+        on_archive_group: Rc::new(|_| {}),
         on_delete_group: Rc::new(|_| {}),
         on_set_group_members: Rc::new(|_, _| {}),
         on_set_group_pinned: Rc::new(|_, _| {}),
@@ -2563,6 +2565,7 @@ fn a_group_opens_its_actions() {
     app.long_press("role:button[Pair]").unwrap();
     app.wait_for("Pin").unwrap();
     assert!(app.screen().shows("Auto continue"));
+    assert!(app.screen().shows("Archive group and its sessions"));
     assert!(app.screen().shows("Dissolve group"));
     app.press("Edit members").unwrap();
     app.wait_for("Group members").unwrap();
@@ -2812,6 +2815,7 @@ fn the_folder_row_menu_carries_the_desktop_actions() {
     app.long_press("role:button[Work]").unwrap();
     app.wait_for("New chat in folder Work").unwrap();
     assert!(app.screen().shows("Scheduled archive · Off"));
+    assert!(app.screen().shows("Archive folder"));
     assert!(app.screen().shows("Delete"));
 }
 
@@ -8694,4 +8698,96 @@ fn bot_tags_and_full_bot_mode_cold_start_avoid_project_flash() {
         std::time::Duration::from_secs(3),
     )
     .unwrap();
+}
+
+#[component]
+fn ArchiveFolderAndGroupShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let archived = signal(String::new());
+    host.sidebar_sections.set(vec![
+        SidebarSectionView {
+            kind: SidebarSectionKind::Folder,
+            pinned: false,
+            project_id: None,
+            workspace_id: None,
+            parent_id: None,
+            depth: 0,
+            collapsed: false,
+            id: "folder-root".to_owned(),
+            name: "RootFolder".to_owned(),
+            session_ids: Vec::new(),
+            auto_archive_after_days: None,
+            auto_continue: false,
+        },
+        SidebarSectionView {
+            kind: SidebarSectionKind::Folder,
+            pinned: false,
+            project_id: Some("p1".to_owned()),
+            workspace_id: None,
+            parent_id: None,
+            depth: 0,
+            collapsed: false,
+            id: "folder-proj".to_owned(),
+            name: "ProjectFolder".to_owned(),
+            session_ids: vec!["s2".to_owned()],
+            auto_archive_after_days: None,
+            auto_continue: false,
+        },
+        SidebarSectionView {
+            kind: SidebarSectionKind::Group,
+            pinned: false,
+            project_id: Some("p1".to_owned()),
+            workspace_id: None,
+            parent_id: None,
+            depth: 0,
+            collapsed: false,
+            id: "group-1".to_owned(),
+            name: "Pair".to_owned(),
+            session_ids: vec!["s1".to_owned(), "s2".to_owned()],
+            auto_archive_after_days: None,
+            auto_continue: false,
+        },
+    ]);
+    host.on_archive_folder = Rc::new(move |id: &str| {
+        archived.set(format!("archived-folder={id}"));
+    });
+    host.on_archive_group = Rc::new(move |id: &str| {
+        archived.set(format!("archived-group={id}"));
+    });
+    view()
+        .flex_1()
+        .flex_col()
+        .child(text(move || archived.get()).text_size(px(10.0)))
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn folder_and_session_group_menus_support_archive() {
+    let mut config = EngineConfig::new(Root::of::<ArchiveFolderAndGroupShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1600.0));
+    let mut app = Headless::start(config).unwrap();
+
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("ProjectFolder").unwrap();
+
+    // Project-scoped folder shows Archive folder and invokes on_archive_folder.
+    app.long_press("role:button[ProjectFolder]").unwrap();
+    app.wait_for("Archive folder").unwrap();
+    app.press("Archive folder").unwrap();
+    app.wait_for("archived-folder=folder-proj").unwrap();
+
+    // Root-level folder (project_id = None) must not offer Archive folder.
+    app.long_press("role:button[RootFolder]").unwrap();
+    app.wait_for("Delete").unwrap();
+    assert!(!app.screen().shows("Archive folder"));
+    app.press("Rename").unwrap();
+    app.wait_for("Rename folder").unwrap();
+    app.press("role:button[Close]").unwrap();
+
+    // Session group shows Archive group and its sessions and invokes on_archive_group.
+    app.long_press("role:button[Pair]").unwrap();
+    app.wait_for("Archive group and its sessions").unwrap();
+    app.press("Archive group and its sessions").unwrap();
+    app.wait_for("archived-group=group-1").unwrap();
 }

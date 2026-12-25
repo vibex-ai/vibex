@@ -1689,6 +1689,16 @@ impl SidebarOrganizationView {
                 }
                 SidebarMutationEffect::ORGANIZATION.into()
             }
+            RemoteSidebarOrganizationMutation::ArchiveFolder { folder_id } => {
+                if self
+                    .organization
+                    .archive_folder(folder_id, vibex_core::unix_timestamp_ms())
+                    .is_none()
+                {
+                    return Err(SidebarMutationRejection::Rejected);
+                }
+                SidebarMutationEffect::ORGANIZATION.into()
+            }
             RemoteSidebarOrganizationMutation::SetFolderCollapsed {
                 folder_id,
                 collapsed,
@@ -2030,6 +2040,16 @@ impl SidebarOrganizationView {
             }
             RemoteSidebarOrganizationMutation::DeleteGroup { group_id } => {
                 if !self.organization.delete_group(group_id) {
+                    return Err(SidebarMutationRejection::Rejected);
+                }
+                SidebarMutationEffect::ORGANIZATION.into()
+            }
+            RemoteSidebarOrganizationMutation::ArchiveGroup { group_id } => {
+                if self
+                    .organization
+                    .archive_group(group_id, vibex_core::unix_timestamp_ms())
+                    .is_none()
+                {
                     return Err(SidebarMutationRejection::Rejected);
                 }
                 SidebarMutationEffect::ORGANIZATION.into()
@@ -5039,6 +5059,108 @@ mod tests {
                 .state_for(crate::SidebarUiState::LOCAL_AUTHORITY)
                 .groups
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn remote_archive_folder_and_group_preserve_archived_containers() {
+        let mut view = SidebarOrganizationView::default();
+        let session_projects = BTreeMap::from([
+            ("s1".to_string(), "p1".to_string()),
+            ("s2".to_string(), "p1".to_string()),
+            ("s3".to_string(), "p1".to_string()),
+        ]);
+        let session_workspaces = BTreeMap::from([
+            ("s1".to_string(), "w1".to_string()),
+            ("s2".to_string(), "w1".to_string()),
+            ("s3".to_string(), "w1".to_string()),
+        ]);
+        assert!(
+            view.organization
+                .create_folder("root-f", "Root", None, None)
+        );
+        assert!(view.organization.create_folder_with_workspace(
+            "proj-f",
+            "Work",
+            Some("p1".to_string()),
+            Some("w1".to_string()),
+            None,
+        ));
+        assert!(view.organization.create_group(
+            "grp-1",
+            "Pair",
+            "p1",
+            "w1",
+            &["s2".to_string(), "s3".to_string()],
+            &session_workspaces,
+            None,
+        ));
+        view.organization
+            .placements
+            .push(crate::SidebarOrganizationPlacement {
+                item: SidebarOrganizationItem::Session("s1".to_string()),
+                parent_folder_id: Some("proj-f".to_string()),
+            });
+
+        // Root-level folder without project_id cannot be archived.
+        assert_eq!(
+            view.apply_remote(
+                &RemoteSidebarOrganizationMutation::ArchiveFolder {
+                    folder_id: "root-f".to_string(),
+                },
+                &session_projects,
+                &session_workspaces,
+                "new-f",
+                "new-g",
+            ),
+            Err(SidebarMutationRejection::Rejected)
+        );
+
+        // Project-scoped folder moves into archived_folders with its direct session.
+        assert_eq!(
+            view.apply_remote(
+                &RemoteSidebarOrganizationMutation::ArchiveFolder {
+                    folder_id: "proj-f".to_string(),
+                },
+                &session_projects,
+                &session_workspaces,
+                "new-f",
+                "new-g",
+            ),
+            Ok(SidebarMutationOutcome::Applied(
+                SidebarMutationEffect::ORGANIZATION
+            ))
+        );
+        assert!(!view.organization.folders.contains_key("proj-f"));
+        assert!(view.organization.archived_folders.contains_key("proj-f"));
+        assert_eq!(
+            view.organization
+                .archived_folder_descendant_session_ids("proj-f"),
+            vec!["s1".to_string()]
+        );
+
+        // Session group moves into archived_groups with its members.
+        assert_eq!(
+            view.apply_remote(
+                &RemoteSidebarOrganizationMutation::ArchiveGroup {
+                    group_id: "grp-1".to_string(),
+                },
+                &session_projects,
+                &session_workspaces,
+                "new-f",
+                "new-g",
+            ),
+            Ok(SidebarMutationOutcome::Applied(
+                SidebarMutationEffect::ORGANIZATION
+            ))
+        );
+        assert!(!view.organization.groups.contains_key("grp-1"));
+        assert_eq!(
+            view.organization
+                .archived_groups
+                .get("grp-1")
+                .map(|g| g.group.member_session_ids.clone()),
+            Some(vec!["s2".to_string(), "s3".to_string()])
         );
     }
 }
