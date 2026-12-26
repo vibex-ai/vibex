@@ -1350,7 +1350,7 @@ mod tests {
 
         // Full OperatorCommand::Call path also refuses redirect.
         let temp = tempfile::tempdir().unwrap();
-        let config = DesktopRuntimeConfig::isolated_preview(temp.path().to_path_buf());
+        let config = DesktopRuntimeConfig::isolated_preview(temp.path());
         let cmd_err = run(
             &config,
             OperatorCommand::Call {

@@ -258,8 +258,8 @@ impl SignedJwtCache {
         if self.capacity == 0 {
             return;
         }
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key, entry);
+        if let std::collections::hash_map::Entry::Occupied(mut existing) = self.entries.entry(key) {
+            existing.insert(entry);
             self.touch(&key);
             return;
         }

@@ -1095,11 +1095,11 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(tightened_mode, 0o700, ".vibex-live must tighten to 0700");
-            cleanup_temp_frames_sync(&[second_frame.clone()]);
+            cleanup_temp_frames_sync(std::slice::from_ref(&second_frame));
             assert!(!second_frame.exists());
         }
 
-        cleanup_temp_frames_sync(&[frame_path.clone()]);
+        cleanup_temp_frames_sync(std::slice::from_ref(&frame_path));
         assert!(
             !frame_path.exists(),
             "cleanup_temp_frames_sync must remove frame file"
@@ -1167,7 +1167,7 @@ mod tests {
             assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         }
 
-        cleanup_temp_frames_sync(&[created.clone()]);
+        cleanup_temp_frames_sync(std::slice::from_ref(&created));
         assert!(!created.exists());
 
         // Exhausting all 64 retry attempts must fail with AlreadyExists.

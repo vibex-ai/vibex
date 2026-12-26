@@ -16,7 +16,6 @@
 //!    shuts down cleanly.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -622,6 +621,8 @@ pub fn load_plugin_hooks(install_dir: &Path, manifest: &PluginManifest) -> Vec<P
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use vibex_core::{
         InstalledPlugin, PLUGIN_MANIFEST_SCHEMA_VERSION, PluginAgentToolContribution,

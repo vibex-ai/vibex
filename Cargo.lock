@@ -11251,7 +11251,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "command-group",
  "futures-util",
  "libc",
  "reqwest 0.13.4",

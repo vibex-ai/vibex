@@ -51926,7 +51926,6 @@
         "cargo:async-trait@0.1.92:c19b7c6f923b580a",
         "cargo:axum@0.8.9:c19b7c6f923b580a",
         "cargo:base64@0.22.1:c19b7c6f923b580a",
-        "cargo:command-group@5.0.1:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:reqwest@0.13.4:c19b7c6f923b580a",
@@ -51943,6 +51942,7 @@
       "ref": "cargo:vibex-config-switch@0.2.0:15ba9694989d1411",
       "dependsOn": [
         "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:command-group@5.0.1:c19b7c6f923b580a",
         "cargo:dirs@6.0.0:c19b7c6f923b580a",
         "cargo:ed25519-dalek@3.0.0:c19b7c6f923b580a",
         "cargo:flate2@1.1.9:c19b7c6f923b580a",
@@ -52025,6 +52025,7 @@
         "cargo:base64@0.22.1:c19b7c6f923b580a",
         "cargo:bzip2@0.6.1:c19b7c6f923b580a",
         "cargo:chrono@0.4.45:c19b7c6f923b580a",
+        "cargo:command-group@5.0.1:c19b7c6f923b580a",
         "cargo:flate2@1.1.9:c19b7c6f923b580a",
         "cargo:fs2@0.4.3:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
@@ -52286,6 +52287,7 @@
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:thiserror@2.0.18:c19b7c6f923b580a",
+        "cargo:tokio@1.54.2:c19b7c6f923b580a",
         "cargo:vibex-core@0.2.0:a1f32ad3e304847a"
       ]
     },

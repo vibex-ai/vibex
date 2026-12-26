@@ -782,10 +782,12 @@ mod tests {
 
         // Subscribing and pushing continue to work across poisoned mutexes.
         let mut rx = bridge.subscribe_snapshots();
-        let mut updated = ForgeHubSnapshot::default();
-        updated.revision = 42;
+        let mut updated = ForgeHubSnapshot {
+            revision: 42,
+            notice_message: Some("recovered".to_string()),
+            ..Default::default()
+        };
         updated.appearance.reduced_motion = false;
-        updated.notice_message = Some("recovered".to_string());
         bridge.push_snapshot(updated);
 
         let latest = bridge.latest_snapshot();

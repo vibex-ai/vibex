@@ -26,9 +26,6 @@ webpki-root-certs.workspace = true
 vibex-core = { path = "../core" }
 vibex-backend = { path = "../vibex-backend" }
 vibex-relay = { path = "../relay" }
-wasm-bindgen.workspace = true
-wasm-bindgen-futures.workspace = true
-web-sys.workspace = true
 x25519-dalek.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -39,6 +36,9 @@ tokio-tungstenite.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys = "0.3"
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 axum.workspace = true

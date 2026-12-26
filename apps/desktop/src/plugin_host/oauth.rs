@@ -917,10 +917,7 @@ mod tests {
                     let mut raw_req = Vec::with_capacity(2048);
                     let mut tmp = [0u8; 1024];
                     let mut expected_total: Option<usize> = None;
-                    loop {
-                        let Ok(n) = stream.read(&mut tmp).await else {
-                            break;
-                        };
+                    while let Ok(n) = stream.read(&mut tmp).await {
                         if n == 0 {
                             break;
                         }

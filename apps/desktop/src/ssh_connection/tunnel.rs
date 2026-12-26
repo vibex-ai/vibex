@@ -616,7 +616,7 @@ mod tests {
         // Non-UTF-8 continuation flood must only skip at most 3 bytes rather than
         // draining the entire buffer.
         let mut raw_tail = Vec::new();
-        append_stderr_tail(&mut raw_tail, &vec![0x80u8; 100], 32);
+        append_stderr_tail(&mut raw_tail, &[0x80u8; 100], 32);
         assert_eq!(raw_tail.len(), 29);
     }
 

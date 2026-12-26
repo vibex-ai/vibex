@@ -421,12 +421,14 @@ fn persist_kv_atomic(path: &Path, serialized: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+type PluginKvStoreMap = HashMap<(Option<PathBuf>, PluginId), Arc<PluginKvStore>>;
+
 /// Shared registry ensuring all mounted plugin views and headless agent tool
 /// workers for the same `(home_dir, plugin_id)` share one authoritative
 /// [`Arc<PluginKvStore>`] instead of disconnected copies.
 #[derive(Clone, Default)]
 pub struct PluginKvStoreRegistry {
-    stores: Arc<Mutex<HashMap<(Option<PathBuf>, PluginId), Arc<PluginKvStore>>>>,
+    stores: Arc<Mutex<PluginKvStoreMap>>,
 }
 
 impl PluginKvStoreRegistry {

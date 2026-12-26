@@ -2070,7 +2070,7 @@ rl.once('line', (line) => {{
         let _ = writer_task.await;
 
         // Also verify small custom limits reject exact limit + 1 and accept exact limit.
-        let oversized = vec![b'z'; 129];
+        let oversized = [b'z'; 129];
         let err = read_initialize_response_with_limit(&oversized[..], 128)
             .await
             .expect_err("line exceeding custom cap must fail");

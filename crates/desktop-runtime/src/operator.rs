@@ -5699,25 +5699,35 @@ async fn run_bounded_async_probe(
 fn parse_wsl_distro_list(raw_stdout: &[u8]) -> Vec<String> {
     let decoded = if let Some(rest) = raw_stdout.strip_prefix(&[0xFF, 0xFE]) {
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         String::from_utf16_lossy(&units)
     } else if let Some(rest) = raw_stdout.strip_prefix(&[0xFE, 0xFF]) {
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair))
             .collect();
         String::from_utf16_lossy(&units)
     } else if let Some(rest) = raw_stdout.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(rest).into_owned()
     } else if raw_stdout.len() >= 2
         && raw_stdout.len().is_multiple_of(2)
-        && raw_stdout.chunks_exact(2).all(|pair| pair[1] == 0)
+        && raw_stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| pair[1] == 0)
     {
         let units: Vec<u16> = raw_stdout
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         String::from_utf16_lossy(&units)
     } else {

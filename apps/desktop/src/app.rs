@@ -154560,7 +154560,8 @@ mod tests {
 
         // Switching to a remote authority that only has Notion preserves the
         // saved local `plugin:*` positions when reordering Notion.
-        let remote_initial = resolved_right_rail_bar_order(&moved_ids, &[notion.clone()]);
+        let remote_initial =
+            resolved_right_rail_bar_order(&moved_ids, std::slice::from_ref(&notion));
         let after_remote_drag = reordered_right_rail_bar_ids(
             &moved_ids,
             &remote_initial,
@@ -158124,7 +158125,7 @@ mod tests {
         // The rail keeps its column and its activity bar while the preview is
         // full screen, so the panel never takes the file and Git context away.
         let right_rail_docked = shell
-            .split_once("let right_rail_docked = ")
+            .split_once("let right_rail_docked =")
             .and_then(|(_, tail)| tail.split_once(';'))
             .map(|(body, _)| body)
             .expect("the docked rail decision should remain inspectable");
@@ -174605,7 +174606,7 @@ mod tests {
         assert!(open_settings.contains(".h(px(dialog_height))"));
         assert!(open_settings.contains(".close_button(false)"));
         assert!(open_settings.contains(".border_0()"));
-        assert!(open_settings.contains(".content(move |content, _, _|"));
+        assert!(open_settings.contains(".content(move |content, _, cx|"));
         assert!(open_settings.contains(".min_h_0()"));
         assert!(open_settings.contains(".child(settings_for_content.clone())"));
         assert!(open_settings.contains(".rounded(px(SETTINGS_DIALOG_RADIUS))"));
@@ -182103,9 +182104,7 @@ Intro paragraph.
             .split_once(
                 "    fn render_right_rail_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {",
             )
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// The activity bar buttons in the reader's order.")
-            })
+            .and_then(|(_, tail)| tail.split_once("\n    fn right_rail_activity_order("))
             .map(|(body, _)| body)
             .expect("the right rail panel should remain inspectable");
         assert!(panel.contains("self.ensure_child_agent_rail_view(cx)"));
@@ -182833,7 +182832,9 @@ Intro paragraph.
         assert!(swap.contains("self.release_session_view_unweighed();"));
 
         let insert = source
-            .split_once("    fn insert_session_view(&mut self, key: String, entry: SessionView) {")
+            .split_once(
+                "    fn insert_session_view(&mut self, key: String, mut entry: SessionView) {",
+            )
             .and_then(|(_, tail)| {
                 tail.split_once("\n    /// Sessions whose view must survive eviction")
             })
