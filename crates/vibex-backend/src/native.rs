@@ -11647,6 +11647,7 @@ mod tests {
         let stale_ts = plugin_now_ms() - vibex_core::PLUGIN_IDLE_SUGGESTION_MS - 10_000;
         let manifest = vibex_core::PluginManifest {
             schema_version: vibex_core::PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: None,
             id: plugin_id.clone(),
             slug: "midnight-theme".to_owned(),
             name: "Midnight Theme".to_owned(),

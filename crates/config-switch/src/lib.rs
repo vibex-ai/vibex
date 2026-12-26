@@ -89,6 +89,7 @@ mod native_import;
 mod native_surface;
 pub mod plugin;
 pub mod plugin_authoring;
+pub mod plugin_bytecode_cache;
 mod plugin_market;
 pub mod plugin_mcp_pool;
 pub mod plugin_publish;
@@ -104,6 +105,7 @@ pub use plugin_authoring::{
     VIBEX_PLUGIN_API_DTS, canonical_plugin_tool_name, is_mutating_plugin_authoring_tool,
     is_plugin_authoring_tool, plugin_authoring_tool_definitions, validate_agent_tool_arguments,
 };
+pub use plugin_bytecode_cache::{CompiledPluginBytecode, PluginBytecodeCache};
 pub use plugin_market::{PluginAdvisoryPollResult, PluginAutoUpdatePollResult};
 pub use plugin_mcp_pool::{
     PluginMcpSessionPool, StdioSandboxBackend, build_hardened_stdio_command,

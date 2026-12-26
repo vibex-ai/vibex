@@ -1942,6 +1942,7 @@ mod tests {
             let id = PluginId::parse(format!("acme.{slug}")).unwrap();
             let manifest = PluginManifest {
                 schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+                api_version: None,
                 id: id.clone(),
                 slug: slug.to_owned(),
                 name: slug.to_owned(),

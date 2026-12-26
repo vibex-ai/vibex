@@ -101,6 +101,8 @@ declare module "nsh" {
       schedules: boolean;
       imChannelBridge: boolean;
       compactMobileUi: boolean;
+      hostModuleShims?: boolean;
+      hostBytecodeCache?: boolean;
     };
   }
 
@@ -203,6 +205,157 @@ declare module "nsh" {
     on(event: string, handler: (payload: unknown) => void): () => void;
   };
 }
+
+declare module "@vibex/api" {
+  import type {
+    VibexApiCapabilities,
+    VibexHostEventMap,
+    VibexHostParams,
+    VibexHttpRequestParams,
+    VibexHttpResponse,
+    VibexOAuthStatus,
+    VibexRpcMethodMap,
+    VibexThemeSnapshot,
+    VibexWorkspaceSnapshot,
+    host as NshHost,
+  } from "nsh";
+
+  export const apiVersion: string;
+  export const host: typeof NshHost;
+  export const params: VibexHostParams;
+  export function call<M extends keyof VibexRpcMethodMap>(
+    method: M,
+    params?: VibexRpcMethodMap[M]["req"],
+  ): Promise<VibexRpcMethodMap[M]["res"]>;
+  export function call(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  export function on<E extends keyof VibexHostEventMap>(
+    event: E,
+    handler: (payload: VibexHostEventMap[E]) => void,
+  ): () => void;
+  export function on(event: string, handler: (payload: unknown) => void): () => void;
+
+  export const vibex: {
+    readonly apiVersion: string;
+    readonly host: typeof NshHost;
+    readonly params: VibexHostParams;
+    readonly call: typeof call;
+    readonly on: typeof on;
+    readonly app: {
+      capabilities(): Promise<VibexApiCapabilities>;
+      locale(): Promise<{ locale: string; bcp47: string }>;
+      settings(): Promise<{ values: Record<string, unknown> }>;
+    };
+    readonly workspace: {
+      listWorkspaces(): Promise<unknown[]>;
+      activeWorkspace(): Promise<VibexWorkspaceSnapshot | null>;
+      listFiles(args?: { workspaceId?: string; path?: string }): Promise<unknown>;
+      readFile(args: { workspaceId?: string; path: string }): Promise<{ path: string; content: string }>;
+      writeFile(args: { workspaceId?: string; path: string; content: string }): Promise<{ ok?: boolean; path?: string }>;
+      openFileAt(args: { path: string; line?: number; column?: number }): Promise<{ ok: boolean }>;
+    };
+    readonly git: {
+      status(args?: { workspaceId?: string }): Promise<unknown>;
+      diff(args?: { workspaceId?: string; path?: string; staged?: boolean }): Promise<unknown>;
+      branches(args?: { workspaceId?: string }): Promise<unknown>;
+      log(args?: { workspaceId?: string; limit?: number }): Promise<unknown>;
+      stage(args: { workspaceId?: string; paths: string[] }): Promise<unknown>;
+      commit(args: { workspaceId?: string; message: string }): Promise<unknown>;
+      forgeSummary(args?: { workspaceId?: string; branch?: string; limit?: number }): Promise<unknown>;
+    };
+    readonly agent: {
+      activeSession(): Promise<{ sessionId: string; mode: string; title: string; workspaceId?: string | null } | null>;
+      usageSnapshot(): Promise<unknown>;
+      complete(args: { prompt: string; system?: string; maxTokens?: number; model?: string }): Promise<unknown>;
+      sendMessage(args: { text: string; sessionId?: string }): Promise<{ ok: boolean }>;
+      postCard(args: { title?: string; markdown: string; tone?: string }): Promise<{ ok: boolean }>;
+      subscribeTimeline(args?: { subscribe?: boolean }): Promise<{ subscribed: boolean }>;
+      respondTool(args: { callId: string; ok: boolean; result?: unknown; error?: string }): Promise<{ matched: boolean }>;
+    };
+    readonly bot: {
+      activeSession(): Promise<{ sessionId: string; mode: string; title: string; workspaceId?: string | null } | null>;
+      usageSnapshot(): Promise<unknown>;
+      complete(args: { prompt: string; system?: string; maxTokens?: number; model?: string }): Promise<unknown>;
+      sendMessage(args: { text: string; sessionId?: string }): Promise<{ ok: boolean }>;
+      postCard(args: { title?: string; markdown: string; tone?: string }): Promise<{ ok: boolean }>;
+      subscribeTimeline(args?: { subscribe?: boolean }): Promise<{ subscribed: boolean }>;
+    };
+    readonly ui: {
+      toast(args: { title?: string; message: string; level?: "info" | "success" | "warning" | "error" }): Promise<{ ok: boolean }>;
+      confirm(args: { title?: string; message: string; confirmLabel?: string; cancelLabel?: string; destructive?: boolean }): Promise<{ confirmed: boolean }>;
+      openSlot(args: { viewId: string }): Promise<{ ok: boolean }>;
+      closeSlot(args?: { viewId?: string }): Promise<{ ok: boolean }>;
+      openWindow(args?: { viewId?: string; title?: string; width?: number; height?: number }): Promise<{ ok: boolean }>;
+      setStatusBadge(args: { text: string | null }): Promise<{ ok: boolean }>;
+      registerCommand(args: { id: string; title: string }): Promise<{ ok: boolean }>;
+    };
+    readonly theme: {
+      current(): Promise<VibexThemeSnapshot | null>;
+      applyPreview(args: { themeJson?: string; theme?: unknown }): Promise<{ ok: boolean }>;
+      clearPreview(): Promise<{ ok: boolean }>;
+      registerRuntimeVariant(args: { themeJson?: string; theme?: unknown }): Promise<{ ok: boolean }>;
+    };
+    readonly storage: {
+      get(key: string | { key: string }): Promise<unknown>;
+      set(key: string | { key: string; value: unknown }, value?: unknown): Promise<{ ok: boolean }>;
+      delete(key: string | { key: string }): Promise<{ deleted: boolean }>;
+      list(prefix?: string | { prefix?: string }): Promise<{ keys: string[] }>;
+    };
+    readonly secrets: {
+      has(key: string | { key: string }): Promise<{ configured: boolean }>;
+      requestSet(args: { key: string; reason?: string }): Promise<{ configured: boolean; cancelled: boolean }>;
+    };
+    readonly http: {
+      request(args: VibexHttpRequestParams): Promise<VibexHttpResponse>;
+    };
+    readonly auth: {
+      status(): Promise<VibexOAuthStatus>;
+      connect(): Promise<VibexOAuthStatus>;
+      disconnect(): Promise<VibexOAuthStatus>;
+    };
+    readonly mcp: {
+      status(): Promise<{ servers: unknown[] }>;
+      listOwnTools(): Promise<{ tools: unknown[] }>;
+      callOwnTool(args: { serverId?: string; name: string; arguments?: Record<string, unknown> }): Promise<unknown>;
+    };
+  };
+
+  export default vibex;
+}
+
+declare module "@vibex/ui" {
+  export const View: (props?: Record<string, unknown>) => unknown;
+  export const Text: (props?: Record<string, unknown>) => unknown;
+  export const Scroll: (props?: Record<string, unknown>) => unknown;
+  export const Overlay: (props?: Record<string, unknown>) => unknown;
+  export const Image: (props?: Record<string, unknown>) => unknown;
+  export const List: (props?: Record<string, unknown>) => unknown;
+  export const Canvas: (props?: Record<string, unknown>) => unknown;
+  export const Button: (props?: Record<string, unknown>) => unknown;
+  export const Input: (props?: Record<string, unknown>) => unknown;
+  export const Tabs: (props?: Record<string, unknown>) => unknown;
+  export const Tab: (props?: Record<string, unknown>) => unknown;
+  export const Select: (props?: Record<string, unknown>) => unknown;
+  export const Switch: (props?: Record<string, unknown>) => unknown;
+  export const Checkbox: (props?: Record<string, unknown>) => unknown;
+  export const Progress: (props?: Record<string, unknown>) => unknown;
+  export const DataTable: (props?: Record<string, unknown>) => unknown;
+  export const Tree: (props?: Record<string, unknown>) => unknown;
+  export const TextView: (props?: Record<string, unknown>) => unknown;
+  export const Editor: (props?: Record<string, unknown>) => unknown;
+  export const DiffView: (props?: Record<string, unknown>) => unknown;
+  export const Dialog: (props?: Record<string, unknown>) => unknown;
+  export const Sheet: (props?: Record<string, unknown>) => unknown;
+  export const Popover: (props?: Record<string, unknown>) => unknown;
+  export const Tooltip: (props?: Record<string, unknown>) => unknown;
+  export const signal: <T>(initial?: T) => (() => T) & { set(v: T): void; update(fn: (v: T) => T): void };
+  export const computed: <T>(fn: () => T) => () => T;
+  export const effect: (fn: () => void | (() => void)) => void;
+  export const batch: <T>(fn: () => T) => T;
+  export const cleanup: (fn: () => void) => void;
+  export const mount: (app: unknown, props?: Record<string, unknown>) => () => void;
+  export const token: (name: string) => unknown;
+  export const reduceMotion: () => boolean;
+}
 "#;
 
 /// Built-in concise authoring Skill seeded into `Create with AI` sessions.
@@ -211,10 +364,10 @@ pub const BUILTIN_PLUGIN_DEV_SKILL_MARKDOWN: &str = r#"# Vibex Plugin Developmen
 You are authoring a Vibex plugin (`vibex-plugin.v1`).
 
 ## Required Package Layout
-- `vibex-plugin.json`: canonical manifest (`schemaVersion: "vibex-plugin.v1"`, `id: "<publisher>.<slug>"`, `slug`, `name`, `version`, `minVibexVersion: "0.2.0"`, `publisher`, `license`, `description`, `category`, `contributes`, `capabilities`).
+- `vibex-plugin.json`: canonical manifest (`schemaVersion: "vibex-plugin.v1"`, `apiVersion: "1"`, `id: "<publisher>.<slug>"`, `slug`, `name`, `version`, `minVibexVersion: "0.2.0"`, `publisher`, `license`, `description`, `category`, `contributes`, `capabilities`). Anchor compatibility to `apiVersion` and `minVibexVersion` rather than pinning `nshRuntimeVersion`.
 - `README.md`: short user-facing overview and usage guide.
-- `types/vibex-api.d.ts`: auto-generated `@vibex/api` TypeScript definitions for `nsh` `HostChannel` RPCs and host events.
-- Native UI plugins (`contributes.views`): JS bundle (`ui/bundle.js`) importing `{ host } from "nsh"` and invoking declared `@vibex/api` RPCs (`vibex.workspace.*`, `vibex.git.*`, `vibex.git.forge.summary`, `vibex.agent.*`, `vibex.ui.*` including `vibex.ui.confirm`, `vibex.theme.*`, `vibex.storage.kv.*`, `vibex.secrets.has`, `vibex.secrets.requestSet`, `vibex.http.request`, `vibex.auth.*`, `vibex.mcp.*` including `vibex.mcp.callOwnTool`). Never ship raw unsigned `.nshc` bytecode.
+- `types/vibex-api.d.ts`: auto-generated `@vibex/api` and `@vibex/ui` TypeScript definitions for Vibex's host-injected virtual modules, `HostChannel` RPCs, and host events.
+- Native UI plugins (`contributes.views`): UTF-8 ESM JS source bundle (`ui/bundle.js`) importing `{ host, vibex } from "@vibex/api"` and UI primitives from `"@vibex/ui"` (legacy `import { host } from "nsh"` remains supported). Vibex compiles and caches engine-matched QuickJS bytecode locally per host; never ship raw `.nshc` bytecode inside `.vbxpkg` packages.
 - Theme plugins (`contributes.themes`): `vibex-theme-file.v1` JSON with paired light/dark semantic colors meeting ≥ 4.5:1 WCAG AA contrast on all text/background pairs.
 - Workflow bundles: `contributes.mcpServers`, `contributes.agentTools`, `contributes.skills`, `contributes.prompts`, `contributes.hooks`.
 
@@ -999,12 +1152,12 @@ fn write_native_ui_starter(
 
     let manifest = json!({
         "schemaVersion": PLUGIN_MANIFEST_SCHEMA_VERSION,
+        "apiVersion": "1",
         "id": plugin_id.as_str(),
         "slug": slug,
         "name": name,
         "version": "0.1.0",
         "minVibexVersion": "0.2.0",
-        "nshRuntimeVersion": "0.11.0",
         "publisher": publisher,
         "license": "MIT",
         "description": description,
@@ -1033,14 +1186,16 @@ fn write_native_ui_starter(
 
     let bundle_js = format!(
         r#"/// <reference path="../types/vibex-api.d.ts" />
-import {{ host }} from "nsh";
+import {{ host, vibex }} from "@vibex/api";
 
-// Starter sandboxed nsh(js) plugin bundle for {name}.
+// Starter sandboxed plugin bundle for {name}.
+// Vibex injects `@vibex/api` and `@vibex/ui` from the host and caches
+// engine-matched QuickJS bytecode locally across `nsh` upgrades.
 async function init() {{
-  const ws = await host.call("vibex.workspace.activeWorkspace", {{}});
-  await host.call("vibex.storage.kv.set", {{
-    key: "lastOpened",
-    value: {{ workspace: ws ? ws.projectName : null, version: host.params.version }}
+  const ws = await vibex.workspace.activeWorkspace();
+  await vibex.storage.set("lastOpened", {{
+    workspace: ws ? ws.projectName : null,
+    version: host.params.version,
   }});
 }}
 

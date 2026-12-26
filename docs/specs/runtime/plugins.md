@@ -31,7 +31,7 @@ The Vibex Plugin System enables users and developers to author, install, configu
 2. **Three-layer composable plugin model under one manifest.**
    - Every plugin uses one canonical manifest (`vibex-plugin.json`, `schemaVersion: "vibex-plugin.v1"`) and may combine any subset of three capability layers:
      - **Layer 1 — Declarative Resource & Theme Bundle**: Skills, Prompts, Hooks, MCP server descriptors, commands/menus/keybindings, and hot-reloadable Theme definitions (`vibex-theme-file.v1` and extensions). Zero custom script execution; 100% portable across Desktop, Mobile, TUI, and headless server.
-     - **Layer 2 — Native Interactive UI Runtime (`nsh(js)`)**: Sandboxed TSX/Solid bundles compiled to QuickJS bytecode and rendered natively through `nsh-platform-gpui` (`features = ["js"]`) on Desktop and `nsh` native views on Mobile. Runs on an isolated engine thread and interacts with Vibex exclusively through a capability-gated `HostChannel` bridged to `BackendFacade`.
+     - **Layer 2 — Native Interactive UI Runtime (`nsh(js)`)**: Sandboxed TSX/Solid bundles distributed as UTF-8 ESM JS source (`ui/bundle.js`) importing Vibex's host-injected `@vibex/api` and `@vibex/ui` virtual module shims, locally AOT-compiled and cached into engine-matched QuickJS bytecode per host (`BYTECODE_VERSION`), and rendered natively through `nsh-platform-gpui` (`features = ["js"]`) on Desktop and `nsh` native views on Mobile. Runs on an isolated engine thread and interacts with Vibex exclusively through a capability-gated `HostChannel` bridged to `BackendFacade`.
      - **Layer 3 — Out-of-Process & Headless Backend Extensions**: Standard MCP servers (`stdio` / Streamable HTTP) and MCP Apps (`UiSurfaceMode::McpApp`, proxied via `McpAppBridgeService`) for heavy computation, persistent background watchers, database drivers, and tools directly callable by external CLI Agents. Future headless runtime hooks (e.g., Model Gateway filters) may optionally introduce Wasm Component Model / WIT inside `DesktopRuntime` without affecting the UI layer.
 3. **Single embedded JavaScript UI engine invariant.**
    - `vibex-desktop` MUST embed at most one JavaScript UI engine: `nsh-platform-gpui` with its `js` feature (`nsh-engine/js-core`, `nsh-js`, `nsh-package`, `oxc_sourcemap`). Do not link a second QuickJS or script UI runtime alongside `nsh`.
@@ -80,7 +80,7 @@ crates/core (src/plugin.rs, src/ids.rs, src/error.rs)
 ### 3.1 Package Formats
 
 1. **Development folder**: An unpacked local directory containing `vibex-plugin.json` at its root, mounted directly in `LocalDev` mode with file-watching hot reload.
-2. **Distributable archive (`.vbxpkg`)**: A deterministic ZIP archive containing `vibex-plugin.json`, optional compiled `nsh` bytecode (`ui/bundle.nshc` + optional `ui/bundle.js.map`), declarative assets (`themes/*.json`, `skills/*/SKILL.md`, `prompts/*.md`, `assets/*`), optional `README.md`, and a manifest digest file (`CHECKSUMS.sha256`).
+2. **Distributable archive (`.vbxpkg`)**: A deterministic ZIP archive containing `vibex-plugin.json`, optional UTF-8 ESM JS UI bundle (`ui/bundle.js` + optional `ui/bundle.js.map` — raw `.nshc` QuickJS bytecode is strictly forbidden in packages for security and cross-version portability; the host compiles and caches engine-matched bytecode locally), declarative assets (`themes/*.json`, `skills/*/SKILL.md`, `prompts/*.md`, `assets/*`), optional `README.md`, and a manifest digest file (`CHECKSUMS.sha256`).
 3. **Signed package envelope**: Marketplace distributions pair `.vbxpkg` with an Ed25519 signature over `CHECKSUMS.sha256` + canonical manifest metadata (verified via `nsh_package` / `ed25519-dalek` against Vibex's trust store and revocation list).
 
 ### 3.2 Package Hard Ceilings
@@ -107,9 +107,6 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
   "name": "API Workbench",
   "version": "1.4.2",
   "minVibexVersion": "0.2.0",
-  "maxVibexVersion": "<2.0.0",
-  "nshRuntimeVersion": "0.11.0",
-  "minNshVersion": "0.11.0",
   "publisher": "acme",
   "license": "MIT",
   "description": "Native HTTP, WebSocket, and GraphQL inspector with workspace env sync.",
@@ -127,7 +124,7 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
         "id": "inspector",
         "title": "API Workbench",
         "slot": "right_rail",
-        "entry": "ui/bundle.nshc",
+        "entry": "ui/bundle.js",
         "icon": "assets/panel.svg",
         "supportsCompactMobile": true
       }
@@ -136,7 +133,7 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
       {
         "id": "openapi-viewer",
         "title": "OpenAPI Preview",
-        "entry": "ui/bundle.nshc",
+        "entry": "ui/bundle.js",
         "filePatterns": ["*.openapi.yaml", "*.openapi.json"],
         "priority": "option"
       }
@@ -431,7 +428,8 @@ EffectiveGrant = ManifestCapabilities ∩ UserApprovedGrants ∩ HostPolicyCeili
 ```
 
 - Everything not explicitly declared in `vibex-plugin.json` is denied closed.
-- **Startup Compatibility Reconciliation (`reconcile_installed_compatibility`)**: on runtime startup (and lazy initialization), `PluginConfigService` re-checks every installed plugin against `CURRENT_VIBEX_VERSION` (`minVibexVersion` / `maxVibexVersion`), `CURRENT_NSH_RUNTIME_VERSION` (`nshRuntimeVersion` / `minNshVersion`, including SemVer ranges), and `apiVersion` (`"1"`). Incompatible `Enabled` plugins transition non-destructively to `PluginLifecycleState::Incompatible` (disabling Layer 1 projections and evicting pooled MCP workers while preserving settings, permissions, and Keychain secrets), and recover automatically if host compatibility is restored.
+- **Startup Compatibility Reconciliation (`reconcile_installed_compatibility`)**: on runtime startup (and lazy initialization), `PluginConfigService` re-checks every installed plugin against `CURRENT_VIBEX_VERSION` (`minVibexVersion`), `PLUGIN_API_VERSION` (`apiVersion`, default `"1"`), and optional `nshRuntimeVersion` (bare SemVer such as `"0.11.0"` acts as a minimum feature floor `current >= required` so JS source plugins survive routine `nsh` upgrades without false breakage; explicit upper-bounded SemVer ranges such as `">=0.11.0, <0.12.0"` remain strictly enforced). Incompatible `Enabled` plugins transition non-destructively to `PluginLifecycleState::Incompatible` (disabling Layer 1 projections and evicting pooled MCP workers while preserving settings, permissions, and Keychain secrets), and recover automatically if host compatibility is restored.
+- **Host Virtual Module Shims & Local AOT Bytecode Cache**: every mounted UI or headless plugin bundle receives host-injected `@vibex/api` and `@vibex/ui` virtual ES module chunks (`Bundle::with_chunks`), insulating published plugins from upstream `nsh` module reorganizations and allowing dual-purpose UI + connector bundles to run on headless `vibex-server`. Verified UTF-8 `ui/bundle.js` bundles are AOT-compiled on the host via `nsh_js::compile_chunk_bytecode` into `<vibex_home>/cache/plugin-bytecode/<engine_tag>/<key>.vbxbc`, authenticated with constant-time HMAC-SHA256 using a host-private `0600` `.cache-key` bound to `(nsh_engine::BYTECODE_VERSION, profile_tag, shim_version, shims, entry_source)`. When Vibex upgrades `nsh`, stale engine cache directories are pruned automatically and bundles recompile transparently from `ui/bundle.js`, falling back cleanly to `Bundle::source` on any cache or compile failure.
 - **Enterprise / Private Network Proxy**: `capabilities.network.privateHosts` permits explicitly user-approved enterprise/LAN targets (exact host, `host:port`, `*.corp.local`, IPv4 CIDR `10.0.0.0/8`, or `${setting:<key>}`). Wildcard `*` is rejected, plain `http://` requires explicit `allowInsecureHttp: true` approval, and cloud instance metadata endpoints (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, `metadata.google.internal`) are unconditionally blocked even if listed.
 - Every `nsh/host` RPC method name is validated against the plugin's `capabilities` prefix allowlist before reaching `BackendFacade`, and `plugin_check` performs static JS/TS analysis warning on undeclared `host.call(...)` invocations.
 
@@ -543,7 +541,7 @@ To protect users against compromised or malicious releases:
 ### 6.3 Update Governance, Permission Delta Diff & Version Pinning
 
 1. **Compatibility & withdrawal filtering**:
-   - Update resolution selects the highest strictly newer SemVer version (`target > installed`) that satisfies `minVibexVersion <= current_vibex_version`, matches `nshRuntimeVersion` compatibility, and is **not** marked `withdrawn` or flagged by an advisory.
+   - Update resolution selects the highest strictly newer SemVer version (`target > installed`) that satisfies `minVibexVersion <= current_vibex_version`, `apiVersion`, and optional `nshRuntimeVersion` compatibility, and is **not** marked `withdrawn` or flagged by an advisory.
    - The marketplace latest version is retained separately in UI projections so users see when a newer release exists that requires upgrading Vibex first.
 2. **Per-plugin `AutoUpdatePolicy`**:
    - `Default`: automatically updates `Official` / `Verified` marketplace releases **only if the permission delta is empty**; `Community` and `GitRepository` plugins always wait for manual user action.
@@ -567,7 +565,7 @@ Vibex exposes a dedicated set of runtime-governed authoring tools to Agents insi
 | Runtime Tool | Side Effect | Permission / Approval Policy |
 | --- | --- | --- |
 | `plugin_scaffold` | Creates starter folder (`native-ui`, `theme`, or `mcp-bundle` template) inside workspace or plugin dev root | Standard workspace file write approval |
-| `plugin_check` | Read-only validation executing the exact ruleset used by marketplace ingestion (manifest schema, SemVer, file/byte ceilings, symlink/traversal checks, icon validation, theme 4.5:1 contrast check, TSX compile & `nsh` bytecode check, permission inventory extraction) | Auto-allowed (read-only, zero network) |
+| `plugin_check` | Read-only validation executing the exact ruleset used by marketplace ingestion (manifest schema, SemVer, file/byte ceilings, symlink/traversal checks, icon validation, theme 4.5:1 contrast check, static JS bundle & `.nshc` prohibition check, permission inventory extraction) | Auto-allowed (read-only, zero network) |
 | `plugin_preview_load` | Mounts/reloads local dev directory into sandboxed preview slots and registers hot theme preview | Requires user approval on first load and whenever `manifest_permissions_hash` or content digest changes after approval |
 | `plugin_publish` | Prepares a publish draft (`slug`, `version`, `visibility`, `releaseNotes`, `checkedFiles`, `addsSummary`, `fileDiff`) and opens a **blocking native Publish Confirmation Card** | Auto-opens confirmation UI; actual upload runs **only** after explicit user click, using `DesktopRuntime`-held credentials |
 | `plugin_mine` | Lists the signed-in user's published plugins, versions, visibility, and audit findings | Auto-allowed (read-only) |
@@ -753,7 +751,7 @@ pub trait PluginBackend: Send + Sync {
 
 - `search_plugin_market` and `list_installed_plugins` return compact header summaries only (`limit <= 50`, opaque `next_cursor`, never embedding full README bodies, icon bytes, or file diffs).
 - Full README Markdown, version history, and update diffs are fetched lazily via `get_plugin_market_detail` / `inspect_plugin_install`.
-- `fetch_plugin_ui_bundle` returns a content-addressed `.nshc` bundle verified against `active_content_sha256` and cached locally on remote Desktop/Mobile clients.
+- `fetch_plugin_ui_bundle` returns a content-addressed UTF-8 JS bundle (`ui/bundle.js`) verified against `active_content_sha256`; the host compiles and caches engine-matched QuickJS bytecode locally per `BYTECODE_VERSION`.
 
 ---
 

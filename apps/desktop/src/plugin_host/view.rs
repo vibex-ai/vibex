@@ -28,7 +28,9 @@ use gpui_component::{
 use nsh_engine::{App as NshApp, AppError, AppErrorKind, HostChannel};
 use nsh_platform_gpui::{AppOptions, AppView, AssetBase};
 use serde_json::json;
-use vibex_core::{PluginId, PluginManifest, PluginSlotKind, PluginUpdateDelta};
+use vibex_core::{
+    PluginId, PluginManifest, PluginSlotKind, PluginUiShimProfile, PluginUpdateDelta,
+};
 
 use crate::locale;
 use crate::nsh_host::{
@@ -39,7 +41,9 @@ use super::diagnostics::{
     PluginDiagnosticLevel, PluginDiagnosticsRegistry, redact_diagnostic_text,
 };
 use super::router::{PluginHostContext, attach_vibex_host_channel};
-use super::sandbox::{EffectivePluginGrants, build_sandboxed_bundle, plugin_sandbox_limits};
+use super::sandbox::{
+    EffectivePluginGrants, build_sandboxed_bundle_for_surface, plugin_sandbox_limits,
+};
 
 static JS_UI_SETS_ONCE: Once = Once::new();
 
@@ -104,6 +108,7 @@ pub struct PluginViewMount {
     pub slot: PluginSlotKind,
     pub entry_path: String,
     pub version: String,
+    home_dir: Option<PathBuf>,
     nsh_view: Entity<AppView>,
     env: NshHostEnv,
     host_channel: HostChannel,
@@ -205,6 +210,7 @@ impl PluginViewMount {
         };
 
         let diagnostics = host_ctx.diagnostics.clone();
+        let home_dir = host_ctx.home_dir.clone();
         diagnostics.record_mount(&plugin_id, &format!("{slot:?}"), &view_id);
 
         let _error_task = cx.spawn(async move |this, cx| {
@@ -223,6 +229,7 @@ impl PluginViewMount {
             slot,
             entry_path,
             version,
+            home_dir,
             nsh_view,
             env,
             host_channel,
@@ -245,12 +252,14 @@ impl PluginViewMount {
         cx: &mut Context<Self>,
     ) {
         self.version = version;
-        match build_sandboxed_bundle(
+        match build_sandboxed_bundle_for_surface(
             &self.plugin_id,
             &self.entry_path,
             bundle_bytes,
             grants,
             harden,
+            PluginUiShimProfile::Desktop,
+            self.home_dir.as_deref(),
         ) {
             Ok(bundle) => {
                 self.state = PluginViewMountState::Running;

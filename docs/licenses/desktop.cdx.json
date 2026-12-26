@@ -52109,6 +52109,7 @@
         "cargo:nsh-base@0.11.0:c19b7c6f923b580a",
         "cargo:nsh-core@0.11.0:c19b7c6f923b580a",
         "cargo:nsh-engine@0.11.0:c19b7c6f923b580a",
+        "cargo:nsh-js@0.11.0:c19b7c6f923b580a",
         "cargo:nsh-platform-gpui@0.11.0:c19b7c6f923b580a",
         "cargo:pdfium-render@0.9.3:c19b7c6f923b580a",
         "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",

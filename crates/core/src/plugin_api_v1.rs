@@ -57,6 +57,14 @@ pub struct PluginApiFeatureFlagsV1 {
     pub schedules: bool,
     pub im_channel_bridge: bool,
     pub compact_mobile_ui: bool,
+    /// Host injects stable `@vibex/api` and `@vibex/ui` ES module shims so
+    /// plugins stay insulated from upstream `nsh` module/API reorganizations.
+    #[serde(default)]
+    pub host_module_shims: bool,
+    /// Host compiles and caches plugin JS bundles into engine-matched local
+    /// bytecode keyed by `BYTECODE_VERSION` + bundle SHA-256.
+    #[serde(default)]
+    pub host_bytecode_cache: bool,
 }
 
 impl PluginApiCapabilitiesV1 {
@@ -93,6 +101,8 @@ impl PluginApiCapabilitiesV1 {
                 schedules: true,
                 im_channel_bridge: true,
                 compact_mobile_ui: false,
+                host_module_shims: true,
+                host_bytecode_cache: true,
             },
         }
     }
@@ -121,6 +131,8 @@ impl PluginApiCapabilitiesV1 {
                 schedules: true,
                 im_channel_bridge: true,
                 compact_mobile_ui: false,
+                host_module_shims: true,
+                host_bytecode_cache: true,
             },
         }
     }
@@ -293,6 +305,413 @@ pub struct PluginApiScheduleTickV1 {
     pub arguments: Value,
 }
 
+// ---------------------------------------------------------------------------
+// Host-injected virtual ES module shims (`@vibex/api` & `@vibex/ui`)
+// ---------------------------------------------------------------------------
+
+/// Revision tag folded into host-local bytecode cache keys whenever Vibex
+/// updates the injected `@vibex/api` or `@vibex/ui` shim source.
+pub const PLUGIN_VIRTUAL_SHIM_VERSION: &str = "1";
+
+/// Canonical bare ES module specifier for the Vibex host API facade.
+pub const PLUGIN_API_MODULE_SPECIFIER: &str = "@vibex/api";
+
+/// Canonical bare ES module specifier for the Vibex native UI facade.
+pub const PLUGIN_UI_MODULE_SPECIFIER: &str = "@vibex/ui";
+
+/// Execution surface profile determining which `@vibex/ui` shim chunk is
+/// injected alongside `@vibex/api`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PluginUiShimProfile {
+    /// Desktop GPUI mount where `nsh/base` UI components are registered.
+    Desktop,
+    /// Headless JS tool/connector worker (Desktop background worker or
+    /// `vibex-server`) where `nsh/base` is not linked; `@vibex/ui` exports
+    /// core `nsh` primitives plus harmless no-op stubs for `nsh/base` widgets
+    /// so dual-purpose UI + connector bundles run seamlessly headlessly.
+    Headless,
+}
+
+impl PluginUiShimProfile {
+    pub const fn cache_profile_tag(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop-nsh-base",
+            Self::Headless => "headless",
+        }
+    }
+}
+
+/// Host-injected `@vibex/api` virtual ES module bridging plugins to Vibex's
+/// frozen v1 `HostChannel` contract without coupling plugin bundles to raw
+/// upstream `nsh` module paths.
+pub const PLUGIN_API_SHIM_JS: &str = r#"import { host } from "nsh";
+
+export const apiVersion = "1.0.0";
+export { host };
+export const params = host.params;
+
+export function call(method, args) {
+  return host.call(method, args ?? {});
+}
+
+export function on(event, handler) {
+  return host.on(event, handler);
+}
+
+export const vibex = Object.freeze({
+  apiVersion,
+  host,
+  params,
+  call,
+  on,
+  app: Object.freeze({
+    capabilities: () => call("vibex.app.capabilities"),
+    locale: () => call("vibex.app.locale"),
+    settings: () => call("vibex.app.settings"),
+  }),
+  workspace: Object.freeze({
+    listWorkspaces: () => call("vibex.workspace.listWorkspaces"),
+    activeWorkspace: () => call("vibex.workspace.activeWorkspace"),
+    listFiles: (args) => call("vibex.workspace.listFiles", args),
+    readFile: (args) => call("vibex.workspace.readFile", args),
+    writeFile: (args) => call("vibex.workspace.writeFile", args),
+    openFileAt: (args) => call("vibex.workspace.openFileAt", args),
+  }),
+  git: Object.freeze({
+    status: (args) => call("vibex.git.status", args),
+    diff: (args) => call("vibex.git.diff", args),
+    branches: (args) => call("vibex.git.branches", args),
+    log: (args) => call("vibex.git.log", args),
+    stage: (args) => call("vibex.git.stage", args),
+    commit: (args) => call("vibex.git.commit", args),
+    forgeSummary: (args) => call("vibex.git.forge.summary", args),
+  }),
+  agent: Object.freeze({
+    activeSession: () => call("vibex.agent.activeSession"),
+    usageSnapshot: () => call("vibex.agent.usageSnapshot"),
+    complete: (args) => call("vibex.agent.helperAi.complete", args),
+    sendMessage: (args) => call("vibex.agent.sendMessage", args),
+    postCard: (args) => call("vibex.agent.postCard", args),
+    subscribeTimeline: (args) => call("vibex.agent.subscribeTimeline", args),
+    respondTool: (args) => call("vibex.agent.tools.respond", args),
+  }),
+  bot: Object.freeze({
+    activeSession: () => call("vibex.bot.activeSession"),
+    usageSnapshot: () => call("vibex.bot.usageSnapshot"),
+    complete: (args) => call("vibex.bot.helperAi.complete", args),
+    sendMessage: (args) => call("vibex.bot.sendMessage", args),
+    postCard: (args) => call("vibex.bot.postCard", args),
+    subscribeTimeline: (args) => call("vibex.bot.subscribeTimeline", args),
+  }),
+  ui: Object.freeze({
+    toast: (args) => call("vibex.ui.toast", args),
+    confirm: (args) => call("vibex.ui.confirm", args),
+    openSlot: (args) => call("vibex.ui.openSlot", args),
+    closeSlot: (args) => call("vibex.ui.closeSlot", args),
+    openWindow: (args) => call("vibex.ui.openWindow", args),
+    setStatusBadge: (args) => call("vibex.ui.setStatusBadge", args),
+    registerCommand: (args) => call("vibex.ui.registerCommand", args),
+  }),
+  theme: Object.freeze({
+    current: () => call("vibex.theme.current"),
+    applyPreview: (args) => call("vibex.theme.applyPreview", args),
+    clearPreview: () => call("vibex.theme.clearPreview"),
+    registerRuntimeVariant: (args) => call("vibex.theme.registerRuntimeVariant", args),
+  }),
+  storage: Object.freeze({
+    get: (key) => call("vibex.storage.kv.get", typeof key === "string" ? { key } : key),
+    set: (key, value) =>
+      call("vibex.storage.kv.set", typeof key === "string" ? { key, value } : key),
+    delete: (key) => call("vibex.storage.kv.delete", typeof key === "string" ? { key } : key),
+    list: (prefix) =>
+      call("vibex.storage.kv.list", typeof prefix === "string" ? { prefix } : prefix),
+  }),
+  secrets: Object.freeze({
+    has: (key) => call("vibex.secrets.has", typeof key === "string" ? { key } : key),
+    requestSet: (args) => call("vibex.secrets.requestSet", args),
+  }),
+  http: Object.freeze({
+    request: (args) => call("vibex.http.request", args),
+  }),
+  auth: Object.freeze({
+    status: () => call("vibex.auth.status"),
+    connect: () => call("vibex.auth.connect"),
+    disconnect: () => call("vibex.auth.disconnect"),
+  }),
+  mcp: Object.freeze({
+    status: () => call("vibex.mcp.status"),
+    listOwnTools: () => call("vibex.mcp.listOwnTools"),
+    callOwnTool: (args) => call("vibex.mcp.callOwnTool", args),
+  }),
+});
+
+export default vibex;
+"#;
+
+/// Host-injected `@vibex/ui` virtual ES module for Desktop GPUI mounts where
+/// `nsh/base` is registered. Re-exports stable reactive, layout, and native
+/// component primitives so upstream `nsh` refactors are absorbed inside this
+/// shim rather than breaking published plugins.
+pub const PLUGIN_UI_DESKTOP_SHIM_JS: &str = r#"export {
+  View,
+  Text,
+  Scroll,
+  Overlay,
+  Image,
+  List,
+  Canvas,
+  Shader,
+  ShaderEffect,
+  ShaderTransition,
+  ScreenEffect,
+  ScreenTransition,
+  signal,
+  computed,
+  linkedSignal,
+  effect,
+  batch,
+  untracked,
+  cleanup,
+  resource,
+  context,
+  mount,
+  split,
+  ErrorBoundary,
+  Loading,
+  token,
+  appInfo,
+  reduceMotion,
+} from "nsh";
+
+export {
+  Accordion,
+  AccordionHeader,
+  AccordionItem,
+  AccordionPanel,
+  AccordionTrigger,
+  AlertDialog,
+  Avatar,
+  AvatarGroup,
+  Button,
+  Calendar,
+  Carousel,
+  CarouselContent,
+  CarouselItem,
+  CarouselNext,
+  CarouselPagination,
+  CarouselPaginationItem,
+  CarouselPrevious,
+  Checkbox,
+  Collapsible,
+  ColorArea,
+  ColorEyeDropper,
+  ColorField,
+  ColorPicker,
+  ColorSlider,
+  ColorSwatch,
+  Combobox,
+  Command,
+  ContextMenu,
+  DataTable,
+  DatePicker,
+  Dialog,
+  DiffView,
+  DockArea,
+  Editor,
+  HoverCard,
+  Input,
+  Link,
+  Menu,
+  MenuButton,
+  MenuItem,
+  MenuSeparator,
+  NavPage,
+  NavStack,
+  NumberInput,
+  OtpInput,
+  Pagination,
+  Popover,
+  Progress,
+  Radio,
+  RadioGroup,
+  ResizablePanel,
+  ResizablePanelGroup,
+  Scrollbar,
+  Select,
+  Sheet,
+  ShortcutInput,
+  Slider,
+  SplitView,
+  Submenu,
+  Switch,
+  Tab,
+  Table,
+  TableBody,
+  TableCaption,
+  TableCell,
+  TableFooter,
+  TableHead,
+  TableHeader,
+  TableRow,
+  Tabs,
+  TextView,
+  TimeField,
+  TitleBar,
+  Toast,
+  ToastStack,
+  Toggle,
+  ToggleGroup,
+  Toolbar,
+  ToolbarGroup,
+  ToolbarSeparator,
+  Tooltip,
+  Tree,
+  createNavStack,
+} from "nsh/base";
+"#;
+
+/// Host-injected `@vibex/ui` virtual ES module for headless tool/connector
+/// workers (`vibex-server` and desktop headless `agentTools`), where `nsh/base`
+/// is absent. Core reactive/layout primitives come from `"nsh"` while desktop
+/// widgets are stubbed so dual-purpose UI + connector bundles run headlessly.
+pub const PLUGIN_UI_HEADLESS_SHIM_JS: &str = r#"export {
+  View,
+  Text,
+  Scroll,
+  Overlay,
+  Image,
+  List,
+  Canvas,
+  Shader,
+  ShaderEffect,
+  ShaderTransition,
+  ScreenEffect,
+  ScreenTransition,
+  signal,
+  computed,
+  linkedSignal,
+  effect,
+  batch,
+  untracked,
+  cleanup,
+  resource,
+  context,
+  mount,
+  split,
+  ErrorBoundary,
+  Loading,
+  token,
+  appInfo,
+  reduceMotion,
+} from "nsh";
+
+const __stub = () => null;
+export const Accordion = __stub;
+export const AccordionHeader = __stub;
+export const AccordionItem = __stub;
+export const AccordionPanel = __stub;
+export const AccordionTrigger = __stub;
+export const AlertDialog = __stub;
+export const Avatar = __stub;
+export const AvatarGroup = __stub;
+export const Button = __stub;
+export const Calendar = __stub;
+export const Carousel = __stub;
+export const CarouselContent = __stub;
+export const CarouselItem = __stub;
+export const CarouselNext = __stub;
+export const CarouselPagination = __stub;
+export const CarouselPaginationItem = __stub;
+export const CarouselPrevious = __stub;
+export const Checkbox = __stub;
+export const Collapsible = __stub;
+export const ColorArea = __stub;
+export const ColorEyeDropper = __stub;
+export const ColorField = __stub;
+export const ColorPicker = __stub;
+export const ColorSlider = __stub;
+export const ColorSwatch = __stub;
+export const Combobox = __stub;
+export const Command = __stub;
+export const ContextMenu = __stub;
+export const DataTable = __stub;
+export const DatePicker = __stub;
+export const Dialog = __stub;
+export const DiffView = __stub;
+export const DockArea = __stub;
+export const Editor = __stub;
+export const HoverCard = __stub;
+export const Input = __stub;
+export const Link = __stub;
+export const Menu = __stub;
+export const MenuButton = __stub;
+export const MenuItem = __stub;
+export const MenuSeparator = __stub;
+export const NavPage = __stub;
+export const NavStack = __stub;
+export const NumberInput = __stub;
+export const OtpInput = __stub;
+export const Pagination = __stub;
+export const Popover = __stub;
+export const Progress = __stub;
+export const Radio = __stub;
+export const RadioGroup = __stub;
+export const ResizablePanel = __stub;
+export const ResizablePanelGroup = __stub;
+export const Scrollbar = __stub;
+export const Select = __stub;
+export const Sheet = __stub;
+export const ShortcutInput = __stub;
+export const Slider = __stub;
+export const SplitView = __stub;
+export const Submenu = __stub;
+export const Switch = __stub;
+export const Tab = __stub;
+export const Table = __stub;
+export const TableBody = __stub;
+export const TableCaption = __stub;
+export const TableCell = __stub;
+export const TableFooter = __stub;
+export const TableHead = __stub;
+export const TableHeader = __stub;
+export const TableRow = __stub;
+export const Tabs = __stub;
+export const TextView = __stub;
+export const TimeField = __stub;
+export const TitleBar = __stub;
+export const Toast = __stub;
+export const ToastStack = __stub;
+export const Toggle = __stub;
+export const ToggleGroup = __stub;
+export const Toolbar = __stub;
+export const ToolbarGroup = __stub;
+export const ToolbarSeparator = __stub;
+export const Tooltip = __stub;
+export const Tree = __stub;
+export const createNavStack = (routes) => ({ routes: routes ?? [], push() {}, pop() {} });
+"#;
+
+const DESKTOP_VIRTUAL_SHIMS: &[(&str, &str)] = &[
+    (PLUGIN_API_MODULE_SPECIFIER, PLUGIN_API_SHIM_JS),
+    (PLUGIN_UI_MODULE_SPECIFIER, PLUGIN_UI_DESKTOP_SHIM_JS),
+];
+
+const HEADLESS_VIRTUAL_SHIMS: &[(&str, &str)] = &[
+    (PLUGIN_API_MODULE_SPECIFIER, PLUGIN_API_SHIM_JS),
+    (PLUGIN_UI_MODULE_SPECIFIER, PLUGIN_UI_HEADLESS_SHIM_JS),
+];
+
+/// Returns the ordered `(module_specifier, es_module_source)` virtual shims
+/// injected into every sandboxed plugin QuickJS bundle for `profile`.
+pub fn plugin_virtual_shim_chunks(
+    profile: PluginUiShimProfile,
+) -> &'static [(&'static str, &'static str)] {
+    match profile {
+        PluginUiShimProfile::Desktop => DESKTOP_VIRTUAL_SHIMS,
+        PluginUiShimProfile::Headless => HEADLESS_VIRTUAL_SHIMS,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,10 +745,21 @@ mod tests {
         assert_eq!(serialized["features"]["webhooks"], json!(true));
         assert_eq!(serialized["features"]["schedules"], json!(true));
         assert_eq!(serialized["features"]["imChannelBridge"], json!(true));
+        assert_eq!(serialized["features"]["hostModuleShims"], json!(true));
+        assert_eq!(serialized["features"]["hostBytecodeCache"], json!(true));
 
         let roundtrip: PluginApiCapabilitiesV1 =
             serde_json::from_value(serialized).expect("deserialize capabilities v1");
         assert_eq!(roundtrip, caps);
+
+        let desktop_shims = plugin_virtual_shim_chunks(PluginUiShimProfile::Desktop);
+        let headless_shims = plugin_virtual_shim_chunks(PluginUiShimProfile::Headless);
+        assert_eq!(desktop_shims.len(), 2);
+        assert_eq!(headless_shims.len(), 2);
+        assert_eq!(desktop_shims[0].0, PLUGIN_API_MODULE_SPECIFIER);
+        assert_eq!(desktop_shims[1].0, PLUGIN_UI_MODULE_SPECIFIER);
+        assert_eq!(headless_shims[0].0, PLUGIN_API_MODULE_SPECIFIER);
+        assert_eq!(headless_shims[1].0, PLUGIN_UI_MODULE_SPECIFIER);
     }
 
     #[test]

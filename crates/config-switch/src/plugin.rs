@@ -20,21 +20,21 @@ use tar::Archive;
 use vibex_core::{
     CURRENT_NSH_RUNTIME_VERSION, InstalledPlugin, McpServer, McpServerAgentMatrix,
     McpServerEnvEntry, McpServerHeaderEntry, McpServerId, McpServerScopeKind, McpServerStatus,
-    McpServerTransportKind, PLUGIN_IDLE_SUGGESTION_MS, PLUGIN_MAX_EXTRACTED_BYTES,
-    PLUGIN_MAX_FILES, PLUGIN_MAX_SINGLE_FILE_BYTES, PLUGIN_MAX_THEME_EXTRACTED_BYTES,
-    PLUGIN_THEME_ALLOWED_ICON_SLOTS, PLUGIN_THEME_MAX_DECORATIONS, PluginActionKind,
-    PluginActionStatus, PluginAdvisory, PluginAutoUpdatePolicy, PluginAutoUpdateRequest,
-    PluginBatchIdsRequest, PluginBatchResult, PluginCallOwnMcpToolRequest, PluginCategory,
-    PluginCheckFinding, PluginCheckReport, PluginCheckSeverity, PluginCompatibilityReconcileReport,
-    PluginCompatibilityTransition, PluginDetailResponse, PluginEnabledThemePayload, PluginId,
-    PluginInstalledListResponse, PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest,
-    PluginKvListResponse, PluginKvSetRequest, PluginLifecycleState, PluginLocalAttachRequest,
-    PluginManifest, PluginOAuthCodeExchangeRequest, PluginOAuthConnectParams,
-    PluginOAuthContribution, PluginOAuthDeviceAuthStart, PluginOAuthGrantFlow,
-    PluginOAuthRedirectMode, PluginOAuthStatus, PluginPermissionsUpdateRequest,
-    PluginPinVersionRequest, PluginProxyHttpRequest, PluginProxyHttpResponse,
-    PluginPublisherDeviceAuthState, PluginPublisherDeviceAuthStatus, PluginResolvedScreenshot,
-    PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
+    McpServerTransportKind, PLUGIN_API_VERSION, PLUGIN_IDLE_SUGGESTION_MS,
+    PLUGIN_MAX_EXTRACTED_BYTES, PLUGIN_MAX_FILES, PLUGIN_MAX_SINGLE_FILE_BYTES,
+    PLUGIN_MAX_THEME_EXTRACTED_BYTES, PLUGIN_THEME_ALLOWED_ICON_SLOTS,
+    PLUGIN_THEME_MAX_DECORATIONS, PluginActionKind, PluginActionStatus, PluginAdvisory,
+    PluginAutoUpdatePolicy, PluginAutoUpdateRequest, PluginBatchIdsRequest, PluginBatchResult,
+    PluginCallOwnMcpToolRequest, PluginCategory, PluginCheckFinding, PluginCheckReport,
+    PluginCheckSeverity, PluginCompatibilityReconcileReport, PluginCompatibilityTransition,
+    PluginDetailResponse, PluginEnabledThemePayload, PluginId, PluginInstalledListResponse,
+    PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest, PluginKvListResponse,
+    PluginKvSetRequest, PluginLifecycleState, PluginLocalAttachRequest, PluginManifest,
+    PluginOAuthCodeExchangeRequest, PluginOAuthConnectParams, PluginOAuthContribution,
+    PluginOAuthDeviceAuthStart, PluginOAuthGrantFlow, PluginOAuthRedirectMode, PluginOAuthStatus,
+    PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginProxyHttpRequest,
+    PluginProxyHttpResponse, PluginPublisherDeviceAuthState, PluginPublisherDeviceAuthStatus,
+    PluginResolvedScreenshot, PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
     PluginSettingsUpdateRequest, PluginSourceKind, PluginStdioSandboxMode, PluginThemeContribution,
     PluginThemePreviewPayload, PluginThemePreviewRequest, PluginToolsExposedRequest,
     PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest, PluginUninstallRequest,
@@ -42,10 +42,10 @@ use vibex_core::{
     ProviderSecretBackend, ProviderSecretSetupState, PublishedPluginsResponse,
     ResourceAgentMatrixSourceKind, SUPPORTED_PLUGIN_MANIFEST_SCHEMAS, Skill, SkillId,
     SkillScopeKind, SkillSourceKind, SkillStatus, VibexError, VibexResult, is_cloud_metadata_host,
-    is_nsh_runtime_version_compatible, is_plugin_segment, is_safe_plugin_relative_path,
-    is_safe_plugin_svg_bytes, is_valid_plugin_private_url, is_valid_plugin_public_https_url,
-    is_valid_plugin_semver, parse_plugin_manifest_compat, plugin_http_host_matches_pattern,
-    plugin_private_host_matches_pattern, unix_timestamp_ms,
+    is_nsh_runtime_version_compatible, is_plugin_api_version_compatible, is_plugin_segment,
+    is_safe_plugin_relative_path, is_safe_plugin_svg_bytes, is_valid_plugin_private_url,
+    is_valid_plugin_public_https_url, is_valid_plugin_semver, parse_plugin_manifest_compat,
+    plugin_http_host_matches_pattern, plugin_private_host_matches_pattern, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentConfigRepository, DbConnection, McpServerRepository, PluginActionClaim, PluginRepository,
@@ -4321,6 +4321,17 @@ pub(crate) fn check_manifest_compatibility_against(
             ),
         ));
     }
+    if !is_plugin_api_version_compatible(manifest.api_version.as_deref(), PLUGIN_API_VERSION) {
+        return Err((
+            "plugin_api_incompatible".to_owned(),
+            format!(
+                "plugin `{}` requires @vibex/api {} (current host provides {})",
+                manifest.id,
+                manifest.api_version.as_deref().unwrap_or("unknown"),
+                PLUGIN_API_VERSION
+            ),
+        ));
+    }
     if !is_nsh_runtime_version_compatible(
         manifest.nsh_runtime_version.as_deref(),
         current_nsh_version,
@@ -4350,10 +4361,11 @@ pub(crate) fn ensure_vibex_compatible(manifest: &PluginManifest) -> VibexResult<
 }
 
 pub(crate) fn is_manifest_compatible_with_vibex(manifest: &PluginManifest) -> bool {
-    is_version_and_nsh_compatible(
-        &manifest.min_vibex_version,
-        manifest.nsh_runtime_version.as_deref(),
-    )
+    is_plugin_api_version_compatible(manifest.api_version.as_deref(), PLUGIN_API_VERSION)
+        && is_version_and_nsh_compatible(
+            &manifest.min_vibex_version,
+            manifest.nsh_runtime_version.as_deref(),
+        )
 }
 
 pub(crate) fn is_version_and_nsh_compatible(
@@ -4876,81 +4888,83 @@ fn validate_plugin_js_bundle_static(
         ));
     }
 
-    // 3. Static `host.call("vibex.*")` capability declaration audit.
+    // 3. Static `host.call("vibex.*")` / `vibex.call("vibex.*")` capability declaration audit.
     let declared = manifest.capabilities.canonical_keys();
     let has_network = declared.iter().any(|k| {
         k.starts_with("network.host:")
             || k.starts_with("network.http:")
             || k.starts_with("network.private_host:")
     });
-    let mut cursor = source;
     let mut warned_methods = BTreeSet::new();
-    while let Some(pos) = cursor.find("host.call(") {
-        let after = cursor[pos + "host.call(".len()..].trim_start();
-        cursor = &cursor[pos + "host.call(".len()..];
-        let quote = after.as_bytes().first().copied().map(char::from);
-        if !matches!(quote, Some('"' | '\'')) {
-            continue;
-        }
-        let q = quote.unwrap();
-        let rest = &after[1..];
-        let Some(end) = rest.find(q) else {
-            continue;
-        };
-        let method = &rest[..end];
-        if !method.starts_with("vibex.") || !warned_methods.insert(method.to_owned()) {
-            continue;
-        }
-        let required: Option<&str> = match method {
-            "vibex.workspace.listWorkspaces"
-            | "vibex.workspace.activeWorkspace"
-            | "vibex.workspace.listFiles"
-            | "vibex.workspace.readFile"
-            | "vibex.workspace.openFileAt" => Some("workspace.read"),
-            "vibex.workspace.writeFile" => Some("workspace.write"),
-            "vibex.git.status" | "vibex.git.diff" | "vibex.git.branches" | "vibex.git.log" => {
-                Some("git.read")
+    for call_prefix in ["host.call(", "vibex.call("] {
+        let mut cursor = source;
+        while let Some(pos) = cursor.find(call_prefix) {
+            let after = cursor[pos + call_prefix.len()..].trim_start();
+            cursor = &cursor[pos + call_prefix.len()..];
+            let quote = after.as_bytes().first().copied().map(char::from);
+            if !matches!(quote, Some('"' | '\'')) {
+                continue;
             }
-            "vibex.git.stage" | "vibex.git.commit" => Some("git.write"),
-            "vibex.git.forge.summary" => Some("forge.read"),
-            "vibex.agent.activeSession"
-            | "vibex.agent.usageSnapshot"
-            | "vibex.agent.subscribeTimeline"
-            | "vibex.bot.activeSession"
-            | "vibex.bot.usageSnapshot"
-            | "vibex.bot.subscribeTimeline" => Some("agent.read"),
-            "vibex.agent.sendMessage"
-            | "vibex.agent.postCard"
-            | "vibex.bot.sendMessage"
-            | "vibex.bot.postCard" => Some("agent.send"),
-            "vibex.agent.helperAi.complete" | "vibex.bot.helperAi.complete" => {
-                Some("agent.helper_ai")
+            let q = quote.unwrap();
+            let rest = &after[1..];
+            let Some(end) = rest.find(q) else {
+                continue;
+            };
+            let method = &rest[..end];
+            if !method.starts_with("vibex.") || !warned_methods.insert(method.to_owned()) {
+                continue;
             }
-            "vibex.storage.kv.get"
-            | "vibex.storage.kv.set"
-            | "vibex.storage.kv.delete"
-            | "vibex.storage.kv.list" => Some("storage"),
-            "vibex.ui.toast" | "vibex.ui.setStatusBadge" => Some("notifications"),
-            "vibex.http.request" => {
-                if !has_network {
-                    findings.push(PluginCheckFinding::warning(
-                        "plugin_js_undeclared_capability",
-                        Some(rel_path),
-                        "JS calls `vibex.http.request` but manifest declares no network hosts/rules/privateHosts",
-                    ));
+            let required: Option<&str> = match method {
+                "vibex.workspace.listWorkspaces"
+                | "vibex.workspace.activeWorkspace"
+                | "vibex.workspace.listFiles"
+                | "vibex.workspace.readFile"
+                | "vibex.workspace.openFileAt" => Some("workspace.read"),
+                "vibex.workspace.writeFile" => Some("workspace.write"),
+                "vibex.git.status" | "vibex.git.diff" | "vibex.git.branches" | "vibex.git.log" => {
+                    Some("git.read")
                 }
-                None
+                "vibex.git.stage" | "vibex.git.commit" => Some("git.write"),
+                "vibex.git.forge.summary" => Some("forge.read"),
+                "vibex.agent.activeSession"
+                | "vibex.agent.usageSnapshot"
+                | "vibex.agent.subscribeTimeline"
+                | "vibex.bot.activeSession"
+                | "vibex.bot.usageSnapshot"
+                | "vibex.bot.subscribeTimeline" => Some("agent.read"),
+                "vibex.agent.sendMessage"
+                | "vibex.agent.postCard"
+                | "vibex.bot.sendMessage"
+                | "vibex.bot.postCard" => Some("agent.send"),
+                "vibex.agent.helperAi.complete" | "vibex.bot.helperAi.complete" => {
+                    Some("agent.helper_ai")
+                }
+                "vibex.storage.kv.get"
+                | "vibex.storage.kv.set"
+                | "vibex.storage.kv.delete"
+                | "vibex.storage.kv.list" => Some("storage"),
+                "vibex.ui.toast" | "vibex.ui.setStatusBadge" => Some("notifications"),
+                "vibex.http.request" => {
+                    if !has_network {
+                        findings.push(PluginCheckFinding::warning(
+                            "plugin_js_undeclared_capability",
+                            Some(rel_path),
+                            "JS calls `vibex.http.request` but manifest declares no network hosts/rules/privateHosts",
+                        ));
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(cap) = required
+                && !declared.contains(cap)
+            {
+                findings.push(PluginCheckFinding::warning(
+                    "plugin_js_undeclared_capability",
+                    Some(rel_path),
+                    format!("JS calls `{method}` but `capabilities` does not declare `{cap}`"),
+                ));
             }
-            _ => None,
-        };
-        if let Some(cap) = required
-            && !declared.contains(cap)
-        {
-            findings.push(PluginCheckFinding::warning(
-                "plugin_js_undeclared_capability",
-                Some(rel_path),
-                format!("JS calls `{method}` but `capabilities` does not declare `{cap}`"),
-            ));
         }
     }
 }
@@ -8200,11 +8214,31 @@ export default function App() {
             );
         }
 
-        // P0-3: Simulating host upgrade to nsh 0.12.0 marks plugin Incompatible
-        // and disables its MCP server while preserving settings and secrets.
-        let report_incompat = svc
+        // Decoupled NSH compatibility: a JS source plugin declaring a bare
+        // `"nshRuntimeVersion": "0.11.0"` floor survives routine host upgrades
+        // to nsh `0.12.0` and `1.0.0` without false breakage.
+        let report_nsh_upgrade = svc
             .reconcile_installed_compatibility_for("0.2.0", "0.12.0")
             .expect("reconcile 0.12");
+        assert!(
+            report_nsh_upgrade.marked_incompatible.is_empty(),
+            "bare nshRuntimeVersion floor must stay compatible across 0.11 -> 0.12 upgrades"
+        );
+
+        // Explicit upper-bounded SemVer range (`>=0.11.0, <0.12.0`) still
+        // transitions non-destructively to Incompatible while preserving
+        // settings and Keychain secrets, and recovers when compatible again.
+        {
+            let conn = svc.open_migrated_db().expect("db for bounded nsh pin");
+            let mut bounded = PluginRepository::get_plugin(&conn, &pid)
+                .expect("get plugin")
+                .expect("plugin exists");
+            bounded.manifest.nsh_runtime_version = Some(">=0.11.0, <0.12.0".to_owned());
+            PluginRepository::upsert_plugin(&conn, &bounded).expect("update manifest range");
+        }
+        let report_incompat = svc
+            .reconcile_installed_compatibility_for("0.2.0", "0.12.0")
+            .expect("reconcile bounded 0.12");
         assert_eq!(report_incompat.marked_incompatible.len(), 1);
         let detail = svc.get_plugin_detail(&pid).expect("detail after incompat");
         assert_eq!(

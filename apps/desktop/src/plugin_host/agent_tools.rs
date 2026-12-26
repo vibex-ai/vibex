@@ -40,8 +40,8 @@ use super::router::{
     attach_vibex_host_channel, read_regular_file_bounded, read_regular_file_utf8_bounded,
 };
 use super::sandbox::{
-    EffectivePluginGrants, HostPolicyCeiling, build_sandboxed_bundle, plugin_sandbox_limits,
-    resolve_confined_workspace_path,
+    EffectivePluginGrants, HostPolicyCeiling, build_sandboxed_bundle_for_surface,
+    plugin_sandbox_limits, resolve_confined_workspace_path,
 };
 
 const AGENT_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -413,12 +413,14 @@ impl PluginAgentToolBridge {
             plugin.source_kind,
             PluginSourceKind::LocalDirectory | PluginSourceKind::AiAuthored
         );
-        let bundle = build_sandboxed_bundle(
+        let bundle = build_sandboxed_bundle_for_surface(
             plugin_id,
             &primary_view.entry,
             &bundle_bytes,
             &grants,
             harden,
+            vibex_core::PluginUiShimProfile::Headless,
+            Some(&home),
         )?;
 
         let host_channel = HostChannel::new();
@@ -648,6 +650,7 @@ mod tests {
 
         let manifest = PluginManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: Some("1".to_owned()),
             id: plugin_id.clone(),
             slug: plugin_id.slug().to_owned(),
             name: "Agent Tool Test".to_owned(),
@@ -732,12 +735,14 @@ mod tests {
             PluginSourceKind::LocalDirectory,
             &HostPolicyCeiling::default(),
         );
-        let bundle = build_sandboxed_bundle(
+        let bundle = build_sandboxed_bundle_for_surface(
             &manifest.id,
             "ui/bundle.js",
             js_source.as_bytes(),
             &grants,
             false,
+            vibex_core::PluginUiShimProfile::Headless,
+            Some(home_dir),
         )
         .expect("build sandboxed bundle");
 
@@ -1140,6 +1145,7 @@ mod tests {
         let plugin_id = PluginId::parse("acme.hooks-bounds").expect("valid id");
         let manifest = PluginManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: Some("1".to_owned()),
             id: plugin_id.clone(),
             slug: plugin_id.slug().to_owned(),
             name: "Hooks Bounds".to_owned(),

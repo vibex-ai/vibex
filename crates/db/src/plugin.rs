@@ -1341,6 +1341,7 @@ mod tests {
     fn sample_manifest(version: &str) -> PluginManifest {
         PluginManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: Some("1".to_owned()),
             id: PluginId::parse("acme.ink-mountain").unwrap(),
             slug: "ink-mountain".to_owned(),
             name: format!("Ink Mountain {version}"),

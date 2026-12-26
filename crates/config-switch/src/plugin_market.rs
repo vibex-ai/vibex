@@ -3143,6 +3143,7 @@ mod tests {
         }
         let manifest = PluginManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: None,
             id: PluginId::parse("acme.ink-mountain").unwrap(),
             slug: "ink-mountain".to_owned(),
             name: "Ink Mountain".to_owned(),
@@ -3755,6 +3756,7 @@ mod tests {
 
         let manifest = PluginManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: None,
             id: PluginId::parse("acme.holiday-pack").unwrap(),
             slug: "holiday-pack".to_owned(),
             name: "Holiday Pack".to_owned(),

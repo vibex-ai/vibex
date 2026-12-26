@@ -25,16 +25,20 @@ use std::time::Duration;
 use nsh_core::access::Capabilities as NshCapabilities;
 use nsh_core::{ApproxTextEngine, MountBatch, Size, geometry::px};
 use nsh_engine::{
-    AppError, Bundle, Engine, EngineConfig, HostCall, HostChannel, Limits, MountSink, Policy,
+    AppError, BYTECODE_VERSION, Bundle, Chunk, Engine, EngineConfig, HostCall, HostChannel, Limits,
+    MountSink, Policy,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
-use vibex_config_switch::{PluginConfigService, validate_agent_tool_arguments};
+use vibex_config_switch::{
+    PluginBytecodeCache, PluginConfigService, validate_agent_tool_arguments,
+};
 use vibex_core::{
-    PluginCallOwnMcpToolRequest, PluginId, PluginKvDeleteRequest, PluginKvGetRequest,
-    PluginKvListRequest, PluginKvSetRequest, PluginLifecycleState, PluginManifest,
-    PluginProxyHttpRequest, PluginSlotKind, PluginSourceKind, PluginUiBundleRequest, VibexError,
-    VibexUseDynamicToolFuture, VibexUseToolDefinition, is_safe_plugin_relative_path,
+    PLUGIN_VIRTUAL_SHIM_VERSION, PluginCallOwnMcpToolRequest, PluginId, PluginKvDeleteRequest,
+    PluginKvGetRequest, PluginKvListRequest, PluginKvSetRequest, PluginLifecycleState,
+    PluginManifest, PluginProxyHttpRequest, PluginSlotKind, PluginSourceKind,
+    PluginUiBundleRequest, PluginUiShimProfile, VibexError, VibexUseDynamicToolFuture,
+    VibexUseToolDefinition, is_safe_plugin_relative_path, plugin_virtual_shim_chunks,
     unix_timestamp_ms,
 };
 use vibex_desktop_runtime::PluginAgentToolRuntime;
@@ -630,9 +634,8 @@ impl ServerPluginAgentToolRuntime {
         };
         policy.declared = Some(caps.clone());
         policy.granted = Some(caps);
-        let bundle = Bundle::source(source)
-            .with_app_id(Some(&format!("vibex.plugin.{}", plugin.plugin_id.as_str())))
-            .with_policy(policy);
+        let bundle =
+            build_headless_server_bundle(&home_dir, &plugin.plugin_id, source, policy, harden);
 
         let call_id = next_call_id();
         let (tx, rx) = oneshot::channel();
@@ -740,6 +743,80 @@ impl ServerPluginAgentToolRuntime {
     }
 }
 
+fn build_headless_server_bundle(
+    home_dir: &std::path::Path,
+    plugin_id: &PluginId,
+    source: String,
+    policy: Policy,
+    harden: bool,
+) -> Bundle {
+    let app_id = format!("vibex.plugin.{}", plugin_id.as_str());
+    let shims = plugin_virtual_shim_chunks(PluginUiShimProfile::Headless);
+    let strip = if harden {
+        nsh_js::Strip::Source
+    } else {
+        nsh_js::Strip::Nothing
+    };
+    let profile_tag = format!(
+        "{}:{}",
+        PluginUiShimProfile::Headless.cache_profile_tag(),
+        if harden { "rel" } else { "dev" }
+    );
+    let cache = PluginBytecodeCache::for_home(home_dir);
+    if let Ok(compiled) = cache.get_or_compile(
+        BYTECODE_VERSION,
+        &profile_tag,
+        PLUGIN_VIRTUAL_SHIM_VERSION,
+        shims,
+        &source,
+        || {
+            let mut compile_list: Vec<(&str, &str)> = Vec::with_capacity(shims.len() + 1);
+            compile_list.push((nsh_js::BUNDLE_NAME, &source));
+            compile_list.extend_from_slice(shims);
+            let mut chunks = nsh_js::compile_chunk_bytecode(&source, &compile_list, strip, &[])
+                .map_err(|err| err.message)?;
+            if chunks.len() != shims.len() + 1 {
+                return Err(format!(
+                    "unexpected compiled chunk count: got {}, expected {}",
+                    chunks.len(),
+                    shims.len() + 1
+                ));
+            }
+            let entry = chunks.remove(0);
+            let shim_bytes = shims
+                .iter()
+                .zip(chunks)
+                .map(|(&(id, _), bytes)| (id.to_owned(), bytes))
+                .collect();
+            Ok((entry, shim_bytes))
+        },
+    ) {
+        let runtime_chunks: Vec<Chunk> = compiled
+            .shim_chunks
+            .into_iter()
+            // SAFETY: Bytecode was either freshly compiled by this process's
+            // `nsh_js::compile_chunk_bytecode` or verified with constant-time
+            // HMAC-SHA256 using the host-private `.cache-key` bound to the
+            // exact current `BYTECODE_VERSION`, shim sources, and JS source.
+            .map(|(id, bytes)| unsafe { Chunk::bytecode(id, bytes) })
+            .collect();
+        // SAFETY: Same host-authenticated `BYTECODE_VERSION` invariant.
+        return unsafe { Bundle::bytecode(compiled.entry_bytecode) }
+            .with_chunks(runtime_chunks)
+            .with_app_id(Some(&app_id))
+            .with_policy(policy);
+    }
+
+    let source_chunks: Vec<Chunk> = shims
+        .iter()
+        .map(|&(id, code)| Chunk::source(id, code.to_owned()))
+        .collect();
+    Bundle::source(source)
+        .with_chunks(source_chunks)
+        .with_app_id(Some(&app_id))
+        .with_policy(policy)
+}
+
 impl PluginAgentToolRuntime for ServerPluginAgentToolRuntime {
     fn list_exposed_tools(&self) -> Vec<VibexUseToolDefinition> {
         let Ok(tools) = self.service().collect_exposed_plugin_agent_tools() else {
@@ -844,21 +921,27 @@ mod tests {
         fs::write(
             plugin_dir.join("ui/bundle.js"),
             r#"
-import { host } from "nsh";
+import { host, vibex, apiVersion } from "@vibex/api";
+import { View, Button } from "@vibex/ui";
 
 host.on("agent.tool.invoke", async (req) => {
   try {
     if (req.toolName === "echo_note") {
-      await host.call("vibex.storage.kv.set", { key: "last_note", value: req.arguments.text });
-      const saved = await host.call("vibex.storage.kv.get", { key: "last_note" });
-      await host.call("vibex.agent.tools.respond", {
+      await vibex.storage.set("last_note", req.arguments.text);
+      const saved = await vibex.storage.get("last_note");
+      await vibex.agent.respondTool({
         callId: req.callId,
         ok: true,
-        result: { echoed: saved, source: "headless-server" },
+        result: {
+          echoed: saved,
+          source: "headless-server",
+          apiVersion,
+          uiStubbed: typeof View === "function" && typeof Button === "function",
+        },
       });
     }
   } catch (err) {
-    await host.call("vibex.agent.tools.respond", {
+    await vibex.agent.respondTool({
       callId: req.callId,
       ok: false,
       error: String(err),
@@ -897,8 +980,30 @@ export default function App() {
             .expect("tool should resolve");
         assert_eq!(
             result,
-            json!({ "echoed": "hello headless", "source": "headless-server" })
+            json!({
+                "echoed": "hello headless",
+                "source": "headless-server",
+                "apiVersion": "1.0.0",
+                "uiStubbed": true
+            })
         );
+
+        // Verify host-local AOT bytecode cache was populated under home/cache/plugin-bytecode.
+        let bc_root = PluginBytecodeCache::for_home(&home)
+            .cache_root()
+            .join(PluginBytecodeCache::engine_dir_tag(BYTECODE_VERSION));
+        assert!(
+            bc_root.is_dir(),
+            "headless server should populate BYTECODE_VERSION-keyed local bytecode cache"
+        );
+
+        // Second invocation hits verified cached bytecode and succeeds identically.
+        let second = runtime
+            .invoke_tool("echo-tool_echo_note", json!({ "text": "hello cached" }))
+            .await
+            .expect("invoke tool cached")
+            .expect("cached tool should resolve");
+        assert_eq!(second["echoed"], json!("hello cached"));
 
         // Verify KV was persisted to authority storage too.
         let persisted = svc
@@ -907,6 +1012,6 @@ export default function App() {
                 key: "last_note".to_owned(),
             })
             .expect("kv persisted");
-        assert_eq!(persisted, json!("hello headless"));
+        assert_eq!(persisted, json!("hello cached"));
     }
 }

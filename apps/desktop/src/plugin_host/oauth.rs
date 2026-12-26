@@ -1047,6 +1047,7 @@ mod tests {
         vibex_db::apply_migrations(&mut conn).expect("migrate test db");
         let manifest = PluginManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: Some("1".to_owned()),
             id: plugin_id.clone(),
             slug: plugin_id.slug().to_owned(),
             name: "OAuth Test Plugin".to_owned(),

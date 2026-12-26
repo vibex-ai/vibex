@@ -78,18 +78,72 @@ pub const PLUGIN_THEME_MAX_SVG_BYTES: usize = 256 * 1024;
 /// Current `nsh` JS runtime version embedded in Vibex Desktop.
 pub const CURRENT_NSH_RUNTIME_VERSION: &str = "0.11.0";
 
+/// Returns `true` when a plugin's optional `apiVersion` declaration is
+/// compatible with `current_api_version` (e.g. `"1.0.0"`).
+///
+/// Accepts:
+/// - `None` or empty: defaults to v1 (compatible);
+/// - Bare major (`"1"`): matches `cur.major == 1`;
+/// - Bare `major.minor` (`"1.0"`): matches `cur.major == major && cur.minor >= minor`;
+/// - Bare SemVer (`"1.0.0"`): matches `cur.major == req.major && cur >= req`;
+/// - Explicit SemVer requirement range (`"^1.0"`, `">=1.0.0, <2.0.0"`).
+pub fn is_plugin_api_version_compatible(required: Option<&str>, current_api_version: &str) -> bool {
+    let Some(raw) = required.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Ok(cur) = Version::parse(current_api_version.trim()) else {
+        return true;
+    };
+    if let Ok(major) = raw.parse::<u64>() {
+        return cur.major == major;
+    }
+    if let Some((maj, min)) = raw.split_once('.')
+        && !min.contains('.')
+        && let (Ok(major), Ok(minor)) = (maj.parse::<u64>(), min.parse::<u64>())
+    {
+        return cur.major == major && cur.minor >= minor;
+    }
+    if let Ok(req) = Version::parse(raw) {
+        return cur.major == req.major && cur >= req;
+    }
+    if let Ok(req_range) = VersionReq::parse(raw) {
+        return req_range.matches(&cur);
+    }
+    false
+}
+
+/// Returns `true` when `raw` is a syntactically valid `apiVersion` declaration.
+pub fn is_valid_plugin_api_version(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.parse::<u64>().is_ok() {
+        return true;
+    }
+    if let Some((maj, min)) = trimmed.split_once('.')
+        && !min.contains('.')
+        && maj.parse::<u64>().is_ok()
+        && min.parse::<u64>().is_ok()
+    {
+        return true;
+    }
+    Version::parse(trimmed).is_ok() || VersionReq::parse(trimmed).is_ok()
+}
+
 /// Returns `true` when a plugin's optional `nshRuntimeVersion` declaration is
 /// compatible with `current_nsh_version`.
 ///
-/// Accepts both bare SemVer strings (`"0.11.0"`) and SemVer requirements
-/// (`"^0.11.0"`, `">=0.11.0, <0.13.0"`):
-/// - For bare `0.y.z` versions, the minor series (`y`) must match exactly and
-///   the required patch must not exceed the host's patch (`0.11.x` only accepts
-///   `0.11.<=x`), preventing silent breakage across `0.11 -> 0.12` upgrades.
-/// - For bare `>= 1.0.0`, the major version must match and `required <= current`.
-/// - For explicit SemVer requirement ranges (containing comparator operators
-///   such as `^`, `~`, `>=`, `<`, `,`, or `*`), evaluates via `semver::VersionReq`
-///   so plugins can explicitly declare multi-minor compatibility windows.
+/// Because Vibex plugins distribute UTF-8 ESM JS source (`ui/bundle.js`)
+/// backed by Vibex-owned `@vibex/api` / `@vibex/ui` host shims and host-local
+/// `BYTECODE_VERSION`-keyed AOT bytecode caching (never raw `.nshc` bytecode):
+/// - Bare SemVer strings (`"0.11.0"`) act as a minimum feature floor
+///   (`current >= required`) so plugins survive routine `nsh` upgrades
+///   (`0.11 -> 0.12 -> 1.0`) without false breakage.
+/// - Explicit SemVer requirement ranges containing comparator operators
+///   (`^`, `~`, `=`, `>=`, `<`, `,`, `*`) evaluate strictly via
+///   `semver::VersionReq`, allowing authors who intentionally depend on a
+///   narrow `nsh` range to pin an upper bound.
 pub fn is_nsh_runtime_version_compatible(
     required: Option<&str>,
     current_nsh_version: &str,
@@ -101,11 +155,7 @@ pub fn is_nsh_runtime_version_compatible(
         return true;
     };
     if let Ok(req) = Version::parse(raw) {
-        return if cur.major == 0 {
-            req.major == 0 && req.minor == cur.minor && req.patch <= cur.patch
-        } else {
-            req.major == cur.major && req <= cur
-        };
+        return cur >= req;
     }
     if let Ok(req_range) = VersionReq::parse(raw) {
         return req_range.matches(&cur);
@@ -1349,6 +1399,8 @@ pub struct PluginResolvedScreenshot {
 #[serde(rename_all = "camelCase")]
 pub struct PluginManifest {
     pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
     pub id: PluginId,
     pub slug: String,
     pub name: String,
@@ -1508,6 +1560,15 @@ impl PluginManifest {
                     "minVibexVersion `{}` is not valid SemVer",
                     self.min_vibex_version
                 ),
+            ));
+        }
+        if let Some(api_ver) = &self.api_version
+            && !is_valid_plugin_api_version(api_ver)
+        {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_api_version_invalid",
+                Some("apiVersion"),
+                format!("apiVersion `{api_ver}` is not a valid API version or SemVer range"),
             ));
         }
         if let Some(nsh_ver) = &self.nsh_runtime_version
@@ -3378,13 +3439,14 @@ mod tests {
     fn sample_manifest() -> PluginManifest {
         PluginManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: Some("1".to_owned()),
             id: PluginId::parse("acme.api-workbench").unwrap(),
             slug: "api-workbench".to_owned(),
             name: "API Workbench".to_owned(),
             name_locales: BTreeMap::new(),
             version: "1.0.0".to_owned(),
             min_vibex_version: "0.2.0".to_owned(),
-            nsh_runtime_version: Some("0.11.0".to_owned()),
+            nsh_runtime_version: None,
             publisher: "acme".to_owned(),
             license: "MIT".to_owned(),
             description: "Native HTTP and GraphQL inspector".to_owned(),
@@ -3403,7 +3465,7 @@ mod tests {
                     id: "inspector".to_owned(),
                     title: "API Workbench".to_owned(),
                     slot: PluginSlotKind::RightRail,
-                    entry: "ui/bundle.nshc".to_owned(),
+                    entry: "ui/bundle.js".to_owned(),
                     icon: None,
                     icon_light: None,
                     icon_dark: None,
@@ -3705,10 +3767,17 @@ mod tests {
     }
 
     #[test]
-    fn nsh_runtime_version_supports_exact_and_semver_ranges() {
+    fn nsh_runtime_version_supports_floor_and_explicit_semver_ranges() {
+        // Bare SemVer is a minimum feature baseline so JS source plugins survive
+        // routine `nsh` upgrades (`0.11 -> 0.12 -> 1.0`).
+        assert!(is_nsh_runtime_version_compatible(None, "0.11.0"));
         assert!(is_nsh_runtime_version_compatible(Some("0.11.0"), "0.11.0"));
         assert!(is_nsh_runtime_version_compatible(Some("0.11.0"), "0.11.2"));
-        assert!(!is_nsh_runtime_version_compatible(Some("0.11.0"), "0.12.0"));
+        assert!(is_nsh_runtime_version_compatible(Some("0.11.0"), "0.12.0"));
+        assert!(is_nsh_runtime_version_compatible(Some("0.11.0"), "1.0.0"));
+        assert!(!is_nsh_runtime_version_compatible(Some("0.12.0"), "0.11.0"));
+
+        // Explicit SemVer ranges with upper bounds remain enforced strictly.
         assert!(is_nsh_runtime_version_compatible(
             Some(">=0.11.0, <0.13.0"),
             "0.12.0"
@@ -3717,6 +3786,27 @@ mod tests {
             Some(">=0.11.0, <0.12.0"),
             "0.12.0"
         ));
+        assert!(!is_nsh_runtime_version_compatible(
+            Some("^0.11.0"),
+            "0.12.0"
+        ));
+        assert!(!is_nsh_runtime_version_compatible(
+            Some("=0.11.0"),
+            "0.11.1"
+        ));
+    }
+
+    #[test]
+    fn plugin_api_version_matches_major_minor_and_ranges() {
+        assert!(is_plugin_api_version_compatible(None, "1.0.0"));
+        assert!(is_plugin_api_version_compatible(Some("1"), "1.0.0"));
+        assert!(is_plugin_api_version_compatible(Some("1"), "1.4.2"));
+        assert!(is_plugin_api_version_compatible(Some("1.0"), "1.2.0"));
+        assert!(is_plugin_api_version_compatible(Some("1.0.0"), "1.2.0"));
+        assert!(is_plugin_api_version_compatible(Some("^1.0"), "1.3.0"));
+        assert!(!is_plugin_api_version_compatible(Some("2"), "1.0.0"));
+        assert!(!is_plugin_api_version_compatible(Some("1.2"), "1.0.0"));
+        assert!(!is_plugin_api_version_compatible(Some("invalid"), "1.0.0"));
     }
 
     #[test]

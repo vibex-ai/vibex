@@ -57,6 +57,7 @@ fn sandbox_tempdir(prefix: &str) -> tempfile::TempDir {
 fn sample_manifest(capabilities: PluginCapabilities) -> PluginManifest {
     PluginManifest {
         schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+        api_version: Some("1".to_owned()),
         id: PluginId::parse("acme.sandbox-test").expect("valid id"),
         slug: "sandbox-test".to_owned(),
         name: "Sandbox Test".to_owned(),
@@ -618,4 +619,139 @@ fn slot_manager_effective_grants_fail_closed_when_grants_unloaded() {
     assert!(!grants.has_rpc("vibex.workspace.writeFile"));
     assert!(!grants.has_rpc("vibex.git.commit"));
     assert!(!grants.has_rpc("vibex.storage.kv.set"));
+}
+
+#[test]
+fn virtual_shims_and_bytecode_cache_compile_desktop_and_run_headless_quickjs() {
+    use nsh_engine::BundleCode;
+    use vibex_core::PluginUiShimProfile;
+
+    use super::sandbox::build_sandboxed_bundle_for_surface;
+
+    let tmp = sandbox_tempdir("vibex-plugin-shim-bc-");
+
+    let manifest = sample_manifest(PluginCapabilities {
+        storage: true,
+        ..Default::default()
+    });
+    let grants = EffectivePluginGrants::compute(
+        &manifest,
+        &BTreeMap::from([("storage".to_owned(), true)]),
+        PluginSourceKind::Marketplace,
+        &HostPolicyCeiling::default(),
+    );
+
+    // 1. Desktop profile compiles every re-export in `@vibex/api` and `@vibex/ui`
+    //    against the real `nsh_base::registry()` into authenticated bytecode.
+    let desktop_js = br#"
+        import { vibex, host, apiVersion } from "@vibex/api";
+        import * as ui from "@vibex/ui";
+        export const ready = Boolean(
+            vibex && host && apiVersion === "1.0.0" &&
+            typeof ui.View === "function" &&
+            typeof ui.Button === "function" &&
+            typeof ui.DataTable === "function" &&
+            typeof ui.Editor === "function" &&
+            typeof ui.signal === "function"
+        );
+    "#;
+    let desktop_bundle = build_sandboxed_bundle_for_surface(
+        &manifest.id,
+        "ui/bundle.js",
+        desktop_js,
+        &grants,
+        true,
+        PluginUiShimProfile::Desktop,
+        Some(tmp.path()),
+    )
+    .expect("desktop shim bundle");
+    assert!(
+        matches!(desktop_bundle.code, BundleCode::Bytecode(_)),
+        "desktop bundle should compile to host-authenticated QuickJS bytecode"
+    );
+    assert_eq!(desktop_bundle.chunks.len(), 2);
+
+    // 2. Headless profile compiles & executes the same `@vibex/api` + `@vibex/ui`
+    //    imports inside a real QuickJS Engine thread and invokes KV storage.
+    let headless_js = br#"
+        import { vibex, apiVersion } from "@vibex/api";
+        import { View, Button, signal } from "@vibex/ui";
+        const count = signal(2);
+        count.set(count() + 1);
+        vibex.storage.set("shim_check", {
+            apiVersion,
+            count: count(),
+            hasView: typeof View === "function",
+            hasButton: typeof Button === "function",
+        });
+    "#;
+    let first_bundle = build_sandboxed_bundle_for_surface(
+        &manifest.id,
+        "ui/bundle.js",
+        headless_js,
+        &grants,
+        true,
+        PluginUiShimProfile::Headless,
+        Some(tmp.path()),
+    )
+    .expect("first headless bundle");
+    assert!(matches!(first_bundle.code, BundleCode::Bytecode(_)));
+
+    // Second call must hit the verified disk cache and run cleanly in QuickJS.
+    let cached_bundle = build_sandboxed_bundle_for_surface(
+        &manifest.id,
+        "ui/bundle.js",
+        headless_js,
+        &grants,
+        true,
+        PluginUiShimProfile::Headless,
+        Some(tmp.path()),
+    )
+    .expect("cached headless bundle");
+    assert!(matches!(cached_bundle.code, BundleCode::Bytecode(_)));
+
+    let host_channel = HostChannel::new();
+    let kv = Arc::new(PluginKvStore::in_memory());
+    let diagnostics = PluginDiagnosticsRegistry::new();
+    let ctx = Arc::new(PluginHostContext::new(
+        manifest.id.clone(),
+        manifest.version.clone(),
+        PluginSlotKind::RightRail,
+        "panel".to_owned(),
+        manifest.clone(),
+        grants,
+        Arc::new(PluginSharedRuntimeState::default()),
+        None,
+        None,
+        kv.clone(),
+        diagnostics,
+        None,
+    ));
+    attach_vibex_host_channel(&host_channel, ctx);
+
+    let (_engine, errors) = run_headless_js(cached_bundle, plugin_sandbox_limits(), host_channel);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(val) = kv.get("shim_check") {
+            assert_eq!(
+                val,
+                json!({
+                    "apiVersion": "1.0.0",
+                    "count": 3,
+                    "hasView": true,
+                    "hasButton": true,
+                })
+            );
+            break;
+        }
+        if let Ok(err) = errors.try_recv() {
+            panic!("unexpected JS error during cached @vibex/api + @vibex/ui test: {err}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for cached @vibex/api + @vibex/ui bytecode bundle to write KV"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
