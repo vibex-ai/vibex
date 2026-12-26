@@ -6989,19 +6989,18 @@ fn right_rail_plugin_activity_button(
     custom_icon: Option<crate::plugin_slots::PluginSlotIcon>,
 ) -> Button {
     match custom_icon {
-        Some(crate::plugin_slots::PluginSlotIcon::Image(icon_img)) => Button::new(id)
-            .ghost()
-            .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
-            .p_0()
-            .child(
-                gpui::img(icon_img)
-                    .size(px(18.0))
-                    .rounded(px(4.5))
-                    .object_fit(gpui::ObjectFit::Contain),
-            ),
         Some(crate::plugin_slots::PluginSlotIcon::MonochromeSvg(svg_bytes)) => {
             right_rail_activity_button(id, Icon::default().data(&svg_bytes))
         }
+        Some(colored_icon) => Button::new(id)
+            .ghost()
+            .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
+            .p_0()
+            .child(crate::plugin_slots::render_colored_plugin_slot_icon(
+                colored_icon,
+                18.0,
+                4.5,
+            )),
         None => right_rail_activity_button(id, Icon::default().path("icons/vibex/puzzle.svg")),
     }
 }
@@ -7108,17 +7107,17 @@ impl Render for RightRailActivityDrag {
                 .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
                 .into_any_element(),
             RightRailBarItem::Plugin(_) => match self.plugin_icon.clone() {
-                Some(crate::plugin_slots::PluginSlotIcon::Image(icon_img)) => gpui::img(icon_img)
-                    .size(px(18.0))
-                    .rounded(px(4.5))
-                    .object_fit(gpui::ObjectFit::Contain)
-                    .into_any_element(),
                 Some(crate::plugin_slots::PluginSlotIcon::MonochromeSvg(svg_bytes)) => {
                     Icon::default()
                         .data(&svg_bytes)
                         .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
                         .into_any_element()
                 }
+                Some(colored_icon) => crate::plugin_slots::render_colored_plugin_slot_icon(
+                    colored_icon,
+                    18.0,
+                    4.5,
+                ),
                 None => Icon::default()
                     .path("icons/vibex/puzzle.svg")
                     .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))

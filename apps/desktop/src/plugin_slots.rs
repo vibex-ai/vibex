@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,10 +19,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_channel::mpsc::{self, UnboundedReceiver};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, InteractiveElement,
-    IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Render, RenderImage, Styled as _,
-    StyledImage as _, Subscription, Window, WindowBounds, WindowDecorations, WindowOptions, div,
-    img, prelude::FluentBuilder as _, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Asset, Bounds, Context, Entity,
+    ImageCacheError, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _,
+    Render, RenderImage, Styled as _, StyledImage as _, Subscription, Window, WindowBounds,
+    WindowDecorations, WindowOptions, div, img, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Root, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
@@ -114,14 +115,27 @@ pub struct PluginCustomEditorMatch {
     pub priority: PluginCustomEditorPriority,
 }
 
-/// Decoded icon for one plugin or view slot: either a full-color HiDPI
-/// raster/SVG [`RenderImage`] or a sanitized monochrome `currentColor` SVG
-/// rendered via GPUI [`Icon`] so it adapts automatically to light, dark, and
-/// custom themes.
+/// Decoded icon for one plugin or view slot:
+/// - [`PluginSlotIcon::MonochromeSvg`] renders via GPUI [`Icon`] (`paint_svg`,
+///   2× supersampled alpha mask) so it matches built-in monochrome icons in
+///   crispness and adapts automatically to light, dark, and custom themes.
+/// - [`PluginSlotIcon::PolychromeSvg`] keeps sanitized SVG bytes and
+///   rasterizes on demand at exact `2 × device_px` via a window-cached GPUI
+///   [`Asset`], preventing un-mipped GPU downscaling blur across 1×–3× DPI.
+/// - [`PluginSlotIcon::Raster`] keeps a bounded [`DynamicImage`] and resamples
+///   on demand with `Lanczos3` to `<= 2 × device_px` via a window-cached GPUI
+///   [`Asset`].
 #[derive(Clone)]
 pub enum PluginSlotIcon {
-    Image(Arc<RenderImage>),
     MonochromeSvg(Arc<[u8]>),
+    PolychromeSvg {
+        fingerprint: u64,
+        bytes: Arc<[u8]>,
+    },
+    Raster {
+        fingerprint: u64,
+        image: Arc<DynamicImage>,
+    },
 }
 
 /// Optional Light/Dark/default icon set for one plugin or view slot so
@@ -3183,27 +3197,166 @@ impl VibexWorkbench {
     }
 }
 
+#[derive(Clone)]
+struct PluginPolychromeSvgSource {
+    fingerprint: u64,
+    target_px: u32,
+    bytes: Arc<[u8]>,
+}
+
+impl PartialEq for PluginPolychromeSvgSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint && self.target_px == other.target_px
+    }
+}
+
+impl Eq for PluginPolychromeSvgSource {}
+
+impl Hash for PluginPolychromeSvgSource {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.fingerprint.hash(state);
+        self.target_px.hash(state);
+    }
+}
+
+enum PluginPolychromeSvgAsset {}
+
+impl Asset for PluginPolychromeSvgAsset {
+    type Source = PluginPolychromeSvgSource;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    #[allow(clippy::manual_async_fn)]
+    fn load(
+        source: Self::Source,
+        _cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        async move {
+            rasterize_svg_plugin_icon(&source.bytes, source.target_px)
+                .ok_or_else(|| ImageCacheError::Asset("failed to rasterize plugin SVG icon".into()))
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PluginRasterIconSource {
+    fingerprint: u64,
+    target_px: u32,
+    image: Arc<DynamicImage>,
+}
+
+impl PartialEq for PluginRasterIconSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint && self.target_px == other.target_px
+    }
+}
+
+impl Eq for PluginRasterIconSource {}
+
+impl Hash for PluginRasterIconSource {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.fingerprint.hash(state);
+        self.target_px.hash(state);
+    }
+}
+
+enum PluginRasterIconAsset {}
+
+impl Asset for PluginRasterIconAsset {
+    type Source = PluginRasterIconSource;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    #[allow(clippy::manual_async_fn)]
+    fn load(
+        source: Self::Source,
+        _cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        async move {
+            Ok(rasterize_dynamic_plugin_icon(
+                &source.image,
+                source.target_px,
+            ))
+        }
+    }
+}
+
+/// Computes the exact 2× supersampled pixel edge length for a plugin icon
+/// rendered at `logical_size_px` on a display with `scale_factor`. Matches
+/// GPUI's `SMOOTH_SVG_SCALE_FACTOR = 2.0` so GPU bilinear sampling performs a
+/// clean 2×2 box downsample with zero skipped texels on 1× screens and crisp
+/// HiDPI rendering on 2×/3× displays.
+fn plugin_icon_raster_target_px(logical_size_px: f32, scale_factor: f32) -> u32 {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let device_px = (logical_size_px * scale).ceil().max(1.0);
+    ((device_px * 2.0).round() as u32).clamp(16, PLUGIN_SLOT_ICON_MAX_RASTER_EDGE_PX)
+}
+
+/// Renders a full-color (`PolychromeSvg` or `Raster`) [`PluginSlotIcon`] at
+/// exact `2 × device_px` via window-cached GPUI assets so icons stay crisp at
+/// every slot size and display scale factor.
+pub fn render_colored_plugin_slot_icon(
+    icon: PluginSlotIcon,
+    size_px: f32,
+    radius_px: f32,
+) -> AnyElement {
+    match icon {
+        PluginSlotIcon::PolychromeSvg { fingerprint, bytes } => {
+            img(move |window: &mut Window, cx: &mut App| {
+                let source = PluginPolychromeSvgSource {
+                    fingerprint,
+                    target_px: plugin_icon_raster_target_px(size_px, window.scale_factor()),
+                    bytes: bytes.clone(),
+                };
+                window.use_asset::<PluginPolychromeSvgAsset>(&source, cx)
+            })
+            .size(px(size_px))
+            .rounded(px(radius_px))
+            .object_fit(ObjectFit::Contain)
+            .flex_none()
+            .into_any_element()
+        }
+        PluginSlotIcon::Raster { fingerprint, image } => {
+            img(move |window: &mut Window, cx: &mut App| {
+                let source = PluginRasterIconSource {
+                    fingerprint,
+                    target_px: plugin_icon_raster_target_px(size_px, window.scale_factor()),
+                    image: image.clone(),
+                };
+                window.use_asset::<PluginRasterIconAsset>(&source, cx)
+            })
+            .size(px(size_px))
+            .rounded(px(radius_px))
+            .object_fit(ObjectFit::Contain)
+            .flex_none()
+            .into_any_element()
+        }
+        PluginSlotIcon::MonochromeSvg(svg_bytes) => Icon::default()
+            .data(&svg_bytes)
+            .size(px(size_px))
+            .into_any_element(),
+    }
+}
+
 fn render_slot_icon_or_puzzle(
     custom_icon: Option<PluginSlotIcon>,
     size_px: f32,
     radius_px: f32,
     theme: &gpui_component::Theme,
 ) -> AnyElement {
+    let mono_px = if size_px >= 14.0 { 14.0 } else { 12.0 };
     match custom_icon {
-        Some(PluginSlotIcon::Image(icon_img)) => img(icon_img)
-            .size(px(size_px))
-            .rounded(px(radius_px))
-            .object_fit(ObjectFit::Contain)
-            .flex_none()
-            .into_any_element(),
         Some(PluginSlotIcon::MonochromeSvg(svg_bytes)) => Icon::default()
             .data(&svg_bytes)
-            .size(px((size_px - 1.0).max(11.0)))
+            .size(px(mono_px))
             .text_color(theme.muted_foreground)
             .into_any_element(),
+        Some(colored_icon) => render_colored_plugin_slot_icon(colored_icon, size_px, radius_px),
         None => Icon::default()
             .path("icons/vibex/puzzle.svg")
-            .size(px((size_px - 1.0).max(11.0)))
+            .size(px(mono_px))
             .text_color(theme.muted_foreground)
             .into_any_element(),
     }
@@ -3341,7 +3494,16 @@ fn sniff_plugin_icon_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-const PLUGIN_SLOT_ICON_MAX_EDGE_PX: u32 = 64;
+const PLUGIN_SLOT_ICON_MAX_RASTER_EDGE_PX: u32 = 256;
+
+fn plugin_icon_fingerprint(bytes: &[u8]) -> u64 {
+    use sha2::{Digest as _, Sha256};
+
+    let digest = Sha256::digest(bytes);
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(head)
+}
 
 /// Reads a plugin view's local icon asset strictly confined inside
 /// `install_dir` via a single `O_NOFOLLOW | O_NONBLOCK` regular-file open,
@@ -3431,8 +3593,9 @@ fn load_confined_plugin_slot_icon_and_uri(
 }
 
 /// Validates and decodes raw plugin icon bytes (SVG or raster) into a
-/// [`PluginSlotIcon`] (theme-tinted monochrome SVG or 64px HiDPI
-/// [`RenderImage`]) plus a base64 `data:` URI for `nsh` surfaces.
+/// [`PluginSlotIcon`] (theme-tinted monochrome SVG, DPI-adaptive polychrome
+/// SVG, or bounded Lanczos3-resampled raster) plus a base64 `data:` URI for
+/// `nsh` surfaces.
 fn decode_plugin_icon_bytes(
     bytes: &[u8],
     mime_hint: Option<&str>,
@@ -3443,33 +3606,36 @@ fn decode_plugin_icon_bytes(
 
     let detected_mime = sniff_plugin_icon_mime(bytes).or(mime_hint);
     if detected_mime == Some("image/svg+xml") {
-        if !is_safe_plugin_svg_bytes(bytes) {
+        if !is_safe_plugin_svg_bytes(bytes) || !validate_svg_dimensions(bytes) {
             return (None, None);
         }
         let icon = if std::str::from_utf8(bytes)
             .ok()
             .is_some_and(vibex_nsh_ui::icons::svg_uses_current_color)
         {
-            validate_svg_dimensions(bytes).then(|| PluginSlotIcon::MonochromeSvg(Arc::from(bytes)))
+            PluginSlotIcon::MonochromeSvg(Arc::from(bytes))
         } else {
-            rasterize_svg_plugin_icon(bytes, PLUGIN_SLOT_ICON_MAX_EDGE_PX)
-                .map(PluginSlotIcon::Image)
+            PluginSlotIcon::PolychromeSvg {
+                fingerprint: plugin_icon_fingerprint(bytes),
+                bytes: Arc::from(bytes),
+            }
         };
-        let uri = icon.as_ref().map(|_| {
-            format!(
-                "data:image/svg+xml;base64,{}",
-                BASE64_STANDARD.encode(bytes)
-            )
-        });
-        return (icon, uri);
+        let uri = format!(
+            "data:image/svg+xml;base64,{}",
+            BASE64_STANDARD.encode(bytes)
+        );
+        return (Some(icon), Some(uri));
     }
 
-    let img = decode_raster_plugin_icon(bytes);
-    let uri = match (&img, detected_mime) {
-        (Some(_), Some(m)) => Some(format!("data:{m};base64,{}", BASE64_STANDARD.encode(bytes))),
-        _ => None,
+    let Some(decoded) = decode_raster_plugin_icon(bytes) else {
+        return (None, None);
     };
-    (img.map(PluginSlotIcon::Image), uri)
+    let uri = detected_mime.map(|m| format!("data:{m};base64,{}", BASE64_STANDARD.encode(bytes)));
+    let icon = PluginSlotIcon::Raster {
+        fingerprint: plugin_icon_fingerprint(bytes),
+        image: decoded,
+    };
+    (Some(icon), uri)
 }
 
 fn validate_svg_dimensions(bytes: &[u8]) -> bool {
@@ -3487,7 +3653,7 @@ fn load_confined_plugin_slot_icon(install_dir: &Path, rel_path: &str) -> Option<
     load_confined_plugin_slot_icon_and_uri(install_dir, rel_path).0
 }
 
-fn decode_raster_plugin_icon(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+fn decode_raster_plugin_icon(bytes: &[u8]) -> Option<Arc<DynamicImage>> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -3503,18 +3669,30 @@ fn decode_raster_plugin_icon(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let mut decoded = DynamicImage::from_decoder(decoder).ok()?;
     decoded.apply_orientation(orientation);
     let (w, h) = (decoded.width().max(1), decoded.height().max(1));
-    let (target_w, target_h) = fit_icon_dimensions(w, h, PLUGIN_SLOT_ICON_MAX_EDGE_PX);
-    let resized = if (target_w, target_h) != (w, h) {
-        decoded.resize_exact(target_w, target_h, FilterType::Triangle)
+    let (target_w, target_h) = fit_icon_dimensions(w, h, PLUGIN_SLOT_ICON_MAX_RASTER_EDGE_PX);
+    let bounded = if (target_w, target_h) != (w, h) {
+        decoded.resize_exact(target_w, target_h, FilterType::Lanczos3)
     } else {
         decoded
     };
-    let mut rgba = resized.into_rgba8();
+    Some(Arc::new(bounded))
+}
+
+fn rasterize_dynamic_plugin_icon(decoded: &DynamicImage, max_edge: u32) -> Arc<RenderImage> {
+    let (w, h) = (decoded.width().max(1), decoded.height().max(1));
+    let (target_w, target_h) = fit_icon_dimensions(w, h, max_edge);
+    let mut rgba = if (target_w, target_h) != (w, h) {
+        decoded
+            .resize_exact(target_w, target_h, FilterType::Lanczos3)
+            .into_rgba8()
+    } else {
+        decoded.to_rgba8()
+    };
     let pixels: &mut [u8] = rgba.as_mut();
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
 
 fn fit_icon_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
@@ -3606,8 +3784,14 @@ mod tests {
             dark_bytes: dark_svg.to_vec(),
         };
         let (icons, uris) = decode_themed_market_icon(&market_icon);
-        assert!(matches!(icons.light, Some(PluginSlotIcon::Image(_))));
-        assert!(matches!(icons.dark, Some(PluginSlotIcon::Image(_))));
+        assert!(matches!(
+            icons.light,
+            Some(PluginSlotIcon::PolychromeSvg { .. })
+        ));
+        assert!(matches!(
+            icons.dark,
+            Some(PluginSlotIcon::PolychromeSvg { .. })
+        ));
         assert_ne!(uris.for_theme(false), uris.for_theme(true));
 
         let (mut mgr, _, _) = PluginSlotManager::new(None);
@@ -3622,6 +3806,30 @@ mod tests {
             mgr.icon_data_uri_for_plugin(&pid, false),
             mgr.icon_data_uri_for_plugin(&pid, true)
         );
+    }
+
+    #[test]
+    fn plugin_icon_raster_target_px_matches_two_x_device_pixels_across_dpis() {
+        // 1x display: 18px right-rail icon rasterizes at 36px (exact 2x box filter, never 64->18).
+        assert_eq!(plugin_icon_raster_target_px(18.0, 1.0), 36);
+        assert_eq!(plugin_icon_raster_target_px(14.0, 1.0), 28);
+        // 2x Retina: 18px -> 72px; 3x HiDPI: 18px -> 108px.
+        assert_eq!(plugin_icon_raster_target_px(18.0, 2.0), 72);
+        assert_eq!(plugin_icon_raster_target_px(18.0, 3.0), 108);
+        // Guard against invalid/zero scale factors.
+        assert_eq!(plugin_icon_raster_target_px(18.0, 0.0), 36);
+        assert_eq!(plugin_icon_raster_target_px(18.0, f32::NAN), 36);
+
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#2dd4bf"/></svg>"##;
+        let rendered_1x = rasterize_svg_plugin_icon(svg, plugin_icon_raster_target_px(18.0, 1.0))
+            .expect("1x polychrome svg should rasterize");
+        assert_eq!(rendered_1x.size(0).width.0, 36);
+        assert_eq!(rendered_1x.size(0).height.0, 36);
+
+        let rendered_2x = rasterize_svg_plugin_icon(svg, plugin_icon_raster_target_px(18.0, 2.0))
+            .expect("2x polychrome svg should rasterize");
+        assert_eq!(rendered_2x.size(0).width.0, 72);
+        assert_eq!(rendered_2x.size(0).height.0, 72);
     }
 
     #[test]
