@@ -770,6 +770,23 @@ impl PluginConfigService {
         if let Some(icon) = manifest.icon.as_deref() {
             required_paths.push(("icon", icon));
         }
+        if let Some(icon_light) = manifest.icon_light.as_deref() {
+            required_paths.push(("iconLight", icon_light));
+        }
+        if let Some(icon_dark) = manifest.icon_dark.as_deref() {
+            required_paths.push(("iconDark", icon_dark));
+        }
+        for view in &manifest.contributes.views {
+            if let Some(icon) = view.icon.as_deref() {
+                required_paths.push(("contributes.views.icon", icon));
+            }
+            if let Some(icon_light) = view.icon_light.as_deref() {
+                required_paths.push(("contributes.views.iconLight", icon_light));
+            }
+            if let Some(icon_dark) = view.icon_dark.as_deref() {
+                required_paths.push(("contributes.views.iconDark", icon_dark));
+            }
+        }
         for theme in &manifest.contributes.themes {
             required_paths.push(("contributes.themes", theme.path.as_str()));
             if let Some(wallpaper) = &theme.wallpaper {

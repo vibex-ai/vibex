@@ -466,14 +466,38 @@ pub struct MarketIcon {
     pub mime: Option<String>,
     #[serde(default)]
     pub bytes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub light_bytes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dark_bytes: Vec<u8>,
 }
 
 /// A picture an MCP market entry published.
 pub type McpMarketIcon = MarketIcon;
 
 impl MarketIcon {
-    /// Whether the runtime actually loaded a picture.
+    /// Whether the runtime actually loaded at least one picture variant.
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.bytes.is_empty() && self.light_bytes.is_empty() && self.dark_bytes.is_empty()
+    }
+
+    /// Picks the best icon variant (`mime`, `bytes`) for the active theme mode.
+    pub fn for_theme(&self, dark_mode: bool) -> Option<(&str, &[u8])> {
+        fn pick<'a>(mime: Option<&'a str>, bytes: &'a [u8]) -> Option<(&'a str, &'a [u8])> {
+            let m = mime?;
+            (!bytes.is_empty()).then_some((m, bytes))
+        }
+        let default = pick(self.mime.as_deref(), &self.bytes);
+        let light = pick(self.light_mime.as_deref(), &self.light_bytes);
+        let dark = pick(self.dark_mime.as_deref(), &self.dark_bytes);
+        if dark_mode {
+            dark.or(default).or(light)
+        } else {
+            light.or(default).or(dark)
+        }
     }
 }

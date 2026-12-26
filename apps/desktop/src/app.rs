@@ -78466,7 +78466,9 @@ impl VibexWorkbench {
                     let selected = panel_open
                         && self.plugin_slots.active_right_rail.as_ref() == Some(&entry.key);
                     let click_key = entry.key.clone();
-                    let custom_icon = self.plugin_slots.icon_for_slot(&entry.key);
+                    let custom_icon = self
+                        .plugin_slots
+                        .icon_for_slot(&entry.key, cx.theme().mode.is_dark());
                     let tooltip_text = format!("{} · {}", entry.view_title, entry.plugin_name);
                     let id = SharedString::from(format!("activity-{}", entry.key.persisted_id()));
                     let button = right_rail_plugin_activity_button(id, custom_icon.clone())
@@ -123834,7 +123836,7 @@ impl VibexWorkbench {
                             icon_kind: "puzzle".to_string(),
                             icon_data_uri: self
                                 .plugin_slots
-                                .icon_data_uri_for_plugin(&cmd.plugin_id)
+                                .icon_data_uri_for_plugin(&cmd.plugin_id, cx.theme().is_dark())
                                 .map(str::to_owned),
                             shortcut: cmd.shortcut,
                             enabled: true,

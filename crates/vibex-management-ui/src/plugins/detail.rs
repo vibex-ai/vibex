@@ -271,8 +271,7 @@ fn render_identity_plate(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let plugin_id_str = manifest.id.as_str().to_string();
-    let icon_key = format!("plugin:{}", manifest.id.as_str());
-    let icon_uri = snap.market_icons.get(&icon_key).map(String::as_str);
+    let icon_uri = super::resolve_plugin_icon_uri(snap, manifest.id.as_str());
     let fallback_icon = if !manifest.contributes.themes.is_empty() {
         icons::palette()
     } else {

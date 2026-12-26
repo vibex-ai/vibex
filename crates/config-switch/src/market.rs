@@ -1212,6 +1212,7 @@ fn load_market_icon(entry_id: &str) -> VibexResult<McpMarketIcon> {
     let icon = McpMarketIcon {
         mime: Some(mime.to_string()),
         bytes,
+        ..Default::default()
     };
     market_icon_cache_put(entry_id, icon.clone());
     Ok(icon)
@@ -2151,6 +2152,7 @@ impl ProviderConfigService {
         let icon = MarketIcon {
             mime: Some(mime.to_string()),
             bytes,
+            ..Default::default()
         };
         market_icon_cache_put(url.as_str(), icon.clone());
         Ok(icon)

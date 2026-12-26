@@ -1357,6 +1357,8 @@ mod tests {
             category: PluginCategory::Theme,
             tags: vec!["theme".to_owned()],
             icon: None,
+            icon_light: None,
+            icon_dark: None,
             homepage: None,
             repository: Some("https://github.com/acme/vibex-plugin-ink-mountain".to_owned()),
             contributes: PluginContributes::default(),

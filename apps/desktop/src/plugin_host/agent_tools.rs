@@ -664,6 +664,8 @@ mod tests {
             category: PluginCategory::NativeUi,
             tags: Vec::new(),
             icon: None,
+            icon_light: None,
+            icon_dark: None,
             homepage: None,
             repository: None,
             contributes: PluginContributes {
@@ -673,6 +675,8 @@ mod tests {
                     slot: PluginSlotKind::RightRail,
                     entry: "ui/bundle.js".to_owned(),
                     icon: None,
+                    icon_light: None,
+                    icon_dark: None,
                     supports_compact_mobile: false,
                 }],
                 agent_tools: vec![PluginAgentToolContribution {
@@ -1152,6 +1156,8 @@ mod tests {
             category: PluginCategory::NativeUi,
             tags: Vec::new(),
             icon: None,
+            icon_light: None,
+            icon_dark: None,
             homepage: None,
             repository: None,
             contributes: PluginContributes {

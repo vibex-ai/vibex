@@ -1958,6 +1958,8 @@ mod tests {
                 category: PluginCategory::Theme,
                 tags: vec![],
                 icon: None,
+                icon_light: None,
+                icon_dark: None,
                 homepage: None,
                 repository: None,
                 contributes: PluginContributes::default(),
@@ -2043,5 +2045,8 @@ mod tests {
         assert!(plugins_mod.contains("ManagementCommand::TogglePluginFavorite"));
         assert!(plugins_detail.contains("ManagementCommand::TogglePluginFavorite"));
         assert!(plugins_mod.contains("market_favorites_only"));
+        assert!(plugins_mod.contains("installed_favorites_only"));
+        assert!(plugins_mod.contains("resolve_plugin_icon_uri"));
+        assert!(plugins_detail.contains("resolve_plugin_icon_uri"));
     }
 }

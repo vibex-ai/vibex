@@ -554,6 +554,10 @@ struct SignedCatalogItem {
     #[serde(default)]
     icon_url: Option<String>,
     #[serde(default)]
+    icon_light_url: Option<String>,
+    #[serde(default)]
+    icon_dark_url: Option<String>,
+    #[serde(default)]
     readme_url: Option<String>,
     #[serde(default)]
     readme_locales: BTreeMap<String, String>,
@@ -936,16 +940,16 @@ impl PluginConfigService {
         extract_plugin_theme_swatch(&doc)
     }
 
-    fn load_installed_plugin_icon(&self, plugin_id: &PluginId) -> Option<MarketIcon> {
-        let conn = self.open_migrated_db().ok()?;
-        let plugin = PluginRepository::get_plugin(&conn, plugin_id).ok()??;
-        let icon_rel = plugin.manifest.icon.as_deref()?.trim();
+    fn load_confined_installed_icon_asset(
+        install_dir: &Path,
+        rel_path: Option<&str>,
+    ) -> Option<(String, Vec<u8>)> {
+        let icon_rel = rel_path?.trim();
         if icon_rel.is_empty() || !is_safe_plugin_relative_path(icon_rel) {
             return None;
         }
-        let install_dir = self.resolve_plugin_install_dir(plugin_id).ok()??;
         let bytes = read_confined_installed_file_nofollow_bounded(
-            &install_dir,
+            install_dir,
             icon_rel,
             PLUGIN_MAX_ICON_BYTES as usize,
         )?;
@@ -956,10 +960,85 @@ impl PluginConfigService {
         if mime == "image/svg+xml" && !is_safe_plugin_svg_bytes(&bytes) {
             return None;
         }
-        Some(MarketIcon {
-            mime: Some(mime.to_owned()),
+        Some((mime.to_owned(), bytes))
+    }
+
+    fn load_installed_plugin_icon(&self, plugin_id: &PluginId) -> Option<MarketIcon> {
+        let conn = self.open_migrated_db().ok()?;
+        let plugin = PluginRepository::get_plugin(&conn, plugin_id).ok()??;
+        let install_dir = self.resolve_plugin_install_dir(plugin_id).ok()??;
+        let default =
+            Self::load_confined_installed_icon_asset(&install_dir, plugin.manifest.icon.as_deref());
+        let light = Self::load_confined_installed_icon_asset(
+            &install_dir,
+            plugin.manifest.icon_light.as_deref(),
+        );
+        let dark = Self::load_confined_installed_icon_asset(
+            &install_dir,
+            plugin.manifest.icon_dark.as_deref(),
+        );
+        let (mime, bytes) = default
+            .or_else(|| dark.clone())
+            .or_else(|| light.clone())
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+        let (light_mime, light_bytes) = light
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+        let (dark_mime, dark_bytes) = dark
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+        let icon = MarketIcon {
+            mime,
             bytes,
-        })
+            light_mime,
+            light_bytes,
+            dark_mime,
+            dark_bytes,
+        };
+        (!icon.is_empty()).then_some(icon)
+    }
+
+    fn fetch_cached_catalog_icon_url(
+        &self,
+        plugin_id: &PluginId,
+        icon_url: &str,
+    ) -> VibexResult<(String, Vec<u8>)> {
+        let url_digest = sha256_hex(icon_url.as_bytes());
+        let icon_cache_dir = self.cache_root().join("icons");
+        let cache_bin =
+            icon_cache_dir.join(format!("{}-{}.bin", plugin_id.as_str(), &url_digest[..12]));
+        if let Ok(cached_bytes) =
+            read_regular_file_nofollow_bounded(&cache_bin, PLUGIN_MAX_ICON_BYTES as usize)
+            && let Some(mime) = sniff_icon_mime(&cached_bytes)
+        {
+            return Ok((mime.to_owned(), cached_bytes));
+        }
+
+        let mut last_err: Option<VibexError> = None;
+        let mut fetched_bytes: Option<Vec<u8>> = None;
+        for candidate in raw_preview_mirror_bases(icon_url) {
+            match self.fetch_public_bytes(&candidate, PLUGIN_MAX_ICON_BYTES as usize) {
+                Ok(b) => {
+                    fetched_bytes = Some(b);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let bytes = fetched_bytes.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                remote_err("plugin_icon_fetch_failed", "failed fetching plugin icon")
+            })
+        })?;
+        let mime = sniff_icon_mime(&bytes).ok_or_else(|| {
+            VibexError::validation(
+                "plugin_icon_unsupported",
+                "marketplace icon did not match an allowed image format (png/jpeg/webp/gif/svg)",
+            )
+        })?;
+        let _ = write_cache_file_atomic(&cache_bin, &bytes);
+        Ok((mime.to_owned(), bytes))
     }
 
     pub fn get_plugin_market_icon(&self, plugin_id: &PluginId) -> VibexResult<MarketIcon> {
@@ -983,53 +1062,50 @@ impl PluginConfigService {
                 )
             })?;
 
-        let Some(icon_url) = item.icon_url else {
-            return Ok(MarketIcon {
-                mime: None,
-                bytes: Vec::new(),
-            });
+        let default_res = item
+            .icon_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|url| self.fetch_cached_catalog_icon_url(plugin_id, url));
+        let light_opt = item
+            .icon_light_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|url| self.fetch_cached_catalog_icon_url(plugin_id, url).ok());
+        let dark_opt = item
+            .icon_dark_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|url| self.fetch_cached_catalog_icon_url(plugin_id, url).ok());
+
+        let default_opt = match default_res {
+            Some(Ok(v)) => Some(v),
+            Some(Err(err)) if light_opt.is_none() && dark_opt.is_none() => return Err(err),
+            _ => None,
         };
 
-        let url_digest = sha256_hex(icon_url.as_bytes());
-        let icon_cache_dir = self.cache_root().join("icons");
-        let cache_bin =
-            icon_cache_dir.join(format!("{}-{}.bin", plugin_id.as_str(), &url_digest[..12]));
-        if let Ok(cached_bytes) =
-            read_regular_file_nofollow_bounded(&cache_bin, PLUGIN_MAX_ICON_BYTES as usize)
-            && let Some(mime) = sniff_icon_mime(&cached_bytes)
-        {
-            return Ok(MarketIcon {
-                mime: Some(mime.to_owned()),
-                bytes: cached_bytes,
-            });
-        }
+        let (mime, bytes) = default_opt
+            .or_else(|| dark_opt.clone())
+            .or_else(|| light_opt.clone())
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+        let (light_mime, light_bytes) = light_opt
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+        let (dark_mime, dark_bytes) = dark_opt
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
 
-        let mut last_err: Option<VibexError> = None;
-        let mut fetched_bytes: Option<Vec<u8>> = None;
-        for candidate in raw_preview_mirror_bases(&icon_url) {
-            match self.fetch_public_bytes(&candidate, PLUGIN_MAX_ICON_BYTES as usize) {
-                Ok(b) => {
-                    fetched_bytes = Some(b);
-                    break;
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-        let bytes = fetched_bytes.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                remote_err("plugin_icon_fetch_failed", "failed fetching plugin icon")
-            })
-        })?;
-        let mime = sniff_icon_mime(&bytes).ok_or_else(|| {
-            VibexError::validation(
-                "plugin_icon_unsupported",
-                "marketplace icon did not match an allowed image format (png/jpeg/webp/gif/svg)",
-            )
-        })?;
-        let _ = write_cache_file_atomic(&cache_bin, &bytes);
         Ok(MarketIcon {
-            mime: Some(mime.to_owned()),
+            mime,
             bytes,
+            light_mime,
+            light_bytes,
+            dark_mime,
+            dark_bytes,
         })
     }
 
@@ -3012,6 +3088,8 @@ mod tests {
             category: PluginCategory::Theme,
             tags: vec!["theme".to_owned(), "dark".to_owned()],
             icon: None,
+            icon_light: None,
+            icon_dark: None,
             homepage: Some("https://example.org/ink-mountain".to_owned()),
             repository: Some("https://github.com/acme/vibex-plugin-ink-mountain".to_owned()),
             contributes: PluginContributes {
@@ -3226,6 +3304,8 @@ mod tests {
                 },
                 manifest: m2.clone(),
                 icon_url: Some(format!("{base_url}/icon.svg")),
+                icon_light_url: None,
+                icon_dark_url: None,
                 readme_url: Some(format!("{base_url}/README.md")),
                 readme_locales: BTreeMap::new(),
                 screenshots: Vec::new(),
@@ -3620,6 +3700,8 @@ mod tests {
             category: PluginCategory::Theme,
             tags: vec!["theme".to_owned()],
             icon: None,
+            icon_light: None,
+            icon_dark: None,
             homepage: Some("https://example.org/holiday-pack".to_owned()),
             repository: Some("https://github.com/acme/vibex-plugin-holiday-pack".to_owned()),
             contributes: PluginContributes {
@@ -3705,6 +3787,8 @@ mod tests {
                 },
                 manifest: manifest.clone(),
                 icon_url: None,
+                icon_light_url: None,
+                icon_dark_url: None,
                 readme_url: Some(format!("{base_url}/raw/README.md")),
                 readme_locales: BTreeMap::new(),
                 screenshots: Vec::new(),
@@ -3852,6 +3936,8 @@ mod tests {
                 },
                 manifest: manifest.clone(),
                 icon_url: None,
+                icon_light_url: None,
+                icon_dark_url: None,
                 readme_url: Some(format!("{base_url}/raw/README.md")),
                 readme_locales: BTreeMap::new(),
                 screenshots: Vec::new(),
@@ -4041,6 +4127,8 @@ mod tests {
                     entry: mk_entry(&m_com, PluginTrustTier::Community, 999, 5, now_ms - 1_000),
                     manifest: m_com.clone(),
                     icon_url: Some(format!("{base_url}/icon.svg")),
+                    icon_light_url: None,
+                    icon_dark_url: None,
                     readme_url: None,
                     readme_locales: BTreeMap::new(),
                     screenshots: Vec::new(),
@@ -4061,6 +4149,8 @@ mod tests {
                     entry: mk_entry(&m_off, PluginTrustTier::Official, 50, 200, now_ms - 500),
                     manifest: m_off.clone(),
                     icon_url: Some(format!("{base_url}/icon.svg")),
+                    icon_light_url: None,
+                    icon_dark_url: None,
                     readme_url: None,
                     readme_locales: BTreeMap::new(),
                     screenshots: Vec::new(),
@@ -4087,6 +4177,8 @@ mod tests {
                     ),
                     manifest: m_ver_v2.clone(),
                     icon_url: Some(format!("{base_url}/icon.svg")),
+                    icon_light_url: None,
+                    icon_dark_url: None,
                     readme_url: None,
                     readme_locales: BTreeMap::new(),
                     screenshots: Vec::new(),
@@ -4552,6 +4644,8 @@ mod tests {
             },
             manifest: m_latest.clone(),
             icon_url: None,
+            icon_light_url: None,
+            icon_dark_url: None,
             readme_url: None,
             readme_locales: BTreeMap::new(),
             screenshots: Vec::new(),

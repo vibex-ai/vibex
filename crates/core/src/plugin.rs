@@ -462,6 +462,25 @@ pub enum PluginPublisherDeviceAuthState {
     Denied,
 }
 
+/// Resolves the best plugin icon path for the active theme mode (`dark_mode`).
+///
+/// - Dark mode prefers `dark` -> `default` -> `light`.
+/// - Light mode prefers `light` -> `default` -> `dark`.
+pub fn resolve_themed_icon_path<'a>(
+    default: Option<&'a str>,
+    light: Option<&'a str>,
+    dark: Option<&'a str>,
+    dark_mode: bool,
+) -> Option<&'a str> {
+    let clean = |opt: Option<&'a str>| opt.map(str::trim).filter(|s| !s.is_empty());
+    let (default, light, dark) = (clean(default), clean(light), clean(dark));
+    if dark_mode {
+        dark.or(default).or(light)
+    } else {
+        light.or(default).or(dark)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginViewContribution {
@@ -471,8 +490,23 @@ pub struct PluginViewContribution {
     pub entry: String,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_light: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_dark: Option<String>,
     #[serde(default)]
     pub supports_compact_mobile: bool,
+}
+
+impl PluginViewContribution {
+    pub fn icon_for_theme(&self, dark_mode: bool) -> Option<&str> {
+        resolve_themed_icon_path(
+            self.icon.as_deref(),
+            self.icon_light.as_deref(),
+            self.icon_dark.as_deref(),
+            dark_mode,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -932,6 +966,10 @@ pub struct PluginManifest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_light: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_dark: Option<String>,
     #[serde(default)]
     pub homepage: Option<String>,
     #[serde(default)]
@@ -980,6 +1018,16 @@ impl PluginCheckFinding {
 }
 
 impl PluginManifest {
+    /// Resolves the best manifest icon path for the active theme mode.
+    pub fn icon_for_theme(&self, dark_mode: bool) -> Option<&str> {
+        resolve_themed_icon_path(
+            self.icon.as_deref(),
+            self.icon_light.as_deref(),
+            self.icon_dark.as_deref(),
+            dark_mode,
+        )
+    }
+
     /// Deterministic, side-effect-free metadata validation shared by local
     /// `plugin_check`, runtime installation, and marketplace verification.
     pub fn validate(&self) -> Vec<PluginCheckFinding> {
@@ -1071,14 +1119,20 @@ impl PluginManifest {
                 "license must declare an SPDX identifier",
             ));
         }
-        if let Some(icon) = &self.icon
-            && !is_safe_plugin_relative_path(icon)
-        {
-            findings.push(PluginCheckFinding::error(
-                "plugin_manifest_icon_path_invalid",
-                Some("icon"),
-                format!("icon path `{icon}` must be a safe relative package path"),
-            ));
+        for (field, icon_path) in [
+            ("icon", self.icon.as_deref()),
+            ("iconLight", self.icon_light.as_deref()),
+            ("iconDark", self.icon_dark.as_deref()),
+        ] {
+            if let Some(icon) = icon_path
+                && !is_safe_plugin_relative_path(icon)
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_icon_path_invalid",
+                    Some(field),
+                    format!("{field} path `{icon}` must be a safe relative package path"),
+                ));
+            }
         }
         for (tag, rel_readme) in &self.readme_locales {
             if !is_safe_plugin_relative_path(rel_readme) {
@@ -1142,6 +1196,22 @@ impl PluginManifest {
                     Some("contributes.views"),
                     format!("view entry `{}` must be a safe relative path", view.entry),
                 ));
+            }
+            for icon in [
+                view.icon.as_deref(),
+                view.icon_light.as_deref(),
+                view.icon_dark.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !is_safe_plugin_relative_path(icon) {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_icon_path_invalid",
+                        Some("contributes.views"),
+                        format!("view icon `{icon}` must be a safe relative package path"),
+                    ));
+                }
             }
         }
         for theme in &self.contributes.themes {
@@ -2373,6 +2443,8 @@ mod tests {
             category: PluginCategory::NativeUi,
             tags: vec!["http".to_owned()],
             icon: Some("assets/icon.svg".to_owned()),
+            icon_light: None,
+            icon_dark: None,
             homepage: Some("https://example.org/api-workbench".to_owned()),
             repository: Some("https://github.com/acme/vibex-plugin-api-workbench".to_owned()),
             contributes: PluginContributes {
@@ -2382,6 +2454,8 @@ mod tests {
                     slot: PluginSlotKind::RightRail,
                     entry: "ui/bundle.nshc".to_owned(),
                     icon: None,
+                    icon_light: None,
+                    icon_dark: None,
                     supports_compact_mobile: true,
                 }],
                 settings_schema: Some(json!({

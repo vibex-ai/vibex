@@ -9818,6 +9818,8 @@ mod tests {
             category: vibex_core::PluginCategory::Theme,
             tags: vec!["theme".to_owned()],
             icon: None,
+            icon_light: None,
+            icon_dark: None,
             homepage: None,
             repository: None,
             contributes: vibex_core::PluginContributes::default(),

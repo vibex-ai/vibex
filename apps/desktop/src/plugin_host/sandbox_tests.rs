@@ -73,6 +73,8 @@ fn sample_manifest(capabilities: PluginCapabilities) -> PluginManifest {
         category: PluginCategory::NativeUi,
         tags: vec![],
         icon: None,
+        icon_light: None,
+        icon_dark: None,
         homepage: None,
         repository: None,
         contributes: PluginContributes {
@@ -82,6 +84,8 @@ fn sample_manifest(capabilities: PluginCapabilities) -> PluginManifest {
                 slot: PluginSlotKind::RightRail,
                 entry: "ui/bundle.js".to_owned(),
                 icon: None,
+                icon_light: None,
+                icon_dark: None,
                 supports_compact_mobile: false,
             }],
             ..Default::default()

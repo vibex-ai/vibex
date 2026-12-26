@@ -5,7 +5,7 @@
 //! folder/archive file pickers, and zero-restart desktop theme hot-reload and
 //! live try-on coordination.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -91,6 +91,7 @@ pub(super) struct PluginCenterHostState {
     pub publish_modal_nonce: u64,
     pub pending_publish_after_auth: Option<Option<String>>,
     pub icon_requested: BTreeSet<String>,
+    pub icon_versions: BTreeMap<String, String>,
     pub installed_task: Option<Task<()>>,
     pub published_task: Option<Task<()>>,
     pub market_task: Option<Task<()>>,
@@ -345,6 +346,7 @@ impl ManagementCenter {
                 None
             }
             ManagementCommand::RefreshPluginMarket => {
+                self.invalidate_plugin_icon_cache(None);
                 self.refresh_plugins_installed(cx);
                 self.search_plugin_market_inner(false, true, cx);
                 None
@@ -796,8 +798,22 @@ impl ManagementCenter {
                 this.plugins.loading = false;
                 match result {
                     Ok(resp) => {
-                        let installed_ids: Vec<PluginId> =
-                            resp.plugins.iter().map(|p| p.plugin_id.clone()).collect();
+                        let mut installed_ids = Vec::with_capacity(resp.plugins.len());
+                        for p in &resp.plugins {
+                            let pid_str = p.plugin_id.as_str().to_owned();
+                            let ver_sig =
+                                format!("inst:{}:{}", p.installed_version, p.active_content_sha256);
+                            if this
+                                .plugins
+                                .icon_versions
+                                .get(&pid_str)
+                                .is_some_and(|prev| prev != &ver_sig)
+                            {
+                                this.invalidate_plugin_icon_cache(Some(&pid_str));
+                            }
+                            this.plugins.icon_versions.insert(pid_str, ver_sig);
+                            installed_ids.push(p.plugin_id.clone());
+                        }
                         this.plugins.installed = resp.plugins;
                         this.plugins.advisories = resp.advisories;
                         this.plugins.idle_plugin_ids = resp.idle_plugin_ids;
@@ -906,8 +922,28 @@ impl ManagementCenter {
                 this.plugins.market_loading_more = false;
                 match result {
                     Ok(resp) => {
-                        let ids_to_fetch: Vec<PluginId> =
-                            resp.entries.iter().map(|e| e.plugin_id.clone()).collect();
+                        let mut ids_to_fetch = Vec::with_capacity(resp.entries.len());
+                        for e in &resp.entries {
+                            let pid_str = e.plugin_id.as_str().to_owned();
+                            let installed_present = this
+                                .plugins
+                                .installed
+                                .iter()
+                                .any(|p| p.plugin_id == e.plugin_id);
+                            if !installed_present {
+                                let ver_sig = format!("mkt:{}", e.latest_version);
+                                if this
+                                    .plugins
+                                    .icon_versions
+                                    .get(&pid_str)
+                                    .is_some_and(|prev| prev != &ver_sig)
+                                {
+                                    this.invalidate_plugin_icon_cache(Some(&pid_str));
+                                }
+                                this.plugins.icon_versions.insert(pid_str, ver_sig);
+                            }
+                            ids_to_fetch.push(e.plugin_id.clone());
+                        }
                         if append {
                             this.plugins.market_entries.extend(resp.entries);
                         } else {
@@ -930,6 +966,24 @@ impl ManagementCenter {
         }));
     }
 
+    fn invalidate_plugin_icon_cache(&mut self, plugin_id: Option<&str>) {
+        if let Some(pid) = plugin_id {
+            let base = format!("plugin:{pid}");
+            let light = format!("{base}:light");
+            let dark = format!("{base}:dark");
+            self.plugins.icon_requested.remove(&base);
+            self.nsh.market_icon_data_uris.remove(&base);
+            self.nsh.market_icon_data_uris.remove(&light);
+            self.nsh.market_icon_data_uris.remove(&dark);
+        } else {
+            self.plugins.icon_requested.clear();
+            self.plugins.icon_versions.clear();
+            self.nsh
+                .market_icon_data_uris
+                .retain(|k, _| !k.starts_with("plugin:"));
+        }
+    }
+
     fn fetch_plugin_market_icons(&mut self, plugin_ids: Vec<PluginId>, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -949,16 +1003,33 @@ impl ManagementCenter {
                 })
                 .await;
                 if let Ok(icon) = res
-                    && let Some(mime) = icon.mime
-                    && !icon.bytes.is_empty()
+                    && !icon.is_empty()
                 {
-                    let data_uri =
-                        format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&icon.bytes));
+                    let encode = |mime: Option<&str>, bytes: &[u8]| -> Option<String> {
+                        let m = mime?;
+                        (!bytes.is_empty())
+                            .then(|| format!("data:{m};base64,{}", BASE64_STANDARD.encode(bytes)))
+                    };
+                    let default_uri = encode(icon.mime.as_deref(), &icon.bytes);
+                    let light_uri = encode(icon.light_mime.as_deref(), &icon.light_bytes);
+                    let dark_uri = encode(icon.dark_mime.as_deref(), &icon.dark_bytes);
                     let _ = this.update(cx, |this, cx| {
                         if this.plugins.authority_generation != auth_gen {
                             return;
                         }
-                        this.nsh.market_icon_data_uris.insert(key, data_uri);
+                        if let Some(uri) = default_uri {
+                            this.nsh.market_icon_data_uris.insert(key.clone(), uri);
+                        }
+                        if let Some(uri) = light_uri {
+                            this.nsh
+                                .market_icon_data_uris
+                                .insert(format!("{key}:light"), uri);
+                        }
+                        if let Some(uri) = dark_uri {
+                            this.nsh
+                                .market_icon_data_uris
+                                .insert(format!("{key}:dark"), uri);
+                        }
                         cx.notify();
                     });
                 }

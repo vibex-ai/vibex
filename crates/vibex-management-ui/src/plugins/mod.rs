@@ -92,6 +92,7 @@ pub struct PluginsLocalState {
     pub market_favorites_only: Signal<bool>,
     pub installed_search: Signal<String>,
     pub installed_source_filter: Signal<InstalledSourceFilter>,
+    pub installed_favorites_only: Signal<bool>,
     pub turned_off_expanded: Signal<bool>,
     pub detail_tab: Signal<PluginDetailTab>,
     pub last_detail_plugin_id: Signal<Option<String>>,
@@ -127,6 +128,7 @@ impl PluginsLocalState {
             market_favorites_only: signal(false),
             installed_search: signal(String::new()),
             installed_source_filter: signal(InstalledSourceFilter::All),
+            installed_favorites_only: signal(false),
             turned_off_expanded: signal(false),
             detail_tab: signal(PluginDetailTab::Overview),
             last_detail_plugin_id: signal(None),
@@ -960,6 +962,30 @@ pub(super) fn localized_plugin_description<'a>(
     localized_plugin_text(default_desc, locales, locale)
 }
 
+/// Resolves the best plugin icon data URI for the active light/dark mode
+/// (`plugin:<id>:dark` / `plugin:<id>:light` with fallback to `plugin:<id>`).
+pub(super) fn resolve_plugin_icon_uri<'a>(
+    snap: &'a ManagementSnapshot,
+    plugin_id: &str,
+) -> Option<&'a str> {
+    let base = format!("plugin:{plugin_id}");
+    let primary = if snap.dark_mode {
+        format!("{base}:dark")
+    } else {
+        format!("{base}:light")
+    };
+    let secondary = if snap.dark_mode {
+        format!("{base}:light")
+    } else {
+        format!("{base}:dark")
+    };
+    snap.market_icons
+        .get(&primary)
+        .or_else(|| snap.market_icons.get(&base))
+        .or_else(|| snap.market_icons.get(&secondary))
+        .map(String::as_str)
+}
+
 fn render_discover_card(
     snap: &ManagementSnapshot,
     entry: &PluginMarketEntry,
@@ -979,8 +1005,7 @@ fn render_discover_card(
         .iter()
         .find(|u| u.plugin_id == entry.plugin_id);
 
-    let icon_key = format!("plugin:{}", entry.plugin_id.as_str());
-    let icon_uri = snap.market_icons.get(&icon_key).map(String::as_str);
+    let icon_uri = resolve_plugin_icon_uri(snap, entry.plugin_id.as_str());
     let fallback_icon = if entry.has_themes {
         icons::palette()
     } else {
@@ -1207,6 +1232,36 @@ fn render_installed_view(
     let plugins = &snap.plugins;
     let query = local.installed_search.get();
     let source_filter = local.installed_source_filter.get();
+    let fav_only = local.installed_favorites_only.get();
+    let installed_fav_count = plugins
+        .installed
+        .iter()
+        .filter(|p| plugins.favorite_plugin_ids.contains(p.plugin_id.as_str()))
+        .count();
+
+    let fav_label = if installed_fav_count > 0 {
+        format!(
+            "{} ({installed_fav_count})",
+            locale.tr("Favorites", "已收藏", "已收藏")
+        )
+    } else {
+        locale.tr("Favorites", "已收藏", "已收藏").to_string()
+    };
+    let favorites_toggle = ghost_btn(
+        fav_label,
+        Some(if fav_only {
+            icons::star_filled()
+        } else {
+            icons::star()
+        }),
+        fav_only,
+        false,
+        28.0,
+        theme,
+        move || {
+            local.installed_favorites_only.set(!fav_only);
+        },
+    );
 
     let b_check = bridge.clone();
     let update_count = plugins.update_candidates.len();
@@ -1253,6 +1308,7 @@ fn render_installed_view(
         .gap(px(8.0))
         .child(switcher)
         .child(toolbar_divider(theme))
+        .child(favorites_toggle)
         .child(update_btn)
         .into_element();
 
@@ -1401,6 +1457,7 @@ fn render_installed_view(
         .iter()
         .filter(|p| {
             source_filter.matches(p.source_kind)
+                && (!fav_only || plugins.favorite_plugin_ids.contains(p.plugin_id.as_str()))
                 && (q_lower.is_empty()
                     || p.display_name.to_ascii_lowercase().contains(&q_lower)
                     || p.slug.to_ascii_lowercase().contains(&q_lower)
@@ -1413,6 +1470,51 @@ fn render_installed_view(
         .collect();
 
     if filtered.is_empty() {
+        if fav_only {
+            body = body.child(empty_state(
+                icons::star(),
+                if installed_fav_count > 0 {
+                    locale.tr(
+                        "No favorited installed plugins match your filter",
+                        "当前筛选条件下暂无已收藏的已安装插件",
+                        "目前篩選條件下暫無已收藏的已安裝外掛",
+                    )
+                } else {
+                    locale.tr(
+                        "No favorited installed plugins yet",
+                        "暂无已收藏的已安装插件",
+                        "暫無已收藏的已安裝外掛",
+                    )
+                },
+                Some(
+                    if installed_fav_count > 0 {
+                        locale.tr(
+                            "Switch source filter or clear search to view your other favorited plugins.",
+                            "可切换来源筛选或清空搜索词，查看其余已收藏插件。",
+                            "可切換來源篩選或清除搜尋詞，檢視其餘已收藏外掛。",
+                        )
+                    } else {
+                        locale.tr(
+                            "Click the star on any installed plugin row or detail page to save it here.",
+                            "点击已安装插件右侧或详情页上的星标，即可将其加入收藏。",
+                            "點擊已安裝外掛右側或詳情頁上的星標，即可將其加入收藏。",
+                        )
+                    }
+                    .to_string(),
+                ),
+                Some(secondary_btn(
+                    locale.tr("Show all installed", "显示全部已安装", "顯示全部已安裝"),
+                    None,
+                    false,
+                    false,
+                    30.0,
+                    theme,
+                    move || local.installed_favorites_only.set(false),
+                )),
+                theme,
+            ));
+            return body.into_element();
+        }
         let b_disc = bridge;
         body = body.child(empty_state(
             icons::extension_puzzle(),
@@ -1524,8 +1626,7 @@ fn render_installed_row(
         .iter()
         .find(|u| u.plugin_id == plugin.plugin_id);
 
-    let icon_key = format!("plugin:{}", plugin.plugin_id.as_str());
-    let icon_uri = snap.market_icons.get(&icon_key).map(String::as_str);
+    let icon_uri = resolve_plugin_icon_uri(snap, plugin.plugin_id.as_str());
     let fallback_icon = if plugin.category == PluginCategory::Theme {
         icons::palette()
     } else {

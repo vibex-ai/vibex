@@ -766,6 +766,8 @@ mod tests {
             category: PluginCategory::NativeUi,
             tags: Vec::new(),
             icon: None,
+            icon_light: None,
+            icon_dark: None,
             homepage: None,
             repository: None,
             contributes: PluginContributes::default(),

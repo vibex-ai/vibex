@@ -812,4 +812,30 @@ mod tests {
 
         assert!(decode_monochrome_svg_data_uri("data:image/png;base64,AAAA").is_none());
     }
+
+    #[test]
+    fn official_iconify_monochrome_svgs_resolve_current_color_for_dark_and_light_modes() {
+        let notion = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="currentColor" d="M4 4h16v16H4z"/></svg>"#;
+        let todo = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="none"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M21.38 6h-9.81m9.81 6h-9.81m9.81 6h-9.81M2.66 7.21l.88 1.08c.36.44.54.66.78.66s.42-.22.77-.67l2.72-3.35"/><rect width="5.15" height="5.15" fill="currentColor" opacity=".2" rx="1.5" transform="matrix(0 -1 -1 0 7.81 18.04)"/><rect width="5.15" height="5.15" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" rx="1.5" transform="matrix(0 -1 -1 0 7.81 18.04)"/></g></svg>"#;
+        let clock = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="currentColor" transform="translate(2 2) scale(1.25)"><path d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71z"/><path d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16m7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0"/></g></svg>"#;
+
+        for markup in [notion, todo, clock] {
+            let uri = format!(
+                "data:image/svg+xml;base64,{}",
+                encode_b64(markup.as_bytes())
+            );
+            let decoded = decode_monochrome_svg_data_uri(&uri)
+                .expect("iconify svg must decode as monochrome");
+            let drawing = nsh_core::svg::drawing(&decoded)
+                .expect("iconify svg must parse into nsh vector drawing");
+            assert!(
+                drawing.view_paints.iter().any(|(_, vp)| matches!(
+                    vp,
+                    nsh_core::canvas::ViewPaint::FillCurrentColor
+                        | nsh_core::canvas::ViewPaint::StrokeCurrentColor
+                )),
+                "drawing must bind currentColor to active theme text_color"
+            );
+        }
+    }
 }
