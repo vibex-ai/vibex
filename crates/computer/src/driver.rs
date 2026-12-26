@@ -1620,6 +1620,7 @@ impl CuaDriverCli {
 
 /// Maximum Unix domain socket path length kept safely below the ~104-108 byte
 /// `sockaddr_un.sun_path` ceiling on Linux and macOS.
+#[cfg(unix)]
 const MAX_WAYLAND_PROBE_SOCKET_BYTES: usize = 96;
 
 /// The socket a Wayland probe daemon binds.
@@ -1682,6 +1683,7 @@ fn ensure_private_unix_dir(dir: &Path, euid: u32) -> bool {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok()
 }
 
+#[cfg(unix)]
 fn non_empty_absolute_dir(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
     raw.filter(|value| !value.is_empty())
         .map(PathBuf::from)

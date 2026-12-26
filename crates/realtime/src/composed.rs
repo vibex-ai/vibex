@@ -875,6 +875,7 @@ async fn maybe_synthesize_tts(
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn run_wav_stdout_command(
     program: &std::path::Path,
     args: &[String],
@@ -898,6 +899,7 @@ fn kill_unix_process_group(child: &tokio::process::Child) {
     }
 }
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
 async fn run_wav_stdout_command_with_limit(
     program: &std::path::Path,
     args: &[String],

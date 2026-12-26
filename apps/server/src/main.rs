@@ -1667,14 +1667,14 @@ fn ps_command_is_serve(command_line: &str) -> bool {
     false
 }
 
-#[cfg(any(all(unix, not(target_os = "linux")), test))]
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
 const PS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(any(all(unix, not(target_os = "linux")), test))]
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
 const PS_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
-#[cfg(any(all(unix, not(target_os = "linux")), test))]
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
 const PS_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-#[cfg(any(all(unix, not(target_os = "linux")), test))]
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
 fn run_bounded_probe_command(
     mut command: std::process::Command,
     timeout: Duration,

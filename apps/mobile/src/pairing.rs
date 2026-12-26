@@ -130,11 +130,43 @@ fn write_atomic_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
         let _ = std::fs::remove_file(&temporary);
         return Err(err);
     }
-    if let Err(err) = std::fs::rename(&temporary, path) {
+    if let Err(err) = replace_atomic_file(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_atomic_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_atomic_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut attempt = 0u64;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if std::fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(err);
+                }
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(32);
+                if !retryable || attempt >= 32 {
+                    return Err(err);
+                }
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    let _ = std::fs::remove_file(to);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]

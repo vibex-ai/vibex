@@ -716,6 +716,7 @@ mod tests {
 
         let exe = std::path::Path::new("/opt/vibex/Vibex.AppImage");
         let args = authority_restart_args(&["tui".to_string(), "--remote".to_string()]);
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut cmd = build_restart_command(exe, &args);
         assert_eq!(cmd.get_program(), exe.as_os_str());
         let actual_args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();

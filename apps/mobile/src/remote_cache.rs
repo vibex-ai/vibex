@@ -468,20 +468,35 @@ fn write_atomic_with_seq(path: &Path, bytes: &[u8], seq_counter: &AtomicU64) -> 
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
-            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
-        {
-            std::fs::remove_file(to)?;
-            std::fs::rename(from, to)
+    std::fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    let mut attempt = 0u64;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if std::fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(err);
+                }
+                let retryable = matches!(
+                    err.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(32);
+                if !retryable || attempt >= 32 {
+                    return Err(err);
+                }
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    let _ = std::fs::remove_file(to);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
+            }
         }
-        Err(err) => Err(err),
     }
 }
 

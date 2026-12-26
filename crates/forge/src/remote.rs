@@ -245,6 +245,7 @@ fn read_confined_workspace_text(
             leaf_meta = Some(meta);
         }
     }
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let lstat = leaf_meta?;
 
     let file = std::fs::File::open(&current).ok()?;

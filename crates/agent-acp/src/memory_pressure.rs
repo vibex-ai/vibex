@@ -11,11 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SAMPLE_TTL_SECS: u64 = 60;
 const TIGHT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 const SYSCTL_TIMEOUT: Duration = Duration::from_millis(500);
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 const SYSCTL_MAX_STDOUT_BYTES: usize = 1024;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 const SYSCTL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Standard upstream ephemeral prompt-cache window (5 minutes). Under tight
 /// memory pressure, idle processes whose last turn finished within this window
@@ -148,7 +148,7 @@ fn sample_host_memory_pressure() -> MemoryPressureLevel {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn run_bounded_stdout_command(
     program: &str,
     args: &[&str],

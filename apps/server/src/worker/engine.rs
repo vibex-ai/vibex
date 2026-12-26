@@ -1929,6 +1929,7 @@ mod write_meta_tests {
         write_meta(&meta_dir, &initial).expect("write initial meta");
 
         let target = meta_path(&meta_dir, &initial.job_id);
+        assert!(target.is_file());
         let read_initial = read_meta(&meta_dir, &initial.job_id).expect("read initial meta");
         assert_eq!(read_initial.job_id, initial.job_id);
         assert_eq!(read_initial.pgid, None);
@@ -2176,14 +2177,6 @@ mod write_meta_tests {
     #[test]
     fn read_meta_rejects_symlinks_dirs_and_oversized_files() {
         let meta_dir = scratch_meta_dir("read-meta-hardening");
-        let valid = JobMeta {
-            job_id: "job-valid".to_string(),
-            client: "srv-1".to_string(),
-            manifest_sha256: "abc".to_string(),
-            created_at_ms: 1,
-            pgid: None,
-        };
-        let valid_bytes = serde_json::to_vec(&valid).unwrap();
 
         // Oversized regular file (> 4096 bytes) is rejected.
         let oversized_path = meta_path(&meta_dir, "job-oversized");
@@ -2199,6 +2192,14 @@ mod write_meta_tests {
         {
             use std::os::unix::fs::symlink;
 
+            let valid = JobMeta {
+                job_id: "job-valid".to_string(),
+                client: "srv-1".to_string(),
+                manifest_sha256: "abc".to_string(),
+                created_at_ms: 1,
+                pgid: None,
+            };
+            let valid_bytes = serde_json::to_vec(&valid).unwrap();
             let outside = meta_dir.join("outside.json");
             std::fs::write(&outside, &valid_bytes).unwrap();
             symlink(&outside, meta_path(&meta_dir, "job-link")).unwrap();

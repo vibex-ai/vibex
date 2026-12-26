@@ -2527,7 +2527,6 @@ env_key = "CORP_GATEWAY_TOKEN"
     #[test]
     fn local_account_readers_reject_oversized_files_and_symlinks() {
         let home = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
 
         let valid = home.path().join("valid.json");
         fs::write(&valid, r#"{"email":"ok@example.com"}"#).unwrap();
@@ -2552,6 +2551,7 @@ env_key = "CORP_GATEWAY_TOKEN"
             use std::os::unix::fs::symlink;
 
             // Symlinked auth.json and config.toml are ignored.
+            let outside = tempfile::tempdir().unwrap();
             let outside_secret = outside.path().join("secret.json");
             fs::write(
                 &outside_secret,

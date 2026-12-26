@@ -449,6 +449,7 @@ fn resolve_feasibility_cwd_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::TerminalCommandRequest;
 
     fn unique_test_dir(label: &str) -> PathBuf {

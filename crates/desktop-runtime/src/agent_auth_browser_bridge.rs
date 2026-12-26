@@ -847,12 +847,12 @@ fn install_macos_sandbox_profiles(temp_dir: &Path) -> VibexResult<(PathBuf, Path
     Ok((primary, fallback))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 const MACOS_SANDBOX_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 const MACOS_SANDBOX_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn run_bounded_status_probe(mut command: std::process::Command, timeout: Duration) -> bool {
     command
         .stdin(std::process::Stdio::null())
@@ -1981,30 +1981,41 @@ mod tests {
     fn bridge_temp_base_dir_prefers_tmpdir_then_home_tmp_then_fallback() {
         use std::ffi::OsString;
 
-        let fallback = PathBuf::from("/fallback/tmp");
+        let abs = |rel: &str| {
+            if cfg!(windows) {
+                PathBuf::from(format!(r"C:\{}", rel.replace('/', "\\")))
+            } else {
+                PathBuf::from(format!("/{rel}"))
+            }
+        };
+        let fallback = abs("fallback/tmp");
+        let custom_tmpdir = abs("custom/tmpdir");
+        let home_alice = abs("home/alice");
+        let home_alice_tmp = home_alice.join("tmp");
+
         assert_eq!(
             bridge_temp_base_dir_from(
-                Some(OsString::from("/custom/tmpdir")),
-                Some(OsString::from("/home/alice")),
+                Some(custom_tmpdir.as_os_str().to_os_string()),
+                Some(home_alice.as_os_str().to_os_string()),
                 fallback.clone(),
             ),
-            PathBuf::from("/custom/tmpdir")
+            custom_tmpdir
         );
         assert_eq!(
             bridge_temp_base_dir_from(
                 Some(OsString::from("   ")),
-                Some(OsString::from("/home/alice")),
+                Some(home_alice.as_os_str().to_os_string()),
                 fallback.clone(),
             ),
-            PathBuf::from("/home/alice/tmp")
+            home_alice_tmp
         );
         assert_eq!(
             bridge_temp_base_dir_from(
                 Some(OsString::from("relative/tmp")),
-                Some(OsString::from("/home/alice")),
+                Some(home_alice.as_os_str().to_os_string()),
                 fallback.clone(),
             ),
-            PathBuf::from("/home/alice/tmp")
+            home_alice_tmp
         );
         assert_eq!(
             bridge_temp_base_dir_from(None, None, fallback.clone()),

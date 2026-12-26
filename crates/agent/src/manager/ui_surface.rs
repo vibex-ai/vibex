@@ -150,20 +150,35 @@ fn create_unique_ui_blob_temp(
     ))
 }
 
+#[cfg(not(windows))]
 fn rename_ui_blob_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
-        {
-            std::fs::remove_file(to)?;
-            std::fs::rename(from, to)
+    std::fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn rename_ui_blob_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u64;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if std::fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(err);
+                }
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(32);
+                if !retryable || attempt >= 32 {
+                    return Err(err);
+                }
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    let _ = std::fs::remove_file(to);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
+            }
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -2503,6 +2518,7 @@ mod tests {
     fn store_ui_surface_blob_repairs_zero_byte_file_enforces_0600_and_avoids_symlink_traversal() {
         use sha2::{Digest, Sha256};
 
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let (dir, manager, _session_id) = setup_manager_with_session();
         let payload = b"\x89PNG\r\n\x1a\nrepaired-ui-surface-payload";
         let digest = Sha256::digest(payload);
@@ -2573,6 +2589,7 @@ mod tests {
 
     #[test]
     fn load_ui_surface_blob_rejects_symlinks_directories_and_oversized_files() {
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let (dir, manager, _session_id) = setup_manager_with_session();
         let blob_dir = manager.ui_surface_blob_dir();
         std::fs::create_dir_all(&blob_dir).unwrap();

@@ -602,38 +602,44 @@ mod tests {
 
     #[test]
     fn temp_base_dir_prefers_tmpdir_then_home_tmp_then_fallback() {
-        let fallback = PathBuf::from("/fallback/tmp");
+        let abs = |rel: &str| {
+            if cfg!(windows) {
+                PathBuf::from(format!(r"C:\{}", rel.replace('/', "\\")))
+            } else {
+                PathBuf::from(format!("/{rel}"))
+            }
+        };
+        let fallback = abs("fallback/tmp");
+        let custom_tmp = abs("custom/tmp");
+        let home_user = abs("home/user");
+        let home_tmp = home_user.join("tmp");
+
         assert_eq!(
             resolve_temp_base_dir_from(
-                Some(OsString::from("/custom/tmp")),
-                Some(OsString::from("/home/user")),
+                Some(custom_tmp.as_os_str().to_os_string()),
+                Some(home_user.as_os_str().to_os_string()),
                 fallback.clone(),
             ),
-            PathBuf::from("/custom/tmp")
+            custom_tmp
         );
         assert_eq!(
             resolve_temp_base_dir_from(
                 Some(OsString::from("   ")),
-                Some(OsString::from("/home/user")),
+                Some(home_user.as_os_str().to_os_string()),
                 fallback.clone(),
             ),
-            PathBuf::from("/home/user/tmp")
+            home_tmp
         );
         assert_eq!(
             resolve_temp_base_dir_from(None, None, fallback.clone()),
             fallback
         );
 
-        let args = parse_arguments_from(std::iter::empty(), PathBuf::from("/home/user/tmp"))
+        let args = parse_arguments_from(std::iter::empty(), home_tmp.clone())
             .expect("parse default arguments");
-        assert_eq!(
-            args.managed_root,
-            PathBuf::from("/home/user/tmp/vibex-acp-bridge-contract/adapters")
-        );
-        assert_eq!(
-            args.workspace_root.parent(),
-            Some(Path::new("/home/user/tmp/vibex-acp-bridge-contract"))
-        );
+        let contract_root = home_tmp.join("vibex-acp-bridge-contract");
+        assert_eq!(args.managed_root, contract_root.join("adapters"));
+        assert_eq!(args.workspace_root.parent(), Some(contract_root.as_path()));
         assert!(
             args.workspace_root
                 .file_name()
@@ -650,6 +656,7 @@ mod tests {
             .join("vibex-acp-bridge-contract")
             .join("adapters");
         let resolved = create_and_resolve_root(&root, "create", "resolve", "root").unwrap();
+        assert!(resolved.is_dir());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

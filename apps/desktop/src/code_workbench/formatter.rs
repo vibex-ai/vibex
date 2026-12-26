@@ -143,7 +143,7 @@ fn run_stdin_formatter(program: &str, args: &[String], input: &str) -> Result<St
     )
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 fn run_stdin_formatter_with_timeout(
     program: &str,
     args: &[String],

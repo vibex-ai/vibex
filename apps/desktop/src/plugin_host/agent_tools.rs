@@ -1110,6 +1110,7 @@ mod tests {
         )
         .expect("write oversized hook");
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut hook_paths = vec![
             "hooks/valid.json".to_owned(),
             "hooks/oversized.json".to_owned(),

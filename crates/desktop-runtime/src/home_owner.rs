@@ -840,14 +840,14 @@ fn legacy_server_process_matches(pid: u32) -> bool {
     matches_cmdline_vibex_server(&arguments)
 }
 
-#[cfg(any(all(unix, not(target_os = "linux")), test))]
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
 const LEGACY_PS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(any(all(unix, not(target_os = "linux")), test))]
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
 const LEGACY_PS_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
-#[cfg(any(all(unix, not(target_os = "linux")), test))]
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
 const LEGACY_PS_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-#[cfg(any(all(unix, not(target_os = "linux")), test))]
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
 fn run_bounded_ps_probe_command(
     mut command: std::process::Command,
     timeout: Duration,

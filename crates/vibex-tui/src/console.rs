@@ -103,7 +103,7 @@ const KILL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis
 #[cfg(unix)]
 const KILL_PROBE_STDERR_MAX_BYTES: usize = 4096;
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn proc_stat_is_dead(stat: &str) -> bool {
     let Some((_, after_comm)) = stat.rsplit_once(") ") else {
         return false;

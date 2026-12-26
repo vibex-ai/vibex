@@ -1892,6 +1892,9 @@ mod tests {
         .unwrap();
         let data_dir = backup_dir.join("data");
         let manifest_path = backup_dir.join(MANIFEST_FILE_NAME);
+        assert!(data_dir.is_dir());
+        assert!(created.database_artifact_path.is_file());
+        assert!(manifest_path.is_file());
 
         #[cfg(unix)]
         {

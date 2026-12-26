@@ -889,6 +889,7 @@ mod tests {
         )
         .expect("seed credential");
         let cred_path = local_attach_credential_path(dir.path());
+        assert!(cred_path.is_file());
 
         // Oversized (> 64 KiB) credential is rejected.
         let oversized_home = tempfile::tempdir().expect("oversized cred home");

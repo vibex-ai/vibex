@@ -498,8 +498,40 @@ pub fn save_identity(data_dir: &Path, bundle: &MobileCredentialBundle) {
     };
     let write_result = handle.write_all(&encoded).and_then(|_| handle.sync_all());
     drop(handle);
-    if write_result.is_err() || fs::rename(&temporary, &path).is_err() {
+    if write_result.is_err() || replace_identity_file(&temporary, &path).is_err() {
         let _ = fs::remove_file(&temporary);
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_identity_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_identity_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u64;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(err);
+                }
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(32);
+                if !retryable || attempt >= 32 {
+                    return Err(err);
+                }
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    let _ = fs::remove_file(to);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
+            }
+        }
     }
 }
 
@@ -853,7 +885,6 @@ mod tests {
     #[test]
     fn legacy_readers_reject_symlinks_and_oversized_files() {
         let dir = tempfile::tempdir().unwrap();
-        let target_dir = tempfile::tempdir().unwrap();
         let bundle = valid_bundle("server-a");
 
         // Oversized settings (> 256 KiB) is rejected.
@@ -901,6 +932,7 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
 
+            let target_dir = tempfile::tempdir().unwrap();
             let symlink_dir = tempfile::tempdir().unwrap();
             let real_settings = target_dir.path().join(LEGACY_SETTINGS);
             fs::write(

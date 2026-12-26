@@ -205,20 +205,35 @@ fn create_unique_cache_temp(path: &Path, file_name: &str) -> std::io::Result<(Pa
     ))
 }
 
+#[cfg(not(windows))]
 fn rename_cache_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
-        {
-            fs::remove_file(to)?;
-            fs::rename(from, to)
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn rename_cache_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u64;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(err);
+                }
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(32);
+                if !retryable || attempt >= 32 {
+                    return Err(err);
+                }
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    let _ = fs::remove_file(to);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
+            }
         }
-        Err(err) => Err(err),
     }
 }
 

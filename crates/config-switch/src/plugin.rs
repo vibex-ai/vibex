@@ -4410,8 +4410,10 @@ mod ui_bundle_tests {
             big.set_len((MAX_PLUGIN_LAYER1_TEXT_BYTES + 1) as u64)
                 .expect("set_len big skill");
 
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut skill_paths = vec!["skills/ok.md".to_owned(), "skills/big.md".to_owned()];
-            let mut prompt_paths = Vec::new();
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut prompt_paths: Vec<String> = Vec::new();
 
             #[cfg(unix)]
             {
@@ -4524,6 +4526,7 @@ mod ui_bundle_tests {
             big.set_len((MAX_PLUGIN_THEME_BYTES + 1) as u64)
                 .expect("set_len big theme");
 
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut contributions = vec![PluginThemeContribution {
                 path: "themes/big.json".to_owned(),
                 wallpaper: None,

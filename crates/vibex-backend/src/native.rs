@@ -9967,7 +9967,14 @@ mod tests {
         .unwrap();
         let vh_path = std::path::Path::new(&resolved_vh);
         assert!(vibex_core::workspace::is_temporary_session_root(vh_path));
-        assert!(vh_path.starts_with(vibex_home.canonicalize().unwrap().join("tmp")));
+        assert!(
+            vh_path.starts_with(
+                vibex_core::workspace::simplify_windows_verbatim_path(
+                    vibex_home.canonicalize().unwrap()
+                )
+                .join("tmp")
+            )
+        );
 
         // 2. TMPDIR -> <TMPDIR>/vibex-<uid>/vibex/sessions on Unix
         let resolved_tmp = temporary_session_root_from(
@@ -10006,7 +10013,13 @@ mod tests {
         .unwrap();
         let home_path = std::path::Path::new(&resolved_home);
         assert!(vibex_core::workspace::is_temporary_session_root(home_path));
-        assert!(home_path.starts_with(home.canonicalize().unwrap().join(".vibex").join("tmp")));
+        assert!(
+            home_path.starts_with(
+                vibex_core::workspace::simplify_windows_verbatim_path(home.canonicalize().unwrap())
+                    .join(".vibex")
+                    .join("tmp")
+            )
+        );
 
         // 4. Fallback when HOME is absent or missing -> <fallback>/vibex-<uid>/vibex/sessions
         let missing_home = base.path().join("does-not-exist");

@@ -1245,20 +1245,35 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec
     Ok(bytes)
 }
 
+#[cfg(not(windows))]
 fn replace_private_file_atomically(from: &Path, to: &Path) -> std::io::Result<()> {
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
-        {
-            std::fs::remove_file(to)?;
-            std::fs::rename(from, to)
+    std::fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_private_file_atomically(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u64;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if std::fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(error);
+                }
+                let retryable = matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) || error.raw_os_error() == Some(32);
+                if !retryable || attempt >= 32 {
+                    return Err(error);
+                }
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    let _ = std::fs::remove_file(to);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
+            }
         }
-        Err(error) => Err(error),
     }
 }
 

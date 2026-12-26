@@ -456,48 +456,56 @@ mod tests {
 
     #[test]
     fn default_smoke_temp_base_prefers_tmpdir_then_home_tmp_outside_forbidden_root() {
-        let forbidden = PathBuf::from("/dev-tree/vibex-root");
-        let fallback = PathBuf::from("/system-tmp");
+        let abs = |rel: &str| {
+            if cfg!(windows) {
+                PathBuf::from(format!(r"C:\{}", rel.replace('/', "\\")))
+            } else {
+                PathBuf::from(format!("/{rel}"))
+            }
+        };
+        let forbidden = abs("dev-tree/vibex-root");
+        let fallback = abs("system-tmp");
+        let custom_tmpdir = abs("custom/tmpdir");
+        let home_alice = abs("home/alice");
+        let home_alice_tmp = home_alice.join("tmp");
 
         // 1. Prefers TMPDIR when non-empty, absolute, and outside forbidden root.
         let chosen_tmpdir = default_smoke_temp_base_from(
-            Some(OsString::from("/custom/tmpdir")),
-            Some(OsString::from("/home/alice")),
+            Some(custom_tmpdir.as_os_str().to_os_string()),
+            Some(home_alice.as_os_str().to_os_string()),
             fallback.clone(),
             &forbidden,
         );
-        assert_eq!(chosen_tmpdir, PathBuf::from("/custom/tmpdir"));
+        assert_eq!(chosen_tmpdir, custom_tmpdir);
 
         // 2. Falls back to $HOME/tmp when TMPDIR is absent, blank, or relative.
         let chosen_home = default_smoke_temp_base_from(
             Some(OsString::from("relative/tmp")),
-            Some(OsString::from("/home/alice")),
+            Some(home_alice.as_os_str().to_os_string()),
             fallback.clone(),
             &forbidden,
         );
-        assert_eq!(chosen_home, PathBuf::from("/home/alice/tmp"));
+        assert_eq!(chosen_home, home_alice_tmp);
 
         // 3. Skips $HOME/tmp when it falls inside forbidden_root and falls back to temp_dir.
-        let home_forbidden = PathBuf::from("/home/alice");
+        let home_forbidden = home_alice.clone();
         let chosen_fallback = default_smoke_temp_base_from(
             None,
-            Some(OsString::from("/home/alice")),
+            Some(home_alice.as_os_str().to_os_string()),
             fallback.clone(),
             &home_forbidden,
         );
         assert_eq!(chosen_fallback, fallback);
 
         // 4. Skips TMPDIR inside forbidden_root and picks $HOME/tmp outside it.
+        let forbidden_tmpdir = forbidden.join("tmp");
         let chosen_home_when_tmpdir_forbidden = default_smoke_temp_base_from(
-            Some(OsString::from("/dev-tree/vibex-root/tmp")),
-            Some(OsString::from("/home/alice")),
+            Some(forbidden_tmpdir.as_os_str().to_os_string()),
+            Some(home_alice.as_os_str().to_os_string()),
             fallback,
             &forbidden,
         );
-        assert_eq!(
-            chosen_home_when_tmpdir_forbidden,
-            PathBuf::from("/home/alice/tmp")
-        );
+        assert_eq!(chosen_home_when_tmpdir_forbidden, home_alice_tmp);
     }
 
     #[cfg(unix)]

@@ -2318,6 +2318,7 @@ fn decode_action(value: Value) -> ComputerResult<EngineActionResult> {
 
 /// Maximum Unix domain socket path length kept safely below the ~104-108 byte
 /// `sockaddr_un.sun_path` ceiling on Linux and macOS.
+#[cfg(unix)]
 const MAX_VIRTUAL_DESKTOP_SOCKET_BYTES: usize = 96;
 
 fn non_empty_absolute_dir(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {

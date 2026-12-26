@@ -771,6 +771,7 @@ mod tests {
         .await
         .unwrap();
         server.join().unwrap();
+        assert!(local.path.is_file());
 
         #[cfg(unix)]
         {
