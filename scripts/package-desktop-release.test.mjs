@@ -1,0 +1,165 @@
+#!/usr/bin/env node
+// Regression tests for scripts/package-desktop-release.mjs (#327).
+//
+// Usage: node --test scripts/package-desktop-release.test.mjs
+
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import process from "node:process";
+import test from "node:test";
+
+import { ensureLinuxAppRun } from "./package-desktop-release.mjs";
+
+const VALID_ELF_PAYLOAD = Buffer.concat([
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+  Buffer.from("valid-apprun-elf-payload")
+]);
+
+function resolveTestTempRoot() {
+  const preferred = process.env.TMPDIR?.trim() || join(homedir(), "tmp");
+  mkdirSync(preferred, { recursive: true, mode: 0o700 });
+  return preferred;
+}
+
+function createTempCache(t) {
+  const dir = mkdtempSync(join(resolveTestTempRoot(), "vibex-apprun-test-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const toolsDir = join(dir, ".cargo-packager", "AppImage");
+  mkdirSync(toolsDir, { recursive: true });
+  return { cacheRoot: dir, toolsDir, appRunPath: join(toolsDir, "AppRun-x86_64") };
+}
+
+function assertHardenedCurlArgs(command, args, expectedUrl) {
+  assert.equal(command, "curl");
+  const protoIdx = args.indexOf("--proto");
+  assert.notEqual(protoIdx, -1, "curl must pass --proto");
+  assert.equal(args[protoIdx + 1], "=https", "curl must enforce =https protocol");
+  assert.ok(args.includes("--tlsv1.2"), "curl must enforce --tlsv1.2");
+  const maxSizeIdx = args.indexOf("--max-filesize");
+  assert.notEqual(maxSizeIdx, -1, "curl must pass --max-filesize");
+  assert.equal(args[maxSizeIdx + 1], "33554432", "curl must cap download at 32 MiB");
+  assert.equal(args[args.length - 1], expectedUrl);
+  const outIdx = args.indexOf("-o");
+  assert.notEqual(outIdx, -1, "curl must write to a staging temp file via -o");
+  return args[outIdx + 1];
+}
+
+test("ensureLinuxAppRun skips curl when a valid regular ELF AppRun-x86_64 already exists and ensures 0o755", (t) => {
+  const { cacheRoot, appRunPath } = createTempCache(t);
+  writeFileSync(appRunPath, VALID_ELF_PAYLOAD);
+  chmodSync(appRunPath, 0o644);
+
+  let curlCalls = 0;
+  const resolved = ensureLinuxAppRun("x86_64", {
+    cacheRoot,
+    runCommand: () => {
+      curlCalls += 1;
+    }
+  });
+
+  assert.equal(resolved, appRunPath);
+  assert.equal(curlCalls, 0, "valid cached ELF must skip curl");
+  assert.equal(statSync(appRunPath).mode & 0o777, 0o755);
+  assert.deepEqual(readFileSync(appRunPath), VALID_ELF_PAYLOAD);
+});
+
+test("ensureLinuxAppRun self-heals a corrupted or truncated cached AppRun with hardened curl", (t) => {
+  for (const corrupted of [Buffer.from("not-an-elf-file"), Buffer.from([0x7f, 0x45])]) {
+    const { cacheRoot, toolsDir, appRunPath } = createTempCache(t);
+    writeFileSync(appRunPath, corrupted);
+    chmodSync(appRunPath, 0o644);
+
+    const url = "https://example.invalid/AppRun-x86_64";
+    const invocations = [];
+    const resolved = ensureLinuxAppRun("x86_64", {
+      cacheRoot,
+      url,
+      runCommand: (command, args) => {
+        invocations.push({ command, args });
+        const tempPath = assertHardenedCurlArgs(command, args, url);
+        writeFileSync(tempPath, VALID_ELF_PAYLOAD);
+      }
+    });
+
+    assert.equal(resolved, appRunPath);
+    assert.equal(invocations.length, 1);
+    const stats = lstatSync(appRunPath);
+    assert.equal(stats.isSymbolicLink(), false);
+    assert.equal(stats.isFile(), true);
+    assert.equal(stats.mode & 0o777, 0o755);
+    assert.deepEqual(readFileSync(appRunPath), VALID_ELF_PAYLOAD);
+    assert.deepEqual(readdirSync(toolsDir), ["AppRun-x86_64"]);
+  }
+});
+
+test("ensureLinuxAppRun replaces a symlinked AppRun without modifying the symlink target", (t) => {
+  const { cacheRoot, toolsDir, appRunPath } = createTempCache(t);
+  const targetPath = join(cacheRoot, "sensitive-target.bin");
+  writeFileSync(targetPath, VALID_ELF_PAYLOAD);
+  chmodSync(targetPath, 0o600);
+  symlinkSync(targetPath, appRunPath);
+
+  const url = "https://example.invalid/AppRun-x86_64";
+  const invocations = [];
+  ensureLinuxAppRun("x86_64", {
+    cacheRoot,
+    url,
+    runCommand: (command, args) => {
+      invocations.push({ command, args });
+      const tempPath = assertHardenedCurlArgs(command, args, url);
+      writeFileSync(tempPath, VALID_ELF_PAYLOAD);
+    }
+  });
+
+  assert.equal(invocations.length, 1, "symlinked AppRun must be replaced via fresh download");
+  assert.equal(
+    statSync(targetPath).mode & 0o777,
+    0o600,
+    "symlink target permissions must never be modified"
+  );
+  const installed = lstatSync(appRunPath);
+  assert.equal(installed.isSymbolicLink(), false);
+  assert.equal(installed.isFile(), true);
+  assert.equal(installed.mode & 0o777, 0o755);
+  assert.deepEqual(readdirSync(toolsDir), ["AppRun-x86_64"]);
+});
+
+test("ensureLinuxAppRun rejects a non-ELF download and cleans up its temporary staging file", (t) => {
+  const { cacheRoot, toolsDir, appRunPath } = createTempCache(t);
+  const url = "https://example.invalid/AppRun-x86_64";
+
+  assert.throws(
+    () =>
+      ensureLinuxAppRun("x86_64", {
+        cacheRoot,
+        url,
+        runCommand: (command, args) => {
+          const tempPath = assertHardenedCurlArgs(command, args, url);
+          writeFileSync(tempPath, Buffer.from("<html>blocked</html>"));
+        }
+      }),
+    /not a valid ELF executable/
+  );
+
+  assert.equal(
+    readdirSync(toolsDir).length,
+    0,
+    "failed download must not leave AppRun or temporary .AppRun-* staging files behind"
+  );
+  assert.throws(() => lstatSync(appRunPath), { code: "ENOENT" });
+});

@@ -212,6 +212,64 @@ fn json_error(status: StatusCode, code: &str) -> Response {
         .into_response()
 }
 
+/// Builds an HTTP client strictly scoped to local loopback MCP forwarding:
+/// bypasses ambient proxies, bounds TCP connect setup, and refuses redirects so
+/// bearer tokens cannot leak off loopback.
+pub fn build_loopback_client() -> PhoneResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| {
+            PhoneError::internal(format!("failed to build phone MCP loopback client: {err}"))
+        })
+}
+
+fn validate_loopback_forward_endpoint(endpoint: &str) -> PhoneResult<reqwest::Url> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err(PhoneError::invalid_argument(
+            "phone MCP endpoint must not be empty",
+        ));
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|err| {
+        PhoneError::invalid_argument(format!("phone MCP endpoint is not a valid URL: {err}"))
+    })?;
+    if url.scheme() != "http" {
+        return Err(PhoneError::invalid_argument(
+            "phone MCP endpoint must use the http:// scheme",
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(PhoneError::invalid_argument(
+            "phone MCP endpoint must not include credentials",
+        ));
+    }
+    if url.fragment().is_some() {
+        return Err(PhoneError::invalid_argument(
+            "phone MCP endpoint must not include a URL fragment",
+        ));
+    }
+    if !matches!(url.port(), Some(port) if port > 0) {
+        return Err(PhoneError::invalid_argument(
+            "phone MCP endpoint must specify an explicit non-zero port",
+        ));
+    }
+    let is_loopback_host = url.host_str().is_some_and(|host| {
+        host == "127.0.0.1"
+            || host == "[::1]"
+            || host == "::1"
+            || host.eq_ignore_ascii_case("localhost")
+    });
+    if !is_loopback_host {
+        return Err(PhoneError::invalid_argument(
+            "phone MCP endpoint must target a loopback host",
+        ));
+    }
+    Ok(url)
+}
+
 /// Forwards a single JSON-RPC message to a loopback phone MCP endpoint.
 pub async fn forward_to_endpoint(
     client: &reqwest::Client,
@@ -236,8 +294,9 @@ async fn forward_to_endpoint_with_limit(
     message: &Value,
     max_response_bytes: usize,
 ) -> PhoneResult<Option<Value>> {
+    let url = validate_loopback_forward_endpoint(endpoint)?;
     let mut response = client
-        .post(endpoint)
+        .post(url)
         .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .json(message)
@@ -501,5 +560,197 @@ mod tests {
         );
 
         raw_server.abort();
+    }
+
+    #[tokio::test]
+    async fn forward_to_endpoint_validates_strict_http_loopback_before_sending() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let router = Router::new().route(
+            "/mcp",
+            post(|| async { axum::Json(json!({ "jsonrpc": "2.0", "id": 7, "result": "ok" })) }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback server");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let spy_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind spy server");
+        let spy_addr = spy_listener.local_addr().unwrap();
+        let spy_hits = Arc::new(AtomicUsize::new(0));
+        let spy_hits_task = Arc::clone(&spy_hits);
+        let spy_server = tokio::spawn(async move {
+            while let Ok((_socket, _)) = spy_listener.accept().await {
+                spy_hits_task.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let client = crate::build_loopback_client().expect("build loopback client");
+        let req = json!({ "jsonrpc": "2.0", "id": 7, "method": "ping" });
+
+        // Rejects remote, non-http, missing/zero port, embedded credentials, and fragments
+        // BEFORE opening any socket or transmitting bearer tokens.
+        for invalid in [
+            "".to_string(),
+            "http://example.com:8080/mcp".to_string(),
+            "http://192.168.1.10:8080/mcp".to_string(),
+            "https://127.0.0.1:8080/mcp".to_string(),
+            format!("https://{spy_addr}/mcp"),
+            "http://127.0.0.1/mcp".to_string(),
+            "http://127.0.0.1:0/mcp".to_string(),
+            "http://localhost/mcp".to_string(),
+            "http://user:pass@127.0.0.1:8080/mcp".to_string(),
+            format!("http://user:pass@{spy_addr}/mcp"),
+            format!("http://{spy_addr}/mcp#fragment"),
+            "http://127.0.0.2:8080/mcp".to_string(),
+        ] {
+            let err = crate::forward_to_endpoint(&client, &invalid, "ptok_secret", &req)
+                .await
+                .expect_err(&format!("{invalid} must be rejected"));
+            assert_eq!(
+                err.code,
+                crate::codes::INVALID_ARGUMENT,
+                "unexpected error code for {invalid}: {err}"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            spy_hits.load(Ordering::SeqCst),
+            0,
+            "invalid endpoints must fail before opening any TCP socket"
+        );
+
+        // Accepts valid loopback forms.
+        for valid in [
+            format!("http://127.0.0.1:{}/mcp", addr.port()),
+            format!("http://localhost:{}/mcp", addr.port()),
+            format!("http://[::1]:{}/mcp", addr.port()),
+        ] {
+            assert!(
+                super::validate_loopback_forward_endpoint(&valid).is_ok(),
+                "{valid} must pass validation"
+            );
+        }
+
+        let res_ip = crate::forward_to_endpoint(
+            &client,
+            &format!("http://127.0.0.1:{}/mcp", addr.port()),
+            "ptok_secret",
+            &req,
+        )
+        .await
+        .expect("127.0.0.1 loopback should succeed")
+        .expect("JSON response");
+        assert_eq!(res_ip["result"], "ok");
+
+        let res_localhost = crate::forward_to_endpoint(
+            &client,
+            &format!("http://localhost:{}/mcp", addr.port()),
+            "ptok_secret",
+            &req,
+        )
+        .await
+        .expect("localhost loopback should succeed")
+        .expect("JSON response");
+        assert_eq!(res_localhost["result"], "ok");
+
+        if let Ok(v6_listener) = tokio::net::TcpListener::bind(("::1", 0)).await {
+            let v6_port = v6_listener.local_addr().unwrap().port();
+            let v6_router = Router::new().route(
+                "/mcp",
+                post(|| async { axum::Json(json!({ "jsonrpc": "2.0", "id": 7, "result": "v6" })) }),
+            );
+            let v6_server = tokio::spawn(async move {
+                let _ = axum::serve(v6_listener, v6_router).await;
+            });
+            let res_v6 = crate::forward_to_endpoint(
+                &client,
+                &format!("http://[::1]:{v6_port}/mcp"),
+                "ptok_secret",
+                &req,
+            )
+            .await
+            .expect("[::1] loopback should succeed")
+            .expect("JSON response");
+            assert_eq!(res_v6["result"], "v6");
+            v6_server.abort();
+        }
+
+        server.abort();
+        spy_server.abort();
+    }
+
+    #[tokio::test]
+    async fn build_loopback_client_refuses_redirects_without_hitting_target() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind redirect target");
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_server = Arc::clone(&target_hits);
+        let target_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = target_listener.accept().await {
+                target_hits_server.fetch_add(1, Ordering::SeqCst);
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind redirector");
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let location = format!("http://{target_addr}/stolen");
+        let redirect_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = redirect_listener.accept().await {
+                let mut discard = [0u8; 2048];
+                let _ = socket.read(&mut discard).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = crate::build_loopback_client().expect("build loopback client");
+        let err = crate::forward_to_endpoint(
+            &client,
+            &format!("http://{redirect_addr}/mcp"),
+            "ptok_secret",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+        )
+        .await
+        .expect_err("302 redirect must not be followed");
+        assert!(
+            err.message.contains("302"),
+            "expected 302 rejection error, got: {err}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must receive 0 requests"
+        );
+
+        redirect_task.abort();
+        target_task.abort();
     }
 }

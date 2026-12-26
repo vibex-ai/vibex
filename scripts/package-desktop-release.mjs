@@ -6,6 +6,7 @@ import {
   constants as fsConstants,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -381,54 +382,97 @@ export function digest(filePath) {
   return hash.digest("hex");
 }
 
+const MAX_APPRUN_BYTES = 33554432;
+
+function hasValidElfMagic(header) {
+  return (
+    header.length >= 4 &&
+    header[0] === 0x7f &&
+    header[1] === 0x45 &&
+    header[2] === 0x4c &&
+    header[3] === 0x46
+  );
+}
+
+function inspectCachedAppRun(filePath) {
+  let stats;
+  try {
+    stats = lstatSync(filePath);
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return { exists: false, valid: false };
+    }
+    throw error;
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    return { exists: true, valid: false };
+  }
+  try {
+    return { exists: true, valid: hasValidElfMagic(readElfMagic(filePath)) };
+  } catch {
+    return { exists: true, valid: false };
+  }
+}
+
 // cargo-packager 0.11.8 downloads AppRun into `<cache-dir>/.cargo-packager/AppImage/`
 // and sets its permissions to 0764. Under umask 0022, copying it into AppDir yields
 // mode 0744, which newer continuous appimagetool builds reject because group/other
 // execute bits are missing (requires >= 0755). Pre-staging the binary with mode 0755
 // causes cargo-packager to skip its download+chmod step and preserve 0755 in AppDir.
-function ensureLinuxAppRun(arch) {
+export function ensureLinuxAppRun(arch, options = {}) {
   const xdgCache = process.env.XDG_CACHE_HOME;
-  const cacheRoot =
+  const defaultCacheRoot =
     xdgCache && xdgCache.startsWith("/") ? xdgCache : join(homedir(), ".cache");
+  const cacheRoot = options.cacheRoot ?? defaultCacheRoot;
+  const runCommand = options.runCommand ?? run;
   const toolsDir = join(cacheRoot, ".cargo-packager", "AppImage");
   const appRunPath = join(toolsDir, `AppRun-${arch}`);
   mkdirSync(toolsDir, { recursive: true });
-  if (!existsSync(appRunPath)) {
-    const url = `https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${arch}`;
-    const tempPath = nextSiblingTempPath(appRunPath);
-    try {
-      run("curl", [
-        "-fsSL",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "120",
-        "--retry",
-        "3",
-        "--retry-delay",
-        "2",
-        "-o",
-        tempPath,
-        url
-      ]);
-      const header = readElfMagic(tempPath);
-      if (
-        header.length < 4 ||
-        header[0] !== 0x7f ||
-        header[1] !== 0x45 ||
-        header[2] !== 0x4c ||
-        header[3] !== 0x46
-      ) {
-        fail(`downloaded AppRun-${arch} is not a valid ELF executable`);
-      }
-      chmodSync(tempPath, 0o755);
-      renameSync(tempPath, appRunPath);
-    } catch (error) {
-      rmSync(tempPath, { force: true });
-      throw error;
-    }
+
+  const cached = inspectCachedAppRun(appRunPath);
+  if (cached.valid) {
+    chmodSync(appRunPath, 0o755);
+    return appRunPath;
   }
-  chmodSync(appRunPath, 0o755);
+  if (cached.exists) {
+    rmSync(appRunPath, { force: true, recursive: true });
+  }
+
+  const downloadUrl =
+    options.url ??
+    `https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${arch}`;
+  const tempPath = nextSiblingTempPath(appRunPath);
+  try {
+    runCommand("curl", [
+      "-fsSL",
+      "--proto",
+      "=https",
+      "--tlsv1.2",
+      "--max-filesize",
+      String(MAX_APPRUN_BYTES),
+      "--connect-timeout",
+      "15",
+      "--max-time",
+      "120",
+      "--retry",
+      "3",
+      "--retry-delay",
+      "2",
+      "-o",
+      tempPath,
+      downloadUrl
+    ]);
+    const downloaded = inspectCachedAppRun(tempPath);
+    if (!downloaded.valid) {
+      fail(`downloaded AppRun-${arch} is not a valid ELF executable`);
+    }
+    chmodSync(tempPath, 0o755);
+    renameSync(tempPath, appRunPath);
+  } catch (error) {
+    rmSync(tempPath, { force: true, recursive: true });
+    throw error;
+  }
+  return appRunPath;
 }
 
 function main() {

@@ -1677,7 +1677,8 @@ impl ProviderConfigService {
         };
         let mut builder = reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(20));
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(provider_endpoint_probe_redirect_policy());
         match reqwest::Proxy::all(proxy_url) {
             Ok(proxy) => builder = builder.proxy(proxy),
             Err(_) => {
@@ -1715,9 +1716,11 @@ impl ProviderConfigService {
         ];
         match result {
             Ok(response) => {
+                let status_code = response.status().as_u16();
+                drop(response);
                 diagnostics.push(vibex_core::ProviderBindingMetadata {
                     key: "httpStatus".to_string(),
-                    value: response.status().as_u16().to_string(),
+                    value: status_code.to_string(),
                 });
                 Ok(vibex_core::ModelProviderTestResult {
                     model_provider_profile_id: profile.id,
@@ -1784,6 +1787,7 @@ impl ProviderConfigService {
                     Ok(parsed_proxy) => reqwest::blocking::Client::builder()
                         .connect_timeout(Duration::from_secs(8))
                         .timeout(Duration::from_secs(12))
+                        .redirect(provider_endpoint_probe_redirect_policy())
                         .proxy(parsed_proxy)
                         .build()
                         .map_err(|error| (Some(0), error.to_string())),
@@ -1800,10 +1804,11 @@ impl ProviderConfigService {
                     let result = client.get(&endpoint.url).send();
                     let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
                     let (status, message) = match result {
-                        Ok(response) => (
-                            AgentModelProviderTestStatus::Pass,
-                            format!("HTTP {}", response.status().as_u16()),
-                        ),
+                        Ok(response) => {
+                            let code = response.status().as_u16();
+                            drop(response);
+                            (AgentModelProviderTestStatus::Pass, format!("HTTP {code}"))
+                        }
                         Err(error) => (AgentModelProviderTestStatus::Fail, error.to_string()),
                     };
                     probes.push(vibex_core::ModelProviderEndpointProbe {
@@ -8819,6 +8824,126 @@ fn profile_uses_full_api_url(profile: &ProviderProfile) -> bool {
     provider_option_value(&profile.provider_options, "apiRequestFullUrl").as_deref() == Some("true")
 }
 
+const MAX_PROVIDER_PROBE_REDIRECT_HOPS: usize = 5;
+
+fn is_same_http_origin(origin: &reqwest::Url, target: &reqwest::Url) -> bool {
+    if !matches!(origin.scheme(), "http" | "https") || origin.scheme() != target.scheme() {
+        return false;
+    }
+    let same_host = match (origin.host_str(), target.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    same_host && origin.port_or_known_default() == target.port_or_known_default()
+}
+
+fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        || octets[0] == 0
+        || octets[0] >= 240
+}
+
+fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_unique_local()
+        || (segments[0] & 0xfe00) == 0xfc00
+        || ip.is_unicast_link_local()
+        || (segments[0] & 0xffc0) == 0xfe80
+        || ip.to_ipv4_mapped().is_some_and(is_non_public_ipv4)
+}
+
+fn is_local_or_private_probe_host(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => is_non_public_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => is_non_public_ipv6(ip),
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host.is_empty()
+                || host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+                || host.ends_with(".home.arpa")
+                || !host.contains('.')
+        }
+        None => true,
+    }
+}
+
+fn provider_secret_probe_redirect_allowed(
+    previous: &[reqwest::Url],
+    target: &reqwest::Url,
+) -> Result<(), &'static str> {
+    if previous.len() > MAX_PROVIDER_PROBE_REDIRECT_HOPS {
+        return Err("too many provider probe redirects");
+    }
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("refused non-HTTP(S) provider probe redirect");
+    }
+    let Some(origin) = previous.first() else {
+        return Err("refused provider probe redirect without origin");
+    };
+    if is_same_http_origin(origin, target) {
+        Ok(())
+    } else {
+        Err("refused cross-origin provider probe redirect")
+    }
+}
+
+fn provider_secret_probe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match provider_secret_probe_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+fn provider_endpoint_probe_redirect_allowed(
+    previous: &[reqwest::Url],
+    target: &reqwest::Url,
+) -> Result<(), &'static str> {
+    if previous.len() > MAX_PROVIDER_PROBE_REDIRECT_HOPS {
+        return Err("too many provider endpoint probe redirects");
+    }
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("refused non-HTTP(S) provider endpoint probe redirect");
+    }
+    let Some(origin) = previous.first() else {
+        return Err("refused provider endpoint probe redirect without origin");
+    };
+    if previous.iter().any(|url| url.scheme() == "https") && target.scheme() != "https" {
+        return Err("refused HTTPS-to-HTTP downgrade provider endpoint probe redirect");
+    }
+    if is_same_http_origin(origin, target) {
+        return Ok(());
+    }
+    if is_local_or_private_probe_host(target) {
+        return Err("refused cross-origin provider endpoint probe redirect to local/private host");
+    }
+    Ok(())
+}
+
+fn provider_endpoint_probe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match provider_endpoint_probe_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
 fn shared_endpoint_probe_http_client() -> Result<reqwest::blocking::Client, reqwest::Error> {
     static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     if let Some(client) = CLIENT.get() {
@@ -8827,6 +8952,7 @@ fn shared_endpoint_probe_http_client() -> Result<reqwest::blocking::Client, reqw
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(12))
+        .redirect(provider_endpoint_probe_redirect_policy())
         .build()?;
     Ok(CLIENT.get_or_init(|| client).clone())
 }
@@ -8839,6 +8965,7 @@ fn provider_probe_http_client() -> VibexResult<reqwest::blocking::Client> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
+        .redirect(provider_secret_probe_redirect_policy())
         .user_agent("Vibex/0.1 provider-probe")
         .build()
         .map_err(|error| {
@@ -17356,5 +17483,432 @@ args = ["--ok"]
                 .iter()
                 .all(|d| d.source_path != dir_cfg_str)
         );
+    }
+
+    #[test]
+    fn provider_probe_http_client_redirect_policy_blocks_cross_origin_scheme_and_hop_limit() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Pure policy assertions for secret-bearing provider probes.
+        let origin_https = reqwest::Url::parse("https://API.Example.com:443/v1/models").unwrap();
+        let same_https = reqwest::Url::parse("https://api.example.com/v2/models").unwrap();
+        assert!(
+            provider_secret_probe_redirect_allowed(
+                std::slice::from_ref(&origin_https),
+                &same_https
+            )
+            .is_ok()
+        );
+        // 5 hops allowed, 6th refused.
+        let five_hops = vec![origin_https.clone(); 5];
+        assert!(provider_secret_probe_redirect_allowed(&five_hops, &same_https).is_ok());
+        let six_hops = vec![origin_https.clone(); 6];
+        assert!(provider_secret_probe_redirect_allowed(&six_hops, &same_https).is_err());
+
+        for disallowed in [
+            "http://api.example.com/v1/models",
+            "https://api.example.com:8443/v1/models",
+            "https://evil.example.com/v1/models",
+            "ftp://api.example.com/v1/models",
+            "file:///etc/passwd",
+        ] {
+            let target = reqwest::Url::parse(disallowed).unwrap();
+            assert!(
+                provider_secret_probe_redirect_allowed(
+                    std::slice::from_ref(&origin_https),
+                    &target
+                )
+                .is_err(),
+                "secret probe policy must refuse redirect to {disallowed}"
+            );
+        }
+
+        // Foreign server that must receive 0 hits on cross-origin redirect.
+        let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        foreign_listener.set_nonblocking(true).unwrap();
+        let foreign_addr = foreign_listener.local_addr().unwrap();
+        let foreign_hits = Arc::new(AtomicUsize::new(0));
+        let stop_foreign = Arc::new(AtomicBool::new(false));
+        let foreign_hits_task = Arc::clone(&foreign_hits);
+        let stop_foreign_task = Arc::clone(&stop_foreign);
+        let foreign_thread = std::thread::spawn(move || {
+            while !stop_foreign_task.load(Ordering::Acquire) {
+                match foreign_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        foreign_hits_task.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let _ = std::io::Write::write_all(
+                            &mut stream,
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Origin server serving same-origin redirect, cross-origin redirect, scheme-change redirect,
+        // 5-hop chain (succeeds), and 6-hop chain (fails).
+        let origin_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        origin_listener.set_nonblocking(true).unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let stop_origin = Arc::new(AtomicBool::new(false));
+        let stop_origin_task = Arc::clone(&stop_origin);
+        let origin_thread = std::thread::spawn(move || {
+            while !stop_origin_task.load(Ordering::Acquire) {
+                match origin_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let response = if path == "/a" {
+                            "HTTP/1.1 302 Found\r\nlocation: /b\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        } else if path == "/b" {
+                            let body = r#"{"data":[{"id":"gpt-5"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if path == "/cross-origin" {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nlocation: http://{foreign_addr}/steal\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            )
+                        } else if path == "/scheme-change" {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nlocation: https://{origin_addr}/b\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            )
+                        } else if let Some(hop_str) = path.strip_prefix("/hop/") {
+                            let hop: usize = hop_str.parse().unwrap_or(0);
+                            if hop < 6 {
+                                format!(
+                                    "HTTP/1.1 302 Found\r\nlocation: /hop/{}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                    hop + 1
+                                )
+                            } else {
+                                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_string()
+                            }
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = provider_probe_http_client().expect("pooled provider probe client");
+
+        // 1. Same-origin redirect succeeds.
+        let same_origin_resp = client
+            .get(format!("http://{origin_addr}/a"))
+            .header("x-api-key", "sk-secret")
+            .send()
+            .expect("same-origin redirect should succeed");
+        assert_eq!(same_origin_resp.status(), reqwest::StatusCode::OK);
+
+        // 2. Cross-origin redirect is refused and never hits the foreign server.
+        let cross_err = client
+            .get(format!("http://{origin_addr}/cross-origin"))
+            .header("x-api-key", "sk-secret")
+            .header("x-goog-api-key", "goog-secret")
+            .header("authorization", "Bearer secret-token")
+            .send()
+            .expect_err("cross-origin redirect must be refused");
+        assert!(
+            cross_err.is_redirect(),
+            "expected redirect error, got: {cross_err}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            foreign_hits.load(Ordering::SeqCst),
+            0,
+            "foreign redirect target must receive 0 hits"
+        );
+
+        // 3. Scheme-changing redirect is refused.
+        let scheme_err = client
+            .get(format!("http://{origin_addr}/scheme-change"))
+            .header("x-api-key", "sk-secret")
+            .send()
+            .expect_err("scheme-changing redirect must be refused");
+        assert!(
+            scheme_err.is_redirect(),
+            "expected redirect error for scheme change, got: {scheme_err}"
+        );
+
+        // 4. Exactly 5 hops (/hop/1 -> /hop/6) succeeds, while 6 hops (/hop/0 -> /hop/6) is refused.
+        let five_hop_resp = client
+            .get(format!("http://{origin_addr}/hop/1"))
+            .send()
+            .expect("5 same-origin redirect hops should succeed");
+        assert_eq!(five_hop_resp.status(), reqwest::StatusCode::OK);
+
+        let six_hop_err = client
+            .get(format!("http://{origin_addr}/hop/0"))
+            .send()
+            .expect_err(">5 redirect hops must be refused");
+        assert!(
+            six_hop_err.is_redirect(),
+            "expected redirect error for >5 hops, got: {six_hop_err}"
+        );
+
+        stop_origin.store(true, Ordering::Release);
+        stop_foreign.store(true, Ordering::Release);
+        let _ = origin_thread.join();
+        let _ = foreign_thread.join();
+    }
+
+    #[test]
+    fn provider_endpoint_probe_redirect_policy_blocks_ssrf_downgrades_and_excess_hops() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Pure policy assertions.
+        let local_origin = reqwest::Url::parse("http://127.0.0.1:11434/a").unwrap();
+        let local_same = reqwest::Url::parse("http://127.0.0.1:11434/b").unwrap();
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&local_origin),
+                &local_same
+            )
+            .is_ok()
+        );
+
+        let public_https = reqwest::Url::parse("https://api.example.com/v1").unwrap();
+        let public_https_other = reqwest::Url::parse("https://api-v2.example.com/v1").unwrap();
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&public_https),
+                &public_https_other
+            )
+            .is_ok()
+        );
+
+        // HTTPS -> HTTP downgrade refused (same-origin and cross-origin).
+        for downgraded in [
+            "http://api.example.com/v1",
+            "http://api-v2.example.com/v1",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            let target = reqwest::Url::parse(downgraded).unwrap();
+            assert!(
+                provider_endpoint_probe_redirect_allowed(
+                    std::slice::from_ref(&public_https),
+                    &target
+                )
+                .is_err(),
+                "HTTPS->HTTP downgrade must be refused: {downgraded}"
+            );
+        }
+
+        // Cross-origin local/private/SSRF hosts refused from both public and local origins.
+        for ssrf_target in [
+            "https://127.0.0.1/admin",
+            "https://10.0.0.1/internal",
+            "https://172.16.0.1/internal",
+            "https://192.168.1.1/internal",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/cgnat",
+            "https://198.18.0.1/bench",
+            "https://0.0.0.1/zero",
+            "https://224.0.0.1/multicast",
+            "https://240.0.0.1/reserved",
+            "https://255.255.255.255/broadcast",
+            "https://[::1]/loopback",
+            "https://[::]/unspecified",
+            "https://[fc00::1]/ula",
+            "https://[fe80::1]/link-local",
+            "https://[ff02::1]/multicast",
+            "https://[::ffff:169.254.169.254]/mapped-link-local",
+            "https://[::ffff:127.0.0.1]/mapped-loopback",
+            "https://localhost/admin",
+            "https://api.localhost/admin",
+            "https://host.local/v1",
+            "https://metadata.google.internal/computeMetadata",
+            "https://router.home.arpa/",
+            "https://intranet/v1",
+        ] {
+            let target = reqwest::Url::parse(ssrf_target).unwrap();
+            assert!(
+                provider_endpoint_probe_redirect_allowed(
+                    std::slice::from_ref(&public_https),
+                    &target
+                )
+                .is_err(),
+                "public->local/private redirect must be refused: {ssrf_target}"
+            );
+        }
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&local_origin),
+                &reqwest::Url::parse("http://127.0.0.1:9999/other").unwrap()
+            )
+            .is_err(),
+            "cross-origin local->other-local-port redirect must be refused"
+        );
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&local_origin),
+                &reqwest::Url::parse("http://169.254.169.254/latest/meta-data").unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&local_origin),
+                &reqwest::Url::parse("http://host.local/v1").unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&public_https),
+                &reqwest::Url::parse("file:///etc/passwd").unwrap()
+            )
+            .is_err()
+        );
+
+        // Hop limit: 5 allowed, 6 refused.
+        let five = vec![public_https.clone(); 5];
+        assert!(provider_endpoint_probe_redirect_allowed(&five, &public_https_other).is_ok());
+        let six = vec![public_https.clone(); 6];
+        assert!(provider_endpoint_probe_redirect_allowed(&six, &public_https_other).is_err());
+
+        // Live test with shared_endpoint_probe_http_client().
+        let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        foreign_listener.set_nonblocking(true).unwrap();
+        let foreign_addr = foreign_listener.local_addr().unwrap();
+        let foreign_hits = Arc::new(AtomicUsize::new(0));
+        let stop_foreign = Arc::new(AtomicBool::new(false));
+        let foreign_hits_task = Arc::clone(&foreign_hits);
+        let stop_foreign_task = Arc::clone(&stop_foreign);
+        let foreign_thread = std::thread::spawn(move || {
+            while !stop_foreign_task.load(Ordering::Acquire) {
+                match foreign_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        foreign_hits_task.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = std::io::Write::write_all(
+                            &mut stream,
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let origin_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        origin_listener.set_nonblocking(true).unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let stop_origin = Arc::new(AtomicBool::new(false));
+        let stop_origin_task = Arc::clone(&stop_origin);
+        let origin_thread = std::thread::spawn(move || {
+            while !stop_origin_task.load(Ordering::Acquire) {
+                match origin_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let response = if path == "/a" {
+                            "HTTP/1.1 302 Found\r\nlocation: /b\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        } else if path == "/b" {
+                            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                                .to_string()
+                        } else if path == "/to-local-other" {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nlocation: http://{foreign_addr}/secret\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            )
+                        } else if path == "/to-imds" {
+                            "HTTP/1.1 302 Found\r\nlocation: http://169.254.169.254/latest/meta-data\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        } else if path == "/to-mdns" {
+                            "HTTP/1.1 302 Found\r\nlocation: http://host.local/v1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        } else if let Some(hop_str) = path.strip_prefix("/hop/") {
+                            let hop: usize = hop_str.parse().unwrap_or(0);
+                            if hop < 6 {
+                                format!(
+                                    "HTTP/1.1 302 Found\r\nlocation: /hop/{}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                    hop + 1
+                                )
+                            } else {
+                                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_string()
+                            }
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client =
+            shared_endpoint_probe_http_client().expect("shared endpoint probe HTTP client");
+
+        // Same-origin local redirect works.
+        let ok = client
+            .get(format!("http://{origin_addr}/a"))
+            .send()
+            .expect("same-origin local redirect should succeed");
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+
+        // Cross-origin local/private redirects fail before connecting.
+        for path in ["/to-local-other", "/to-imds", "/to-mdns"] {
+            let err = client
+                .get(format!("http://{origin_addr}{path}"))
+                .send()
+                .expect_err(&format!("redirect at {path} must be refused"));
+            assert!(
+                err.is_redirect(),
+                "expected redirect error for {path}, got: {err}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            foreign_hits.load(Ordering::SeqCst),
+            0,
+            "cross-origin local target must receive 0 hits"
+        );
+
+        // >5 hops refused.
+        let too_many = client
+            .get(format!("http://{origin_addr}/hop/0"))
+            .send()
+            .expect_err(">5 redirect hops must be refused");
+        assert!(too_many.is_redirect());
+
+        stop_origin.store(true, Ordering::Release);
+        stop_foreign.store(true, Ordering::Release);
+        let _ = origin_thread.join();
+        let _ = foreign_thread.join();
     }
 }

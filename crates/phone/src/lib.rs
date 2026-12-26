@@ -10,7 +10,7 @@ pub mod types;
 
 pub use driver::{MockDevice, MockPhoneDriver, PhoneDriver};
 pub use error::{PhoneError, PhoneResult, codes};
-pub use http::{MAX_MCP_BODY_BYTES, PhoneMcpEndpoint, forward_to_endpoint};
+pub use http::{MAX_MCP_BODY_BYTES, PhoneMcpEndpoint, build_loopback_client, forward_to_endpoint};
 pub use mcp::{
     PHONE_MCP_SERVER_ID, PHONE_MCP_TOKEN_PREFIX, PhoneApprovalRequest, PhoneMcpHandler,
     PhoneMcpHost, PhoneMcpSession, PhonePermissionDecision, issue_session_token,

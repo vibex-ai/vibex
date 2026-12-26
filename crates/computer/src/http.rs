@@ -313,6 +313,59 @@ pub async fn forward_to_endpoint(
     .await
 }
 
+fn validate_loopback_forward_endpoint(endpoint: &str) -> Result<reqwest::Url, ComputerError> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err(ComputerError::validation(
+            "computer_mcp_endpoint_invalid",
+            "the computer MCP endpoint must not be empty",
+        ));
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|error| {
+        ComputerError::validation(
+            "computer_mcp_endpoint_invalid",
+            format!("the computer MCP endpoint is not a valid URL: {error}"),
+        )
+    })?;
+    if url.scheme() != "http" {
+        return Err(ComputerError::validation(
+            "computer_mcp_endpoint_invalid",
+            "the computer MCP endpoint must use the http:// scheme",
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ComputerError::validation(
+            "computer_mcp_endpoint_invalid",
+            "the computer MCP endpoint must not include credentials",
+        ));
+    }
+    if url.fragment().is_some() {
+        return Err(ComputerError::validation(
+            "computer_mcp_endpoint_invalid",
+            "the computer MCP endpoint must not include a URL fragment",
+        ));
+    }
+    if !matches!(url.port(), Some(port) if port > 0) {
+        return Err(ComputerError::validation(
+            "computer_mcp_endpoint_invalid",
+            "the computer MCP endpoint must specify an explicit non-zero port",
+        ));
+    }
+    let is_loopback_host = url.host_str().is_some_and(|host| {
+        host == "127.0.0.1"
+            || host == "[::1]"
+            || host == "::1"
+            || host.eq_ignore_ascii_case("localhost")
+    });
+    if !is_loopback_host {
+        return Err(ComputerError::validation(
+            "computer_mcp_endpoint_invalid",
+            "the computer MCP endpoint must target a loopback host",
+        ));
+    }
+    Ok(url)
+}
+
 async fn forward_to_endpoint_with_limit(
     client: &reqwest::Client,
     endpoint: &str,
@@ -320,8 +373,9 @@ async fn forward_to_endpoint_with_limit(
     message: &Value,
     max_response_bytes: usize,
 ) -> Result<Option<Value>, ComputerError> {
+    let url = validate_loopback_forward_endpoint(endpoint)?;
     let mut response = client
-        .post(endpoint)
+        .post(url)
         .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .json(message)
@@ -732,5 +786,129 @@ mod tests {
         assert_eq!(chunked_err.code, "computer_mcp_forward_too_large");
 
         raw_server.abort();
+    }
+
+    #[tokio::test]
+    async fn forward_to_endpoint_validates_strict_http_loopback_before_sending() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let router = Router::new().route(
+            "/mcp",
+            post(|| async { Json(json!({ "jsonrpc": "2.0", "id": 7, "result": "ok" })) }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback server");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let spy_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind spy server");
+        let spy_addr = spy_listener.local_addr().unwrap();
+        let spy_hits = Arc::new(AtomicUsize::new(0));
+        let spy_hits_task = Arc::clone(&spy_hits);
+        let spy_server = tokio::spawn(async move {
+            while let Ok((_socket, _)) = spy_listener.accept().await {
+                spy_hits_task.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build loopback client");
+        let req = json!({ "jsonrpc": "2.0", "id": 7, "method": "ping" });
+
+        for invalid in [
+            "".to_string(),
+            "http://example.com:8080/mcp".to_string(),
+            "http://192.168.1.10:8080/mcp".to_string(),
+            "https://127.0.0.1:8080/mcp".to_string(),
+            format!("https://{spy_addr}/mcp"),
+            "http://127.0.0.1/mcp".to_string(),
+            "http://127.0.0.1:0/mcp".to_string(),
+            "http://localhost/mcp".to_string(),
+            "http://user:pass@127.0.0.1:8080/mcp".to_string(),
+            format!("http://user:pass@{spy_addr}/mcp"),
+            format!("http://{spy_addr}/mcp#fragment"),
+            "http://127.0.0.2:8080/mcp".to_string(),
+        ] {
+            let err = forward_to_endpoint(&client, &invalid, "ctok_secret", &req)
+                .await
+                .expect_err(&format!("{invalid} must be rejected"));
+            assert_eq!(
+                err.code, "computer_mcp_endpoint_invalid",
+                "unexpected error code for {invalid}: {err}"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            spy_hits.load(Ordering::SeqCst),
+            0,
+            "invalid endpoints must fail before opening any TCP socket"
+        );
+
+        for valid in [
+            format!("http://127.0.0.1:{}/mcp", addr.port()),
+            format!("http://localhost:{}/mcp", addr.port()),
+            format!("http://[::1]:{}/mcp", addr.port()),
+        ] {
+            assert!(
+                validate_loopback_forward_endpoint(&valid).is_ok(),
+                "{valid} must pass validation"
+            );
+        }
+
+        let res_ip = forward_to_endpoint(
+            &client,
+            &format!("http://127.0.0.1:{}/mcp", addr.port()),
+            "ctok_secret",
+            &req,
+        )
+        .await
+        .expect("127.0.0.1 loopback should succeed")
+        .expect("JSON response");
+        assert_eq!(res_ip["result"], "ok");
+
+        let res_localhost = forward_to_endpoint(
+            &client,
+            &format!("http://localhost:{}/mcp", addr.port()),
+            "ctok_secret",
+            &req,
+        )
+        .await
+        .expect("localhost loopback should succeed")
+        .expect("JSON response");
+        assert_eq!(res_localhost["result"], "ok");
+
+        if let Ok(v6_listener) = tokio::net::TcpListener::bind(("::1", 0)).await {
+            let v6_port = v6_listener.local_addr().unwrap().port();
+            let v6_router = Router::new().route(
+                "/mcp",
+                post(|| async { Json(json!({ "jsonrpc": "2.0", "id": 7, "result": "v6" })) }),
+            );
+            let v6_server = tokio::spawn(async move {
+                let _ = axum::serve(v6_listener, v6_router).await;
+            });
+            let res_v6 = forward_to_endpoint(
+                &client,
+                &format!("http://[::1]:{v6_port}/mcp"),
+                "ctok_secret",
+                &req,
+            )
+            .await
+            .expect("[::1] loopback should succeed")
+            .expect("JSON response");
+            assert_eq!(res_v6["result"], "v6");
+            v6_server.abort();
+        }
+
+        server.abort();
+        spy_server.abort();
     }
 }

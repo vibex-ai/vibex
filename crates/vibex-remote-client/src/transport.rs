@@ -223,7 +223,7 @@ pub(crate) fn direct_remote_http_client() -> BackendResult<reqwest::Client> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn remote_http_client_for_url(url: &Url) -> BackendResult<reqwest::Client> {
+pub(crate) fn remote_http_client_for_url(url: &Url) -> BackendResult<reqwest::Client> {
     if !is_proxy_bypassed_remote_url(url) {
         return remote_http_client();
     }
@@ -231,7 +231,7 @@ fn remote_http_client_for_url(url: &Url) -> BackendResult<reqwest::Client> {
 }
 
 #[cfg(target_family = "wasm")]
-fn remote_http_client_for_url(_url: &Url) -> BackendResult<reqwest::Client> {
+pub(crate) fn remote_http_client_for_url(_url: &Url) -> BackendResult<reqwest::Client> {
     remote_http_client()
 }
 
@@ -619,10 +619,36 @@ fn decode_pinned_tls_certificate(encoded: &str) -> BackendResult<Vec<u8>> {
     Ok(certificate)
 }
 
-fn is_proxy_bypassed_remote_url(url: &Url) -> bool {
-    url.host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))
-        || vibex_core::url_host_is_local_network(url)
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) fn is_proxy_bypassed_remote_url(url: &Url) -> bool {
+    if vibex_core::url_host_is_local_network(url) {
+        return true;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(addr)) => {
+            let octets = addr.octets();
+            // RFC 6598 CGNAT / Tailscale (100.64.0.0/10)
+            octets[0] == 100 && (octets[1] & 0xc0) == 64
+        }
+        Some(url::Host::Ipv6(addr)) => addr.to_ipv4_mapped().is_some_and(|v4| {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        }),
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost"
+                || host
+                    .strip_suffix(".localhost")
+                    .is_some_and(|prefix| !prefix.is_empty())
+                || host
+                    .strip_suffix(".local")
+                    .is_some_and(|prefix| !prefix.is_empty())
+        }
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

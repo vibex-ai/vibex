@@ -1,6 +1,4 @@
 use std::fmt;
-#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
-use std::sync::OnceLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -17,11 +15,7 @@ use vibex_core::{
 
 use crate::credentials::ClientDeviceIdentity;
 use crate::pairing::{pairing_claim_request, validate_pairing_offer};
-#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
-use crate::transport::HTTP_CONNECT_TIMEOUT;
-use crate::transport::http_json;
-#[cfg(any(target_os = "android", target_family = "wasm"))]
-use crate::transport::remote_http_client;
+use crate::transport::{http_json, remote_http_client_for_url};
 
 const LAN_DISCOVERY_PATH: &str = "/api/v2/pairing/lan";
 const LAN_REQUEST_PATH: &str = "/api/v2/pairing/lan/request";
@@ -111,7 +105,7 @@ impl LanPairingSession {
     ) -> BackendResult<Self> {
         let origin = normalize_lan_https_origin(&origin.into())?;
         let display_name = validate_display_name(display_name)?;
-        let client = lan_http_client()?;
+        let client = lan_http_client_for_origin(&origin)?;
         let discovery: RemoteLanPairingDiscoverySummary =
             http_json(client.get(endpoint_url(&origin, LAN_DISCOVERY_PATH)?)).await?;
         let info: LanGatewayInfo =
@@ -392,30 +386,9 @@ fn invalid_discovery() -> BackendError {
     )
 }
 
-#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
-static LAN_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-
-#[cfg(any(target_os = "android", target_family = "wasm"))]
-fn lan_http_client() -> BackendResult<reqwest::Client> {
-    remote_http_client()
-}
-
-#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
-fn lan_http_client() -> BackendResult<reqwest::Client> {
-    if let Some(client) = LAN_HTTP_CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = reqwest::Client::builder()
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| {
-            BackendError::failed(
-                "remote_http_client_build_failed",
-                "LAN pairing HTTP TLS client could not be initialized",
-            )
-        })?;
-    Ok(LAN_HTTP_CLIENT.get_or_init(|| client).clone())
+fn lan_http_client_for_origin(origin: &str) -> BackendResult<reqwest::Client> {
+    let url = Url::parse(origin).map_err(|_| invalid_discovery())?;
+    remote_http_client_for_url(&url)
 }
 
 fn random_token() -> BackendResult<String> {
@@ -532,7 +505,7 @@ mod tests {
         let identity = ClientDeviceIdentity::generate(DeviceId::new()).unwrap();
         let private_key = identity.private_key_base64();
         let session = LanPairingSession {
-            client: lan_http_client().unwrap(),
+            client: lan_http_client_for_origin("https://desktop.example").unwrap(),
             origin: "https://desktop.example".into(),
             discovery: discovery(10_000),
             request_id: RequestId::new(),
@@ -557,24 +530,55 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let client_a = lan_http_client().unwrap();
-        let client_b = lan_http_client().unwrap();
-        #[cfg(not(target_os = "android"))]
-        assert!(LAN_HTTP_CLIENT.get().is_some());
-
-        let has_http_proxy = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-            .iter()
-            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
-        let no_proxy_covers_loopback = ["NO_PROXY", "no_proxy"].iter().any(|key| {
-            std::env::var(key).is_ok_and(|value| {
-                value
-                    .split(',')
-                    .any(|entry| matches!(entry.trim(), "127.0.0.1" | "*" | "localhost"))
-            })
-        });
-        if has_http_proxy && !no_proxy_covers_loopback {
-            return;
+        for local_origin in [
+            "https://192.168.1.20:8443",
+            "https://macbook.local:8443",
+            "https://localhost:8443",
+            "https://sub.localhost:8443",
+            "https://127.0.0.1:8443",
+            "https://10.0.0.5:8443",
+            "https://172.16.0.5:8443",
+            "https://169.254.1.2:8443",
+            "https://100.64.1.2:8443",
+            "https://[fd12::1]:8443",
+            "https://[fe80::1]:8443",
+            "https://[::1]:8443",
+            "https://[::ffff:192.168.1.20]:8443",
+        ] {
+            let parsed = Url::parse(local_origin).unwrap();
+            assert!(
+                crate::transport::is_proxy_bypassed_remote_url(&parsed),
+                "LAN origin must bypass proxy: {local_origin}"
+            );
+            assert!(
+                lan_http_client_for_origin(local_origin).is_ok(),
+                "LAN origin must resolve pooled direct client: {local_origin}"
+            );
         }
+
+        for public_origin in [
+            "https://vibex.example.com",
+            "https://desktop.example",
+            "https://notlocal.example:8443",
+            "https://1.1.1.1:8443",
+        ] {
+            let parsed = Url::parse(public_origin).unwrap();
+            assert!(
+                !crate::transport::is_proxy_bypassed_remote_url(&parsed),
+                "public origin must not bypass proxy: {public_origin}"
+            );
+            assert!(
+                lan_http_client_for_origin(public_origin).is_ok(),
+                "public origin must resolve pooled default client: {public_origin}"
+            );
+        }
+
+        assert_eq!(
+            lan_http_client_for_origin("not a valid origin")
+                .unwrap_err()
+                .code,
+            "remote_lan_discovery_invalid"
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -618,29 +622,44 @@ mod tests {
             }
         });
 
-        let ok_res = client_a
-            .get(format!("http://{addr}/ping"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
-        assert_eq!(ok_res.text().await.unwrap(), "ok");
+        let client_direct = crate::transport::direct_remote_http_client().unwrap();
+        let client_rfc1918 = lan_http_client_for_origin("https://192.168.1.20:8443").unwrap();
+        let client_mdns = lan_http_client_for_origin("https://macbook.local:8443").unwrap();
+        let client_localhost = lan_http_client_for_origin("https://localhost:8443").unwrap();
+        let client_loopback = lan_http_client_for_origin(&format!("http://{addr}")).unwrap();
 
-        let redirect_res = client_b
-            .get(format!("http://{addr}/redirect"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(redirect_res.status(), reqwest::StatusCode::FOUND);
+        for client in [
+            &client_direct,
+            &client_rfc1918,
+            &client_mdns,
+            &client_localhost,
+            &client_loopback,
+        ] {
+            let ok_res = client
+                .get(format!("http://{addr}/ping"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+            assert_eq!(ok_res.text().await.unwrap(), "ok");
+
+            let redirect_res = client
+                .get(format!("http://{addr}/redirect"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(redirect_res.status(), reqwest::StatusCode::FOUND);
+        }
+
         assert_eq!(
             followed_hits.load(Ordering::SeqCst),
             0,
-            "lan_http_client must never follow HTTP redirects"
+            "lan_http_client_for_origin must never follow HTTP redirects"
         );
         assert_eq!(
             accepts.load(Ordering::SeqCst),
             1,
-            "lan_http_client must reuse its OnceLock-pooled keep-alive connection"
+            "local-network LAN origins must all share the pooled no_proxy direct_remote_http_client keep-alive connection"
         );
 
         server.abort();
