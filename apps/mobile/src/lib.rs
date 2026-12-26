@@ -36,6 +36,7 @@ mod session;
 mod settings;
 mod sidebar;
 pub mod theme_gen;
+mod timeline_image_cache;
 mod usage;
 
 use std::{

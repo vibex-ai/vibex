@@ -10018,7 +10018,15 @@ fn timeline_item_resident_bytes(item: &TimelineItem) -> usize {
             extension
                 .content_blocks
                 .iter()
-                .map(|block| block.block_type.len().saturating_add(block.summary.len()))
+                .map(|block| {
+                    block
+                        .block_type
+                        .len()
+                        .saturating_add(block.summary.len())
+                        .saturating_add(option_len(&block.mime_type))
+                        .saturating_add(option_len(&block.data))
+                        .saturating_add(option_len(&block.uri))
+                })
                 .chain(extension.raw_input.iter().map(String::len))
                 .chain(extension.raw_output.iter().map(|output| output.text.len()))
                 .chain(extension.display_output.iter().map(String::len))
