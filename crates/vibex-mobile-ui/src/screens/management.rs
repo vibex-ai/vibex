@@ -3043,6 +3043,13 @@ fn tinted_icon_tile(icon: ImageSrc, accent: Hsla) -> View {
         .child(svg(icon).size(px(17.0)).text_color(accent))
 }
 
+fn svg_uses_current_color(markup: &str) -> bool {
+    let lower = markup.to_ascii_lowercase();
+    lower.contains("currentcolor")
+        && !lower.contains("<lineargradient")
+        && !lower.contains("<radialgradient")
+}
+
 fn resource_icon_tile(
     icon_uri: Option<&str>,
     icon_svg: Option<&str>,
@@ -3050,6 +3057,17 @@ fn resource_icon_tile(
     accent: Hsla,
 ) -> View {
     if let Some(svg_markup) = icon_svg.filter(|s| !s.trim().is_empty()) {
+        let icon_el: AnyElement = if svg_uses_current_color(svg_markup) {
+            svg(ImageSrc::svg_markup(svg_markup))
+                .size(px(22.0))
+                .text_color(theme::foreground())
+                .into_element()
+        } else {
+            image(ImageSrc::svg_markup(svg_markup))
+                .size(px(30.0))
+                .rounded(px(7.0))
+                .into_element()
+        };
         return view()
             .size(px(36.0))
             .flex_shrink_0()
@@ -3058,11 +3076,7 @@ fn resource_icon_tile(
             .overflow_hidden()
             .items_center()
             .justify_center()
-            .child(
-                image(ImageSrc::svg_markup(svg_markup))
-                    .size(px(30.0))
-                    .rounded(px(7.0)),
-            );
+            .child(icon_el);
     }
     if let Some(uri) = icon_uri.filter(|s| !s.trim().is_empty()) {
         return view()

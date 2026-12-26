@@ -1126,18 +1126,29 @@ fn render_search_row(
         } => {
             let leading_icon = if let Some(uri) = icon_data_uri.as_deref().filter(|s| !s.is_empty())
             {
-                view()
-                    .size(px(20.0))
-                    .flex_shrink_0()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        image(ImageSrc::from(uri.to_string()))
-                            .size(px(16.0))
-                            .rounded(px(4.0)),
-                    )
+                if let Some(mono_svg) = vibex_nsh_ui::icons::decode_monochrome_svg_data_uri(uri) {
+                    search_row_icon(ImageSrc::svg_markup(&mono_svg), 20.0, move || {
+                        if selected_coord.get() == Some(coords) {
+                            theme.primary
+                        } else {
+                            theme.fg_secondary
+                        }
+                    })
                     .into_element()
+                } else {
+                    view()
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            image(ImageSrc::from(uri.to_string()))
+                                .size(px(16.0))
+                                .rounded(px(4.0)),
+                        )
+                        .into_element()
+                }
             } else {
                 search_row_icon(icons::action_icon(icon_kind), 20.0, move || {
                     if selected_coord.get() == Some(coords) {

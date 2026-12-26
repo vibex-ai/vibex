@@ -189,11 +189,19 @@ pub fn resource_mark_slot(
         .overflow_hidden();
 
     if let Some(uri) = icon_data_uri.filter(|s| !s.is_empty()) {
-        slot = slot.child(
-            image(ImageSrc::from(uri.to_string()))
-                .size(px(inner_px))
-                .rounded(px(radius)),
-        );
+        if let Some(mono_svg) = icons::decode_monochrome_svg_data_uri(uri) {
+            slot = slot.child(
+                svg(ImageSrc::svg_markup(&mono_svg))
+                    .size(px(glyph_px))
+                    .text_color(theme.fg),
+            );
+        } else {
+            slot = slot.child(
+                image(ImageSrc::from(uri.to_string()))
+                    .size(px(inner_px))
+                    .rounded(px(radius)),
+            );
+        }
     } else {
         slot = slot.child(
             svg(fallback_icon)

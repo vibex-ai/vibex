@@ -6986,10 +6986,10 @@ fn right_rail_activity_button(id: impl Into<ElementId>, icon: Icon) -> Button {
 
 fn right_rail_plugin_activity_button(
     id: impl Into<ElementId>,
-    custom_icon: Option<Arc<gpui::RenderImage>>,
+    custom_icon: Option<crate::plugin_slots::PluginSlotIcon>,
 ) -> Button {
-    if let Some(icon_img) = custom_icon {
-        Button::new(id)
+    match custom_icon {
+        Some(crate::plugin_slots::PluginSlotIcon::Image(icon_img)) => Button::new(id)
             .ghost()
             .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
             .p_0()
@@ -6998,9 +6998,11 @@ fn right_rail_plugin_activity_button(
                     .size(px(18.0))
                     .rounded(px(4.5))
                     .object_fit(gpui::ObjectFit::Contain),
-            )
-    } else {
-        right_rail_activity_button(id, Icon::default().path("icons/vibex/puzzle.svg"))
+            ),
+        Some(crate::plugin_slots::PluginSlotIcon::MonochromeSvg(svg_bytes)) => {
+            right_rail_activity_button(id, Icon::default().data(&svg_bytes))
+        }
+        None => right_rail_activity_button(id, Icon::default().path("icons/vibex/puzzle.svg")),
     }
 }
 
@@ -7095,7 +7097,7 @@ struct RightRailActivityDropTarget {
 #[derive(Clone)]
 struct RightRailActivityDrag {
     item: RightRailBarItem,
-    plugin_icon: Option<Arc<gpui::RenderImage>>,
+    plugin_icon: Option<crate::plugin_slots::PluginSlotIcon>,
 }
 
 impl Render for RightRailActivityDrag {
@@ -7105,20 +7107,23 @@ impl Render for RightRailActivityDrag {
                 .icon()
                 .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
                 .into_any_element(),
-            RightRailBarItem::Plugin(_) => {
-                if let Some(icon_img) = self.plugin_icon.clone() {
-                    gpui::img(icon_img)
-                        .size(px(18.0))
-                        .rounded(px(4.5))
-                        .object_fit(gpui::ObjectFit::Contain)
-                        .into_any_element()
-                } else {
+            RightRailBarItem::Plugin(_) => match self.plugin_icon.clone() {
+                Some(crate::plugin_slots::PluginSlotIcon::Image(icon_img)) => gpui::img(icon_img)
+                    .size(px(18.0))
+                    .rounded(px(4.5))
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element(),
+                Some(crate::plugin_slots::PluginSlotIcon::MonochromeSvg(svg_bytes)) => {
                     Icon::default()
-                        .path("icons/vibex/puzzle.svg")
+                        .data(&svg_bytes)
                         .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
                         .into_any_element()
                 }
-            }
+                None => Icon::default()
+                    .path("icons/vibex/puzzle.svg")
+                    .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
+                    .into_any_element(),
+            },
         };
         div()
             .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
@@ -78270,7 +78275,7 @@ impl VibexWorkbench {
             let (slot_id, button, drag_plugin_icon): (
                 SharedString,
                 AnyElement,
-                Option<Arc<gpui::RenderImage>>,
+                Option<crate::plugin_slots::PluginSlotIcon>,
             ) = match &item {
                 RightRailBarItem::Builtin(activity) => {
                     let activity = *activity;

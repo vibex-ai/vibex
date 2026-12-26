@@ -114,24 +114,34 @@ pub struct PluginCustomEditorMatch {
     pub priority: PluginCustomEditorPriority,
 }
 
-/// Cached decoded HiDPI icon (`64px` max edge) for one plugin or view slot so
-/// `render` never touches the filesystem or runs SVG/image decoding.
+/// Decoded icon for one plugin or view slot: either a full-color HiDPI
+/// raster/SVG [`RenderImage`] or a sanitized monochrome `currentColor` SVG
+/// rendered via GPUI [`Icon`] so it adapts automatically to light, dark, and
+/// custom themes.
+#[derive(Clone)]
+pub enum PluginSlotIcon {
+    Image(Arc<RenderImage>),
+    MonochromeSvg(Arc<[u8]>),
+}
+
+/// Cached decoded icon for one plugin or view slot so `render` never touches
+/// the filesystem or runs SVG/image decoding.
 #[derive(Clone)]
 struct CachedPluginSlotIcon {
     fingerprint: String,
-    image: Option<Arc<RenderImage>>,
+    icon: Option<PluginSlotIcon>,
     data_uri: Option<String>,
 }
 
 /// Standalone bounded GPUI window hosting one `FloatingWindow` plugin view.
 struct PluginFloatingWindow {
     title: String,
-    icon: Option<Arc<RenderImage>>,
+    icon: Option<PluginSlotIcon>,
     mount: Entity<PluginViewMount>,
 }
 
 impl PluginFloatingWindow {
-    fn new(title: String, icon: Option<Arc<RenderImage>>, mount: Entity<PluginViewMount>) -> Self {
+    fn new(title: String, icon: Option<PluginSlotIcon>, mount: Entity<PluginViewMount>) -> Self {
         Self { title, icon, mount }
     }
 }
@@ -147,13 +157,10 @@ impl Render for PluginFloatingWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let mount_for_close = self.mount.clone();
-        let header_icon = self.icon.clone().map(|icon_img| {
-            img(icon_img)
-                .size(px(15.0))
-                .rounded(px(3.5))
-                .object_fit(ObjectFit::Contain)
-                .flex_none()
-        });
+        let header_icon = self
+            .icon
+            .clone()
+            .map(|icon| render_slot_icon_or_puzzle(Some(icon), 15.0, 3.5, theme));
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -583,13 +590,13 @@ impl PluginSlotManager {
                 {
                     next_plugin_icons.insert(plugin.plugin_id.clone(), prev.clone());
                 } else {
-                    let (image, data_uri) =
+                    let (icon, data_uri) =
                         load_confined_plugin_slot_icon_and_uri(dir, manifest_icon);
                     next_plugin_icons.insert(
                         plugin.plugin_id.clone(),
                         CachedPluginSlotIcon {
                             fingerprint,
-                            image,
+                            icon,
                             data_uri,
                         },
                     );
@@ -629,12 +636,12 @@ impl PluginSlotManager {
                     next_icons.insert(key, manifest_cached.clone());
                     continue;
                 }
-                let (image, data_uri) = load_confined_plugin_slot_icon_and_uri(dir, icon_rel);
+                let (icon, data_uri) = load_confined_plugin_slot_icon_and_uri(dir, icon_rel);
                 next_icons.insert(
                     key,
                     CachedPluginSlotIcon {
                         fingerprint,
-                        image,
+                        icon,
                         data_uri,
                     },
                 );
@@ -678,14 +685,14 @@ impl PluginSlotManager {
         &mut self,
         plugin_id: PluginId,
         fingerprint: String,
-        image: Option<Arc<RenderImage>>,
+        icon: Option<PluginSlotIcon>,
         data_uri: Option<String>,
     ) {
         self.plugin_icons.insert(
             plugin_id,
             CachedPluginSlotIcon {
                 fingerprint,
-                image,
+                icon,
                 data_uri,
             },
         );
@@ -693,18 +700,18 @@ impl PluginSlotManager {
 
     /// Returns the cached decoded custom icon for a plugin view slot, if the
     /// view or plugin manifest declared a valid local icon asset.
-    pub fn icon_for_slot(&self, key: &PluginSlotKey) -> Option<Arc<RenderImage>> {
+    pub fn icon_for_slot(&self, key: &PluginSlotKey) -> Option<PluginSlotIcon> {
         self.slot_icons
             .get(key)
-            .and_then(|cached| cached.image.clone())
+            .and_then(|cached| cached.icon.clone())
             .or_else(|| self.icon_for_plugin(&key.plugin_id))
     }
 
     /// Returns the cached decoded custom icon for a plugin's manifest icon.
-    pub fn icon_for_plugin(&self, plugin_id: &PluginId) -> Option<Arc<RenderImage>> {
+    pub fn icon_for_plugin(&self, plugin_id: &PluginId) -> Option<PluginSlotIcon> {
         self.plugin_icons
             .get(plugin_id)
-            .and_then(|cached| cached.image.clone())
+            .and_then(|cached| cached.icon.clone())
     }
 
     /// Returns a `data:<mime>;base64,...` URI for a plugin's local icon, used
@@ -1402,20 +1409,7 @@ impl PluginSlotManager {
                     })),
             );
 
-        let header_icon = if let Some(icon_img) = self.icon_for_slot(key) {
-            img(icon_img)
-                .size(px(15.0))
-                .rounded(px(3.5))
-                .object_fit(ObjectFit::Contain)
-                .flex_none()
-                .into_any_element()
-        } else {
-            Icon::default()
-                .path("icons/vibex/puzzle.svg")
-                .size(px(14.0))
-                .text_color(theme.muted_foreground)
-                .into_any_element()
-        };
+        let header_icon = render_slot_icon_or_puzzle(self.icon_for_slot(key), 15.0, 3.5, theme);
 
         Some(
             v_flex()
@@ -3095,24 +3089,28 @@ impl VibexWorkbench {
 }
 
 fn render_slot_icon_or_puzzle(
-    custom_icon: Option<Arc<RenderImage>>,
+    custom_icon: Option<PluginSlotIcon>,
     size_px: f32,
     radius_px: f32,
     theme: &gpui_component::Theme,
 ) -> AnyElement {
-    if let Some(icon_img) = custom_icon {
-        img(icon_img)
+    match custom_icon {
+        Some(PluginSlotIcon::Image(icon_img)) => img(icon_img)
             .size(px(size_px))
             .rounded(px(radius_px))
             .object_fit(ObjectFit::Contain)
             .flex_none()
-            .into_any_element()
-    } else {
-        Icon::default()
+            .into_any_element(),
+        Some(PluginSlotIcon::MonochromeSvg(svg_bytes)) => Icon::default()
+            .data(&svg_bytes)
+            .size(px((size_px - 1.0).max(11.0)))
+            .text_color(theme.muted_foreground)
+            .into_any_element(),
+        None => Icon::default()
             .path("icons/vibex/puzzle.svg")
             .size(px((size_px - 1.0).max(11.0)))
             .text_color(theme.muted_foreground)
-            .into_any_element()
+            .into_any_element(),
     }
 }
 
@@ -3246,13 +3244,13 @@ fn read_confined_plugin_slot_icon_bytes(install_dir: &Path, rel_path: &str) -> O
     Some(bytes)
 }
 
-/// Loads and rasterizes a plugin view's local icon asset (`svg` or raster
-/// image) strictly confined inside `install_dir`, also returning a base64 data
-/// URI for `nsh` surfaces such as Command Palette.
+/// Loads and decodes a plugin view's local icon asset (`svg` or raster image)
+/// strictly confined inside `install_dir`, also returning a base64 data URI
+/// for `nsh` surfaces such as Command Palette.
 fn load_confined_plugin_slot_icon_and_uri(
     install_dir: &Path,
     rel_path: &str,
-) -> (Option<Arc<RenderImage>>, Option<String>) {
+) -> (Option<PluginSlotIcon>, Option<String>) {
     let Some(bytes) = read_confined_plugin_slot_icon_bytes(install_dir, rel_path) else {
         return (None, None);
     };
@@ -3263,12 +3261,13 @@ fn load_confined_plugin_slot_icon_and_uri(
     decode_plugin_icon_bytes(&bytes, mime_hint)
 }
 
-/// Validates and decodes raw plugin icon bytes (SVG or raster) into a 64px
-/// HiDPI GPUI [`RenderImage`] plus a base64 `data:` URI for `nsh` surfaces.
+/// Validates and decodes raw plugin icon bytes (SVG or raster) into a
+/// [`PluginSlotIcon`] (theme-tinted monochrome SVG or 64px HiDPI
+/// [`RenderImage`]) plus a base64 `data:` URI for `nsh` surfaces.
 fn decode_plugin_icon_bytes(
     bytes: &[u8],
     mime_hint: Option<&str>,
-) -> (Option<Arc<RenderImage>>, Option<String>) {
+) -> (Option<PluginSlotIcon>, Option<String>) {
     if bytes.is_empty() || (bytes.len() as u64) > PLUGIN_MAX_ICON_BYTES {
         return (None, None);
     }
@@ -3278,14 +3277,22 @@ fn decode_plugin_icon_bytes(
         if !is_safe_plugin_svg_bytes(bytes) {
             return (None, None);
         }
-        let img = rasterize_svg_plugin_icon(bytes, PLUGIN_SLOT_ICON_MAX_EDGE_PX);
-        let uri = img.as_ref().map(|_| {
+        let icon = if std::str::from_utf8(bytes)
+            .ok()
+            .is_some_and(vibex_nsh_ui::icons::svg_uses_current_color)
+        {
+            validate_svg_dimensions(bytes).then(|| PluginSlotIcon::MonochromeSvg(Arc::from(bytes)))
+        } else {
+            rasterize_svg_plugin_icon(bytes, PLUGIN_SLOT_ICON_MAX_EDGE_PX)
+                .map(PluginSlotIcon::Image)
+        };
+        let uri = icon.as_ref().map(|_| {
             format!(
                 "data:image/svg+xml;base64,{}",
                 BASE64_STANDARD.encode(bytes)
             )
         });
-        return (img, uri);
+        return (icon, uri);
     }
 
     let img = decode_raster_plugin_icon(bytes);
@@ -3293,11 +3300,21 @@ fn decode_plugin_icon_bytes(
         (Some(_), Some(m)) => Some(format!("data:{m};base64,{}", BASE64_STANDARD.encode(bytes))),
         _ => None,
     };
-    (img, uri)
+    (img.map(PluginSlotIcon::Image), uri)
+}
+
+fn validate_svg_dimensions(bytes: &[u8]) -> bool {
+    let options = resvg::usvg::Options::default();
+    let Ok(tree) = resvg::usvg::Tree::from_data(bytes, &options) else {
+        return false;
+    };
+    let size = tree.size();
+    let (sw, sh) = (size.width(), size.height());
+    sw.is_finite() && sh.is_finite() && sw > 0.0 && sh > 0.0
 }
 
 #[cfg(test)]
-fn load_confined_plugin_slot_icon(install_dir: &Path, rel_path: &str) -> Option<Arc<RenderImage>> {
+fn load_confined_plugin_slot_icon(install_dir: &Path, rel_path: &str) -> Option<PluginSlotIcon> {
     load_confined_plugin_slot_icon_and_uri(install_dir, rel_path).0
 }
 
@@ -3410,8 +3427,8 @@ mod tests {
     #[test]
     fn decode_plugin_icon_bytes_supports_remote_svg_and_caches_slot_fallback() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#c7343a"/></svg>"##;
-        let (img, uri) = decode_plugin_icon_bytes(svg, Some("image/svg+xml"));
-        assert!(img.is_some());
+        let (icon, uri) = decode_plugin_icon_bytes(svg, Some("image/svg+xml"));
+        assert!(matches!(icon, Some(PluginSlotIcon::Image(_))));
         assert!(
             uri.as_deref()
                 .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,"))
@@ -3422,9 +3439,28 @@ mod tests {
         let slot_key = PluginSlotKey::new(pid.clone(), "focus-studio");
         assert!(mgr.icon_for_slot(&slot_key).is_none());
 
-        mgr.insert_remote_plugin_icon(pid.clone(), "remote|0.1.0|abc".to_owned(), img, uri);
+        mgr.insert_remote_plugin_icon(pid.clone(), "remote|0.1.0|abc".to_owned(), icon, uri);
         assert!(mgr.icon_for_slot(&slot_key).is_some());
         assert!(mgr.icon_data_uri_for_plugin(&pid).is_some());
+    }
+
+    #[test]
+    fn decode_plugin_icon_bytes_routes_current_color_iconify_svgs_to_monochrome() {
+        let notion = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="currentColor" d="M4 4h16v16H4z"/></svg>"#;
+        let todo = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="none"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M21.38 6h-9.81m9.81 6h-9.81m9.81 6h-9.81M2.66 7.21l.88 1.08c.36.44.54.66.78.66s.42-.22.77-.67l2.72-3.35"/><rect width="5.15" height="5.15" fill="currentColor" opacity=".2" rx="1.5" transform="matrix(0 -1 -1 0 7.81 18.04)"/><rect width="5.15" height="5.15" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" rx="1.5" transform="matrix(0 -1 -1 0 7.81 18.04)"/></g></svg>"#;
+        let clock = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="currentColor" transform="translate(2 2) scale(1.25)"><path d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71z"/><path d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16m7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0"/></g></svg>"#;
+        for sample in [notion.as_slice(), todo.as_slice(), clock.as_slice()] {
+            let (icon, uri) = decode_plugin_icon_bytes(sample, Some("image/svg+xml"));
+            assert!(
+                matches!(icon, Some(PluginSlotIcon::MonochromeSvg(_))),
+                "currentColor Iconify SVG should decode as theme-adaptive MonochromeSvg"
+            );
+            let uri = uri.expect("monochrome SVG should still expose data URI");
+            assert!(
+                vibex_nsh_ui::icons::decode_monochrome_svg_data_uri(&uri).is_some(),
+                "nsh surfaces should detect monochrome SVG data URI"
+            );
+        }
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
