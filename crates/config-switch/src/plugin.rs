@@ -1344,6 +1344,7 @@ impl PluginConfigService {
             VibexError::validation("plugin_manifest_missing", "plugin manifest missing")
         })?;
         ensure_vibex_compatible(&manifest)?;
+        self.assert_not_blocked_by_market_blocklist(&manifest, &[], true, false)?;
 
         let mut conn = self.open_migrated_db()?;
         assert_not_blocked_by_advisory(&conn, &manifest.id, &manifest.version)?;

@@ -645,6 +645,23 @@ impl PluginConfigService {
             )
         })?;
 
+        let target_repo = format!(
+            "https://github.com/{}/vibex-plugin-{}",
+            account.handle.trim(),
+            manifest.slug
+        );
+        let mut repo_urls: Vec<&str> = vec![target_repo.as_str()];
+        if let Some(repo) = manifest.repository.as_deref() {
+            repo_urls.push(repo);
+        }
+        self.assert_public_publish_not_blocked(
+            &manifest.id,
+            Some(&manifest.publisher),
+            Some(&account.handle),
+            &repo_urls,
+            req.visibility == PluginVisibility::Public,
+        )?;
+
         let mut conn = self.open_migrated_db()?;
         Self::claim_ledger_action(
             &mut conn,
@@ -707,6 +724,14 @@ impl PluginConfigService {
         let owner = validate_github_owner(&publisher.handle)?;
         let client = self.build_github_client()?;
         let repo_name = format!("vibex-plugin-{}", req.plugin_id.slug());
+        let repo_url = format!("https://github.com/{owner}/{repo_name}");
+        self.assert_public_publish_not_blocked(
+            &req.plugin_id,
+            None,
+            Some(owner),
+            &[repo_url.as_str()],
+            req.visibility == PluginVisibility::Public,
+        )?;
         let private = req.visibility == PluginVisibility::Private;
 
         self.patch_github_repo_private(&client, &token, owner, &repo_name, private)?;

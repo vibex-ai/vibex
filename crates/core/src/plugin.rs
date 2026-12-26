@@ -50,6 +50,9 @@ pub const PLUGIN_CATALOG_SCHEMA_VERSION: &str = "vibex-plugin-catalog.v1";
 /// Canonical security advisory feed schema marker (`advisories.v1.json`).
 pub const PLUGIN_ADVISORIES_SCHEMA_VERSION: &str = "vibex-plugin-advisories.v1";
 
+/// Canonical official marketplace blocklist schema marker (`blocklist.v1.json`).
+pub const PLUGIN_BLOCKLIST_SCHEMA_VERSION: &str = "vibex-plugin-blocklist.v1";
+
 /// Official public index repository for zero-server catalog distribution.
 pub const PLUGIN_REGISTRY_REPO: &str = "vibex-ai/vibex-plugins";
 
@@ -2280,6 +2283,536 @@ pub struct PluginAdvisory {
     pub fetched_at_ms: i64,
 }
 
+/// Enforcement level for an official marketplace blocklist rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginBlockAction {
+    /// Hide matching plugins and publishers from marketplace discovery, detail,
+    /// icons, theme try-on, update candidates, and refuse marketplace/remote
+    /// installs and public marketplace publishing.
+    #[default]
+    HideFromMarket,
+    /// Everything in [`Self::HideFromMarket`], plus immediately quarantine any
+    /// already-installed matching plugin into `DisabledByAdvisory` and revoke
+    /// its Layer 1 projections and pooled MCP workers.
+    Quarantine,
+}
+
+/// Dimension of an official blocklist rule that matched a plugin or publisher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginBlockMatchKind {
+    Plugin,
+    Publisher,
+    Repository,
+}
+
+/// Normalizes a publisher handle or plugin identifier segment for
+/// case-insensitive blocklist matching (trims whitespace, strips optional
+/// leading `@`, and lowercases).
+pub fn normalize_plugin_blocklist_handle(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('@').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Extracts normalized `(owner, "owner/repo")` from a bare `owner/repo` string
+/// or a GitHub / jsDelivr / raw.githubusercontent.com URL.
+///
+/// Used by official blocklist matching to prevent a banned GitHub user from
+/// spoofing an unrelated `publisher` name in `vibex-plugin.json`.
+pub fn extract_github_owner_and_repo(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Bare `owner/repo` shorthand (no URL scheme).
+    if !trimmed.contains("://") {
+        let mut parts = trimmed.trim_matches('/').split('/');
+        let owner = normalize_plugin_blocklist_handle(parts.next()?)?;
+        let repo_raw = parts.next()?.trim();
+        let repo = repo_raw
+            .strip_suffix(".git")
+            .unwrap_or(repo_raw)
+            .to_ascii_lowercase();
+        if repo.is_empty() || parts.next().is_some() {
+            return None;
+        }
+        return Some((owner.clone(), format!("{owner}/{repo}")));
+    }
+
+    let url = Url::parse(trimmed).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+
+    let (owner_raw, repo_raw) = match host.as_str() {
+        "github.com" | "www.github.com" | "raw.githubusercontent.com" => {
+            if segments.len() < 2 {
+                return None;
+            }
+            (segments[0], segments[1])
+        }
+        "cdn.jsdelivr.net" => {
+            // `/gh/<owner>/<repo>@<ref>/...`
+            if segments.len() < 3 || !segments[0].eq_ignore_ascii_case("gh") {
+                return None;
+            }
+            let repo_without_ref = segments[2]
+                .split_once('@')
+                .map(|(r, _)| r)
+                .unwrap_or(segments[2]);
+            (segments[1], repo_without_ref)
+        }
+        _ => return None,
+    };
+
+    let owner = normalize_plugin_blocklist_handle(owner_raw)?;
+    let repo = repo_raw
+        .trim()
+        .strip_suffix(".git")
+        .unwrap_or(repo_raw.trim())
+        .to_ascii_lowercase();
+    if repo.is_empty() {
+        return None;
+    }
+    Some((owner.clone(), format!("{owner}/{repo}")))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBlockedPluginRule {
+    pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub action: PluginBlockAction,
+    #[serde(default)]
+    pub blocked_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_url: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for PluginBlockedPluginRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FullRule {
+            plugin_id: String,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            action: PluginBlockAction,
+            #[serde(default)]
+            blocked_at_ms: i64,
+            #[serde(default)]
+            reference_url: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Shorthand(String),
+            Full(FullRule),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Shorthand(plugin_id) => Ok(Self {
+                plugin_id,
+                reason: None,
+                action: PluginBlockAction::HideFromMarket,
+                blocked_at_ms: 0,
+                reference_url: None,
+            }),
+            Wire::Full(r) => Ok(Self {
+                plugin_id: r.plugin_id,
+                reason: r.reason,
+                action: r.action,
+                blocked_at_ms: r.blocked_at_ms,
+                reference_url: r.reference_url,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBlockedPublisherRule {
+    pub publisher: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub action: PluginBlockAction,
+    #[serde(default)]
+    pub blocked_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_url: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for PluginBlockedPublisherRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FullRule {
+            publisher: String,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            action: PluginBlockAction,
+            #[serde(default)]
+            blocked_at_ms: i64,
+            #[serde(default)]
+            reference_url: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Shorthand(String),
+            Full(FullRule),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Shorthand(publisher) => Ok(Self {
+                publisher,
+                reason: None,
+                action: PluginBlockAction::HideFromMarket,
+                blocked_at_ms: 0,
+                reference_url: None,
+            }),
+            Wire::Full(r) => Ok(Self {
+                publisher: r.publisher,
+                reason: r.reason,
+                action: r.action,
+                blocked_at_ms: r.blocked_at_ms,
+                reference_url: r.reference_url,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBlockedRepositoryRule {
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub action: PluginBlockAction,
+    #[serde(default)]
+    pub blocked_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_url: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for PluginBlockedRepositoryRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FullRule {
+            repository: String,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            action: PluginBlockAction,
+            #[serde(default)]
+            blocked_at_ms: i64,
+            #[serde(default)]
+            reference_url: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Shorthand(String),
+            Full(FullRule),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Shorthand(repository) => Ok(Self {
+                repository,
+                reason: None,
+                action: PluginBlockAction::HideFromMarket,
+                blocked_at_ms: 0,
+                reference_url: None,
+            }),
+            Wire::Full(r) => Ok(Self {
+                repository: r.repository,
+                reason: r.reason,
+                action: r.action,
+                blocked_at_ms: r.blocked_at_ms,
+                reference_url: r.reference_url,
+            }),
+        }
+    }
+}
+
+/// Official marketplace blocklist rules controlling plugin and publisher
+/// visibility across Discover, Detail, Install, Update, and Public Publish.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBlocklist {
+    #[serde(default, alias = "plugins")]
+    pub blocked_plugins: Vec<PluginBlockedPluginRule>,
+    #[serde(default, alias = "publishers")]
+    pub blocked_publishers: Vec<PluginBlockedPublisherRule>,
+    #[serde(default, alias = "repositories")]
+    pub blocked_repositories: Vec<PluginBlockedRepositoryRule>,
+}
+
+/// Ed25519-signed standalone official blocklist document (`blocklist.v1.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBlocklistDocument {
+    pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_at: Option<String>,
+    #[serde(default)]
+    pub generated_at_ms: i64,
+    #[serde(flatten)]
+    pub blocklist: PluginBlocklist,
+}
+
+/// All known identities of a candidate plugin evaluated against a
+/// [`PluginBlocklist`].
+#[derive(Debug, Clone, Copy)]
+pub struct PluginBlockTarget<'a> {
+    pub plugin_id: &'a str,
+    pub publisher: Option<&'a str>,
+    pub manifest_publisher: Option<&'a str>,
+    pub repository_urls: &'a [&'a str],
+}
+
+/// Result returned when a plugin, publisher, or repository hits an official
+/// marketplace blocklist rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginBlockMatch {
+    pub kind: PluginBlockMatchKind,
+    pub matched_value: String,
+    pub action: PluginBlockAction,
+    pub reason: String,
+    pub reference_url: Option<String>,
+}
+
+impl PluginBlockMatch {
+    pub fn to_error(&self, plugin_id: &str) -> VibexError {
+        let scope = match self.kind {
+            PluginBlockMatchKind::Plugin => format!("plugin `{}`", self.matched_value),
+            PluginBlockMatchKind::Publisher => format!("publisher `{}`", self.matched_value),
+            PluginBlockMatchKind::Repository => format!("repository `{}`", self.matched_value),
+        };
+        VibexError::permission(
+            "plugin_blocked_by_blocklist",
+            format!(
+                "plugin `{plugin_id}` is blocked by the official Vibex marketplace blocklist ({scope}): {}",
+                self.reason
+            ),
+        )
+    }
+}
+
+impl PluginBlocklist {
+    pub fn is_empty(&self) -> bool {
+        self.blocked_plugins.is_empty()
+            && self.blocked_publishers.is_empty()
+            && self.blocked_repositories.is_empty()
+    }
+
+    /// Merges `other` into `self`, deduplicating normalized targets while
+    /// keeping the strongest enforcement action (`Quarantine` > `HideFromMarket`).
+    pub fn merge(&mut self, other: &PluginBlocklist) {
+        for rule in &other.blocked_plugins {
+            let Some(key) = normalize_plugin_blocklist_handle(&rule.plugin_id) else {
+                continue;
+            };
+            if let Some(existing) = self.blocked_plugins.iter_mut().find(|r| {
+                normalize_plugin_blocklist_handle(&r.plugin_id).as_deref() == Some(key.as_str())
+            }) {
+                if rule.action > existing.action {
+                    existing.action = rule.action;
+                }
+                if existing.reason.is_none() && rule.reason.is_some() {
+                    existing.reason = rule.reason.clone();
+                }
+                if existing.reference_url.is_none() && rule.reference_url.is_some() {
+                    existing.reference_url = rule.reference_url.clone();
+                }
+            } else {
+                self.blocked_plugins.push(rule.clone());
+            }
+        }
+
+        for rule in &other.blocked_publishers {
+            let Some(key) = normalize_plugin_blocklist_handle(&rule.publisher) else {
+                continue;
+            };
+            if let Some(existing) = self.blocked_publishers.iter_mut().find(|r| {
+                normalize_plugin_blocklist_handle(&r.publisher).as_deref() == Some(key.as_str())
+            }) {
+                if rule.action > existing.action {
+                    existing.action = rule.action;
+                }
+                if existing.reason.is_none() && rule.reason.is_some() {
+                    existing.reason = rule.reason.clone();
+                }
+                if existing.reference_url.is_none() && rule.reference_url.is_some() {
+                    existing.reference_url = rule.reference_url.clone();
+                }
+            } else {
+                self.blocked_publishers.push(rule.clone());
+            }
+        }
+
+        for rule in &other.blocked_repositories {
+            let Some((_, key)) = extract_github_owner_and_repo(&rule.repository) else {
+                continue;
+            };
+            if let Some(existing) = self.blocked_repositories.iter_mut().find(|r| {
+                extract_github_owner_and_repo(&r.repository)
+                    .map(|(_, repo)| repo)
+                    .as_deref()
+                    == Some(key.as_str())
+            }) {
+                if rule.action > existing.action {
+                    existing.action = rule.action;
+                }
+                if existing.reason.is_none() && rule.reason.is_some() {
+                    existing.reason = rule.reason.clone();
+                }
+                if existing.reference_url.is_none() && rule.reference_url.is_some() {
+                    existing.reference_url = rule.reference_url.clone();
+                }
+            } else {
+                self.blocked_repositories.push(rule.clone());
+            }
+        }
+    }
+
+    /// Evaluates `target` against all plugin, publisher, and repository rules,
+    /// returning the highest-severity match (`Quarantine` beats `HideFromMarket`).
+    pub fn match_target(&self, target: &PluginBlockTarget<'_>) -> Option<PluginBlockMatch> {
+        if self.is_empty() {
+            return None;
+        }
+        let target_id = target.plugin_id.trim().to_ascii_lowercase();
+
+        let mut candidate_publishers: BTreeSet<String> = BTreeSet::new();
+        if let Some(pub_name) = target.publisher.and_then(normalize_plugin_blocklist_handle) {
+            candidate_publishers.insert(pub_name);
+        }
+        if let Some(pub_name) = target
+            .manifest_publisher
+            .and_then(normalize_plugin_blocklist_handle)
+        {
+            candidate_publishers.insert(pub_name);
+        }
+        if let Some((id_pub, _)) = target_id.split_once('.')
+            && let Some(norm) = normalize_plugin_blocklist_handle(id_pub)
+        {
+            candidate_publishers.insert(norm);
+        }
+
+        let mut candidate_repos: BTreeSet<String> = BTreeSet::new();
+        for &raw_url in target.repository_urls {
+            if let Some((owner, owner_repo)) = extract_github_owner_and_repo(raw_url) {
+                candidate_publishers.insert(owner);
+                candidate_repos.insert(owner_repo);
+            }
+        }
+
+        let mut best: Option<PluginBlockMatch> = None;
+        let mut consider = |candidate: PluginBlockMatch| {
+            let replace = match &best {
+                None => true,
+                Some(current) => candidate.action > current.action,
+            };
+            if replace {
+                best = Some(candidate);
+            }
+        };
+
+        for rule in &self.blocked_plugins {
+            let Some(pattern) = normalize_plugin_blocklist_handle(&rule.plugin_id) else {
+                continue;
+            };
+            let matched = if let Some(prefix) = pattern.strip_suffix(".*") {
+                target_id
+                    .split_once('.')
+                    .is_some_and(|(pub_part, _)| pub_part == prefix)
+            } else {
+                !target_id.is_empty() && target_id == pattern
+            };
+            if matched {
+                consider(PluginBlockMatch {
+                    kind: PluginBlockMatchKind::Plugin,
+                    matched_value: pattern,
+                    action: rule.action,
+                    reason: rule
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("blocked by official marketplace policy")
+                        .to_owned(),
+                    reference_url: rule.reference_url.clone(),
+                });
+            }
+        }
+
+        for rule in &self.blocked_publishers {
+            let Some(blocked_pub) = normalize_plugin_blocklist_handle(&rule.publisher) else {
+                continue;
+            };
+            if candidate_publishers.contains(&blocked_pub) {
+                consider(PluginBlockMatch {
+                    kind: PluginBlockMatchKind::Publisher,
+                    matched_value: blocked_pub,
+                    action: rule.action,
+                    reason: rule
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("publisher blocked by official marketplace policy")
+                        .to_owned(),
+                    reference_url: rule.reference_url.clone(),
+                });
+            }
+        }
+
+        for rule in &self.blocked_repositories {
+            let Some((_, blocked_repo)) = extract_github_owner_and_repo(&rule.repository) else {
+                continue;
+            };
+            if candidate_repos.contains(&blocked_repo) {
+                consider(PluginBlockMatch {
+                    kind: PluginBlockMatchKind::Repository,
+                    matched_value: blocked_repo,
+                    action: rule.action,
+                    reason: rule
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("repository blocked by official marketplace policy")
+                        .to_owned(),
+                    reference_url: rule.reference_url.clone(),
+                });
+            }
+        }
+
+        best
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginActionLedgerEntry {
@@ -3807,6 +4340,113 @@ mod tests {
         assert!(!is_plugin_api_version_compatible(Some("2"), "1.0.0"));
         assert!(!is_plugin_api_version_compatible(Some("1.2"), "1.0.0"));
         assert!(!is_plugin_api_version_compatible(Some("invalid"), "1.0.0"));
+    }
+
+    #[test]
+    fn blocklist_matches_plugins_publishers_spoofed_github_owners_and_repos() {
+        let doc: PluginBlocklistDocument = serde_json::from_value(serde_json::json!({
+            "schemaVersion": PLUGIN_BLOCKLIST_SCHEMA_VERSION,
+            "generatedAtMs": 1_766_700_000_000i64,
+            "blockedPlugins": [
+                "evil.trojan-panel",
+                {
+                    "pluginId": "bad-actor.key-stealer",
+                    "reason": "Steals credentials",
+                    "action": "quarantine"
+                }
+            ],
+            "blockedPublishers": [
+                "@Shady-User",
+                {
+                    "publisher": "spam-org",
+                    "reason": "Abusive listings",
+                    "action": "hide_from_market"
+                }
+            ],
+            "blockedRepositories": [
+                "https://github.com/SharedOrg/Hijacked-Plugin.git"
+            ]
+        }))
+        .expect("deserialize mixed shorthand and full blocklist rules");
+
+        // 1. Exact plugin ID match (shorthand defaults to HideFromMarket).
+        let m1 = doc
+            .blocklist
+            .match_target(&PluginBlockTarget {
+                plugin_id: "evil.trojan-panel",
+                publisher: Some("evil"),
+                manifest_publisher: Some("evil"),
+                repository_urls: &[],
+            })
+            .expect("exact plugin match");
+        assert_eq!(m1.kind, PluginBlockMatchKind::Plugin);
+        assert_eq!(m1.action, PluginBlockAction::HideFromMarket);
+
+        // 2. Spoofed manifest publisher caught via GitHub repository owner!
+        let m2 = doc
+            .blocklist
+            .match_target(&PluginBlockTarget {
+                plugin_id: "innocent.looks-safe",
+                publisher: Some("innocent"),
+                manifest_publisher: Some("innocent"),
+                repository_urls: &["https://github.com/shady-user/vibex-plugin-fake"],
+            })
+            .expect("spoofed publisher caught via repo owner");
+        assert_eq!(m2.kind, PluginBlockMatchKind::Publisher);
+        assert_eq!(m2.matched_value, "shady-user");
+
+        // 3. jsDelivr CDN URL caught by blockedRepositories rule.
+        let m3 = doc
+            .blocklist
+            .match_target(&PluginBlockTarget {
+                plugin_id: "shared.helper",
+                publisher: Some("shared"),
+                manifest_publisher: Some("shared"),
+                repository_urls: &[
+                    "https://cdn.jsdelivr.net/gh/sharedorg/hijacked-plugin@v1.0.0/README.md",
+                ],
+            })
+            .expect("repo match via jsDelivr mirror URL");
+        assert_eq!(m3.kind, PluginBlockMatchKind::Repository);
+        assert_eq!(m3.matched_value, "sharedorg/hijacked-plugin");
+
+        // 4. Strongest action (`Quarantine`) wins over `HideFromMarket` when both match.
+        let mut merged = doc.blocklist.clone();
+        merged.merge(&PluginBlocklist {
+            blocked_publishers: vec![PluginBlockedPublisherRule {
+                publisher: "bad-actor".to_owned(),
+                reason: Some("Hidden".to_owned()),
+                action: PluginBlockAction::HideFromMarket,
+                blocked_at_ms: 0,
+                reference_url: None,
+            }],
+            ..Default::default()
+        });
+        let m4 = merged
+            .match_target(&PluginBlockTarget {
+                plugin_id: "bad-actor.key-stealer",
+                publisher: Some("bad-actor"),
+                manifest_publisher: Some("bad-actor"),
+                repository_urls: &[],
+            })
+            .expect("quarantine precedence");
+        assert_eq!(m4.action, PluginBlockAction::Quarantine);
+        assert_eq!(
+            m4.to_error("bad-actor.key-stealer").code,
+            "plugin_blocked_by_blocklist"
+        );
+
+        // 5. Clean plugin does not match.
+        assert!(
+            merged
+                .match_target(&PluginBlockTarget {
+                    plugin_id: "acme.clean-tool",
+                    publisher: Some("acme"),
+                    manifest_publisher: Some("acme"),
+                    repository_urls: &["https://github.com/acme/vibex-plugin-clean-tool"],
+                })
+                .is_none()
+        );
     }
 
     #[test]

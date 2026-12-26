@@ -489,22 +489,25 @@ Designed to operate at **zero dedicated server and object-storage cost** while d
      vibex-ai/vibex-plugins
      ├── registry/                      # Official & PR-submitted plugin entry pointers (<slug>.json)
      ├── advisories.v1.json             # Security advisory kill-switch manifest (maintained in-repo)
+     ├── blocklist.v1.json              # Official marketplace blocklist (plugins, publishers, repositories)
      ├── scripts/build-catalog.mjs      # Deterministic indexer, validator & Ed25519 signer
      ├── .github/workflows/
      │   ├── verify-pr.yml              # Runs identical plugin_check validation on every PR
      │   └── publish-catalog.yml        # Runs every 30 min & on main merge → pushes `dist` branch
      └── (branch: dist)
-         ├── catalog.v1.json            # Compact signed catalog index (metadata, digests, stars, downloads)
+         ├── catalog.v1.json            # Compact signed catalog index (metadata, digests, stars, downloads, optional inline blocklist)
          ├── catalog.v1.json.sig        # Ed25519 signature generated using GitHub Actions Secrets
          ├── advisories.v1.json         # Published advisory feed
-         └── advisories.v1.json.sig     # Ed25519 signature over advisories.v1.json
+         ├── advisories.v1.json.sig     # Ed25519 signature over advisories.v1.json
+         ├── blocklist.v1.json          # Published official marketplace blocklist feed
+         └── blocklist.v1.json.sig      # Ed25519 signature over blocklist.v1.json
      ```
 2. **Automated Catalog Indexing & Popularity Signals (Zero Telemetry Server)**:
    - Every 30 minutes (and immediately upon PR merge), `publish-catalog.yml` aggregates:
      - Curated / PR-submitted entries under `registry/`;
      - Public GitHub repositories tagged with topic `vibex-plugin` (`archived:false fork:false`, queried via stars/created-date slices to stay below GitHub Search's 1,000-result ceiling).
-   - For each candidate release tag (`v<semver>` or `<slug>@<semver>`), CI validates `vibex-plugin.json`, verifies that the GitHub Release attaches `<slug>-<version>.vbxpkg` and `CHECKSUMS.sha256` within hard ceilings (§3.2), records SHA-256 digests, excludes advisory-flagged releases, and harvests **GitHub Stars** and **aggregate GitHub Release Asset download counts** for sorting without requiring any Vibex analytics server.
-   - CI signs `catalog.v1.json` and `advisories.v1.json` using the Ed25519 private key stored in `vibex-ai/vibex-plugins` GitHub Actions Secrets; Vibex binaries embed the corresponding Ed25519 public key and refuse unsigned or tampered catalog payloads.
+   - For each candidate release tag (`v<semver>` or `<slug>@<semver>`), CI validates `vibex-plugin.json`, verifies that the GitHub Release attaches `<slug>-<version>.vbxpkg` and `CHECKSUMS.sha256` within hard ceilings (§3.2), records SHA-256 digests, excludes advisory-flagged releases and anything matching `blocklist.v1.json` (by plugin ID, publisher/GitHub owner, or repository), and harvests **GitHub Stars** and **aggregate GitHub Release Asset download counts** for sorting without requiring any Vibex analytics server.
+   - CI signs `catalog.v1.json`, `advisories.v1.json`, and `blocklist.v1.json` using the Ed25519 private key stored in `vibex-ai/vibex-plugins` GitHub Actions Secrets; Vibex binaries embed the corresponding Ed25519 public key and refuse unsigned or tampered feeds.
 3. **Resilient Multi-Endpoint Static Fetch**:
    - `DesktopRuntime` queries static endpoints in priority order (never calling GitHub Search API from end-user desktops):
      1. Cloudflare Pages / official CDN (`https://plugins.vibex.ai/v1/catalog.v1.json`, optional custom domain backed by `dist`);
@@ -529,14 +532,23 @@ Designed to operate at **zero dedicated server and object-storage cost** while d
 
 - Drop-in backend replacement behind the **identical** `catalog.v1.json` / `.vbxpkg` / `PluginBackend` wire contract if Vibex later introduces non-GitHub publisher accounts, in-app ratings/abuse reports, server-side dynamic malware scanning, or dedicated object storage (e.g., Cloudflare R2). Clients and plugin packages require zero format migration.
 
-### 6.2 Security Advisory Kill-Switch
+### 6.2 Security Advisory Kill-Switch & Official Marketplace Blocklist
 
-To protect users against compromised or malicious releases:
+To protect users against compromised releases and malicious actors while keeping full official governance over public marketplace discovery:
 
 1. **Advisory sources**: `DesktopRuntime` fetches the Ed25519-signed `advisories.v1.json` feed from `vibex-ai/vibex-plugins` (`dist` branch across CDN / jsDelivr / GitHub Raw mirrors) plus configured upstream vulnerability advisories using bounded timeouts and concurrent fallback (head-start failover if primary stalls > 3 s). Updating `advisories.v1.json` on `main` triggers immediate CI signing and publication to all clients with zero server maintenance.
-2. **Pre-install & periodic enforcement**:
+2. **Pre-install & periodic advisory enforcement**:
    - Every install, upgrade, and version switch checks `(plugin_id, version, sha256)` against active advisories before unpacking. A flagged version is **refused across every install path** (marketplace, pasted URL, direct archive).
    - Periodic background checks evaluate already-installed plugins; any match immediately transitions the plugin to `PluginLifecycleState::DisabledByAdvisory`, unmounts its UI views, revokes its MCP tools, and displays the advisory ID, severity, and plain-text reason in Config Center.
+3. **Official Marketplace Blocklist (`blocklist.v1.json` + optional inline `catalog.v1.json.blocklist`)**:
+   - Schema: `schemaVersion: "vibex-plugin-blocklist.v1"` (`PluginBlocklistDocument`) supporting three rule dimensions (each accepting either a full structured rule `{ ..., reason, action, blockedAtMs, referenceUrl }` or a shorthand string):
+     - `blockedPlugins`: exact plugin ID (`<publisher>.<slug>`) or publisher wildcard (`<publisher>.*`);
+     - `blockedPublishers`: publisher handle / GitHub username (normalized case-insensitively with optional `@` stripped). Anti-spoofing checks match against `entry.publisher`, `manifest.publisher`, the `<publisher>` prefix of `pluginId`, **and** any GitHub owner parsed from `repositoryUrl`, `manifest.repository`, `readmeUrl`, or release `downloadUrl` (so a banned GitHub user cannot bypass moderation by forging an innocent `publisher` name in `vibex-plugin.json`);
+     - `blockedRepositories`: exact `owner/repo` (or GitHub/raw/jsDelivr URL normalized to `owner/repo`) for blocking a single compromised repository.
+   - **Enforcement modes (`PluginBlockAction`)**:
+     - `hide_from_market` (default): hides matching plugins and all public plugins from blocked publishers across `Discover` search, detail view, icon proxy, theme live try-on, update candidates, and auto-updates; refuses marketplace installs, remote URL / uploaded archive installs, updates, version switches, and `Public` publishing (`permission/plugin_blocked_by_blocklist`).
+     - `quarantine`: applies everything in `hide_from_market`, plus immediately quarantines any already-installed matching plugin into `PluginLifecycleState::DisabledByAdvisory` (`last_error_code = "plugin_blocked_by_blocklist"`), evicts pooled MCP workers, disables Layer 1 projections, and blocks local folder attachment / private publishing.
+   - **Signature integrity & anti-downgrade caching**: `DesktopRuntime` fetches `blocklist.v1.json` + `blocklist.v1.json.sig` concurrently with `catalog.v1.json`, verifies the Ed25519 signature against `OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64`, unions it with any inline `catalog.v1.json.blocklist`, and retains the last verified on-disk `blocklist.v1.json` cache if mirrors are temporarily unreachable.
 
 ### 6.3 Update Governance, Permission Delta Diff & Version Pinning
 
@@ -767,6 +779,7 @@ pub trait PluginBackend: Send + Sync {
 | Publish requested without signed-in publisher GitHub account | `provider/plugin_publisher_auth_required` | Prompt GitHub OAuth Device Flow dialog before upload |
 | GitHub OAuth Device Flow challenge expired or denied | `provider/plugin_publisher_device_expired` | Clear pending challenge and offer one-click retry |
 | Package matches active security advisory | `permission/plugin_blocked_by_advisory` | Refuse install across all paths; auto-disable if already installed |
+| Plugin, publisher, or repository matches official marketplace blocklist | `permission/plugin_blocked_by_blocklist` | Hide from Discover/Detail/Icon/Preview/Updates; refuse installs & public publishing; auto-quarantine if `action == quarantine` |
 | Upgrade introduces new capabilities without user consent | `permission/plugin_permission_escalation_required` | Block silent auto-update; return `PluginUpdateDelta` for interactive review |
 | Plugin requests undeclared `HostChannel` RPC or host | `permission/plugin_capability_denied` | Deny closed; log redacted diagnostic to plugin Diagnostics stream |
 | QuickJS hits `memory_bytes` / `call_budget` / `max_nodes` | `process/plugin_resource_limit_exceeded` | Terminate offending plugin VM only; host workbench keeps 120fps stability |
