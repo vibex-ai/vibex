@@ -3672,10 +3672,10 @@ impl DesktopRuntime {
         }
         if !config.is_isolated_test() {
             shell_env::ensure_host_shell_search_paths_captured_async(false);
+            vibex_config_switch::secrets::configure_provider_secret_store(
+                provider_secret_store_config(&config),
+            );
         }
-        vibex_config_switch::secrets::configure_provider_secret_store(
-            provider_secret_store_config(&config),
-        );
         let home_lock = startup_stage("runtime_home_prepare", || {
             std::fs::create_dir_all(&config.home_dir).map_err(|error| {
                 VibexError::storage(

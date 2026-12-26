@@ -3583,11 +3583,13 @@ mod tests {
     }
 
     async fn service() -> (ImChannelService, tempfile::TempDir) {
+        static SECRET_ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let secret_dir = SECRET_ROOT.get_or_init(|| tempdir().expect("im-channel test secret dir"));
+        vibex_config_switch::secrets::configure_provider_secret_store(
+            vibex_config_switch::secrets::ProviderSecretStoreConfig::host_file(secret_dir.path()),
+        );
         let dir = tempdir().expect("temp dir");
         let db_path = dir.path().join("vibex.db");
-        vibex_config_switch::secrets::configure_provider_secret_store(
-            vibex_config_switch::secrets::ProviderSecretStoreConfig::host_file(dir.path()),
-        );
         let mut conn = vibex_db::open_database(&db_path).expect("open db");
         vibex_db::apply_migrations(&mut conn).expect("migrate");
         let service = ImChannelService::new(ImChannelServiceConfig {

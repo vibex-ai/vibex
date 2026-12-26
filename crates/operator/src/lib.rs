@@ -178,7 +178,7 @@ pub fn write_operator_endpoint_file(vibex_home: &Path, endpoint: &str) -> VibexR
     }
     drop(file);
 
-    if let Err(err) = std::fs::rename(&tmp, &path) {
+    if let Err(err) = replace_operator_endpoint_file(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(VibexError::storage(
             "operator_endpoint_write_failed",
@@ -188,32 +188,117 @@ pub fn write_operator_endpoint_file(vibex_home: &Path, endpoint: &str) -> VibexR
     Ok(path)
 }
 
+#[cfg(not(windows))]
+fn replace_operator_endpoint_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_operator_endpoint_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u64;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if std::fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(err);
+                }
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(32);
+                if !retryable || attempt >= 32 {
+                    return Err(err);
+                }
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    let _ = std::fs::remove_file(to);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
+            }
+        }
+    }
+}
+
 pub fn read_operator_endpoint_file(vibex_home: &Path) -> Option<OperatorEndpointRecord> {
     let path = operator_endpoint_file_path(vibex_home);
-    let lstat = std::fs::symlink_metadata(&path).ok()?;
-    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
-        return None;
-    }
 
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
-    {
+    let file = {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(unix_o_nofollow_flag());
-    }
 
-    let file = options.open(&path).ok()?;
+        let nofollow = unix_o_nofollow_flag();
+        let pre_lstat = if nofollow == 0 {
+            let lstat = std::fs::symlink_metadata(&path).ok()?;
+            if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+                return None;
+            }
+            Some(lstat)
+        } else {
+            None
+        };
+
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        if nofollow != 0 {
+            options.custom_flags(nofollow);
+        }
+        let file = options.open(&path).ok()?;
+        let fstat = file.metadata().ok()?;
+        if !fstat.is_file() {
+            return None;
+        }
+        if let Some(lstat) = pre_lstat {
+            use std::os::unix::fs::MetadataExt as _;
+            if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+                return None;
+            }
+        }
+        file
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let mut attempt = 0u64;
+        loop {
+            let lstat = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err)
+                    if attempt < 16
+                        && (matches!(
+                            err.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                        ) || err.raw_os_error() == Some(32)) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(attempt.min(5)));
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+                return None;
+            }
+            match std::fs::OpenOptions::new().read(true).open(&path) {
+                Ok(file) => break file,
+                Err(err)
+                    if attempt < 16
+                        && (matches!(
+                            err.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                        ) || err.raw_os_error() == Some(32)) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(attempt.min(5)));
+                }
+                Err(_) => return None,
+            }
+        }
+    };
+
     let fstat = file.metadata().ok()?;
     if !fstat.is_file() {
         return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
-            return None;
-        }
     }
     if fstat.len() > MAX_OPERATOR_ENDPOINT_FILE_BYTES {
         return None;
