@@ -1292,25 +1292,24 @@ impl ManagementCenter {
             return;
         };
         // When driving a remote runtime and the user picked a local `.vbxpkg`
-        // archive file on this machine, upload the archive bytes directly to
-        // the remote authority instead of sending a host-local path.
-        if self.runtime.is_none()
+        // archive file on this machine, inspect the archive locally first so
+        // the user still reviews & approves requested permissions before the
+        // archive bytes are uploaded to the remote authority.
+        let remote_local_archive = self.runtime.is_none()
             && plugin_id.is_none()
-            && let Some(local_path) = source_uri.as_deref().map(str::trim).filter(|uri| {
+            && source_uri.as_deref().map(str::trim).is_some_and(|uri| {
                 !uri.is_empty()
                     && !uri.starts_with("http://")
                     && !uri.starts_with("https://")
                     && std::path::Path::new(uri).is_file()
+            });
+        let local_inspect_home = remote_local_archive.then(|| {
+            self.plugin_theme_home_dir().unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".vibex"))
+                    .unwrap_or_else(std::env::temp_dir)
             })
-        {
-            self.run_install_plugin_archive_upload(
-                PathBuf::from(local_path),
-                Vec::new(),
-                apply_theme,
-                cx,
-            );
-            return;
-        }
+        });
         let parsed_id = match plugin_id.as_deref() {
             Some(id) => match PluginId::parse(id) {
                 Ok(parsed) => Some(parsed),
@@ -1351,7 +1350,15 @@ impl ManagementCenter {
         };
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
-                backend.plugin().inspect_plugin_install(inspect_req).await
+                if let Some(home_dir) = local_inspect_home {
+                    let db_path = home_dir.join("vibex.db");
+                    let service = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
+                    service
+                        .inspect_plugin_install(inspect_req)
+                        .map_err(vibex_backend::BackendError::from)
+                } else {
+                    backend.plugin().inspect_plugin_install(inspect_req).await
+                }
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -1528,6 +1535,23 @@ impl ManagementCenter {
         apply_theme: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.runtime.is_none()
+            && plugin_id.is_none()
+            && let Some(local_path) = source_uri.as_deref().map(str::trim).filter(|uri| {
+                !uri.is_empty()
+                    && !uri.starts_with("http://")
+                    && !uri.starts_with("https://")
+                    && std::path::Path::new(uri).is_file()
+            })
+        {
+            self.run_install_plugin_archive_upload(
+                PathBuf::from(local_path),
+                approved_permissions,
+                apply_theme,
+                cx,
+            );
+            return;
+        }
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -2724,6 +2748,14 @@ impl ManagementCenter {
                             false,
                             cx,
                         );
+                        if !scaffolded.starter_prompt.trim().is_empty() {
+                            cx.emit(ManagementEvent::StartPluginAuthoringSession {
+                                plugin_id: scaffolded.plugin_id.as_str().to_owned(),
+                                directory: scaffolded.directory.clone(),
+                                prompt: scaffolded.starter_prompt.clone(),
+                                is_local: this.runtime.is_some(),
+                            });
+                        }
                     }
                     Err(err) => {
                         this.plugins.error = Some(err.message);

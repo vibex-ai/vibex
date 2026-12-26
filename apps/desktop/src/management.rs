@@ -390,6 +390,14 @@ pub(crate) enum ManagementEvent {
         light_id: Option<String>,
         dark_id: Option<String>,
     },
+    /// User scaffolded a new plugin with "Create with AI" and the workbench
+    /// should open a new Agent session pre-populated with the starter prompt.
+    StartPluginAuthoringSession {
+        plugin_id: String,
+        directory: String,
+        prompt: String,
+        is_local: bool,
+    },
 }
 
 /// Why the MCP market is asking the runtime for a window of the registry.

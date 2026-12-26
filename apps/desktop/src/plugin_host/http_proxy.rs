@@ -99,23 +99,7 @@ async fn read_proxy_response_bytes(
 /// - `*.example.com` matches `api.example.com` and `a.b.example.com`, but NEVER
 ///   matches bare `example.com` or suffix-spoofed `evilexample.com`.
 pub fn host_matches_pattern(pattern: &str, host: &str) -> bool {
-    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
-    let target = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if pat.is_empty() || target.is_empty() {
-        return false;
-    }
-    if let Some(suffix) = pat.strip_prefix("*.") {
-        if suffix.is_empty() || !suffix.contains('.') || suffix.contains('*') {
-            return false;
-        }
-        return target.len() > suffix.len() + 1
-            && target.ends_with(suffix)
-            && target.as_bytes()[target.len() - suffix.len() - 1] == b'.';
-    }
-    if pat.contains('*') {
-        return false;
-    }
-    pat == target
+    vibex_core::plugin_http_host_matches_pattern(pattern, host)
 }
 
 fn shared_proxy_http_client() -> Result<&'static reqwest::Client, String> {

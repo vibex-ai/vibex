@@ -22,13 +22,15 @@ use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
     AgentUsageStatisticsRequest, FileReadRequest, FileTreeRequest, FileWriteRequest,
     GitCommitRequest, GitDiffRequest, GitHistoryRequest, GitStageRequest, HelperCompletionRequest,
-    HelperTarget, PluginDetailRequest, PluginId, PluginManifest, PluginSlotKind, WorkspaceId,
+    HelperTarget, PluginDetailRequest, PluginId, PluginKvDeleteRequest, PluginKvGetRequest,
+    PluginKvListRequest, PluginKvSetRequest, PluginManifest, PluginOAuthStatus,
+    PluginProxyHttpRequest, PluginSlotKind, WorkspaceId, is_valid_plugin_public_https_url,
 };
 
 use super::agent_tools::PendingAgentToolCalls;
 use super::diagnostics::{PluginDiagnosticLevel, PluginDiagnosticsRegistry};
-use super::http_proxy::execute_plugin_http_request;
-use super::oauth::run_plugin_oauth_connect;
+use super::http_proxy::{execute_plugin_http_request, is_http_request_allowed};
+use super::oauth::{run_plugin_oauth_connect, run_remote_plugin_oauth_connect};
 use super::sandbox::{
     ALL_VIBEX_HOST_METHODS, EffectivePluginGrants, PLUGIN_WORKSPACE_FILE_MAX_BYTES,
     inspect_plugin_outbound_url, resolve_confined_workspace_path,
@@ -1666,11 +1668,27 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         // vibex.storage.kv.* & vibex.secrets.has
         // -------------------------------------------------------------------
         "vibex.storage.kv.get" => {
-            let Some(key) = call.data().get("key").and_then(Value::as_str) else {
+            let Some(key) = call
+                .data()
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
                 call.reject("validation/missing_key: `key` string is required");
                 return;
             };
-            let val = ctx.kv_store.get(key).unwrap_or(Value::Null);
+            if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    backend
+                        .plugin()
+                        .plugin_kv_get(PluginKvGetRequest { plugin_id, key })
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))
+                });
+                return;
+            }
+            let val = ctx.kv_store.get(&key).unwrap_or(Value::Null);
             call.resolve(val);
         }
         "vibex.storage.kv.set" => {
@@ -1684,24 +1702,76 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 return;
             };
             let value = call.data().get("value").cloned().unwrap_or(Value::Null);
+            if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    backend
+                        .plugin()
+                        .plugin_kv_set(MutationRequest::new(PluginKvSetRequest {
+                            plugin_id,
+                            key,
+                            value,
+                        }))
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    Ok(json!({ "ok": true }))
+                });
+                return;
+            }
             match ctx.kv_store.set(key, value) {
                 Ok(()) => call.resolve(json!({ "ok": true })),
                 Err(err) => call.reject(format!("storage/plugin_kv_failed: {err}")),
             }
         }
         "vibex.storage.kv.delete" => {
-            let Some(key) = call.data().get("key").and_then(Value::as_str) else {
+            let Some(key) = call
+                .data()
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
                 call.reject("validation/missing_key: `key` string is required");
                 return;
             };
-            match ctx.kv_store.delete(key) {
+            if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let deleted = backend
+                        .plugin()
+                        .plugin_kv_delete(MutationRequest::new(PluginKvDeleteRequest {
+                            plugin_id,
+                            key,
+                        }))
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    Ok(json!({ "deleted": deleted }))
+                });
+                return;
+            }
+            match ctx.kv_store.delete(&key) {
                 Ok(deleted) => call.resolve(json!({ "deleted": deleted })),
                 Err(err) => call.reject(format!("storage/plugin_kv_failed: {err}")),
             }
         }
         "vibex.storage.kv.list" => {
-            let prefix = call.data().get("prefix").and_then(Value::as_str);
-            let keys = ctx.kv_store.list_keys(prefix);
+            let prefix = call
+                .data()
+                .get("prefix")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let res = backend
+                        .plugin()
+                        .plugin_kv_list(PluginKvListRequest { plugin_id, prefix })
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    Ok(json!({ "keys": res.keys }))
+                });
+                return;
+            }
+            let keys = ctx.kv_store.list_keys(prefix.as_deref());
             call.resolve(json!({ "keys": keys }));
         }
         "vibex.secrets.has" => {
@@ -1819,6 +1889,81 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         // vibex.http.request (host-signed, secret-injected HTTP proxy)
         // -------------------------------------------------------------------
         "vibex.http.request" => {
+            if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let raw_url = match call
+                    .data()
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(url) => url.to_owned(),
+                    None => {
+                        call.reject("validation/missing_url: `url` string is required");
+                        return;
+                    }
+                };
+                if !is_valid_plugin_public_https_url(&raw_url) {
+                    call.reject(
+                        "permission/plugin_network_denied: `url` must be a public https:// URL without credentials or private/loopback host",
+                    );
+                    return;
+                }
+                let parsed = match url::Url::parse(&raw_url) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        call.reject(format!(
+                            "validation/invalid_url: failed to parse url: {err}"
+                        ));
+                        return;
+                    }
+                };
+                let Some(host) = parsed.host_str() else {
+                    call.reject("validation/invalid_url: URL has no host");
+                    return;
+                };
+                let method_str = call
+                    .data()
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .trim()
+                    .to_ascii_uppercase();
+                if !is_http_request_allowed(&ctx.grants, host, &method_str, parsed.path()) {
+                    call.reject(format!(
+                        "permission/plugin_network_denied: `{method_str} {host}{}` is not allowed by approved network capabilities",
+                        parsed.path()
+                    ));
+                    return;
+                }
+                let mut headers = BTreeMap::new();
+                if let Some(obj) = call.data().get("headers").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            headers.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
+                let body = call.data().get("body").cloned();
+                let timeout_ms = call.data().get("timeoutMs").and_then(Value::as_u64);
+                let req = PluginProxyHttpRequest {
+                    plugin_id: ctx.plugin_id.clone(),
+                    url: raw_url,
+                    method: Some(method_str),
+                    headers,
+                    body,
+                    timeout_ms,
+                };
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let res = backend
+                        .plugin()
+                        .proxy_plugin_http_request(req)
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    serde_json::to_value(res).map_err(|e| e.to_string())
+                });
+                return;
+            }
             let Some(handle) = ctx.tokio_handle.clone() else {
                 call.reject("capability/runtime_unavailable: async runtime handle is unavailable");
                 return;
@@ -1848,30 +1993,44 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         // vibex.auth.* (plugin-level OAuth 2.0 / PKCE hosted exclusively in Rust)
         // -------------------------------------------------------------------
         "vibex.auth.status" => {
-            let Some(home) = ctx.home_dir.as_deref() else {
-                call.resolve(json!({
-                    "connected": false,
-                    "providerName": ctx
-                        .manifest
-                        .contributes
-                        .oauth
-                        .as_ref()
-                        .map(|o| o.provider_name.as_str())
-                        .unwrap_or(&ctx.manifest.name),
-                    "accountLabel": Value::Null,
-                    "expiresAtMs": Value::Null,
-                    "scopes": [],
-                }));
+            if let Some(home) = ctx.home_dir.as_deref() {
+                let svc =
+                    vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
+                match svc.plugin_oauth_status(&ctx.plugin_id) {
+                    Ok(status) => match serde_json::to_value(status) {
+                        Ok(val) => call.resolve(val),
+                        Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                    },
+                    Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
+                }
                 return;
-            };
-            let svc = vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
-            match svc.plugin_oauth_status(&ctx.plugin_id) {
-                Ok(status) => match serde_json::to_value(status) {
-                    Ok(val) => call.resolve(val),
-                    Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
-                },
-                Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
             }
+            if ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let status = backend
+                        .plugin()
+                        .get_plugin_oauth_status(plugin_id)
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    serde_json::to_value(status)
+                        .map_err(|err| format!("auth/serialize_failed: {err}"))
+                });
+                return;
+            }
+            call.resolve(json!({
+                "connected": false,
+                "providerName": ctx
+                    .manifest
+                    .contributes
+                    .oauth
+                    .as_ref()
+                    .map(|o| o.provider_name.as_str())
+                    .unwrap_or(&ctx.manifest.name),
+                "accountLabel": Value::Null,
+                "expiresAtMs": Value::Null,
+                "scopes": [],
+            }));
         }
         "vibex.auth.connect" => {
             let Some(oauth) = ctx.manifest.contributes.oauth.clone() else {
@@ -1880,35 +2039,85 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 );
                 return;
             };
-            let (Some(home), Some(handle)) = (ctx.home_dir.clone(), ctx.tokio_handle.clone())
-            else {
-                call.reject("capability/runtime_unavailable: local OAuth host is unavailable");
+            if let (Some(home), Some(handle)) = (ctx.home_dir.clone(), ctx.tokio_handle.clone()) {
+                let plugin_id = ctx.plugin_id.clone();
+                handle.spawn(async move {
+                    match run_plugin_oauth_connect(&home, &plugin_id, &oauth).await {
+                        Ok(status) => match serde_json::to_value(status) {
+                            Ok(val) => call.resolve(val),
+                            Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                        },
+                        Err(err) => call.reject(err),
+                    }
+                });
                 return;
-            };
-            let plugin_id = ctx.plugin_id.clone();
-            handle.spawn(async move {
-                match run_plugin_oauth_connect(&home, &plugin_id, &oauth).await {
+            }
+            if ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let params = backend
+                        .plugin()
+                        .prepare_plugin_oauth_connect(plugin_id)
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    let exchange_req = run_remote_plugin_oauth_connect(params).await?;
+                    let status = backend
+                        .plugin()
+                        .exchange_plugin_oauth_code(MutationRequest::new(exchange_req))
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    serde_json::to_value(status)
+                        .map_err(|err| format!("auth/serialize_failed: {err}"))
+                });
+                return;
+            }
+            call.reject("capability/runtime_unavailable: OAuth host is unavailable");
+        }
+        "vibex.auth.disconnect" => {
+            if let Some(home) = ctx.home_dir.as_deref() {
+                let svc =
+                    vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
+                match svc.clear_plugin_oauth_tokens(&ctx.plugin_id) {
                     Ok(status) => match serde_json::to_value(status) {
                         Ok(val) => call.resolve(val),
                         Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
                     },
-                    Err(err) => call.reject(err),
+                    Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
                 }
-            });
-        }
-        "vibex.auth.disconnect" => {
-            let Some(home) = ctx.home_dir.as_deref() else {
-                call.reject("capability/runtime_unavailable: local OAuth host is unavailable");
                 return;
-            };
-            let svc = vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
-            match svc.clear_plugin_oauth_tokens(&ctx.plugin_id) {
-                Ok(status) => match serde_json::to_value(status) {
-                    Ok(val) => call.resolve(val),
-                    Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
-                },
-                Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
             }
+            if ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                let provider_name = ctx
+                    .manifest
+                    .contributes
+                    .oauth
+                    .as_ref()
+                    .map(|o| o.provider_name.clone())
+                    .unwrap_or_else(|| ctx.manifest.name.clone());
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    backend
+                        .plugin()
+                        .clear_plugin_oauth_tokens(MutationRequest::new(plugin_id.clone()))
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    let status = backend
+                        .plugin()
+                        .get_plugin_oauth_status(plugin_id)
+                        .await
+                        .unwrap_or(PluginOAuthStatus {
+                            connected: false,
+                            provider_name,
+                            account_label: None,
+                            expires_at_ms: None,
+                            scopes: Vec::new(),
+                        });
+                    serde_json::to_value(status)
+                        .map_err(|err| format!("auth/serialize_failed: {err}"))
+                });
+                return;
+            }
+            call.reject("capability/runtime_unavailable: OAuth host is unavailable");
         }
         _ => {
             call.reject(format!(

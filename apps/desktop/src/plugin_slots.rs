@@ -12,8 +12,8 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -2168,20 +2168,54 @@ impl VibexWorkbench {
     /// write every 30 minutes so active panels and themes are never falsely
     /// marked idle.
     pub(crate) fn touch_plugin_last_used_async(&self, plugin_id: PluginId, cx: &App) {
-        let Some(runtime) = self.plugin_runtime() else {
-            return;
-        };
-        let home_dir = runtime.config().home_dir.clone();
-        let db_path = home_dir.join("vibex.db");
-        let service = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
-        if !service.is_last_used_touch_due(&plugin_id) {
+        if let Some(runtime) = self.plugin_runtime() {
+            let home_dir = runtime.config().home_dir.clone();
+            let db_path = home_dir.join("vibex.db");
+            let service = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
+            if !service.is_last_used_touch_due(&plugin_id) {
+                return;
+            }
+            let Some(handle) = self.plugin_tokio_handle(cx) else {
+                return;
+            };
+            handle.spawn_blocking(move || {
+                let _ = service.touch_plugin_last_used_throttled(&plugin_id);
+            });
             return;
         }
-        let Some(handle) = self.plugin_tokio_handle(cx) else {
+        let (Some(backend), Some(handle)) = (self.plugin_backend(), self.plugin_tokio_handle(cx))
+        else {
             return;
         };
-        handle.spawn_blocking(move || {
-            let _ = service.touch_plugin_last_used_throttled(&plugin_id);
+        const REMOTE_TOUCH_THROTTLE: Duration = Duration::from_secs(30 * 60);
+        const REMOTE_TOUCH_MAX_ENTRIES: usize = 512;
+        static REMOTE_TOUCH_CACHE: OnceLock<Mutex<HashMap<(usize, String), Instant>>> =
+            OnceLock::new();
+        let key = (
+            Arc::as_ptr(&backend) as usize,
+            plugin_id.as_str().to_owned(),
+        );
+        {
+            let mut guard = REMOTE_TOUCH_CACHE
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < REMOTE_TOUCH_THROTTLE)
+            {
+                return;
+            }
+            if guard.len() >= REMOTE_TOUCH_MAX_ENTRIES {
+                guard.retain(|_, at| at.elapsed() < REMOTE_TOUCH_THROTTLE);
+                if guard.len() >= REMOTE_TOUCH_MAX_ENTRIES {
+                    guard.clear();
+                }
+            }
+            guard.insert(key, Instant::now());
+        }
+        handle.spawn(async move {
+            let _ = backend.plugin().touch_plugin_last_used(plugin_id).await;
         });
     }
 

@@ -26,10 +26,12 @@ use vibex_core::{
     PluginActionStatus, PluginAdvisory, PluginAutoUpdatePolicy, PluginAutoUpdateRequest,
     PluginBatchIdsRequest, PluginBatchResult, PluginCategory, PluginCheckFinding,
     PluginCheckReport, PluginCheckSeverity, PluginDetailResponse, PluginEnabledThemePayload,
-    PluginId, PluginInstalledListResponse, PluginLifecycleState, PluginLocalAttachRequest,
-    PluginManifest, PluginOAuthCodeExchangeRequest, PluginOAuthConnectParams,
-    PluginOAuthContribution, PluginOAuthStatus, PluginPermissionsUpdateRequest,
-    PluginPinVersionRequest, PluginResolvedScreenshot, PluginSecretSetRequest, PluginSecretStatus,
+    PluginId, PluginInstalledListResponse, PluginKvDeleteRequest, PluginKvGetRequest,
+    PluginKvListRequest, PluginKvListResponse, PluginKvSetRequest, PluginLifecycleState,
+    PluginLocalAttachRequest, PluginManifest, PluginOAuthCodeExchangeRequest,
+    PluginOAuthConnectParams, PluginOAuthContribution, PluginOAuthStatus,
+    PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginProxyHttpRequest,
+    PluginProxyHttpResponse, PluginResolvedScreenshot, PluginSecretSetRequest, PluginSecretStatus,
     PluginSetEnabledRequest, PluginSettingsUpdateRequest, PluginSourceKind,
     PluginThemeContribution, PluginThemePreviewPayload, PluginThemePreviewRequest,
     PluginToolsExposedRequest, PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest,
@@ -38,7 +40,7 @@ use vibex_core::{
     SkillId, SkillScopeKind, SkillSourceKind, SkillStatus, VibexError, VibexResult,
     is_nsh_runtime_version_compatible, is_plugin_segment, is_safe_plugin_relative_path,
     is_safe_plugin_svg_bytes, is_valid_plugin_public_https_url, is_valid_plugin_semver,
-    unix_timestamp_ms,
+    plugin_http_host_matches_pattern, unix_timestamp_ms,
 };
 use vibex_db::{
     DbConnection, McpServerRepository, PluginActionClaim, PluginRepository, PromptRepository,
@@ -1853,6 +1855,601 @@ impl PluginConfigService {
         ))
     }
 
+    /// Ensures the stored OAuth access token for `plugin_id` is still fresh,
+    /// exchanging the Keychain-held `refresh_token` synchronously when near or
+    /// past expiry (`<= 60 s`).
+    pub fn ensure_fresh_plugin_oauth_access_token_sync(
+        &self,
+        plugin_id: &PluginId,
+        oauth: &PluginOAuthContribution,
+    ) -> VibexResult<bool> {
+        const OAUTH_REFRESH_SKEW_MS: i64 = 60_000;
+        let status = self.plugin_oauth_status(plugin_id)?;
+        if !status.connected {
+            return Ok(false);
+        }
+        let needs_refresh = status
+            .expires_at_ms
+            .is_some_and(|exp| exp <= unix_timestamp_ms().saturating_add(OAUTH_REFRESH_SKEW_MS));
+        if !needs_refresh {
+            return Ok(false);
+        }
+        let Some(refresh_token) = self
+            .resolve_plugin_oauth_refresh_token(plugin_id)?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(VibexError::permission(
+                "auth_token_expired",
+                "OAuth access token expired and no refresh token is available; reconnect the account in plugin settings",
+            ));
+        };
+        if !is_valid_plugin_public_https_url(&oauth.token_url) {
+            return Err(VibexError::validation(
+                "plugin_oauth_url_invalid",
+                "OAuth token endpoint must be a public https:// URL",
+            ));
+        }
+        let client_id = self.resolve_plugin_oauth_client_id(plugin_id, oauth)?;
+        let client_secret = match oauth.client_secret_setting.as_deref() {
+            Some(key) if !key.trim().is_empty() => {
+                self.resolve_plugin_secret_plaintext(plugin_id, key.trim())?
+            }
+            _ => None,
+        };
+        let http = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .user_agent("Vibex-Plugin-OAuth/0.2")
+            .build()
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_oauth_http_client_failed",
+                    format!("failed to initialize OAuth HTTP client: {err}"),
+                )
+            })?;
+        let use_basic = oauth
+            .token_auth_method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("basic"));
+        let mut request = http
+            .post(&oauth.token_url)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if use_basic {
+            let secret = client_secret.as_deref().ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_oauth_missing_client_secret",
+                    "configure OAuth Client Secret in plugin settings before refreshing",
+                )
+            })?;
+            let basic = BASE64_STANDARD.encode(format!("{client_id}:{secret}"));
+            request = request.header(reqwest::header::AUTHORIZATION, format!("Basic {basic}"));
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "grant_type".to_owned(),
+                Value::String("refresh_token".to_owned()),
+            );
+            body.insert(
+                "refresh_token".to_owned(),
+                Value::String(refresh_token.clone()),
+            );
+            request = request.json(&Value::Object(body));
+        } else {
+            let mut form: Vec<(&str, String)> = vec![
+                ("grant_type", "refresh_token".to_owned()),
+                ("refresh_token", refresh_token.clone()),
+                ("client_id", client_id),
+            ];
+            if let Some(secret) = &client_secret {
+                form.push(("client_secret", secret.clone()));
+            }
+            let encoded_body = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
+                .finish();
+            request = request
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(encoded_body);
+        }
+
+        let response = request.send().map_err(|err| {
+            VibexError::provider(
+                "plugin_oauth_token_refresh_failed",
+                format!("OAuth token refresh failed: {err}"),
+            )
+        })?;
+        let status_code = response.status();
+        if !status_code.is_success() {
+            return Err(VibexError::provider(
+                "plugin_oauth_token_refresh_rejected",
+                format!(
+                    "OAuth provider rejected token refresh with HTTP {}",
+                    status_code.as_u16()
+                ),
+            ));
+        }
+        const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
+        let mut raw_body = Vec::new();
+        response
+            .take((MAX_OAUTH_TOKEN_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut raw_body)
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_oauth_token_read_failed",
+                    format!("failed to read OAuth refresh response: {err}"),
+                )
+            })?;
+        if raw_body.len() > MAX_OAUTH_TOKEN_RESPONSE_BYTES {
+            return Err(VibexError::provider(
+                "plugin_oauth_token_response_too_large",
+                "OAuth refresh response exceeded maximum allowed size",
+            ));
+        }
+        let token_json: Value = serde_json::from_slice(&raw_body).map_err(|err| {
+            VibexError::provider(
+                "plugin_oauth_token_parse_failed",
+                format!("failed to parse OAuth refresh response JSON: {err}"),
+            )
+        })?;
+        let new_access_token = token_json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                VibexError::provider(
+                    "plugin_oauth_token_missing",
+                    "OAuth refresh response lacked `access_token`",
+                )
+            })?;
+        let next_refresh_token = token_json
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&refresh_token);
+        let expires_at_ms = token_json
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .filter(|secs| *secs > 0)
+            .map(|secs| unix_timestamp_ms() + secs.saturating_mul(1_000));
+        let account_label =
+            extract_oauth_account_label_from_token(&token_json).or(status.account_label);
+        let scopes = token_json
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(|s| {
+                s.split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<String>>()
+            })
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| {
+                if status.scopes.is_empty() {
+                    oauth.scopes.clone()
+                } else {
+                    status.scopes
+                }
+            });
+        self.store_plugin_oauth_tokens(
+            plugin_id,
+            new_access_token,
+            Some(next_refresh_token),
+            expires_at_ms,
+            account_label.as_deref(),
+            scopes,
+        )?;
+        Ok(true)
+    }
+
+    /// Executes a capability-gated, secret-injected HTTP request on behalf of an
+    /// enabled plugin on the authority host (used by remote desktop plugin views
+    /// and headless server tools).
+    pub fn proxy_plugin_http_request(
+        &self,
+        req: PluginProxyHttpRequest,
+    ) -> VibexResult<PluginProxyHttpResponse> {
+        const MAX_PROXY_BODY_BYTES: usize = 1024 * 1024;
+        const MAX_PROXY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+        const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+        const MAX_TIMEOUT_MS: u64 = 30_000;
+
+        let conn = self.open_migrated_db()?;
+        let plugin = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            )
+        })?;
+        if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+            return Err(VibexError::permission(
+                "plugin_not_enabled",
+                format!("plugin `{}` is not enabled", req.plugin_id),
+            ));
+        }
+
+        let raw_url = req.url.trim();
+        if raw_url.is_empty() || !is_valid_plugin_public_https_url(raw_url) {
+            return Err(VibexError::permission(
+                "plugin_network_denied",
+                "`url` must be a public https:// URL without credentials or private/loopback host",
+            ));
+        }
+        let parsed = url::Url::parse(raw_url).map_err(|err| {
+            VibexError::validation("plugin_url_invalid", format!("failed to parse url: {err}"))
+        })?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| VibexError::validation("plugin_url_invalid", "URL has no host"))?;
+        let method_str = req
+            .method
+            .as_deref()
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
+        let method = reqwest::Method::from_bytes(method_str.as_bytes()).map_err(|_| {
+            VibexError::validation(
+                "plugin_http_method_invalid",
+                format!("unsupported HTTP method `{method_str}`"),
+            )
+        })?;
+
+        let grants: BTreeMap<String, bool> =
+            PluginRepository::list_permissions(&conn, &req.plugin_id)?
+                .into_iter()
+                .map(|g| (g.capability_key, g.granted))
+                .collect();
+        if !is_plugin_http_request_granted(&plugin, &grants, host, &method_str, parsed.path()) {
+            return Err(VibexError::permission(
+                "plugin_network_denied",
+                format!(
+                    "`{method_str} {host}{}` is not allowed by approved network capabilities",
+                    parsed.path()
+                ),
+            ));
+        }
+
+        let uses_oauth = req.headers.values().any(|v| v.contains("${oauth:"));
+        if uses_oauth && let Some(oauth_cfg) = plugin.manifest.contributes.oauth.as_ref() {
+            self.ensure_fresh_plugin_oauth_access_token_sync(&req.plugin_id, oauth_cfg)?;
+        }
+
+        let mut resolved_secrets: Vec<String> = Vec::new();
+        let mut header_map = reqwest::header::HeaderMap::new();
+        for (raw_name, val_tmpl) in &req.headers {
+            let resolved = if val_tmpl.contains("${") {
+                let expanded = resolve_plugin_template_on_conn(&conn, &req.plugin_id, val_tmpl);
+                if val_tmpl.contains("${secret:") || val_tmpl.contains("${oauth:") {
+                    let trimmed = expanded.trim();
+                    if trimmed.is_empty() || trimmed == "Bearer" || trimmed.ends_with("Bearer") {
+                        return Err(VibexError::permission(
+                            "auth_missing_credential",
+                            format!(
+                                "required credential for header `{raw_name}` is not configured"
+                            ),
+                        ));
+                    }
+                    collect_template_secret_values_on_conn(
+                        &conn,
+                        &req.plugin_id,
+                        val_tmpl,
+                        &mut resolved_secrets,
+                    );
+                    if expanded.len() >= 6 {
+                        resolved_secrets.push(expanded.clone());
+                    }
+                }
+                expanded
+            } else {
+                val_tmpl.clone()
+            };
+            if resolved.chars().any(char::is_control) {
+                return Err(VibexError::validation(
+                    "plugin_invalid_header",
+                    format!("header `{raw_name}` contains control characters"),
+                ));
+            }
+            let name = reqwest::header::HeaderName::from_bytes(raw_name.trim().as_bytes())
+                .map_err(|_| {
+                    VibexError::validation(
+                        "plugin_invalid_header",
+                        format!("invalid header name `{raw_name}`"),
+                    )
+                })?;
+            let value = reqwest::header::HeaderValue::from_str(&resolved).map_err(|_| {
+                VibexError::validation(
+                    "plugin_invalid_header",
+                    format!("invalid header value for `{raw_name}`"),
+                )
+            })?;
+            header_map.insert(name, value);
+        }
+
+        let body_bytes: Option<Vec<u8>> = match req.body {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                if s.len() > MAX_PROXY_BODY_BYTES {
+                    return Err(VibexError::validation(
+                        "plugin_body_too_large",
+                        format!("request body exceeds {MAX_PROXY_BODY_BYTES} bytes"),
+                    ));
+                }
+                Some(s.into_bytes())
+            }
+            Some(other) => {
+                let bytes = serde_json::to_vec(&other).map_err(|err| {
+                    VibexError::validation("plugin_invalid_body", err.to_string())
+                })?;
+                if bytes.len() > MAX_PROXY_BODY_BYTES {
+                    return Err(VibexError::validation(
+                        "plugin_body_too_large",
+                        format!("request body exceeds {MAX_PROXY_BODY_BYTES} bytes"),
+                    ));
+                }
+                if !header_map.contains_key(reqwest::header::CONTENT_TYPE) {
+                    header_map.insert(
+                        reqwest::header::CONTENT_TYPE,
+                        reqwest::header::HeaderValue::from_static("application/json"),
+                    );
+                }
+                Some(bytes)
+            }
+        };
+
+        let timeout_ms = req
+            .timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .clamp(1_000, MAX_TIMEOUT_MS);
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_millis(timeout_ms))
+            .user_agent("Vibex-Plugin-Proxy/0.2")
+            .build()
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_http_client_failed",
+                    format!("failed to initialize HTTP client: {err}"),
+                )
+            })?;
+
+        let mut builder = client.request(method, parsed).headers(header_map);
+        if let Some(body) = body_bytes {
+            builder = builder.body(body);
+        }
+        let resp = builder.send().map_err(|err| {
+            let mut msg = format!("network request failed: {err}");
+            let mut ordered: Vec<&str> = resolved_secrets
+                .iter()
+                .map(String::as_str)
+                .filter(|s| s.len() >= 6)
+                .collect();
+            ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            ordered.dedup();
+            for secret in ordered {
+                msg = msg.replace(secret, "[REDACTED]");
+            }
+            VibexError::provider("plugin_http_request_failed", msg)
+        })?;
+
+        let status = resp.status().as_u16();
+        let ok = resp.status().is_success();
+        let mut resp_headers = BTreeMap::new();
+        for (k, v) in resp.headers() {
+            let name = k.as_str().to_ascii_lowercase();
+            if matches!(name.as_str(), "set-cookie" | "authorization") {
+                continue;
+            }
+            if let Ok(s) = v.to_str() {
+                resp_headers.insert(name, s.to_owned());
+            }
+        }
+
+        let mut bytes = Vec::new();
+        resp.take((MAX_PROXY_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_http_read_failed",
+                    format!("failed reading HTTP response body: {err}"),
+                )
+            })?;
+        if bytes.len() > MAX_PROXY_RESPONSE_BYTES {
+            return Err(VibexError::provider(
+                "plugin_http_response_too_large",
+                format!("response exceeded {MAX_PROXY_RESPONSE_BYTES} bytes"),
+            ));
+        }
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        let json = serde_json::from_str::<Value>(&body).ok();
+        Ok(PluginProxyHttpResponse {
+            status,
+            ok,
+            headers: resp_headers,
+            body,
+            json,
+        })
+    }
+
+    /// Reads one key from the plugin's authority-side persistent KV store
+    /// (`<home_dir>/plugins/kv/<plugin_id>.json`) after checking `storage` grant.
+    pub fn plugin_kv_get(&self, req: PluginKvGetRequest) -> VibexResult<Value> {
+        self.assert_plugin_storage_granted(&req.plugin_id)?;
+        let _guard = plugin_kv_io_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map = self.read_plugin_kv_map(&req.plugin_id)?;
+        Ok(map.get(&req.key).cloned().unwrap_or(Value::Null))
+    }
+
+    /// Persists one JSON key/value pair into the plugin's authority-side KV store.
+    pub fn plugin_kv_set(&self, req: PluginKvSetRequest) -> VibexResult<()> {
+        const MAX_KV_KEYS_PER_PLUGIN: usize = 500;
+        const MAX_KV_BYTES_PER_PLUGIN: usize = 1024 * 1024;
+        if req.key.is_empty() || req.key.len() > 128 {
+            return Err(VibexError::validation(
+                "plugin_kv_key_invalid",
+                "storage key must be 1..=128 bytes",
+            ));
+        }
+        self.assert_plugin_storage_granted(&req.plugin_id)?;
+        let _guard = plugin_kv_io_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.read_plugin_kv_map(&req.plugin_id)?;
+        if !map.contains_key(&req.key) && map.len() >= MAX_KV_KEYS_PER_PLUGIN {
+            return Err(VibexError::validation(
+                "plugin_kv_limit_exceeded",
+                format!("plugin KV store reached limit of {MAX_KV_KEYS_PER_PLUGIN} keys"),
+            ));
+        }
+        map.insert(req.key, req.value);
+        let serialized = serde_json::to_vec(&map)
+            .map_err(|err| VibexError::storage("plugin_kv_serialize_failed", err.to_string()))?;
+        if serialized.len() > MAX_KV_BYTES_PER_PLUGIN {
+            return Err(VibexError::validation(
+                "plugin_kv_limit_exceeded",
+                format!("plugin KV store exceeded {MAX_KV_BYTES_PER_PLUGIN} byte ceiling"),
+            ));
+        }
+        self.write_plugin_kv_bytes(&req.plugin_id, &serialized)
+    }
+
+    /// Deletes one key from the plugin's authority-side KV store.
+    pub fn plugin_kv_delete(&self, req: PluginKvDeleteRequest) -> VibexResult<bool> {
+        self.assert_plugin_storage_granted(&req.plugin_id)?;
+        let _guard = plugin_kv_io_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.read_plugin_kv_map(&req.plugin_id)?;
+        let removed = map.remove(&req.key).is_some();
+        if removed {
+            let serialized = serde_json::to_vec(&map).map_err(|err| {
+                VibexError::storage("plugin_kv_serialize_failed", err.to_string())
+            })?;
+            self.write_plugin_kv_bytes(&req.plugin_id, &serialized)?;
+        }
+        Ok(removed)
+    }
+
+    /// Lists persisted keys (optionally filtered by prefix) in the plugin's KV store.
+    pub fn plugin_kv_list(&self, req: PluginKvListRequest) -> VibexResult<PluginKvListResponse> {
+        self.assert_plugin_storage_granted(&req.plugin_id)?;
+        let _guard = plugin_kv_io_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map = self.read_plugin_kv_map(&req.plugin_id)?;
+        let prefix = req.prefix.as_deref();
+        let keys = map
+            .keys()
+            .filter(|k| prefix.is_none_or(|p| k.starts_with(p)))
+            .cloned()
+            .collect();
+        Ok(PluginKvListResponse { keys })
+    }
+
+    fn assert_plugin_storage_granted(&self, plugin_id: &PluginId) -> VibexResult<()> {
+        let conn = self.open_migrated_db()?;
+        let plugin = PluginRepository::get_plugin(&conn, plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_not_found",
+                format!("plugin `{plugin_id}` is not installed"),
+            )
+        })?;
+        if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+            return Err(VibexError::permission(
+                "plugin_not_enabled",
+                format!("plugin `{plugin_id}` is not enabled"),
+            ));
+        }
+        if !plugin.manifest.capabilities.storage {
+            return Err(VibexError::permission(
+                "plugin_capability_denied",
+                format!("plugin `{plugin_id}` does not declare `storage` capability"),
+            ));
+        }
+        let granted = PluginRepository::list_permissions(&conn, plugin_id)?
+            .into_iter()
+            .any(|g| g.capability_key == "storage" && g.granted);
+        if !granted {
+            return Err(VibexError::permission(
+                "plugin_capability_denied",
+                format!("plugin `{plugin_id}` is not granted `storage` capability"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn plugin_kv_file_path(&self, plugin_id: &PluginId) -> PathBuf {
+        self.home_dir
+            .join("plugins")
+            .join("kv")
+            .join(format!("{}.json", plugin_id.as_str()))
+    }
+
+    fn read_plugin_kv_map(&self, plugin_id: &PluginId) -> VibexResult<BTreeMap<String, Value>> {
+        const MAX_KV_BYTES_PER_PLUGIN: u64 = 1024 * 1024;
+        let path = self.plugin_kv_file_path(plugin_id);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "plugin_kv_read_failed",
+                    format!("failed inspecting plugin KV store: {err}"),
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_KV_BYTES_PER_PLUGIN
+        {
+            return Err(VibexError::storage(
+                "plugin_kv_unsafe",
+                "plugin KV file is unsafe or exceeds size ceiling",
+            ));
+        }
+        let bytes = fs::read(&path).map_err(|err| {
+            VibexError::storage(
+                "plugin_kv_read_failed",
+                format!("failed reading plugin KV store: {err}"),
+            )
+        })?;
+        serde_json::from_slice(&bytes).map_err(|err| {
+            VibexError::storage(
+                "plugin_kv_parse_failed",
+                format!("failed parsing plugin KV store: {err}"),
+            )
+        })
+    }
+
+    fn write_plugin_kv_bytes(&self, plugin_id: &PluginId, bytes: &[u8]) -> VibexResult<()> {
+        let path = self.plugin_kv_file_path(plugin_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                VibexError::storage(
+                    "plugin_kv_write_failed",
+                    format!("failed creating plugin KV dir: {err}"),
+                )
+            })?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(VibexError::storage(
+                "plugin_kv_unsafe",
+                "refusing to write through symlinked plugin KV file",
+            ));
+        }
+        fs::write(&path, bytes).map_err(|err| {
+            VibexError::storage(
+                "plugin_kv_write_failed",
+                format!("failed persisting plugin KV store: {err}"),
+            )
+        })
+    }
+
     pub fn set_plugin_permissions(
         &self,
         req: PluginPermissionsUpdateRequest,
@@ -2840,6 +3437,178 @@ pub(crate) fn resolve_plugin_template_on_conn(
     }
     out.push_str(rest);
     out
+}
+
+fn plugin_kv_io_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn collect_template_secret_values_on_conn(
+    conn: &DbConnection,
+    plugin_id: &PluginId,
+    template: &str,
+    out: &mut Vec<String>,
+) {
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let token = &after[..end];
+        let maybe_val = if let Some(key) = token.strip_prefix("secret:") {
+            resolve_plugin_secret_on_conn(conn, plugin_id, key.trim())
+                .ok()
+                .flatten()
+        } else if token.trim() == "oauth:access_token" {
+            resolve_plugin_secret_on_conn(conn, plugin_id, PLUGIN_OAUTH_ACCESS_TOKEN_KEY)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(val) = maybe_val {
+            if val.len() >= 6 {
+                out.push(val.clone());
+            }
+            let trimmed = val.trim();
+            if trimmed.len() >= 6 && trimmed != val {
+                out.push(trimmed.to_owned());
+            }
+        }
+        rest = &after[end + 1..];
+    }
+}
+
+fn percent_decode_path_segment(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[idx + 1] as char).to_digit(16),
+                (bytes[idx + 2] as char).to_digit(16),
+            )
+        {
+            decoded.push(((hi << 4) | lo) as u8);
+            idx += 3;
+            continue;
+        }
+        decoded.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn is_safe_plugin_http_request_path(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    for raw_segment in path.split('/') {
+        if raw_segment.is_empty() {
+            continue;
+        }
+        let decoded = percent_decode_path_segment(raw_segment);
+        if matches!(decoded.as_str(), "." | "..")
+            || decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded.contains('\0')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn plugin_http_path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if !is_safe_plugin_http_request_path(path) {
+        return false;
+    }
+    let prefix = prefix.trim();
+    if prefix.is_empty() || !prefix.starts_with('/') {
+        return false;
+    }
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    if prefix.ends_with('/') {
+        let bare = prefix.trim_end_matches('/');
+        if bare.is_empty() {
+            return false;
+        }
+        path == bare || path.starts_with(prefix)
+    } else {
+        path == prefix || path.starts_with(&format!("{prefix}/"))
+    }
+}
+
+fn is_plugin_http_request_granted(
+    plugin: &InstalledPlugin,
+    grants: &BTreeMap<String, bool>,
+    host: &str,
+    method: &str,
+    path: &str,
+) -> bool {
+    if !is_safe_plugin_http_request_path(path) {
+        return false;
+    }
+    let host_lc = host.trim().to_ascii_lowercase();
+    let method_uc = method.trim().to_ascii_uppercase();
+
+    for allowed_host in &plugin.manifest.capabilities.network.hosts {
+        let trimmed = allowed_host.trim().to_ascii_lowercase();
+        let key = format!("network.host:{trimmed}");
+        if grants.get(&key).copied().unwrap_or(false)
+            && plugin_http_host_matches_pattern(&trimmed, &host_lc)
+        {
+            return true;
+        }
+    }
+
+    for rule in &plugin.manifest.capabilities.network.http {
+        let rule_host = rule.host.trim().to_ascii_lowercase();
+        let mut methods: Vec<String> = rule
+            .methods
+            .iter()
+            .map(|m| m.trim().to_ascii_uppercase())
+            .collect();
+        methods.sort();
+        methods.dedup();
+        let mut prefixes: Vec<String> = rule
+            .path_prefixes
+            .iter()
+            .map(|p| p.trim().to_owned())
+            .collect();
+        prefixes.sort();
+        prefixes.dedup();
+        let key = format!(
+            "network.http:{rule_host}:[{}]:[{}]",
+            methods.join(","),
+            prefixes.join(",")
+        );
+        if !grants.get(&key).copied().unwrap_or(false) {
+            continue;
+        }
+        if !plugin_http_host_matches_pattern(&rule_host, &host_lc) {
+            continue;
+        }
+        let method_ok = methods.is_empty() || methods.iter().any(|m| m == &method_uc);
+        if !method_ok {
+            continue;
+        }
+        let path_ok = prefixes.is_empty()
+            || prefixes
+                .iter()
+                .any(|prefix| plugin_http_path_matches_prefix(path, prefix));
+        if path_ok {
+            return true;
+        }
+    }
+
+    false
 }
 
 pub(crate) fn advisory_matches_version(advisory: &PluginAdvisory, version: &str) -> bool {
@@ -5070,5 +5839,107 @@ mod ui_bundle_tests {
                 assert!(read_bounded_file_string(&fifo).is_none());
             }
         }
+    }
+
+    #[test]
+    fn authority_plugin_kv_and_proxy_http_enforce_capabilities() {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-plugin-kv-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let db_path = home.join("vibex.db");
+        let svc = PluginConfigService::new(&home, &db_path);
+
+        let scaffold = svc
+            .scaffold_plugin(vibex_core::PluginScaffoldRequest {
+                template: vibex_core::PluginStarterTemplate::NativeUi,
+                slug: "kv-proxy-test".to_owned(),
+                name: "KV Proxy Test".to_owned(),
+                publisher: Some("local".to_owned()),
+                description: None,
+                target_parent_dir: Some(dir.path().to_string_lossy().into_owned()),
+            })
+            .expect("scaffold");
+        let attached = svc
+            .attach_local_plugin(PluginLocalAttachRequest {
+                directory: scaffold.directory,
+                created_by_session_id: None,
+                approved_permissions: vec!["storage".to_owned()],
+            })
+            .expect("attach");
+        let pid = attached.plugin_id;
+
+        // KV round-trip works when `storage` is granted.
+        assert_eq!(
+            svc.plugin_kv_get(PluginKvGetRequest {
+                plugin_id: pid.clone(),
+                key: "missing".to_owned(),
+            })
+            .unwrap(),
+            Value::Null
+        );
+        svc.plugin_kv_set(PluginKvSetRequest {
+            plugin_id: pid.clone(),
+            key: "prefs.theme".to_owned(),
+            value: serde_json::json!({ "compact": true }),
+        })
+        .unwrap();
+        assert_eq!(
+            svc.plugin_kv_get(PluginKvGetRequest {
+                plugin_id: pid.clone(),
+                key: "prefs.theme".to_owned(),
+            })
+            .unwrap(),
+            serde_json::json!({ "compact": true })
+        );
+        assert_eq!(
+            svc.plugin_kv_list(PluginKvListRequest {
+                plugin_id: pid.clone(),
+                prefix: Some("prefs.".to_owned()),
+            })
+            .unwrap()
+            .keys,
+            vec!["prefs.theme".to_owned()]
+        );
+        assert!(
+            svc.plugin_kv_delete(PluginKvDeleteRequest {
+                plugin_id: pid.clone(),
+                key: "prefs.theme".to_owned(),
+            })
+            .unwrap()
+        );
+
+        // HTTP proxy denies ungranted hosts cleanly on authority.
+        let denied = svc
+            .proxy_plugin_http_request(PluginProxyHttpRequest {
+                plugin_id: pid.clone(),
+                url: "https://api.github.com/user".to_owned(),
+                method: Some("GET".to_owned()),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+            .expect_err("ungranted host must be rejected");
+        assert_eq!(denied.code, "plugin_network_denied");
+
+        // Revoking `storage` fails KV closed immediately.
+        svc.set_plugin_permissions(PluginPermissionsUpdateRequest {
+            plugin_id: pid.clone(),
+            grants: BTreeMap::from([("storage".to_owned(), false)]),
+        })
+        .unwrap();
+        let err = svc
+            .plugin_kv_get(PluginKvGetRequest {
+                plugin_id: pid,
+                key: "prefs.theme".to_owned(),
+            })
+            .expect_err("revoked storage must fail closed");
+        assert_eq!(err.code, "plugin_capability_denied");
     }
 }

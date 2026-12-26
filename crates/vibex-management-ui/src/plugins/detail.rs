@@ -1142,34 +1142,47 @@ fn render_settings_tab(
             .as_ref()
             .and_then(|s| s.account_label.as_deref())
             .filter(|s| !s.trim().is_empty());
-        let subtitle = if !is_local {
-            locale.tr_fmt(
-                "Browser OAuth authorization for {provider} is only available on a local Vibex runtime. You can still configure an API token below.",
-                "{provider} 的浏览器 OAuth 授权仅支持本地 Vibex 运行时；你仍可在下方手动配置 API Token。",
-                "{provider} 的瀏覽器 OAuth 授權僅支援本機 Vibex 執行環境；你仍可在下方手動設定 API Token。",
-                &[("provider", oauth.provider_name.clone())],
-            )
-        } else if connected {
-            match account_label {
-                Some(label) => locale.tr_fmt(
+        let subtitle = if connected {
+            match (is_local, account_label) {
+                (true, Some(label)) => locale.tr_fmt(
                     "Connected as {label}. OAuth tokens are stored in your OS Keychain and injected only by the host proxy.",
                     "已连接账号 {label}。OAuth 令牌存储在系统密钥链中，仅由宿主代理注入请求头。",
                     "已連線帳號 {label}。OAuth 權杖儲存在系統鑰匙圈中，僅由宿主代理注入請求標頭。",
                     &[("label", label.to_owned())],
                 ),
-                None => locale
+                (true, None) => locale
                     .tr(
                         "Connected. OAuth tokens are stored in your OS Keychain and injected only by the host proxy.",
                         "已连接。OAuth 令牌存储在系统密钥链中，仅由宿主代理注入请求头。",
                         "已連線。OAuth 權杖儲存在系統鑰匙圈中，僅由宿主代理注入請求標頭。",
                     )
                     .to_owned(),
+                (false, Some(label)) => locale.tr_fmt(
+                    "Connected as {label}. OAuth tokens are stored on the remote runtime host and injected only by the host proxy.",
+                    "已连接账号 {label}。OAuth 令牌保存在远程运行时宿主机，仅由宿主代理注入请求头。",
+                    "已連線帳號 {label}。OAuth 權杖儲存在遠端執行階段主機，僅由主機代理注入請求標頭。",
+                    &[("label", label.to_owned())],
+                ),
+                (false, None) => locale
+                    .tr(
+                        "Connected. OAuth tokens are stored on the remote runtime host and injected only by the host proxy.",
+                        "已连接。OAuth 令牌保存在远程运行时宿主机，仅由宿主代理注入请求头。",
+                        "已連線。OAuth 權杖儲存在遠端執行階段主機，僅由主機代理注入請求標頭。",
+                    )
+                    .to_owned(),
             }
-        } else {
+        } else if is_local {
             locale.tr_fmt(
                 "Authorize {provider} via your browser (local loopback callback) or configure an API token below.",
                 "通过浏览器完成 {provider} 授权（本地回环回调），或在下方手动配置 API Token。",
                 "透過瀏覽器完成 {provider} 授權（本機迴圈回呼），或在下方手動設定 API Token。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        } else {
+            locale.tr_fmt(
+                "Authorize {provider} via your browser; tokens are exchanged and stored securely on the remote runtime host.",
+                "通过本机浏览器完成 {provider} 授权，令牌将直接交换并安全保存在远程运行时宿主机。",
+                "透過本機瀏覽器完成 {provider} 授權，權杖將直接交換並安全儲存在遠端執行階段主機。",
                 &[("provider", oauth.provider_name.clone())],
             )
         };
@@ -1191,7 +1204,7 @@ fn render_settings_tab(
                 .child(secondary_btn(
                     locale.tr("Disconnect", "断开连接", "中斷連線"),
                     None,
-                    !is_local,
+                    false,
                     false,
                     28.0,
                     theme,
@@ -1211,7 +1224,7 @@ fn render_settings_tab(
                     &[("provider", oauth.provider_name.clone())],
                 ),
                 Some(icons::check()),
-                !is_local,
+                false,
                 28.0,
                 theme,
                 move || {

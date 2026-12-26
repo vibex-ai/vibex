@@ -19057,7 +19057,8 @@ impl VibexWorkbench {
                     }
                 }
                 ManagementEvent::ThemeAppearanceChanged
-                | ManagementEvent::ApplyPluginTheme { .. } => {}
+                | ManagementEvent::ApplyPluginTheme { .. }
+                | ManagementEvent::StartPluginAuthoringSession { .. } => {}
                 ManagementEvent::RouteGroupOrderChanged {
                     agent_id,
                     ordered_route_ids,
@@ -19147,6 +19148,41 @@ impl VibexWorkbench {
                     this.settings_view.update(cx, |settings, cx| {
                         settings.notify_settings_changed(cx);
                     });
+                }
+                ManagementEvent::StartPluginAuthoringSession {
+                    directory,
+                    prompt,
+                    is_local,
+                    ..
+                } => {
+                    let target_path = std::path::Path::new(directory);
+                    let target_canon = if *is_local {
+                        std::fs::canonicalize(target_path).ok()
+                    } else {
+                        None
+                    };
+                    let matched_workspace_id = this.workspaces.iter().find_map(|(_, workspace)| {
+                        let ws_path = std::path::Path::new(&workspace.root_path);
+                        let matched = if *is_local {
+                            ws_path == target_path
+                                || target_canon.as_ref().is_some_and(|canon| {
+                                    std::fs::canonicalize(ws_path).ok().as_ref() == Some(canon)
+                                })
+                        } else {
+                            workspace.root_path == *directory
+                                || workspace
+                                    .root_path
+                                    .replace('\\', "/")
+                                    .ends_with(&format!("/{directory}"))
+                        };
+                        matched.then(|| workspace.id.clone())
+                    });
+                    this.open_new_session_with_prompt(
+                        matched_workspace_id,
+                        prompt.clone(),
+                        window,
+                        cx,
+                    );
                 }
                 _ => {}
             },

@@ -395,9 +395,9 @@ fn render_plugins_overview(
                         )
                     } else {
                         locale.tr(
-                            "Install plugin from a public https:// .vbxpkg URL",
-                            "通过公开 https:// .vbxpkg 链接安装插件",
-                            "透過公開 https:// .vbxpkg 連結安裝外掛",
+                            "Upload a .vbxpkg archive or install from a public https:// URL",
+                            "上传 .vbxpkg 压缩包，或通过公开 https:// 链接安装插件",
+                            "上傳 .vbxpkg 壓縮檔，或透過公開 https:// 連結安裝外掛",
                         )
                     },
                     theme,
@@ -422,9 +422,9 @@ fn render_plugins_overview(
                         )
                     } else {
                         locale.tr(
-                            "Creating a plugin with AI requires a local Vibex runtime",
-                            "用 AI 创建插件仅支持本地 Vibex 运行时",
-                            "用 AI 建立外掛僅支援本機 Vibex 執行階段",
+                            "Scaffold a new plugin on the remote runtime with AI",
+                            "在远程运行时上用 AI 生成新插件脚手架",
+                            "在遠端執行階段上用 AI 建立新外掛範本",
                         )
                     },
                     theme,
@@ -432,7 +432,7 @@ fn render_plugins_overview(
                 .child(accent_cta_btn(
                     locale.tr("Create with AI", "用 AI 创建插件", "用 AI 建立外掛"),
                     Some(icons::sparkles()),
-                    !is_local,
+                    false,
                     30.0,
                     theme,
                     move || b_create.send(ManagementCommand::StartCreatePluginWithAi),
@@ -873,9 +873,9 @@ fn render_discover_view(
                         )
                     } else {
                         locale.tr(
-                            "Adjust filters or install from a public https:// .vbxpkg release link.",
-                            "可调整筛选条件，或直接通过公开 https:// .vbxpkg 发布链接安装。",
-                            "可調整篩選條件，或直接透過公開 https:// .vbxpkg 發佈連結安裝。",
+                            "Adjust filters, upload a local .vbxpkg archive, or install from a public https:// release link.",
+                            "可调整筛选条件、上传本地 .vbxpkg 压缩包，或通过公开 https:// 发布链接安装。",
+                            "可調整篩選條件、上傳本機 .vbxpkg 壓縮檔，或透過公開 https:// 發佈連結安裝。",
                         )
                     }
                     .to_string(),
@@ -2064,45 +2064,41 @@ fn render_import_modal(
             )
         } else {
             locale.tr(
-                "Connected to a remote runtime. Paste a public https:// .vbxpkg release URL to install on the host.",
-                "当前连接的是远程运行时，请粘贴公开 https:// .vbxpkg 发布链接以在宿主机安装（远程不支持选择本地目录或本地文件）。",
-                "目前連線的是遠端執行階段，請貼上公開 https:// .vbxpkg 發佈連結以在主機安裝（遠端不支援選擇本機資料夾或本機檔案）。",
+                "Connected to a remote runtime. Select a local .vbxpkg archive to upload, or paste a public https:// release URL to install on the host.",
+                "当前连接的是远程运行时：可选择本机 .vbxpkg 压缩包上传安装，或粘贴公开 https:// 发布链接（不支持直接挂载宿主机本地目录）。",
+                "目前連線的是遠端執行階段：可選擇本機 .vbxpkg 壓縮檔上傳安裝，或貼上公開 https:// 發佈連結（不支援直接掛載主機本機資料夾）。",
             )
         })
         .text_size(px(12.5))
         .text_color(theme.fg_secondary),
     );
 
+    let mut picker_row = view().flex_row().items_center().gap(px(8.0));
     if is_local {
-        body = body.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    locale.tr("Load local folder", "选择本地目录", "選擇本機資料夾"),
-                    Some(icons::folder()),
-                    false,
-                    true,
-                    28.0,
-                    theme,
-                    move || b_folder.send(ManagementCommand::PickLocalPluginFolder),
-                ))
-                .child(secondary_btn(
-                    locale.tr(
-                        "Select .vbxpkg archive",
-                        "选择 .vbxpkg 压缩包",
-                        "選擇 .vbxpkg 壓縮檔",
-                    ),
-                    Some(icons::archive()),
-                    false,
-                    true,
-                    28.0,
-                    theme,
-                    move || b_archive.send(ManagementCommand::PickLocalPluginArchive),
-                )),
-        );
+        picker_row = picker_row.child(secondary_btn(
+            locale.tr("Load local folder", "选择本地目录", "選擇本機資料夾"),
+            Some(icons::folder()),
+            false,
+            true,
+            28.0,
+            theme,
+            move || b_folder.send(ManagementCommand::PickLocalPluginFolder),
+        ));
     }
+    picker_row = picker_row.child(secondary_btn(
+        locale.tr(
+            "Select .vbxpkg archive",
+            "选择 .vbxpkg 压缩包",
+            "選擇 .vbxpkg 壓縮檔",
+        ),
+        Some(icons::archive()),
+        false,
+        true,
+        28.0,
+        theme,
+        move || b_archive.send(ManagementCommand::PickLocalPluginArchive),
+    ));
+    body = body.child(picker_row);
 
     body = body.child(text_field(
         local.import_path_input,
@@ -2114,9 +2110,9 @@ fn render_import_modal(
             )
         } else {
             locale.tr(
-                "https://.../plugin-1.0.0.vbxpkg",
-                "https://.../plugin-1.0.0.vbxpkg",
-                "https://.../plugin-1.0.0.vbxpkg",
+                "/path/to/plugin.vbxpkg or https://.../plugin-1.0.0.vbxpkg",
+                "/本机/plugin.vbxpkg 或 https://.../plugin-1.0.0.vbxpkg",
+                "/本機/plugin.vbxpkg 或 https://.../plugin-1.0.0.vbxpkg",
             )
         },
         true,
@@ -2181,10 +2177,20 @@ fn render_import_modal(
     }
 
     let path_trimmed = local.import_path_input.get().trim().to_string();
+    let lower_path = path_trimmed.to_ascii_lowercase();
+    let looks_like_upload_archive = !path_trimmed.is_empty()
+        && !lower_path.starts_with("http://")
+        && !lower_path.starts_with("https://")
+        && !lower_path.starts_with("file://")
+        && (lower_path.ends_with(".vbxpkg")
+            || lower_path.ends_with(".vbx")
+            || lower_path.ends_with(".zip")
+            || lower_path.ends_with(".tar.gz")
+            || lower_path.ends_with(".tgz"));
     let can_submit = if is_local {
         !path_trimmed.is_empty()
     } else {
-        vibex_core::is_valid_plugin_public_https_url(&path_trimmed)
+        vibex_core::is_valid_plugin_public_https_url(&path_trimmed) || looks_like_upload_archive
     };
     let b_cancel = bridge;
     let footer_leading = if is_local {

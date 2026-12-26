@@ -11923,6 +11923,8 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "libc",
+ "nsh-core",
+ "nsh-engine",
  "qrcode",
  "reqwest 0.13.4",
  "serde",

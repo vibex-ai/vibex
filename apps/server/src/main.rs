@@ -28,6 +28,7 @@ mod im_cli;
 mod operator_cli;
 mod peer_cli;
 mod peer_pool;
+mod plugin_tools;
 mod webhook;
 mod worker;
 
@@ -910,6 +911,13 @@ async fn serve(
     config_check(&config)?;
     let webhook_config = webhook::WebhookServerConfig::from_env_and_args(webhook_bind)?;
     let runtime = DesktopRuntime::start(config.clone()).await?;
+    runtime
+        .vibex_use()
+        .attach_plugin_tools(plugin_tools::ServerPluginAgentToolRuntime::new(
+            config.home_dir.clone(),
+            config.database_path.clone(),
+            tokio::runtime::Handle::current(),
+        ));
     let peer_pool = peer_pool::ServerPeerPool::new(
         config.home_dir.clone(),
         config.database_path.clone(),

@@ -15306,6 +15306,49 @@ impl vibex_backend::PluginBackend for WebRemoteBackend {
             idempotency_key: request.idempotency_key,
         })
     }
+
+    fn proxy_plugin_http_request(
+        &self,
+        request: vibex_core::PluginProxyHttpRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginProxyHttpResponse> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::ProxyHttpRequest { request })
+    }
+
+    fn plugin_kv_get(
+        &self,
+        request: vibex_core::PluginKvGetRequest,
+    ) -> BackendFuture<'_, serde_json::Value> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::KvGet { request })
+    }
+
+    fn plugin_kv_set(
+        &self,
+        request: MutationRequest<vibex_core::PluginKvSetRequest>,
+    ) -> BackendFuture<'_, ()> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::KvSet {
+            request: request.payload,
+        })
+    }
+
+    fn plugin_kv_delete(
+        &self,
+        request: MutationRequest<vibex_core::PluginKvDeleteRequest>,
+    ) -> BackendFuture<'_, bool> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::KvDelete {
+            request: request.payload,
+        })
+    }
+
+    fn plugin_kv_list(
+        &self,
+        request: vibex_core::PluginKvListRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginKvListResponse> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::KvList { request })
+    }
+
+    fn touch_plugin_last_used(&self, plugin_id: vibex_core::PluginId) -> BackendFuture<'_, bool> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::TouchLastUsed { plugin_id })
+    }
 }
 
 #[cfg(test)]

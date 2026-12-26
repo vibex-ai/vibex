@@ -49,7 +49,7 @@ pub fn render_published_workbench(
         .child(secondary_btn(
             locale.tr("Create with AI", "用 AI 创建插件", "用 AI 建立外掛"),
             Some(icons::sparkles()),
-            !is_local,
+            false,
             true,
             28.0,
             theme,
@@ -72,9 +72,9 @@ pub fn render_published_workbench(
         body = body.child(callout_banner(
             icons::info(),
             locale.tr(
-                "Connected to a remote runtime: publishing from a local directory requires a local Vibex runtime. You can still view published plugins, change visibility, unlist, or withdraw versions here.",
-                "当前连接的是远程运行时：从本地目录打包发布仅支持本地 Vibex 运行时；远程模式下仍可查看已发布列表、修改可见性、下架或撤回版本。",
-                "目前連線的是遠端執行階段：從本機資料夾打包發佈僅支援本機 Vibex 執行階段；遠端模式下仍可檢視已發佈清單、修改可見性、下架或撤回版本。",
+                "Connected to a remote runtime: publishing from a local directory requires a local Vibex runtime. You can still create plugins with AI, view published plugins, change visibility, unlist, or withdraw versions here.",
+                "当前连接的是远程运行时：从本地目录打包发布仅支持本地 Vibex 运行时；远程模式下仍可用 AI 创建插件、查看已发布列表、修改可见性、下架或撤回版本。",
+                "目前連線的是遠端執行階段：從本機資料夾打包發佈僅支援本機 Vibex 執行階段；遠端模式下仍可用 AI 建立外掛、檢視已發佈清單、修改可見性、下架或撤回版本。",
             ),
             theme.info,
             None,

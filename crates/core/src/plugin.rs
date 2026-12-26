@@ -2363,6 +2363,103 @@ impl std::fmt::Debug for PluginOAuthCodeExchangeRequest {
 // Remote v2 Plugin RPC Envelope
 // ---------------------------------------------------------------------------
 
+/// Matches `host` against an exact hostname or a safe leading-wildcard pattern
+/// (`*.example.com`).
+///
+/// Security guards:
+/// - Bare `*`, mid-label wildcards (`api.*.com`), and TLD-only wildcards such
+///   as `*.com` (suffix without `.`) are rejected.
+/// - `*.example.com` matches `api.example.com` and `a.b.example.com`, but never
+///   bare `example.com` or suffix-spoofed `evilexample.com`.
+pub fn plugin_http_host_matches_pattern(pattern: &str, host: &str) -> bool {
+    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let target = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if pat.is_empty() || target.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        if suffix.is_empty() || !suffix.contains('.') || suffix.contains('*') {
+            return false;
+        }
+        return target.len() > suffix.len() + 1
+            && target.ends_with(suffix)
+            && target.as_bytes()[target.len() - suffix.len() - 1] == b'.';
+    }
+    if pat.contains('*') {
+        return false;
+    }
+    pat == target
+}
+
+/// Host-proxied, secret-injected HTTP request invoked by a sandboxed plugin
+/// when driving a remote authority.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginProxyHttpRequest {
+    pub plugin_id: PluginId,
+    pub url: String,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Structured HTTP response returned by [`PluginProxyHttpRequest`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginProxyHttpResponse {
+    pub status: u16,
+    pub ok: bool,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+    #[serde(default)]
+    pub json: Option<serde_json::Value>,
+}
+
+/// Read one persisted key from a plugin's authority-side KV store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginKvGetRequest {
+    pub plugin_id: PluginId,
+    pub key: String,
+}
+
+/// Persist one JSON value in a plugin's authority-side KV store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginKvSetRequest {
+    pub plugin_id: PluginId,
+    pub key: String,
+    pub value: serde_json::Value,
+}
+
+/// Delete one key from a plugin's authority-side KV store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginKvDeleteRequest {
+    pub plugin_id: PluginId,
+    pub key: String,
+}
+
+/// List persisted keys in a plugin's authority-side KV store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginKvListRequest {
+    pub plugin_id: PluginId,
+    #[serde(default)]
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginKvListResponse {
+    pub keys: Vec<String>,
+}
+
 /// Typed Remote v2 plugin operations routed over `RemoteAgentRequest::PluginRpc`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -2497,6 +2594,24 @@ pub enum RemotePluginAction {
         plugin_id: PluginId,
         idempotency_key: Option<String>,
     },
+    ProxyHttpRequest {
+        request: PluginProxyHttpRequest,
+    },
+    KvGet {
+        request: PluginKvGetRequest,
+    },
+    KvSet {
+        request: PluginKvSetRequest,
+    },
+    KvDelete {
+        request: PluginKvDeleteRequest,
+    },
+    KvList {
+        request: PluginKvListRequest,
+    },
+    TouchLastUsed {
+        plugin_id: PluginId,
+    },
 }
 
 impl RemotePluginAction {
@@ -2516,6 +2631,8 @@ impl RemotePluginAction {
                 | Self::ListEnabledThemes
                 | Self::GetOAuthStatus { .. }
                 | Self::PrepareOAuthConnect { .. }
+                | Self::KvGet { .. }
+                | Self::KvList { .. }
         )
     }
 
@@ -2779,5 +2896,87 @@ mod tests {
             swatch.light,
             vec!["#f5f9fc", "#e4f0f7", "#0d9488", "#0284c7", "#7c3aed"]
         );
+    }
+
+    #[test]
+    fn plugin_http_host_matches_pattern_handles_exact_and_safe_wildcards() {
+        assert!(plugin_http_host_matches_pattern(
+            "api.github.com",
+            "API.GITHUB.COM"
+        ));
+        assert!(plugin_http_host_matches_pattern(
+            "*.github.com",
+            "api.github.com"
+        ));
+        assert!(plugin_http_host_matches_pattern(
+            "*.github.com",
+            "uploads.api.github.com"
+        ));
+        assert!(!plugin_http_host_matches_pattern(
+            "*.github.com",
+            "github.com"
+        ));
+        assert!(!plugin_http_host_matches_pattern(
+            "*.github.com",
+            "evilgithub.com"
+        ));
+        assert!(!plugin_http_host_matches_pattern("*.com", "api.com"));
+        assert!(!plugin_http_host_matches_pattern("*", "api.github.com"));
+    }
+
+    #[test]
+    fn remote_plugin_action_classifies_kv_proxy_and_touch_last_used() {
+        let pid = PluginId::parse("acme.demo").unwrap();
+        assert!(
+            RemotePluginAction::KvGet {
+                request: PluginKvGetRequest {
+                    plugin_id: pid.clone(),
+                    key: "k".to_owned(),
+                },
+            }
+            .is_read_only()
+        );
+        assert!(
+            RemotePluginAction::KvList {
+                request: PluginKvListRequest {
+                    plugin_id: pid.clone(),
+                    prefix: None,
+                },
+            }
+            .is_read_only()
+        );
+        assert!(
+            RemotePluginAction::KvSet {
+                request: PluginKvSetRequest {
+                    plugin_id: pid.clone(),
+                    key: "k".to_owned(),
+                    value: serde_json::json!(1),
+                },
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemotePluginAction::KvDelete {
+                request: PluginKvDeleteRequest {
+                    plugin_id: pid.clone(),
+                    key: "k".to_owned(),
+                },
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemotePluginAction::ProxyHttpRequest {
+                request: PluginProxyHttpRequest {
+                    plugin_id: pid.clone(),
+                    url: "https://api.github.com/user".to_owned(),
+                    method: Some("GET".to_owned()),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: None,
+                },
+            }
+            .is_mutation()
+        );
+        assert!(RemotePluginAction::TouchLastUsed { plugin_id: pid }.is_mutation());
     }
 }

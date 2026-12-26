@@ -5,14 +5,15 @@ use vibex_core::{
     InstalledPlugin, MarketIcon, PluginAutoUpdateRequest, PluginBatchIdsRequest, PluginBatchResult,
     PluginCheckReport, PluginDetailRequest, PluginDetailResponse, PluginEnabledThemePayload,
     PluginId, PluginInstallArchiveBytesRequest, PluginInstallInspectRequest, PluginInstallPlan,
-    PluginInstallRequest, PluginInstalledListResponse, PluginLocalAttachRequest,
+    PluginInstallRequest, PluginInstalledListResponse, PluginKvDeleteRequest, PluginKvGetRequest,
+    PluginKvListRequest, PluginKvListResponse, PluginKvSetRequest, PluginLocalAttachRequest,
     PluginLocalCheckRequest, PluginMarketDetail, PluginMarketDetailRequest,
     PluginMarketSearchRequest, PluginMarketSearchResponse, PluginOAuthCodeExchangeRequest,
     PluginOAuthConnectParams, PluginOAuthStatus, PluginPermissionsUpdateRequest,
-    PluginPinVersionRequest, PluginPublishRequest, PluginPublisherAccount,
-    PluginPublisherDeviceAuthChallenge, PluginPublisherDeviceAuthPollRequest,
-    PluginPublisherDeviceAuthStatus, PluginScaffoldRequest, PluginScaffoldResult,
-    PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
+    PluginPinVersionRequest, PluginProxyHttpRequest, PluginProxyHttpResponse, PluginPublishRequest,
+    PluginPublisherAccount, PluginPublisherDeviceAuthChallenge,
+    PluginPublisherDeviceAuthPollRequest, PluginPublisherDeviceAuthStatus, PluginScaffoldRequest,
+    PluginScaffoldResult, PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
     PluginSettingsUpdateRequest, PluginSwitchVersionRequest, PluginThemePreviewPayload,
     PluginThemePreviewRequest, PluginToolsExposedRequest, PluginUiBundleBytes,
     PluginUiBundleRequest, PluginUninstallRequest, PluginUpdateCheckResponse, PluginUpdateRequest,
@@ -257,5 +258,66 @@ pub trait PluginBackend: BackendBound {
                 "Plugin OAuth is unavailable on this backend",
             ))
         })
+    }
+
+    fn proxy_plugin_http_request(
+        &self,
+        _request: PluginProxyHttpRequest,
+    ) -> BackendFuture<'_, PluginProxyHttpResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_http_proxy_unavailable",
+                "Authority HTTP proxy is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn plugin_kv_get(&self, _request: PluginKvGetRequest) -> BackendFuture<'_, serde_json::Value> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_kv_unavailable",
+                "Authority plugin KV store is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn plugin_kv_set(
+        &self,
+        _request: MutationRequest<PluginKvSetRequest>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_kv_unavailable",
+                "Authority plugin KV store is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn plugin_kv_delete(
+        &self,
+        _request: MutationRequest<PluginKvDeleteRequest>,
+    ) -> BackendFuture<'_, bool> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_kv_unavailable",
+                "Authority plugin KV store is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn plugin_kv_list(
+        &self,
+        _request: PluginKvListRequest,
+    ) -> BackendFuture<'_, PluginKvListResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_kv_unavailable",
+                "Authority plugin KV store is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn touch_plugin_last_used(&self, _plugin_id: PluginId) -> BackendFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
     }
 }

@@ -11250,6 +11250,87 @@ impl crate::PluginBackend for NativeBackend {
             Ok(())
         })
     }
+
+    fn proxy_plugin_http_request(
+        &self,
+        request: vibex_core::PluginProxyHttpRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginProxyHttpResponse> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.proxy_plugin_http_request(request)
+            })
+            .await
+        })
+    }
+
+    fn plugin_kv_get(
+        &self,
+        request: vibex_core::PluginKvGetRequest,
+    ) -> BackendFuture<'_, serde_json::Value> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.plugin_kv_get(request)
+            })
+            .await
+        })
+    }
+
+    fn plugin_kv_set(
+        &self,
+        request: MutationRequest<vibex_core::PluginKvSetRequest>,
+    ) -> BackendFuture<'_, ()> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.plugin_kv_set(request.payload)
+            })
+            .await
+        })
+    }
+
+    fn plugin_kv_delete(
+        &self,
+        request: MutationRequest<vibex_core::PluginKvDeleteRequest>,
+    ) -> BackendFuture<'_, bool> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.plugin_kv_delete(request.payload)
+            })
+            .await
+        })
+    }
+
+    fn plugin_kv_list(
+        &self,
+        request: vibex_core::PluginKvListRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginKvListResponse> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.plugin_kv_list(request)
+            })
+            .await
+        })
+    }
+
+    fn touch_plugin_last_used(&self, plugin_id: vibex_core::PluginId) -> BackendFuture<'_, bool> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.touch_plugin_last_used_throttled(&plugin_id)
+            })
+            .await
+        })
+    }
 }
 
 #[cfg(test)]

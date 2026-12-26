@@ -111,6 +111,12 @@ impl PluginChangeHint {
             | RemotePluginAction::ListEnabledThemes
             | RemotePluginAction::GetOAuthStatus { .. }
             | RemotePluginAction::PrepareOAuthConnect { .. }
+            | RemotePluginAction::ProxyHttpRequest { .. }
+            | RemotePluginAction::KvGet { .. }
+            | RemotePluginAction::KvSet { .. }
+            | RemotePluginAction::KvDelete { .. }
+            | RemotePluginAction::KvList { .. }
+            | RemotePluginAction::TouchLastUsed { .. }
             | RemotePluginAction::GetPublisherAccount
             | RemotePluginAction::StartPublisherDeviceAuth
             | RemotePluginAction::PollPublisherDeviceAuth { .. }
@@ -301,7 +307,10 @@ fn dispatch_sync(service: &PluginConfigService, action: RemotePluginAction) -> V
                 approved_permissions,
             })?;
             // Redact host-local absolute path from Remote v2 responses.
-            scaffolded.directory = format!("plugins/dev/{}", scaffolded.manifest.slug);
+            let raw_dir = scaffolded.directory.clone();
+            let redacted_dir = format!("plugins/dev/{}", scaffolded.manifest.slug);
+            scaffolded.starter_prompt = scaffolded.starter_prompt.replace(&raw_dir, &redacted_dir);
+            scaffolded.directory = redacted_dir;
             to_json(scaffolded)
         }
         RemotePluginAction::InstallArchiveBytes {
@@ -323,6 +332,19 @@ fn dispatch_sync(service: &PluginConfigService, action: RemotePluginAction) -> V
         RemotePluginAction::ClearOAuthTokens { plugin_id, .. } => {
             service.clear_plugin_oauth_tokens(&plugin_id)?;
             Ok(Value::Null)
+        }
+        RemotePluginAction::ProxyHttpRequest { request } => {
+            to_json(service.proxy_plugin_http_request(request)?)
+        }
+        RemotePluginAction::KvGet { request } => service.plugin_kv_get(request),
+        RemotePluginAction::KvSet { request } => {
+            service.plugin_kv_set(request)?;
+            Ok(Value::Null)
+        }
+        RemotePluginAction::KvDelete { request } => to_json(service.plugin_kv_delete(request)?),
+        RemotePluginAction::KvList { request } => to_json(service.plugin_kv_list(request)?),
+        RemotePluginAction::TouchLastUsed { plugin_id } => {
+            to_json(service.touch_plugin_last_used_throttled(&plugin_id)?)
         }
     }
 }
@@ -633,5 +655,107 @@ mod tests {
         assert_eq!(themes.len(), 1);
         assert_eq!(themes[0].plugin_id, scaffolded.plugin_id);
         assert!(!themes[0].theme_json.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_v2_plugin_kv_and_touch_last_used_roundtrip() {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-remote-plugin-kv-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let db_path = home.join("vibex.db");
+
+        let svc = PluginConfigService::new(&home, &db_path);
+        let scaffold = svc
+            .scaffold_plugin(PluginScaffoldRequest {
+                template: PluginStarterTemplate::NativeUi,
+                slug: "kv-remote-demo".to_owned(),
+                name: "KV Remote Demo".to_owned(),
+                publisher: Some("local".to_owned()),
+                description: None,
+                target_parent_dir: Some(dir.path().to_string_lossy().into_owned()),
+            })
+            .expect("scaffold");
+        let attached = svc
+            .attach_local_plugin(PluginLocalAttachRequest {
+                directory: scaffold.directory,
+                created_by_session_id: None,
+                approved_permissions: vec!["storage".to_owned()],
+            })
+            .expect("attach");
+        let pid = attached.plugin_id.clone();
+
+        execute_plugin_action(
+            Some(home.clone()),
+            db_path.clone(),
+            RemotePluginAction::KvSet {
+                request: vibex_core::PluginKvSetRequest {
+                    plugin_id: pid.clone(),
+                    key: "prefs/theme".to_owned(),
+                    value: serde_json::json!({ "compact": true }),
+                },
+            },
+        )
+        .await
+        .expect("kv set");
+
+        let got = execute_plugin_action(
+            Some(home.clone()),
+            db_path.clone(),
+            RemotePluginAction::KvGet {
+                request: vibex_core::PluginKvGetRequest {
+                    plugin_id: pid.clone(),
+                    key: "prefs/theme".to_owned(),
+                },
+            },
+        )
+        .await
+        .expect("kv get");
+        assert_eq!(got, serde_json::json!({ "compact": true }));
+
+        let list_val = execute_plugin_action(
+            Some(home.clone()),
+            db_path.clone(),
+            RemotePluginAction::KvList {
+                request: vibex_core::PluginKvListRequest {
+                    plugin_id: pid.clone(),
+                    prefix: Some("prefs/".to_owned()),
+                },
+            },
+        )
+        .await
+        .expect("kv list");
+        let list: vibex_core::PluginKvListResponse =
+            serde_json::from_value(list_val).expect("decode kv list");
+        assert_eq!(list.keys, vec!["prefs/theme".to_owned()]);
+
+        let deleted = execute_plugin_action(
+            Some(home.clone()),
+            db_path.clone(),
+            RemotePluginAction::KvDelete {
+                request: vibex_core::PluginKvDeleteRequest {
+                    plugin_id: pid.clone(),
+                    key: "prefs/theme".to_owned(),
+                },
+            },
+        )
+        .await
+        .expect("kv delete");
+        assert_eq!(deleted, Value::Bool(true));
+
+        let touched = execute_plugin_action(
+            Some(home),
+            db_path,
+            RemotePluginAction::TouchLastUsed { plugin_id: pid },
+        )
+        .await
+        .expect("touch last used");
+        assert_eq!(touched, Value::Bool(true));
     }
 }
