@@ -23560,6 +23560,60 @@ impl VibexWorkbench {
         view
     }
 
+    /// Borrows the runtime's `SidebarOrganizationState` without deep-cloning
+    /// or re-hashing the full `SidebarOrganizationView`. Used by drag-move
+    /// target validation so hovering rows never allocates or hashes the entire
+    /// sidebar snapshot.
+    fn sidebar_organization_state_for_runtime(
+        &self,
+        runtime_id: &str,
+    ) -> std::borrow::Cow<'_, SidebarOrganizationState> {
+        let authority = self.sidebar_authority_for_runtime(runtime_id);
+        if self.ui_state.sidebar.active_authority() == authority {
+            if !self.sessions_loaded
+                && let Some(remote_org) = self
+                    .sidebar_mirrors
+                    .get(runtime_id)
+                    .and_then(|mirror| mirror.organization.as_ref())
+            {
+                let live_unseeded = self.ui_state.sidebar.organization
+                    == SidebarOrganizationState::default()
+                    && self.sidebar_state.collapsed_ids.is_empty()
+                    && self.ui_state.sidebar.collapsed_workspace_ids.is_empty()
+                    && self.sidebar_state.pinned_ids.is_empty()
+                    && self.sidebar_state.row_order.is_empty()
+                    && self.ui_state.sidebar.project_order.is_empty()
+                    && self.ui_state.sidebar.workspace_order.is_empty()
+                    && self.ui_state.sidebar.project_appearances.is_empty()
+                    && self.ui_state.sidebar.worktree_titles.is_empty()
+                    && self
+                        .ui_state
+                        .sidebar
+                        .project_location_preferences
+                        .is_empty();
+                if live_unseeded {
+                    return std::borrow::Cow::Owned(
+                        SidebarOrganizationView::from_remote(remote_org).organization,
+                    );
+                }
+            }
+            return std::borrow::Cow::Borrowed(&self.ui_state.sidebar.organization);
+        }
+        if let Some(parked) = self.ui_state.sidebar.authority_arrangements.get(&authority) {
+            return std::borrow::Cow::Borrowed(&parked.organization);
+        }
+        if let Some(remote_org) = self
+            .sidebar_mirrors
+            .get(runtime_id)
+            .and_then(|mirror| mirror.organization.as_ref())
+        {
+            return std::borrow::Cow::Owned(
+                SidebarOrganizationView::from_remote(remote_org).organization,
+            );
+        }
+        std::borrow::Cow::Owned(SidebarOrganizationState::default())
+    }
+
     fn sidebar_runtime_render_context(
         &self,
         runtime_id: &str,
@@ -47577,6 +47631,20 @@ impl VibexWorkbench {
 
     fn sidebar_session_project_scopes(&self) -> BTreeMap<String, String> {
         let mut projects = BTreeMap::new();
+        let runtime_id = self.active_sidebar_runtime_id();
+        if self.sessions_loaded
+            && let Some(cached) = self.sidebar_store.cached_projection(&runtime_id)
+        {
+            for group in cached.iter() {
+                let project_id = group.project.id.as_str().to_string();
+                for session in &group.compact_sessions {
+                    projects
+                        .entry(session.id.as_str().to_string())
+                        .or_insert_with(|| project_id.clone());
+                }
+            }
+            return projects;
+        }
         let (workspaces, sessions) = self.sidebar_visible_workspaces_and_sessions();
         for group in sidebar_project_projections_with_workspace_order_and_sort(
             &workspaces,
@@ -48869,8 +48937,6 @@ impl VibexWorkbench {
         position: SidebarOrganizationDropPosition,
         cx: &mut Context<Self>,
     ) {
-        let session_projects = self.sidebar_session_projects_for_runtime(&runtime_id);
-        let org_view = self.sidebar_organization_view_for_runtime(&runtime_id);
         let project_reorder = moving
             .iter()
             .all(|item| matches!(item, SidebarOrganizationItem::Project(_)))
@@ -48879,21 +48945,45 @@ impl VibexWorkbench {
             .iter()
             .all(|item| matches!(item, SidebarOrganizationItem::Session(_)))
             && matches!(&target, SidebarOrganizationItem::Session(_));
+        if self
+            .sidebar_organization_drop_target
+            .as_ref()
+            .is_some_and(|current| {
+                current.runtime_id == runtime_id
+                    && current.moving == moving
+                    && current.target == target
+                    && current.position == position
+            })
+            && self.sidebar_organization_root_drop_target.is_none()
+            && (project_reorder || self.sidebar_project_drop_target.is_none())
+            && (session_reorder || self.sidebar_session_drop_target.is_none())
+        {
+            return;
+        }
+        let needs_session_projects = matches!(&target, SidebarOrganizationItem::Session(_))
+            || moving
+                .iter()
+                .any(|item| matches!(item, SidebarOrganizationItem::Session(_)));
+        let session_projects = if needs_session_projects {
+            self.sidebar_session_projects_for_runtime(&runtime_id)
+        } else {
+            BTreeMap::new()
+        };
+        let organization = self.sidebar_organization_state_for_runtime(&runtime_id);
         let valid = match position {
             SidebarOrganizationDropPosition::Before | SidebarOrganizationDropPosition::After => {
-                org_view
-                    .organization
-                    .can_move_many_relative(&moving, &target, &session_projects)
+                organization.can_move_many_relative(&moving, &target, &session_projects)
             }
             SidebarOrganizationDropPosition::Into => match &target {
-                SidebarOrganizationItem::Folder(folder_id) => org_view
-                    .organization
-                    .can_move_many_into(&moving, folder_id, &session_projects),
+                SidebarOrganizationItem::Folder(folder_id) => {
+                    organization.can_move_many_into(&moving, folder_id, &session_projects)
+                }
                 SidebarOrganizationItem::Project(_)
                 | SidebarOrganizationItem::Session(_)
                 | SidebarOrganizationItem::Group(_) => false,
             },
         };
+        drop(organization);
         if !valid {
             // Keep the last valid target while the pointer crosses a gap or an
             // animated row. GPUI dispatches typed drag-move listeners beyond
@@ -48926,17 +49016,38 @@ impl VibexWorkbench {
         scope: SidebarOrganizationScope,
         cx: &mut Context<Self>,
     ) {
-        let session_projects = self.sidebar_session_projects_for_runtime(&runtime_id);
-        let org_view = self.sidebar_organization_view_for_runtime(&runtime_id);
-        let next = org_view
-            .organization
+        if self
+            .sidebar_organization_root_drop_target
+            .as_ref()
+            .is_some_and(|(current_rt, current_moving, current_scope)| {
+                current_rt == &runtime_id && current_moving == &moving && current_scope == &scope
+            })
+            && self.sidebar_organization_drop_target.is_none()
+            && self.sidebar_project_drop_target.is_none()
+            && self.sidebar_session_drop_target.is_none()
+        {
+            return;
+        }
+        let needs_session_projects = moving
+            .iter()
+            .any(|item| matches!(item, SidebarOrganizationItem::Session(_)));
+        let session_projects = if needs_session_projects {
+            self.sidebar_session_projects_for_runtime(&runtime_id)
+        } else {
+            BTreeMap::new()
+        };
+        let organization = self.sidebar_organization_state_for_runtime(&runtime_id);
+        let next = organization
             .can_move_many_to_scope_root(&moving, &scope, &session_projects)
             .then_some((runtime_id, moving, scope));
+        drop(organization);
         if next.is_none() {
             return;
         }
         let changed = self.sidebar_organization_root_drop_target != next
-            || self.sidebar_organization_drop_target.is_some();
+            || self.sidebar_organization_drop_target.is_some()
+            || self.sidebar_project_drop_target.is_some()
+            || self.sidebar_session_drop_target.is_some();
         self.sidebar_organization_drop_target = None;
         self.sidebar_project_drop_target = None;
         self.sidebar_session_drop_target = None;
@@ -49285,6 +49396,14 @@ impl VibexWorkbench {
         after: bool,
         cx: &mut Context<Self>,
     ) {
+        let next_target = SidebarWorkspaceDropTarget {
+            runtime_id: drag.source_runtime_id.clone(),
+            workspace_id: target_id.to_string(),
+            after,
+        };
+        if self.sidebar_workspace_drop_target.as_ref() == Some(&next_target) {
+            return;
+        }
         let Some(state) = self.sidebar_workspace_drag_state.as_mut().filter(|state| {
             state.runtime_id == drag.source_runtime_id
                 && state.workspace_id == drag.workspace_id
@@ -49298,15 +49417,8 @@ impl VibexWorkbench {
             target_id,
             after,
         );
-        let next_target = SidebarWorkspaceDropTarget {
-            runtime_id: drag.source_runtime_id.clone(),
-            workspace_id: target_id.to_string(),
-            after,
-        };
-        if self.sidebar_workspace_drop_target.as_ref() != Some(&next_target) {
-            self.sidebar_workspace_drop_target = Some(next_target);
-            cx.notify();
-        }
+        self.sidebar_workspace_drop_target = Some(next_target);
+        cx.notify();
     }
 
     fn finish_sidebar_workspace_drag(
@@ -49554,7 +49666,16 @@ impl VibexWorkbench {
         after: bool,
         cx: &mut Context<Self>,
     ) {
-        let next_ids = {
+        let next_target = SidebarProjectDropTarget {
+            runtime_id: drag.source_runtime_id.clone(),
+            project_id: target_id.to_string(),
+            after,
+        };
+        let target_changed = self.sidebar_project_drop_target.as_ref() != Some(&next_target);
+        if !target_changed && self.sidebar_organization_root_drop_target.is_none() {
+            return;
+        }
+        let preview_changed = {
             let Some(state) = self.sidebar_project_drag_state.as_mut().filter(|state| {
                 state.runtime_id == drag.source_runtime_id
                     && state.project_id == drag.project_id
@@ -49564,15 +49685,12 @@ impl VibexWorkbench {
             };
             let next_ids =
                 reordered_string_ids_many(&state.original_ids, &drag.project_ids, target_id, after);
-            state.preview_ids = next_ids.clone();
-            next_ids
+            let changed = state.preview_ids != next_ids;
+            if changed {
+                state.preview_ids = next_ids;
+            }
+            changed
         };
-        let next_target = SidebarProjectDropTarget {
-            runtime_id: drag.source_runtime_id.clone(),
-            project_id: target_id.to_string(),
-            after,
-        };
-        let target_changed = self.sidebar_project_drop_target.as_ref() != Some(&next_target);
         self.sidebar_project_drop_target = Some(next_target);
         self.set_sidebar_organization_drop_target_for_runtime(
             drag.source_runtime_id.clone(),
@@ -49589,7 +49707,7 @@ impl VibexWorkbench {
             },
             cx,
         );
-        if target_changed || !next_ids.is_empty() {
+        if target_changed || preview_changed {
             cx.notify();
         }
     }
@@ -49876,7 +49994,16 @@ impl VibexWorkbench {
         after: bool,
         cx: &mut Context<Self>,
     ) {
-        let next_ids = {
+        let next_target = SidebarSessionDropTarget {
+            runtime_id: drag.source_runtime_id.clone(),
+            session_id: target_id.clone(),
+            after,
+        };
+        let target_changed = self.sidebar_session_drop_target.as_ref() != Some(&next_target);
+        if !target_changed && self.sidebar_organization_root_drop_target.is_none() {
+            return;
+        }
+        let preview_changed = {
             let Some(state) = self.sidebar_session_drag_state.as_mut().filter(|state| {
                 state.runtime_id == drag.source_runtime_id
                     && state.project_id == drag.project_id
@@ -49891,15 +50018,12 @@ impl VibexWorkbench {
                 target_id.as_str(),
                 after,
             );
-            state.preview_ids = next_ids.clone();
-            next_ids
+            let changed = state.preview_ids != next_ids;
+            if changed {
+                state.preview_ids = next_ids;
+            }
+            changed
         };
-        let next_target = SidebarSessionDropTarget {
-            runtime_id: drag.source_runtime_id.clone(),
-            session_id: target_id.clone(),
-            after,
-        };
-        let target_changed = self.sidebar_session_drop_target.as_ref() != Some(&next_target);
         self.sidebar_session_drop_target = Some(next_target);
         self.set_sidebar_organization_drop_target_for_runtime(
             drag.source_runtime_id.clone(),
@@ -49916,7 +50040,7 @@ impl VibexWorkbench {
             },
             cx,
         );
-        if target_changed || !next_ids.is_empty() {
+        if target_changed || preview_changed {
             cx.notify();
         }
     }
@@ -93615,267 +93739,272 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let runtime_id = rt.runtime_id.clone();
-        let entity = cx.weak_entity();
-        let custom_logo_uploaded = appearance.custom_logo_file.is_some();
-        let mut logo_buttons = Vec::with_capacity(SidebarProjectLogo::ALL.len());
-        for logo in SidebarProjectLogo::ALL {
-            let button_entity = entity.clone();
-            let button_rt_id = runtime_id.clone();
-            let button_project_id = project_id.clone();
-            logo_buttons.push(
-                Button::new(
-                    rt.scoped_raw_id(format!("sidebar-project-logo-choice-{project_id}-{logo:?}")),
-                )
+        let is_open = self.sidebar_project_appearance_popover_matches(&runtime_id, &project_id);
+        let panel = is_open.then(|| {
+            let entity = cx.weak_entity();
+            let custom_logo_uploaded = appearance.custom_logo_file.is_some();
+            let mut logo_buttons = Vec::with_capacity(SidebarProjectLogo::ALL.len());
+            for logo in SidebarProjectLogo::ALL {
+                let button_entity = entity.clone();
+                let button_rt_id = runtime_id.clone();
+                let button_project_id = project_id.clone();
+                logo_buttons.push(
+                    Button::new(rt.scoped_raw_id(format!(
+                        "sidebar-project-logo-choice-{project_id}-{logo:?}"
+                    )))
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .selected(!custom_logo_uploaded && appearance.logo == logo)
+                    .icon(
+                        sidebar_project_logo_icon(logo)
+                            .size(px(14.0))
+                            .text_color(sidebar_project_logo_color(appearance.color, cx)),
+                    )
+                    .tooltip(sidebar_project_logo_label(logo))
+                    .on_click(move |_, _, cx| {
+                        let _ = button_entity.update(cx, |this, cx| {
+                            this.set_sidebar_project_logo_for_runtime(
+                                &button_rt_id,
+                                button_project_id.clone(),
+                                logo,
+                                cx,
+                            )
+                        });
+                    }),
+                );
+            }
+
+            let upload_entity = entity.clone();
+            let upload_rt_id = runtime_id.clone();
+            let upload_project_id = project_id.clone();
+            let upload_button =
+                Button::new(rt.scoped_id("sidebar-project-logo-upload", &project_id))
+                    .small()
+                    .secondary()
+                    .compact()
+                    .flex_1()
+                    .icon(Icon::default().path("icons/vibex/upload.svg"))
+                    .label(if custom_logo_uploaded {
+                        locale::text("Replace image", "替换图片", "替換圖片")
+                    } else {
+                        locale::text("Upload image", "上传图片", "上傳圖片")
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = upload_entity.update(cx, |this, cx| {
+                            this.choose_sidebar_project_custom_logo_for_runtime(
+                                upload_rt_id.clone(),
+                                upload_project_id.clone(),
+                                window,
+                                cx,
+                            )
+                        });
+                    });
+            let clear_button = custom_logo_uploaded.then(|| {
+                let clear_entity = entity.clone();
+                let clear_rt_id = runtime_id.clone();
+                let clear_project_id = project_id.clone();
+                Button::new(rt.scoped_id("sidebar-project-logo-remove", &project_id))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .icon(Icon::default().path("icons/vibex/trash-2.svg"))
+                    .tooltip(locale::text(
+                        "Remove uploaded image",
+                        "移除上传图片",
+                        "移除上傳圖片",
+                    ))
+                    .on_click(move |_, _, cx| {
+                        let _ = clear_entity.update(cx, |this, cx| {
+                            this.clear_sidebar_project_custom_logo_for_runtime(
+                                &clear_rt_id,
+                                clear_project_id.clone(),
+                                cx,
+                            )
+                        });
+                    })
+            });
+
+            let mut color_buttons = Vec::with_capacity(SidebarProjectLogoColor::ALL.len());
+            for color in SidebarProjectLogoColor::ALL {
+                let selected = appearance.color == color;
+                let swatch_color = sidebar_project_logo_color(color, cx);
+                let button_entity = entity.clone();
+                let button_rt_id = runtime_id.clone();
+                let button_project_id = project_id.clone();
+                color_buttons.push(
+                    Button::new(rt.scoped_raw_id(format!(
+                        "sidebar-project-logo-color-{project_id}-{color:?}"
+                    )))
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .selected(selected)
+                    .tooltip(sidebar_project_logo_color_label(color))
+                    .child(
+                        div()
+                            .size(px(14.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if selected {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().border
+                            })
+                            .bg(swatch_color),
+                    )
+                    .on_click(move |_, _, cx| {
+                        let _ = button_entity.update(cx, |this, cx| {
+                            this.set_sidebar_project_logo_color_for_runtime(
+                                &button_rt_id,
+                                button_project_id.clone(),
+                                color,
+                                cx,
+                            )
+                        });
+                    }),
+                );
+            }
+
+            let auto_entity = entity.clone();
+            let auto_rt_id = runtime_id.clone();
+            let auto_project_id = project_id.clone();
+            let auto_button = Button::new(rt.scoped_id("sidebar-project-logo-auto", &project_id))
                 .xsmall()
                 .ghost()
                 .compact()
-                .w(px(26.0))
-                .h(px(26.0))
-                .selected(!custom_logo_uploaded && appearance.logo == logo)
-                .icon(
-                    sidebar_project_logo_icon(logo)
-                        .size(px(14.0))
-                        .text_color(sidebar_project_logo_color(appearance.color, cx)),
-                )
-                .tooltip(sidebar_project_logo_label(logo))
-                .on_click(move |_, _, cx| {
-                    let _ = button_entity.update(cx, |this, cx| {
-                        this.set_sidebar_project_logo_for_runtime(
-                            &button_rt_id,
-                            button_project_id.clone(),
-                            logo,
-                            cx,
-                        )
-                    });
-                }),
-            );
-        }
-
-        let upload_entity = entity.clone();
-        let upload_rt_id = runtime_id.clone();
-        let upload_project_id = project_id.clone();
-        let upload_button = Button::new(rt.scoped_id("sidebar-project-logo-upload", &project_id))
-            .small()
-            .secondary()
-            .compact()
-            .flex_1()
-            .icon(Icon::default().path("icons/vibex/upload.svg"))
-            .label(if custom_logo_uploaded {
-                locale::text("Replace image", "替换图片", "替換圖片")
-            } else {
-                locale::text("Upload image", "上传图片", "上傳圖片")
-            })
-            .on_click(move |_, window, cx| {
-                let _ = upload_entity.update(cx, |this, cx| {
-                    this.choose_sidebar_project_custom_logo_for_runtime(
-                        upload_rt_id.clone(),
-                        upload_project_id.clone(),
-                        window,
-                        cx,
-                    )
-                });
-            });
-        let clear_button = custom_logo_uploaded.then(|| {
-            let clear_entity = entity.clone();
-            let clear_rt_id = runtime_id.clone();
-            let clear_project_id = project_id.clone();
-            Button::new(rt.scoped_id("sidebar-project-logo-remove", &project_id))
-                .small()
-                .ghost()
-                .compact()
-                .icon(Icon::default().path("icons/vibex/trash-2.svg"))
+                .px_1p5()
+                .label(locale::text("Auto", "自动", "自動"))
                 .tooltip(locale::text(
-                    "Remove uploaded image",
-                    "移除上传图片",
-                    "移除上傳圖片",
+                    "Pick an icon from the project name",
+                    "根据项目名自动选择图标",
+                    "依專案名稱自動選擇圖示",
                 ))
                 .on_click(move |_, _, cx| {
-                    let _ = clear_entity.update(cx, |this, cx| {
-                        this.clear_sidebar_project_custom_logo_for_runtime(
-                            &clear_rt_id,
-                            clear_project_id.clone(),
+                    let _ = auto_entity.update(cx, |this, cx| {
+                        this.auto_select_sidebar_project_logo_for_runtime(
+                            &auto_rt_id,
+                            auto_project_id.clone(),
                             cx,
                         )
                     });
-                })
-        });
-
-        let mut color_buttons = Vec::with_capacity(SidebarProjectLogoColor::ALL.len());
-        for color in SidebarProjectLogoColor::ALL {
-            let selected = appearance.color == color;
-            let swatch_color = sidebar_project_logo_color(color, cx);
-            let button_entity = entity.clone();
-            let button_rt_id = runtime_id.clone();
-            let button_project_id = project_id.clone();
-            color_buttons.push(
-                Button::new(
-                    rt.scoped_raw_id(format!("sidebar-project-logo-color-{project_id}-{color:?}")),
-                )
-                .xsmall()
-                .ghost()
-                .compact()
-                .w(px(26.0))
-                .h(px(26.0))
-                .selected(selected)
-                .tooltip(sidebar_project_logo_color_label(color))
-                .child(
-                    div()
-                        .size(px(14.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(if selected {
-                            cx.theme().foreground
-                        } else {
-                            cx.theme().border
-                        })
-                        .bg(swatch_color),
-                )
-                .on_click(move |_, _, cx| {
-                    let _ = button_entity.update(cx, |this, cx| {
-                        this.set_sidebar_project_logo_color_for_runtime(
-                            &button_rt_id,
-                            button_project_id.clone(),
-                            color,
-                            cx,
-                        )
-                    });
-                }),
-            );
-        }
-
-        let auto_entity = entity.clone();
-        let auto_rt_id = runtime_id.clone();
-        let auto_project_id = project_id.clone();
-        let auto_button = Button::new(rt.scoped_id("sidebar-project-logo-auto", &project_id))
-            .xsmall()
-            .ghost()
-            .compact()
-            .px_1p5()
-            .label(locale::text("Auto", "自动", "自動"))
-            .tooltip(locale::text(
-                "Pick an icon from the project name",
-                "根据项目名自动选择图标",
-                "依專案名稱自動選擇圖示",
-            ))
-            .on_click(move |_, _, cx| {
-                let _ = auto_entity.update(cx, |this, cx| {
-                    this.auto_select_sidebar_project_logo_for_runtime(
-                        &auto_rt_id,
-                        auto_project_id.clone(),
-                        cx,
-                    )
                 });
-            });
-        let random_entity = entity.clone();
-        let random_rt_id = runtime_id.clone();
-        let random_project_id = project_id.clone();
-        let random_button = Button::new(rt.scoped_id("sidebar-project-logo-random", &project_id))
-            .xsmall()
-            .ghost()
-            .compact()
-            .px_1p5()
-            .label(locale::text("Random", "随机", "隨機"))
-            .tooltip(locale::text(
-                "Pick a random icon",
-                "随机选择一个图标",
-                "隨機選擇一個圖示",
-            ))
-            .on_click(move |_, _, cx| {
-                let _ = random_entity.update(cx, |this, cx| {
-                    this.randomize_sidebar_project_logo_for_runtime(
-                        &random_rt_id,
-                        random_project_id.clone(),
-                        cx,
-                    )
-                });
-            });
-
-        let panel = v_flex()
-            .w(px(260.0))
-            .gap_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.80))
-            .bg(cx.theme().popover)
-            .p_3()
-            .shadow_lg()
-            .text_color(cx.theme().popover_foreground)
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .gap(px(2.0))
-                    .child(div().text_sm().font_semibold().child(locale::text(
-                        "Project logo",
-                        "项目图标",
-                        "專案圖示",
-                    )))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(project_name),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(locale::text("Logo", "图标", "圖示")),
+            let random_entity = entity.clone();
+            let random_rt_id = runtime_id.clone();
+            let random_project_id = project_id.clone();
+            let random_button =
+                Button::new(rt.scoped_id("sidebar-project-logo-random", &project_id))
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .px_1p5()
+                    .label(locale::text("Random", "随机", "隨機"))
+                    .tooltip(locale::text(
+                        "Pick a random icon",
+                        "随机选择一个图标",
+                        "隨機選擇一個圖示",
+                    ))
+                    .on_click(move |_, _, cx| {
+                        let _ = random_entity.update(cx, |this, cx| {
+                            this.randomize_sidebar_project_logo_for_runtime(
+                                &random_rt_id,
+                                random_project_id.clone(),
+                                cx,
                             )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .child(auto_button)
-                                    .child(random_button),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w(px(240.0))
-                            .flex_wrap()
-                            .gap_1()
-                            .children(logo_buttons),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(upload_button)
-                    .when_some(clear_button, |this, button| this.child(button)),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(locale::text("Color", "颜色", "顏色")),
-                    )
-                    .child(h_flex().gap_1().children(color_buttons)),
-            );
+                        });
+                    });
+
+            v_flex()
+                .w(px(260.0))
+                .gap_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.80))
+                .bg(cx.theme().popover)
+                .p_3()
+                .shadow_lg()
+                .text_color(cx.theme().popover_foreground)
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(div().text_sm().font_semibold().child(locale::text(
+                            "Project logo",
+                            "项目图标",
+                            "專案圖示",
+                        )))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(project_name),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(locale::text("Logo", "图标", "圖示")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .child(auto_button)
+                                        .child(random_button),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w(px(240.0))
+                                .flex_wrap()
+                                .gap_1()
+                                .children(logo_buttons),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(upload_button)
+                        .when_some(clear_button, |this, button| this.child(button)),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale::text("Color", "颜色", "顏色")),
+                        )
+                        .child(h_flex().gap_1().children(color_buttons)),
+                )
+        });
 
         let popover_project_id = project_id.clone();
         let popover_rt_id = runtime_id.clone();
-        Popover::new(rt.scoped_id("sidebar-project-logo-popover", &project_id))
+        let mut popover = Popover::new(rt.scoped_id("sidebar-project-logo-popover", &project_id))
             .anchor(Anchor::TopLeft)
             .appearance(false)
-            .open(self.sidebar_project_appearance_popover_matches(&runtime_id, &project_id))
+            .open(is_open)
             .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
                 this.set_sidebar_project_appearance_popover_for_runtime(
                     Some(popover_rt_id.clone()),
@@ -93883,9 +94012,11 @@ impl VibexWorkbench {
                     cx,
                 )
             }))
-            .trigger(trigger)
-            .child(panel)
-            .into_any_element()
+            .trigger(trigger);
+        if let Some(panel) = panel {
+            popover = popover.child(panel);
+        }
+        popover.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -196964,6 +197095,70 @@ mod route_picker_tests {
         assert!(
             bots_unread_fn.contains("self.selected_sidebar_instance_tab_runtime_id()"),
             "bots_mode_tab_unread_count must scope to the selected instance tab in Tabs view"
+        );
+    }
+
+    #[test]
+    fn sidebar_drag_preview_avoids_per_pixel_notify_and_uncached_rebuilds() {
+        let source = include_str!("app.rs");
+
+        let project_preview = source
+            .split_once("    fn preview_sidebar_project_reorder(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn finish_sidebar_project_drag("))
+            .map(|(body, _)| body)
+            .expect("preview_sidebar_project_reorder should remain inspectable");
+        assert!(
+            !project_preview.contains("!next_ids.is_empty()"),
+            "project drag preview must not unconditionally notify on every mouse-move pixel"
+        );
+        assert!(project_preview.contains("if target_changed || preview_changed"));
+        assert!(project_preview.contains("if !target_changed &&"));
+
+        let session_preview = source
+            .split_once("    fn preview_sidebar_session_reorder(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn finish_sidebar_session_drag("))
+            .map(|(body, _)| body)
+            .expect("preview_sidebar_session_reorder should remain inspectable");
+        assert!(
+            !session_preview.contains("!next_ids.is_empty()"),
+            "session drag preview must not unconditionally notify on every mouse-move pixel"
+        );
+        assert!(session_preview.contains("if target_changed || preview_changed"));
+        assert!(session_preview.contains("if !target_changed &&"));
+
+        let drop_target = source
+            .split_once("    fn set_sidebar_organization_drop_target_for_runtime(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn set_sidebar_organization_root_drop_target_for_runtime(")
+            })
+            .map(|(body, _)| body)
+            .expect("set_sidebar_organization_drop_target_for_runtime should remain inspectable");
+        assert!(
+            drop_target.contains("self.sidebar_organization_state_for_runtime(&runtime_id)"),
+            "drag target validation must borrow organization state instead of deep-cloning SidebarOrganizationView"
+        );
+        assert!(!drop_target.contains("sidebar_organization_view_for_runtime("));
+
+        let scopes = source
+            .split_once("    fn sidebar_session_project_scopes(&self)")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Whether two sidebar rows may be moved together.")
+            })
+            .map(|(body, _)| body)
+            .expect("sidebar_session_project_scopes should remain inspectable");
+        assert!(
+            scopes.contains("self.sidebar_store.cached_projection(&runtime_id)"),
+            "sidebar_session_project_scopes must reuse the cached projection instead of recomputing on every drag move"
+        );
+
+        let picker = source
+            .split_once("    fn render_sidebar_project_appearance_popover(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_project("))
+            .map(|(body, _)| body)
+            .expect("render_sidebar_project_appearance_popover should remain inspectable");
+        assert!(
+            picker.contains("let panel = is_open.then(|| {"),
+            "closed project logo popovers must skip building the 24-button logo picker subtree"
         );
     }
 }

@@ -24,11 +24,12 @@ use tokio::task::JoinHandle;
 use vibex_core::{
     AgentAuthContextId, AgentSessionState, FetchTimelineRequest, GroupPresentationCommand,
     GroupPresentationReply, HumanAgentMessageRequest, MessageAttachment, MessageProvenance,
-    ProjectRecord, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, RequestId,
-    SendAgentMessageRequest, SessionGroupId, SessionRuntimeSelection, SteerAgentMessageRequest,
-    SteerMessageOutcome, TimelinePayload, UserMessageDelivery, VibexError, VibexResult,
-    VibexSessionId, VibexUsePresentationCapability, VibexUseUnavailableReason, WorkspaceRecord,
-    latest_timeline_turn_ended_normally, unix_timestamp_ms,
+    ProjectRecord, RemoteSidebarItemKind, RemoteSidebarOrganizationMutation,
+    RemoteSidebarOrganizationSnapshot, RequestId, SendAgentMessageRequest, SessionGroupId,
+    SessionRuntimeSelection, SteerAgentMessageRequest, SteerMessageOutcome, TimelinePayload,
+    UserMessageDelivery, VibexError, VibexResult, VibexSessionId, VibexUsePresentationCapability,
+    VibexUseUnavailableReason, WorkspaceRecord, latest_timeline_turn_ended_normally,
+    unix_timestamp_ms,
 };
 use vibex_desktop_model::{
     ComposerQueueEntry, SidebarMutationOutcome, SidebarOrganizationView, UiStateStore,
@@ -168,6 +169,17 @@ enum HeadlessQueueAction {
     SendNow { session_id: String, message_id: u64 },
 }
 
+fn build_headless_sidebar_view(
+    state: &vibex_desktop_model::DesktopUiStateV1,
+    workspaces: &[(ProjectRecord, WorkspaceRecord)],
+    queue_state: &mut HeadlessQueueState,
+) -> SidebarOrganizationView {
+    let mut view = SidebarOrganizationView::from_desktop_ui_state(state);
+    complete_workspace_order(&mut view, workspaces);
+    queue_state.sync_from_loaded(state, &mut view);
+    view
+}
+
 fn load_headless_sidebar_view(
     store: &UiStateStore,
     workspaces: &[(ProjectRecord, WorkspaceRecord)],
@@ -177,10 +189,46 @@ fn load_headless_sidebar_view(
     SidebarOrganizationView,
 )> {
     let loaded = store.load_read_only().map_err(sidebar_state_error)?;
-    let mut view = SidebarOrganizationView::from_desktop_ui_state(&loaded.state);
-    complete_workspace_order(&mut view, workspaces);
-    queue_state.sync_from_loaded(&loaded.state, &mut view);
+    let view = build_headless_sidebar_view(&loaded.state, workspaces, queue_state);
     Ok((loaded.state, view))
+}
+
+fn headless_mutation_requires_session_list(mutation: &RemoteSidebarOrganizationMutation) -> bool {
+    match mutation {
+        RemoteSidebarOrganizationMutation::SetFolderCollapsed { .. }
+        | RemoteSidebarOrganizationMutation::ArchiveFolder { .. }
+        | RemoteSidebarOrganizationMutation::SetProjectCollapsed { .. }
+        | RemoteSidebarOrganizationMutation::SetWorkspaceCollapsed { .. }
+        | RemoteSidebarOrganizationMutation::MoveWorkspaces { .. }
+        | RemoteSidebarOrganizationMutation::SetGroupCollapsed { .. }
+        | RemoteSidebarOrganizationMutation::ArchiveGroup { .. }
+        | RemoteSidebarOrganizationMutation::SetScheduledSend { .. }
+        | RemoteSidebarOrganizationMutation::SetQueuedSend { .. }
+        | RemoteSidebarOrganizationMutation::RemoveQueuedSend { .. }
+        | RemoteSidebarOrganizationMutation::SetQueuePaused { .. }
+        | RemoteSidebarOrganizationMutation::SetQueueManual { .. }
+        | RemoteSidebarOrganizationMutation::EnqueueQueuedSend { .. }
+        | RemoteSidebarOrganizationMutation::EnqueueScheduledSend { .. }
+        | RemoteSidebarOrganizationMutation::MoveQueuedSend { .. }
+        | RemoteSidebarOrganizationMutation::SendQueuedSendNow { .. }
+        | RemoteSidebarOrganizationMutation::SetSessionsUnread { .. } => false,
+        RemoteSidebarOrganizationMutation::MoveItems {
+            items,
+            anchor,
+            project_id: None,
+            ..
+        } if !items.is_empty()
+            && items
+                .iter()
+                .all(|item| item.kind == RemoteSidebarItemKind::Project)
+            && anchor
+                .as_ref()
+                .is_none_or(|anchor| anchor.kind == RemoteSidebarItemKind::Project) =>
+        {
+            false
+        }
+        _ => true,
+    }
 }
 
 const MAX_QUEUED_INLINE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -449,24 +497,10 @@ async fn apply_headless_sidebar_mutation(
             "the sidebar changed since this client rendered it",
         ));
     }
-    let sessions = match &mutation {
-        RemoteSidebarOrganizationMutation::SetFolderCollapsed { .. }
-        | RemoteSidebarOrganizationMutation::ArchiveFolder { .. }
-        | RemoteSidebarOrganizationMutation::SetProjectCollapsed { .. }
-        | RemoteSidebarOrganizationMutation::SetWorkspaceCollapsed { .. }
-        | RemoteSidebarOrganizationMutation::SetGroupCollapsed { .. }
-        | RemoteSidebarOrganizationMutation::ArchiveGroup { .. }
-        | RemoteSidebarOrganizationMutation::SetScheduledSend { .. }
-        | RemoteSidebarOrganizationMutation::SetQueuedSend { .. }
-        | RemoteSidebarOrganizationMutation::RemoveQueuedSend { .. }
-        | RemoteSidebarOrganizationMutation::SetQueuePaused { .. }
-        | RemoteSidebarOrganizationMutation::SetQueueManual { .. }
-        | RemoteSidebarOrganizationMutation::EnqueueQueuedSend { .. }
-        | RemoteSidebarOrganizationMutation::EnqueueScheduledSend { .. }
-        | RemoteSidebarOrganizationMutation::MoveQueuedSend { .. }
-        | RemoteSidebarOrganizationMutation::SendQueuedSendNow { .. }
-        | RemoteSidebarOrganizationMutation::SetSessionsUnread { .. } => Vec::new(),
-        _ => agent.list_sessions(false).await?,
+    let sessions = if headless_mutation_requires_session_list(&mutation) {
+        agent.list_sessions(false).await?
+    } else {
+        Vec::new()
     };
     if matches!(
         mutation,
@@ -703,7 +737,7 @@ async fn apply_headless_sidebar_mutation(
         }
     }
     let _ = gateway.publish_sidebar_invalidation();
-    let (_, refreshed) = load_headless_sidebar_view(&store, &workspaces, queue_state)?;
+    let refreshed = build_headless_sidebar_view(&state, &workspaces, queue_state);
     Ok((refreshed.to_remote(), follow_up))
 }
 
@@ -2666,5 +2700,44 @@ mod materialization_tests {
         );
 
         runtime.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn headless_mutation_skips_session_list_for_project_and_workspace_reorders() {
+        let project_move = RemoteSidebarOrganizationMutation::MoveItems {
+            items: vec![vibex_core::RemoteSidebarItemRef {
+                kind: RemoteSidebarItemKind::Project,
+                id: "proj-b".to_string(),
+            }],
+            anchor: Some(vibex_core::RemoteSidebarItemRef {
+                kind: RemoteSidebarItemKind::Project,
+                id: "proj-a".to_string(),
+            }),
+            position: vibex_core::RemoteSidebarDropPosition::Before,
+            project_id: None,
+        };
+        assert!(!headless_mutation_requires_session_list(&project_move));
+
+        let workspace_move = RemoteSidebarOrganizationMutation::MoveWorkspaces {
+            project_id: "proj-a".to_string(),
+            workspace_ids: vec!["ws-b".to_string()],
+            anchor_workspace_id: Some("ws-a".to_string()),
+            position: vibex_core::RemoteSidebarDropPosition::Before,
+        };
+        assert!(!headless_mutation_requires_session_list(&workspace_move));
+
+        let session_move = RemoteSidebarOrganizationMutation::MoveItems {
+            items: vec![vibex_core::RemoteSidebarItemRef {
+                kind: RemoteSidebarItemKind::Session,
+                id: "sess-b".to_string(),
+            }],
+            anchor: Some(vibex_core::RemoteSidebarItemRef {
+                kind: RemoteSidebarItemKind::Session,
+                id: "sess-a".to_string(),
+            }),
+            position: vibex_core::RemoteSidebarDropPosition::Before,
+            project_id: None,
+        };
+        assert!(headless_mutation_requires_session_list(&session_move));
     }
 }
