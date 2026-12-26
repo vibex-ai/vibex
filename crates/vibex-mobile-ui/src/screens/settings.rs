@@ -3664,100 +3664,31 @@ fn phone_checklist_row(
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn reset_policy_dialog(host: SettingsHost, open: Signal<bool>) -> impl IntoElement {
     let on_reset = host.phone_control.map(|pc| pc.on_reset_app_policies);
-    view().child(when(move || open.get(), {
-        let on_reset = on_reset.clone();
-        move || {
-            let on_reset = on_reset.clone();
-            view()
-                .absolute()
-                .inset(px(0.0))
-                .z_index(40)
-                .bg(nsh_core::color::black().opacity(0.55))
-                .p(px(24.0))
-                .items_center()
-                .justify_center()
-                .on_press(|| {})
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(360.0))
-                        .rounded(px(24.0))
-                        .shadow_lg()
-                        .bg(theme::block_surface)
-                        .p(px(23.0))
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(
-                            text(copy::text(
-                                "Restore default app policies?",
-                                "恢复默认应用策略？",
-                                "恢復預設應用策略？",
-                            ))
-                            .text_size(px(theme::font_heading()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::foreground),
-                        )
-                        .child(
-                            text(copy::text(
-                                "Custom rules will be cleared. Financial, password-manager, authenticator, and installer apps return to Block.",
-                                "所有自定义规则将被清除，金融、密码管理、验证器与安装器类应用恢复为默认禁止。",
-                                "所有自訂規則將被清除，金融、密碼管理、驗證器與安裝器類應用恢復為預設禁止。",
-                            ))
-                            .text_size(px(theme::font_detail()))
-                            .line_height(theme::line_height_for(theme::font_detail()))
-                            .text_color(theme::text_secondary),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap(px(10.0))
-                                .pt(px(10.0))
-                                .child(
-                                    button()
-                                        .flex_1()
-                                        .h(px(44.0))
-                                        .rounded(px(14.0))
-                                        .bg(theme::block_inset)
-                                        .items_center()
-                                        .justify_center()
-                                        .active(|style| style.opacity(0.75))
-                                        .on_press(move || open.set(false))
-                                        .child(
-                                            text(copy::text("Cancel", "取消", "取消"))
-                                                .text_size(px(theme::font_detail()))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::foreground),
-                                        ),
-                                )
-                                .child(
-                                    button()
-                                        .flex_1()
-                                        .h(px(44.0))
-                                        .rounded(px(14.0))
-                                        .bg(theme::accent_red().opacity(0.15))
-                                        .items_center()
-                                        .justify_center()
-                                        .active(|style| style.opacity(0.75))
-                                        .on_press({
-                                            let on_reset = on_reset.clone();
-                                            move || {
-                                                if let Some(reset) = on_reset.as_ref() {
-                                                    reset();
-                                                }
-                                                open.set(false);
-                                            }
-                                        })
-                                        .child(
-                                            text(copy::text("Restore", "恢复默认", "恢復預設"))
-                                                .text_size(px(theme::font_detail()))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::accent_red),
-                                        ),
-                                ),
-                        ),
-                )
-        }
-    }))
+    confirm_dialog(
+        open,
+        "settings-reset-policy-dialog-backdrop",
+        "settings-reset-policy-dialog",
+        || {
+            copy::text(
+                "Restore default app policies?",
+                "恢复默认应用策略？",
+                "恢復預設應用策略？",
+            )
+        },
+        || {
+            copy::text(
+                "Custom rules will be cleared. Financial, password-manager, authenticator, and installer apps return to Block.",
+                "所有自定义规则将被清除，金融、密码管理、验证器与安装器类应用恢复为默认禁止。",
+                "所有自訂規則將被清除，金融、密碼管理、驗證器與安裝器類應用恢復為預設禁止。",
+            )
+        },
+        || copy::text("Restore", "恢复默认", "恢復預設"),
+        Rc::new(move || {
+            if let Some(reset) = on_reset.as_ref() {
+                reset();
+            }
+        }),
+    )
 }
 
 fn about_page(host: SettingsHost) -> impl IntoElement {
@@ -4050,22 +3981,61 @@ fn danger_card(confirm_clear: Signal<bool>) -> impl IntoElement {
 
 /// The confirmation for the one destructive action on the page.
 fn clear_dialog(host: SettingsHost, open: Signal<bool>) -> impl IntoElement {
-    let on_clear = host.on_clear_runtimes.clone();
-    view().child(when(move || open.get(), {
-        let on_clear = on_clear.clone();
+    confirm_dialog(
+        open,
+        "settings-clear-dialog-backdrop",
+        "settings-clear-dialog",
+        || {
+            copy::text(
+                "Remove all saved runtimes?",
+                "移除所有已保存的运行时？",
+                "移除所有已儲存的執行環境？",
+            )
+        },
+        || {
+            copy::text(
+                "Every credential leaves this phone; pair again to reconnect.",
+                "所有凭据都会从这台手机上删除，需要重新配对才能连接。",
+                "所有憑證都會從這台手機上刪除，需要重新配對才能連線。",
+            )
+        },
+        || copy::text("Remove", "移除", "移除"),
+        host.on_clear_runtimes,
+    )
+}
+
+/// Centered destructive confirmation overlay mounted directly as a region child
+/// of the settings shell so `.absolute().inset(0)` covers the full shell rather
+/// than collapsing to a zero-height wrapper view at the bottom of the column.
+fn confirm_dialog(
+    open: Signal<bool>,
+    backdrop_test_id: &'static str,
+    card_test_id: &'static str,
+    title: fn() -> &'static str,
+    message: fn() -> &'static str,
+    confirm_label: fn() -> &'static str,
+    on_confirm: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    when(
+        move || open.get(),
         move || {
-            let on_clear = on_clear.clone();
+            let on_confirm = on_confirm.clone();
             view()
+                .test_id(backdrop_test_id)
                 .absolute()
                 .inset(px(0.0))
                 .z_index(40)
                 .bg(nsh_core::color::black().opacity(0.55))
-                .p(px(24.0))
+                .pl_safe_area_plus(px(24.0))
+                .pr_safe_area_plus(px(24.0))
+                .pt_safe_area_plus(px(24.0))
+                .pb_safe_area_plus(px(24.0))
                 .items_center()
                 .justify_center()
                 .on_press(|| {})
                 .child(
                     view()
+                        .test_id(card_test_id)
                         .w_full()
                         .max_w(px(360.0))
                         .rounded(px(24.0))
@@ -4075,24 +4045,16 @@ fn clear_dialog(host: SettingsHost, open: Signal<bool>) -> impl IntoElement {
                         .flex_col()
                         .gap(px(12.0))
                         .child(
-                            text(copy::text(
-                                "Remove all saved runtimes?",
-                                "移除所有已保存的运行时？",
-                                "移除所有已儲存的執行環境？",
-                            ))
-                            .text_size(px(theme::font_heading()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::foreground),
+                            text(title)
+                                .text_size(px(theme::font_heading()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground),
                         )
                         .child(
-                            text(copy::text(
-                                "Every credential leaves this phone; pair again to reconnect.",
-                                "所有凭据都会从这台手机上删除，需要重新配对才能连接。",
-                                "所有憑證都會從這台手機上刪除，需要重新配對才能連線。",
-                            ))
-                            .text_size(px(theme::font_detail()))
-                            .line_height(theme::line_height_for(theme::font_detail()))
-                            .text_color(theme::text_secondary),
+                            text(message)
+                                .text_size(px(theme::font_detail()))
+                                .line_height(theme::line_height_for(theme::font_detail()))
+                                .text_color(theme::text_secondary),
                         )
                         .child(
                             view()
@@ -4110,7 +4072,7 @@ fn clear_dialog(host: SettingsHost, open: Signal<bool>) -> impl IntoElement {
                                         .active(|style| style.opacity(0.75))
                                         .on_press(move || open.set(false))
                                         .child(
-                                            text(copy::text("Cancel", "取消", "取消"))
+                                            text(|| copy::text("Cancel", "取消", "取消"))
                                                 .text_size(px(theme::font_detail()))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme::foreground),
@@ -4126,14 +4088,14 @@ fn clear_dialog(host: SettingsHost, open: Signal<bool>) -> impl IntoElement {
                                         .justify_center()
                                         .active(|style| style.opacity(0.75))
                                         .on_press({
-                                            let on_clear = on_clear.clone();
+                                            let on_confirm = on_confirm.clone();
                                             move || {
-                                                on_clear();
+                                                on_confirm();
                                                 open.set(false);
                                             }
                                         })
                                         .child(
-                                            text(copy::text("Remove", "移除", "移除"))
+                                            text(confirm_label)
                                                 .text_size(px(theme::font_detail()))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme::accent_red),
@@ -4141,8 +4103,8 @@ fn clear_dialog(host: SettingsHost, open: Signal<bool>) -> impl IntoElement {
                                 ),
                         ),
                 )
-        }
-    }))
+        },
+    )
 }
 
 fn plain_card(rows: Vec<AnyElement>) -> impl IntoElement {
@@ -4865,6 +4827,213 @@ mod tablet_tests {
                 .unwrap()
                 .is_none(),
             "phone viewport must keep full-screen stack navigation"
+        );
+    }
+
+    fn assert_dialog_centered(
+        app: &mut Headless,
+        backdrop_id: &str,
+        card_id: &str,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        let backdrop_query = format!("id:{backdrop_id}");
+        let card_query = format!("id:{card_id}");
+        app.wait_for(&backdrop_query).unwrap();
+        app.wait_for(&card_query).unwrap();
+
+        let backdrop = app
+            .screen()
+            .layout(&backdrop_query)
+            .unwrap()
+            .expect("dialog backdrop layout")
+            .bounds;
+        assert!(
+            backdrop.origin.x.0.abs() <= 1.0 && backdrop.origin.y.0.abs() <= 1.0,
+            "expected backdrop at viewport origin, got {backdrop:?}"
+        );
+        assert!(
+            (backdrop.size.width.0 - viewport_w).abs() <= 1.0
+                && (backdrop.size.height.0 - viewport_h).abs() <= 1.0,
+            "expected backdrop to cover viewport {viewport_w}x{viewport_h}, got {backdrop:?}"
+        );
+
+        let card = app
+            .screen()
+            .layout(&card_query)
+            .unwrap()
+            .expect("dialog card layout")
+            .bounds;
+        assert!(
+            card.origin.x.0 >= 16.0
+                && card.origin.y.0 >= 16.0
+                && card.origin.x.0 + card.size.width.0 <= viewport_w - 16.0
+                && card.origin.y.0 + card.size.height.0 <= viewport_h - 16.0,
+            "expected dialog card inside viewport {viewport_w}x{viewport_h}, got {card:?}"
+        );
+        let center_x = card.origin.x.0 + card.size.width.0 * 0.5;
+        let center_y = card.origin.y.0 + card.size.height.0 * 0.5;
+        assert!(
+            (center_x - viewport_w * 0.5).abs() <= 2.0
+                && (center_y - viewport_h * 0.5).abs() <= 2.0,
+            "expected dialog card centered at ({}, {}), got center ({center_x}, {center_y}) for {card:?}",
+            viewport_w * 0.5,
+            viewport_h * 0.5,
+        );
+    }
+
+    #[component]
+    fn ClearDialogHarness() -> impl IntoElement {
+        let open = signal(true);
+        let page = signal(SettingsPage::Root);
+        let cleared = signal(0u32);
+        let mut host = test_settings_host(open, page);
+        host.saved = signal(vec![crate::screens::pairing::SavedRuntime {
+            id: "rt-1".to_owned(),
+            name: "Studio Mac".to_owned(),
+            status: crate::screens::pairing::RuntimeStatus::Reachable,
+            kind: crate::screens::pairing::RuntimeKind::Desktop,
+            address: "https://studio.local:8443".to_owned(),
+            server_id: "srv-1".to_owned(),
+            routes: Vec::new(),
+        }]);
+        host.on_clear_runtimes = Rc::new(move || cleared.update(|n| *n += 1));
+        view()
+            .size_full()
+            .child(settings(host))
+            .child(text(move || format!("cleared={}", cleared.get())))
+    }
+
+    #[test]
+    fn clear_dialog_centers_over_full_viewport_on_phone_and_tablet() {
+        let mut phone = EngineConfig::new(Root::of::<ClearDialogHarness>());
+        phone.viewport = Size::new(px(390.0), px(844.0));
+        let mut phone_app = Headless::start(phone).unwrap();
+        phone_app.wait_for("text:Remove saved runtimes").unwrap();
+        phone_app.press("text:Remove saved runtimes").unwrap();
+        assert_dialog_centered(
+            &mut phone_app,
+            "settings-clear-dialog-backdrop",
+            "settings-clear-dialog",
+            390.0,
+            844.0,
+        );
+        phone_app.press("text:Cancel").unwrap();
+        phone_app
+            .wait_for_gone(
+                "id:settings-clear-dialog",
+                std::time::Duration::from_secs(2),
+            )
+            .unwrap();
+        phone_app.wait_for("cleared=0").unwrap();
+
+        phone_app.press("text:Remove saved runtimes").unwrap();
+        phone_app.wait_for("id:settings-clear-dialog").unwrap();
+        phone_app.press("text:Remove").unwrap();
+        phone_app.wait_for("cleared=1").unwrap();
+
+        let mut wide = EngineConfig::new(Root::of::<ClearDialogHarness>());
+        wide.viewport = Size::new(px(1194.0), px(834.0));
+        let mut wide_app = Headless::start(wide).unwrap();
+        wide_app.wait_for("text:Clear saved runtimes").unwrap();
+        wide_app.press("text:Clear saved runtimes").unwrap();
+        assert_dialog_centered(
+            &mut wide_app,
+            "settings-clear-dialog-backdrop",
+            "settings-clear-dialog",
+            1194.0,
+            834.0,
+        );
+        wide_app.press("text:Cancel").unwrap();
+        wide_app
+            .wait_for_gone(
+                "id:settings-clear-dialog",
+                std::time::Duration::from_secs(2),
+            )
+            .unwrap();
+        // Cancelling the dialog must keep the parent tablet Settings modal open.
+        wide_app.wait_for("id:settings-tablet-modal").unwrap();
+    }
+
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    #[component]
+    fn ResetPolicyDialogHarness() -> impl IntoElement {
+        let open = signal(true);
+        let page = signal(SettingsPage::PhoneAppPolicy);
+        let resets = signal(0u32);
+        let noop: Rc<dyn Fn()> = Rc::new(|| {});
+        let noop_bool: Rc<dyn Fn(bool)> = Rc::new(|_| {});
+        let noop_pair: AppAccessModeHandler = Rc::new(|_, _| {});
+        let mut host = test_settings_host(open, page);
+        host.phone_control = Some(PhoneControlSettingsHost {
+            state: signal(PhoneControlUiState {
+                api_level: 34,
+                api_supported: true,
+                app_policies: vec![PhoneAppPolicyEntry {
+                    package_name: "com.example.demo".to_owned(),
+                    label: "Demo App".to_owned(),
+                    access_mode: "allowed".to_owned(),
+                    is_default_blocked: false,
+                    is_overridden: true,
+                    locked: false,
+                    reason: None,
+                }],
+                ..Default::default()
+            }),
+            on_set_enabled: noop_bool.clone(),
+            on_set_auto_mute: noop_bool,
+            on_wireless_adb_action: noop.clone(),
+            on_wireless_adb_repair: noop.clone(),
+            on_enable_local_adb_tcp: noop.clone(),
+            on_request_shizuku: noop.clone(),
+            on_open_overlay_settings: noop.clone(),
+            on_open_a11y_settings: noop.clone(),
+            on_open_battery_settings: noop.clone(),
+            on_open_app_keepalive_settings: noop.clone(),
+            on_toggle_self_test: noop.clone(),
+            on_stop_ai: noop.clone(),
+            on_open_overlay: noop.clone(),
+            on_refresh: noop.clone(),
+            on_open_app_policy: noop,
+            on_set_app_access_mode: noop_pair.clone(),
+            on_reset_app_policies: Rc::new(move || resets.update(|n| *n += 1)),
+            on_capsule_action: noop_pair,
+        });
+        view()
+            .size_full()
+            .child(settings(host))
+            .child(text(move || format!("resets={}", resets.get())))
+    }
+
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    #[test]
+    fn reset_policy_dialog_centers_over_full_viewport_on_phone_and_tablet() {
+        let mut phone = EngineConfig::new(Root::of::<ResetPolicyDialogHarness>());
+        phone.viewport = Size::new(px(390.0), px(844.0));
+        let mut phone_app = Headless::start(phone).unwrap();
+        phone_app.wait_for("text:Restore defaults").unwrap();
+        phone_app.press("text:Restore defaults").unwrap();
+        assert_dialog_centered(
+            &mut phone_app,
+            "settings-reset-policy-dialog-backdrop",
+            "settings-reset-policy-dialog",
+            390.0,
+            844.0,
+        );
+        phone_app.press("text:Restore").unwrap();
+        phone_app.wait_for("resets=1").unwrap();
+
+        let mut wide = EngineConfig::new(Root::of::<ResetPolicyDialogHarness>());
+        wide.viewport = Size::new(px(1194.0), px(834.0));
+        let mut wide_app = Headless::start(wide).unwrap();
+        wide_app.wait_for("text:Restore defaults").unwrap();
+        wide_app.press("text:Restore defaults").unwrap();
+        assert_dialog_centered(
+            &mut wide_app,
+            "settings-reset-policy-dialog-backdrop",
+            "settings-reset-policy-dialog",
+            1194.0,
+            834.0,
         );
     }
 }
