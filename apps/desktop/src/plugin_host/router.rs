@@ -20,11 +20,12 @@ use nsh_engine::{HostCall, HostChannel, OpenUrlRequest};
 use serde_json::{Map, Value, json};
 use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
-    AgentUsageStatisticsRequest, FileReadRequest, FileTreeRequest, FileWriteRequest,
-    GitCommitRequest, GitDiffRequest, GitHistoryRequest, GitStageRequest, HelperCompletionRequest,
-    HelperTarget, PluginDetailRequest, PluginId, PluginKvDeleteRequest, PluginKvGetRequest,
-    PluginKvListRequest, PluginKvSetRequest, PluginManifest, PluginOAuthStatus,
-    PluginProxyHttpRequest, PluginSlotKind, WorkspaceId, is_valid_plugin_public_https_url,
+    AgentUsageStatisticsRequest, ChangeRequestListQuery, FileReadRequest, FileTreeRequest,
+    FileWriteRequest, GitCommitRequest, GitDiffRequest, GitHistoryRequest, GitStageRequest,
+    HelperCompletionRequest, HelperTarget, IssueListQuery, PluginCallOwnMcpToolRequest,
+    PluginDetailRequest, PluginId, PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest,
+    PluginKvSetRequest, PluginManifest, PluginOAuthStatus, PluginProxyHttpRequest, PluginSlotKind,
+    WorkspaceId, is_valid_plugin_public_https_url,
 };
 
 use super::agent_tools::PendingAgentToolCalls;
@@ -210,6 +211,24 @@ pub enum PluginUiHostAction {
         title: String,
         message: String,
         level: String,
+    },
+    ConfirmDialog {
+        plugin_id: PluginId,
+        plugin_name: String,
+        title: String,
+        message: String,
+        confirm_label: Option<String>,
+        cancel_label: Option<String>,
+        destructive: bool,
+        responder: tokio::sync::oneshot::Sender<bool>,
+    },
+    RequestSetSecret {
+        plugin_id: PluginId,
+        plugin_name: String,
+        setting_key: String,
+        setting_title: String,
+        reason: Option<String>,
+        responder: tokio::sync::oneshot::Sender<Result<bool, String>>,
     },
     SetStatusBadge {
         plugin_id: PluginId,
@@ -1236,6 +1255,80 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 serde_json::to_value(res).map_err(|e| e.to_string())
             });
         }
+        "vibex.git.forge.summary" => {
+            let Some(workspace_id) =
+                parse_workspace_id(call.data()).or_else(|| active_workspace_id(ctx))
+            else {
+                call.reject("validation/workspace_missing: no active workspace");
+                return;
+            };
+            let branch_override = call
+                .data()
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let limit = call
+                .data()
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| (v as u32).clamp(1, 25))
+                .unwrap_or(10);
+            spawn_backend_rpc(ctx, call, move |backend| async move {
+                let (readiness, capabilities, repo) = backend
+                    .forge()
+                    .probe_readiness(workspace_id.clone())
+                    .await
+                    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                let branch_status = backend
+                    .forge()
+                    .get_branch_status(workspace_id.clone(), branch_override)
+                    .await
+                    .ok();
+                let open_change_requests = backend
+                    .forge()
+                    .list_change_requests(ChangeRequestListQuery {
+                        workspace_id: Some(workspace_id.clone()),
+                        repo: repo.clone(),
+                        state: Some("open".to_owned()),
+                        author: None,
+                        review_requested: false,
+                        search: None,
+                        limit,
+                        cursor: None,
+                    })
+                    .await
+                    .ok()
+                    .map(|p| p.items)
+                    .unwrap_or_default();
+                let open_issues = backend
+                    .forge()
+                    .list_issues(IssueListQuery {
+                        workspace_id: Some(workspace_id),
+                        repo: repo.clone(),
+                        state: Some("open".to_owned()),
+                        author: None,
+                        assignee: None,
+                        label: None,
+                        search: None,
+                        limit,
+                        cursor: None,
+                    })
+                    .await
+                    .ok()
+                    .map(|p| p.items)
+                    .unwrap_or_default();
+                Ok(json!({
+                    "readiness": readiness,
+                    "capabilities": capabilities,
+                    "repo": repo,
+                    "branchStatus": branch_status,
+                    "openChangeRequests": open_change_requests,
+                    "openIssues": open_issues,
+                }))
+            });
+        }
 
         // -------------------------------------------------------------------
         // vibex.agent.* & vibex.bot.*
@@ -1465,6 +1558,74 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 level,
             });
             call.resolve(json!({ "ok": true }));
+        }
+        "vibex.ui.confirm" => {
+            let Some(message) = call
+                .data()
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(1_000).collect::<String>())
+            else {
+                call.reject("validation/missing_message: non-empty `message` string is required");
+                return;
+            };
+            let title = call
+                .data()
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ctx.manifest.name)
+                .chars()
+                .take(100)
+                .collect();
+            let confirm_label = call
+                .data()
+                .get("confirmLabel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(48).collect());
+            let cancel_label = call
+                .data()
+                .get("cancelLabel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(48).collect());
+            let destructive = call
+                .data()
+                .get("destructive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (Some(ui_tx), Some(handle)) = (ctx.ui_tx.clone(), ctx.tokio_handle.clone()) else {
+                // Fail closed in headless environments without a user dialog.
+                call.resolve(json!({ "confirmed": false }));
+                return;
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if ui_tx
+                .unbounded_send(PluginUiHostAction::ConfirmDialog {
+                    plugin_id: ctx.plugin_id.clone(),
+                    plugin_name: ctx.manifest.name.clone(),
+                    title,
+                    message,
+                    confirm_label,
+                    cancel_label,
+                    destructive,
+                    responder: tx,
+                })
+                .is_err()
+            {
+                call.resolve(json!({ "confirmed": false }));
+                return;
+            }
+            handle.spawn(async move {
+                let confirmed = rx.await.unwrap_or(false);
+                call.resolve(json!({ "confirmed": confirmed }));
+            });
         }
         "vibex.ui.setStatusBadge" => {
             let text = call
@@ -1802,6 +1963,81 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 Ok(json!({ "configured": configured }))
             });
         }
+        "vibex.secrets.requestSet" => {
+            let Some(setting_key) = call
+                .data()
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                call.reject("validation/missing_key: `key` string is required");
+                return;
+            };
+            let secret_prop = ctx
+                .manifest
+                .contributes
+                .settings_schema
+                .as_ref()
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object)
+                .and_then(|props| props.get(&setting_key));
+            let is_declared_secret = secret_prop
+                .and_then(|p| p.get("format"))
+                .and_then(Value::as_str)
+                == Some("secret");
+            if !is_declared_secret {
+                call.reject(format!(
+                    "permission/plugin_capability_denied: `{setting_key}` is not declared as a `format: \"secret\"` setting in vibex-plugin.json"
+                ));
+                return;
+            }
+            let setting_title = secret_prop
+                .and_then(|p| p.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&setting_key)
+                .chars()
+                .take(80)
+                .collect();
+            let reason = call
+                .data()
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(400).collect());
+            let (Some(ui_tx), Some(handle)) = (ctx.ui_tx.clone(), ctx.tokio_handle.clone()) else {
+                call.resolve(json!({ "configured": false, "cancelled": true }));
+                return;
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if ui_tx
+                .unbounded_send(PluginUiHostAction::RequestSetSecret {
+                    plugin_id: ctx.plugin_id.clone(),
+                    plugin_name: ctx.manifest.name.clone(),
+                    setting_key,
+                    setting_title,
+                    reason,
+                    responder: tx,
+                })
+                .is_err()
+            {
+                call.resolve(json!({ "configured": false, "cancelled": true }));
+                return;
+            }
+            handle.spawn(async move {
+                match rx.await {
+                    Ok(Ok(true)) => call.resolve(json!({ "configured": true, "cancelled": false })),
+                    Ok(Ok(false)) | Err(_) => {
+                        call.resolve(json!({ "configured": false, "cancelled": true }))
+                    }
+                    Ok(Err(err)) => call.reject(err),
+                }
+            });
+        }
 
         // -------------------------------------------------------------------
         // vibex.app.* (host locale & plugin's own non-secret settings)
@@ -1883,6 +2119,45 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 })
                 .collect();
             call.resolve(json!({ "tools": tools }));
+        }
+        "vibex.mcp.callOwnTool" => {
+            let Some(tool_name) = call
+                .data()
+                .get("name")
+                .or_else(|| call.data().get("toolName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                call.reject("validation/missing_tool_name: non-empty `name` string is required");
+                return;
+            };
+            let server_id = call
+                .data()
+                .get("serverId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let arguments = call
+                .data()
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let req = PluginCallOwnMcpToolRequest {
+                plugin_id: ctx.plugin_id.clone(),
+                server_id,
+                tool_name,
+                arguments,
+            };
+            spawn_backend_rpc(ctx, call, move |backend| async move {
+                backend
+                    .plugin()
+                    .call_plugin_own_mcp_tool(req)
+                    .await
+                    .map_err(|e| format!("{}: {}", e.code, e.message))
+            });
         }
 
         // -------------------------------------------------------------------

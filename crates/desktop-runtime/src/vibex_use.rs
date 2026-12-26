@@ -116,6 +116,7 @@ pub trait PluginAgentToolRuntime: Send + Sync + 'static {
 
 pub struct VibexUseService {
     db_path: PathBuf,
+    home_dir: std::sync::OnceLock<PathBuf>,
     authority: String,
     manager: Arc<AgentManager>,
     runtime_catalog: Arc<RuntimeOptionCatalogService>,
@@ -151,6 +152,7 @@ impl VibexUseService {
     ) -> Arc<Self> {
         Arc::new(Self {
             db_path: db_path.into(),
+            home_dir: std::sync::OnceLock::new(),
             authority: authority.into(),
             progress: manager.execution_progress(),
             manager,
@@ -190,6 +192,18 @@ impl VibexUseService {
 
     pub fn attach_plugin_tools(&self, runtime: Arc<dyn PluginAgentToolRuntime>) {
         let _ = self.plugin_tools.set(runtime);
+    }
+
+    pub fn set_home_dir(&self, home_dir: PathBuf) {
+        let _ = self.home_dir.set(home_dir);
+    }
+
+    fn plugin_home_dir(&self) -> PathBuf {
+        self.home_dir
+            .get()
+            .cloned()
+            .or_else(|| self.db_path.parent().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     /// Restores retained definitions into a connected client's registry. The
@@ -6866,10 +6880,23 @@ impl VibexUseToolHost for VibexUseService {
         if self.authorize_actor(actor).is_err() {
             return Vec::new();
         }
-        self.plugin_tools
-            .get()
-            .map(|rt| rt.list_exposed_tools())
-            .unwrap_or_default()
+        let read_only_run = self
+            .open()
+            .ok()
+            .and_then(|conn| Self::is_read_only_run(&conn, actor).ok())
+            .unwrap_or(false);
+        let mut defs: Vec<VibexUseToolDefinition> =
+            vibex_config_switch::plugin_authoring_tool_definitions()
+                .into_iter()
+                .filter(|def| {
+                    !read_only_run
+                        || !vibex_config_switch::is_mutating_plugin_authoring_tool(&def.name)
+                })
+                .collect();
+        if let Some(rt) = self.plugin_tools.get() {
+            defs.extend(rt.list_exposed_tools());
+        }
+        defs
     }
 
     fn call_dynamic_tool<'a>(
@@ -6880,6 +6907,12 @@ impl VibexUseToolHost for VibexUseService {
     ) -> VibexUseDynamicToolFuture<'a> {
         Box::pin(async move {
             self.authorize_actor(&actor)?;
+            if vibex_config_switch::is_plugin_authoring_tool(name) {
+                let value = self
+                    .call_plugin_authoring_tool(&actor, name, arguments)
+                    .await?;
+                return Ok(Some(value));
+            }
             let Some(rt) = self.plugin_tools.get() else {
                 return Ok(None);
             };
@@ -6909,7 +6942,134 @@ impl VibexUseToolHost for VibexUseService {
     }
 }
 
+fn canonicalize_allowing_missing_tail(path: &std::path::Path) -> VibexResult<PathBuf> {
+    if !path.is_absolute() {
+        return Err(VibexError::permission(
+            "plugin_authoring_path_denied",
+            "plugin authoring directory must be an absolute path",
+        ));
+    }
+    let mut missing_tail = Vec::new();
+    let mut cursor = path;
+    loop {
+        if cursor.exists() {
+            let mut resolved = std::fs::canonicalize(cursor).map_err(|err| {
+                VibexError::permission(
+                    "plugin_authoring_path_denied",
+                    format!("failed to resolve plugin authoring path: {err}"),
+                )
+            })?;
+            for seg in missing_tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Ok(resolved);
+        }
+        let Some(name) = cursor.file_name() else {
+            return Err(VibexError::permission(
+                "plugin_authoring_path_denied",
+                "plugin authoring path has no existing ancestor",
+            ));
+        };
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Err(VibexError::permission(
+                "plugin_authoring_path_denied",
+                "plugin authoring path has no existing ancestor",
+            ));
+        };
+        cursor = parent;
+    }
+}
+
+fn ensure_path_within_allowed_roots(
+    candidate: &std::path::Path,
+    allowed_roots: &[PathBuf],
+) -> VibexResult<()> {
+    for component in candidate.components() {
+        if matches!(component, std::path::Component::ParentDir) {
+            return Err(VibexError::permission(
+                "plugin_authoring_path_denied",
+                "plugin authoring path must not contain `..` traversal segments",
+            ));
+        }
+    }
+    let resolved_candidate = canonicalize_allowing_missing_tail(candidate)?;
+    for root in allowed_roots {
+        if let Ok(resolved_root) = canonicalize_allowing_missing_tail(root)
+            && resolved_candidate.starts_with(&resolved_root)
+        {
+            return Ok(());
+        }
+    }
+    Err(VibexError::permission(
+        "plugin_authoring_path_denied",
+        "plugin authoring path must reside inside the active workspace or `<vibex_home>/plugins/dev`",
+    ))
+}
+
 impl VibexUseService {
+    async fn call_plugin_authoring_tool(
+        &self,
+        actor: &VibexUseActor,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let conn = self.open()?;
+        if vibex_config_switch::is_mutating_plugin_authoring_tool(tool_name)
+            && Self::is_read_only_run(&conn, actor)?
+        {
+            return Err(VibexError::capability(
+                use_codes::CAPABILITY_UNAVAILABLE,
+                format!("read-only Look Around run cannot invoke `{tool_name}`"),
+            ));
+        }
+        let session = SessionRepository::get(&conn, &actor.session_id)?.ok_or_else(|| {
+            VibexError::new(
+                ErrorCategory::Permission,
+                use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                "session not found",
+            )
+        })?;
+        let home_dir = self.plugin_home_dir();
+        let allowed_roots = [
+            PathBuf::from(&session.workspace_root),
+            home_dir.join("plugins").join("dev"),
+        ];
+
+        // Confine any caller-supplied directory path to either the session's
+        // workspace or `<vibex_home>/plugins/dev` so Agents cannot probe
+        // unrelated host directories.
+        let path_key = match tool_name {
+            "plugin_scaffold" => Some("targetParentDir"),
+            "plugin_check" | "plugin_preview_load" | "plugin_publish" => Some("directory"),
+            _ => None,
+        };
+        if let Some(key) = path_key
+            && let Some(raw_dir) = arguments
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            ensure_path_within_allowed_roots(std::path::Path::new(raw_dir), &allowed_roots)?;
+        }
+
+        let db_path = self.db_path.clone();
+        let tool_name_owned = tool_name.to_owned();
+        let session_id = actor.session_id.as_str().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let svc = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
+            svc.execute_authoring_tool_for_session(&tool_name_owned, arguments, Some(&session_id))
+        })
+        .await
+        .map_err(|err| {
+            VibexError::storage(
+                "plugin_authoring_task_failed",
+                format!("plugin authoring task failed: {err}"),
+            )
+        })?
+    }
+
     fn compute_runtime(&self) -> VibexResult<Arc<crate::ComputeRuntime>> {
         self.compute.get().cloned().ok_or_else(|| {
             VibexError::capability(

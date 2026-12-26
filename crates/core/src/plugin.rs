@@ -823,6 +823,8 @@ pub struct PluginCapabilities {
     #[serde(default)]
     pub git: Vec<String>,
     #[serde(default)]
+    pub forge: Vec<String>,
+    #[serde(default)]
     pub agent: Vec<String>,
     #[serde(default)]
     pub theme: Vec<String>,
@@ -850,6 +852,9 @@ impl PluginCapabilities {
         }
         for scope in &self.git {
             keys.insert(format!("git.{}", scope.trim().to_ascii_lowercase()));
+        }
+        for scope in &self.forge {
+            keys.insert(format!("forge.{}", scope.trim().to_ascii_lowercase()));
         }
         for scope in &self.agent {
             keys.insert(format!("agent.{}", scope.trim().to_ascii_lowercase()));
@@ -2460,6 +2465,19 @@ pub struct PluginKvListResponse {
     pub keys: Vec<String>,
 }
 
+/// Authority-executed MCP `tools/call` invocation scoped strictly to one of a
+/// plugin's own declared `contributes.mcpServers` entries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCallOwnMcpToolRequest {
+    pub plugin_id: PluginId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    pub tool_name: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
 /// Typed Remote v2 plugin operations routed over `RemoteAgentRequest::PluginRpc`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -2611,6 +2629,9 @@ pub enum RemotePluginAction {
     },
     TouchLastUsed {
         plugin_id: PluginId,
+    },
+    CallOwnMcpTool {
+        request: PluginCallOwnMcpToolRequest,
     },
 }
 
@@ -2977,6 +2998,25 @@ mod tests {
             }
             .is_mutation()
         );
-        assert!(RemotePluginAction::TouchLastUsed { plugin_id: pid }.is_mutation());
+        assert!(
+            RemotePluginAction::TouchLastUsed {
+                plugin_id: pid.clone(),
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemotePluginAction::CallOwnMcpTool {
+                request: PluginCallOwnMcpToolRequest {
+                    plugin_id: pid,
+                    server_id: Some("runner".to_owned()),
+                    tool_name: "ping".to_owned(),
+                    arguments: serde_json::json!({}),
+                },
+            }
+            .is_mutation()
+        );
+        let mut caps = PluginCapabilities::default();
+        caps.forge.push("read".to_owned());
+        assert!(caps.canonical_keys().contains("forge.read"));
     }
 }

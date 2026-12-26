@@ -15349,6 +15349,13 @@ impl vibex_backend::PluginBackend for WebRemoteBackend {
     fn touch_plugin_last_used(&self, plugin_id: vibex_core::PluginId) -> BackendFuture<'_, bool> {
         self.plugin_rpc(vibex_core::RemotePluginAction::TouchLastUsed { plugin_id })
     }
+
+    fn call_plugin_own_mcp_tool(
+        &self,
+        request: vibex_core::PluginCallOwnMcpToolRequest,
+    ) -> BackendFuture<'_, serde_json::Value> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::CallOwnMcpTool { request })
+    }
 }
 
 #[cfg(test)]

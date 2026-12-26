@@ -1605,6 +1605,18 @@ pub fn build_deterministic_vbxpkg(
         0,
     )?;
 
+    let mut checksums_manifest = String::new();
+    for (rel_path, bytes) in &files {
+        let mut file_hasher = Sha256::new();
+        file_hasher.update(bytes);
+        let file_digest = file_hasher.finalize();
+        use std::fmt::Write as _;
+        for b in file_digest {
+            let _ = write!(&mut checksums_manifest, "{b:02x}");
+        }
+        let _ = writeln!(&mut checksums_manifest, "  {rel_path}");
+    }
+
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
@@ -1625,6 +1637,19 @@ pub fn build_deterministic_vbxpkg(
                 )
             })?;
         }
+        zip.start_file("CHECKSUMS.sha256", options).map_err(|err| {
+            VibexError::storage(
+                "plugin_pack_failed",
+                format!("failed to start ZIP entry `CHECKSUMS.sha256`: {err}"),
+            )
+        })?;
+        zip.write_all(checksums_manifest.as_bytes())
+            .map_err(|err| {
+                VibexError::storage(
+                    "plugin_pack_failed",
+                    format!("failed to write ZIP entry `CHECKSUMS.sha256`: {err}"),
+                )
+            })?;
         zip.finish().map_err(|err| {
             VibexError::storage(
                 "plugin_pack_failed",
@@ -1686,7 +1711,8 @@ fn collect_publishable_files(
         if matches!(
             name_str.as_ref(),
             ".git" | "node_modules" | "target" | ".DS_Store"
-        ) {
+        ) || (depth == 0 && name_str.as_ref() == "CHECKSUMS.sha256")
+        {
             continue;
         }
         let meta = fs::symlink_metadata(&path)
@@ -1707,7 +1733,7 @@ fn collect_publishable_files(
                 depth + 1,
             )?;
         } else if meta.is_file() {
-            if out.len() >= PLUGIN_MAX_FILES {
+            if out.len() >= PLUGIN_MAX_FILES.saturating_sub(1) {
                 return Err(VibexError::validation(
                     "plugin_archive_unsafe",
                     format!("plugin exceeds maximum file count ({PLUGIN_MAX_FILES})"),

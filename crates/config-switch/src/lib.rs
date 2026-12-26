@@ -100,7 +100,8 @@ pub use plugin::{
 pub use plugin_authoring::{
     BUILTIN_PLUGIN_DEV_SKILL_ID, BUILTIN_PLUGIN_DEV_SKILL_MARKDOWN, ExposedPluginAgentTool,
     PluginPublishDraftPreview, PluginScaffoldRequest, PluginScaffoldResult, PluginStarterTemplate,
-    canonical_plugin_tool_name, validate_agent_tool_arguments,
+    canonical_plugin_tool_name, is_mutating_plugin_authoring_tool, is_plugin_authoring_tool,
+    plugin_authoring_tool_definitions, validate_agent_tool_arguments,
 };
 pub use plugin_market::{PluginAdvisoryPollResult, PluginAutoUpdatePollResult};
 pub use plugin_publish::{

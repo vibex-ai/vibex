@@ -117,6 +117,7 @@ impl PluginChangeHint {
             | RemotePluginAction::KvDelete { .. }
             | RemotePluginAction::KvList { .. }
             | RemotePluginAction::TouchLastUsed { .. }
+            | RemotePluginAction::CallOwnMcpTool { .. }
             | RemotePluginAction::GetPublisherAccount
             | RemotePluginAction::StartPublisherDeviceAuth
             | RemotePluginAction::PollPublisherDeviceAuth { .. }
@@ -346,6 +347,7 @@ fn dispatch_sync(service: &PluginConfigService, action: RemotePluginAction) -> V
         RemotePluginAction::TouchLastUsed { plugin_id } => {
             to_json(service.touch_plugin_last_used_throttled(&plugin_id)?)
         }
+        RemotePluginAction::CallOwnMcpTool { request } => service.call_plugin_own_mcp_tool(request),
     }
 }
 

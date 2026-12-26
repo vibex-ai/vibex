@@ -11331,6 +11331,20 @@ impl crate::PluginBackend for NativeBackend {
             .await
         })
     }
+
+    fn call_plugin_own_mcp_tool(
+        &self,
+        request: vibex_core::PluginCallOwnMcpToolRequest,
+    ) -> BackendFuture<'_, serde_json::Value> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.call_plugin_own_mcp_tool(request)
+            })
+            .await
+        })
+    }
 }
 
 #[cfg(test)]

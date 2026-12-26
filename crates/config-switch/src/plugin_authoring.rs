@@ -14,11 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vibex_core::{
     PLUGIN_MANIFEST_SCHEMA_VERSION, PLUGIN_MAX_AGENT_TOOL_NAME_CHARS, PluginCheckReport, PluginId,
-    PluginLifecycleState, PluginLocalAttachRequest, PluginManifest, VibexError, VibexResult,
-    is_plugin_segment,
+    PluginLifecycleState, PluginLocalAttachRequest, PluginManifest, ProviderKind, Skill, SkillId,
+    SkillProviderMatrix, SkillScopeKind, SkillSourceKind, SkillStatus, VibexError, VibexResult,
+    VibexUseToolDefinition, is_plugin_segment, unix_timestamp_ms,
 };
 pub use vibex_core::{PluginScaffoldRequest, PluginScaffoldResult, PluginStarterTemplate};
-use vibex_db::PluginRepository;
+use vibex_db::{PluginRepository, SkillRepository};
 
 use crate::plugin::PluginConfigService;
 use crate::plugin_publish::build_deterministic_vbxpkg;
@@ -34,17 +35,129 @@ You are authoring a Vibex plugin (`vibex-plugin.v1`).
 ## Required Package Layout
 - `vibex-plugin.json`: canonical manifest (`schemaVersion: "vibex-plugin.v1"`, `id: "<publisher>.<slug>"`, `slug`, `name`, `version`, `minVibexVersion: "0.2.0"`, `publisher`, `license`, `description`, `category`, `contributes`, `capabilities`).
 - `README.md`: short user-facing overview and usage guide.
-- Native UI plugins (`contributes.views`): JS bundle (`ui/bundle.js`) importing `{ host } from "nsh"` and invoking declared `@vibex/api` RPCs (`vibex.workspace.*`, `vibex.git.*`, `vibex.agent.*`, `vibex.ui.*`, `vibex.theme.*`, `vibex.storage.kv.*`, `vibex.secrets.has`, `vibex.mcp.*`). Never ship raw unsigned `.nshc` bytecode.
+- Native UI plugins (`contributes.views`): JS bundle (`ui/bundle.js`) importing `{ host } from "nsh"` and invoking declared `@vibex/api` RPCs (`vibex.workspace.*`, `vibex.git.*`, `vibex.git.forge.summary`, `vibex.agent.*`, `vibex.ui.*` including `vibex.ui.confirm`, `vibex.theme.*`, `vibex.storage.kv.*`, `vibex.secrets.has`, `vibex.secrets.requestSet`, `vibex.http.request`, `vibex.auth.*`, `vibex.mcp.*` including `vibex.mcp.callOwnTool`). Never ship raw unsigned `.nshc` bytecode.
 - Theme plugins (`contributes.themes`): `vibex-theme-file.v1` JSON with paired light/dark semantic colors meeting ≥ 4.5:1 WCAG AA contrast on all text/background pairs.
-- Workflow bundles: `contributes.mcpServers`, `contributes.agentTools`, `contributes.skills`, `contributes.prompts`.
+- Workflow bundles: `contributes.mcpServers`, `contributes.agentTools`, `contributes.skills`, `contributes.prompts`, `contributes.hooks`.
 
-## Authoring Workflow
-1. Run `plugin_scaffold` to generate a validated starter folder.
-2. Edit files inside the plugin directory; Vibex watches local folders and hot-reloads UI/theme changes automatically.
-3. Run `plugin_check` before previewing or publishing to confirm zero hard validation findings.
-4. Run `plugin_preview_load` to attach or reload the plugin in local dev mode (permission expansions pause behind explicit user approval).
-5. Run `plugin_publish` to prepare a publish draft; Vibex presents the native Publish Confirmation Card using host-held GitHub credentials (never ask the user for raw tokens).
+## Runtime Authoring Tools
+You have direct access to these Vibex runtime tools:
+1. `plugin_scaffold`: generate a validated starter folder (`native-ui`, `theme`, or `mcp-bundle`).
+2. `plugin_check`: validate a local plugin directory (schema, ceilings, symlinks, contrast, assets). Always run after edits.
+3. `plugin_preview_load`: attach or reload the plugin in local dev mode (fail-closed permissions; user approves expansions).
+4. `plugin_publish`: run final validation and build a non-executing publish preview (never ask the user for raw GitHub tokens; Vibex opens the native Publish Confirmation Card using host-held credentials).
+5. `plugin_mine`: list the signed-in publisher's published plugins and saved drafts.
 "#;
+
+/// Returns `true` when `name` is one of Vibex's built-in AI plugin authoring
+/// runtime tools exposed over `Agent-delegation`.
+pub fn is_plugin_authoring_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "plugin_scaffold"
+            | "plugin_check"
+            | "plugin_preview_load"
+            | "plugin_publish"
+            | "plugin_mine"
+    )
+}
+
+/// Returns `true` when the named plugin authoring tool mutates files or
+/// installed plugin state (blocked for read-only Look Around Bot runs).
+pub fn is_mutating_plugin_authoring_tool(name: &str) -> bool {
+    matches!(name, "plugin_scaffold" | "plugin_preview_load")
+}
+
+/// Canonical JSON-Schema tool definitions for Vibex's built-in AI plugin
+/// authoring tools exposed to Agent sessions via `VibexUseService`.
+pub fn plugin_authoring_tool_definitions() -> Vec<VibexUseToolDefinition> {
+    vec![
+        VibexUseToolDefinition {
+            name: "plugin_scaffold".to_owned(),
+            description: "Generate a validated Vibex plugin starter folder (`native-ui`, `theme`, or `mcp-bundle`) with manifest, README, and starter assets.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["template", "slug", "name"],
+                "properties": {
+                    "template": {
+                        "type": "string",
+                        "enum": ["native-ui", "theme", "mcp-bundle"],
+                        "description": "Starter template kind"
+                    },
+                    "slug": {
+                        "type": "string",
+                        "description": "Lowercase kebab-case plugin slug (single hyphens only)"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Human-readable plugin display name"
+                    },
+                    "publisher": {
+                        "type": "string",
+                        "description": "Optional publisher namespace (defaults to `local`)"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Optional one-line plugin description"
+                    },
+                    "targetParentDir": {
+                        "type": "string",
+                        "description": "Optional parent directory inside workspace or `<vibex_home>/plugins/dev`"
+                    }
+                }
+            }),
+        },
+        VibexUseToolDefinition {
+            name: "plugin_check".to_owned(),
+            description: "Run read-only validation on a local Vibex plugin directory (manifest schema, SemVer, file ceilings, symlinks, SVG safety, theme 4.5:1 WCAG contrast).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["directory"],
+                "properties": {
+                    "directory": {
+                        "type": "string",
+                        "description": "Absolute path to the plugin directory containing vibex-plugin.json"
+                    }
+                }
+            }),
+        },
+        VibexUseToolDefinition {
+            name: "plugin_preview_load".to_owned(),
+            description: "Attach or reload a local Vibex plugin directory in dev mode with hot reload (capabilities stay fail-closed until user approval).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["directory"],
+                "properties": {
+                    "directory": {
+                        "type": "string",
+                        "description": "Absolute path to the plugin directory to attach or reload"
+                    }
+                }
+            }),
+        },
+        VibexUseToolDefinition {
+            name: "plugin_publish".to_owned(),
+            description: "Validate a local plugin directory and build a non-executing publish preview (archive SHA-256, file inventory, manifest check). Never uploads or exposes credentials.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["directory"],
+                "properties": {
+                    "directory": {
+                        "type": "string",
+                        "description": "Absolute path to the plugin directory to prepare for publishing"
+                    }
+                }
+            }),
+        },
+        VibexUseToolDefinition {
+            name: "plugin_mine".to_owned(),
+            description: "List the signed-in GitHub publisher's published Vibex plugins and saved local publish drafts.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+    ]
+}
 
 /// One lightweight plugin `agentTool` projected onto Vibex's internal loopback
 /// MCP bridge (`/mcp/vibex/plugins/<slug>`) when `expose_tools_to_agents == true`.
@@ -456,6 +569,7 @@ impl PluginConfigService {
             .ok_or_else(|| VibexError::validation("plugin_manifest_missing", "manifest missing"))?;
 
         commit_staging_dir(&mut staging_guard, &target_dir, target_existed_empty)?;
+        let _ = self.ensure_builtin_plugin_dev_skill();
 
         let starter_prompt = format!(
             "Build and refine the Vibex plugin `{display_name}` (`{plugin_id}`) in `{}` using the `vibex-plugin-dev` guidelines. Run `plugin_check` after edits and preview live changes in Vibex.",
@@ -534,9 +648,87 @@ impl PluginConfigService {
         Ok(out)
     }
 
+    /// Idempotently seeds (or refreshes the body of) the built-in
+    /// `vibex-plugin-dev` Skill in the authoritative Skills library so every
+    /// Agent session can discover Vibex plugin development guidelines.
+    ///
+    /// User status and enablement matrix choices are preserved once created.
+    pub fn ensure_builtin_plugin_dev_skill(&self) -> VibexResult<Skill> {
+        let conn = self.open_migrated_db()?;
+        let now_ms = unix_timestamp_ms();
+        let preview: String = BUILTIN_PLUGIN_DEV_SKILL_MARKDOWN
+            .chars()
+            .take(280)
+            .collect();
+        let existing = SkillRepository::list(&conn)?.into_iter().find(|s| {
+            s.tags.iter().any(|tag| tag == BUILTIN_PLUGIN_DEV_SKILL_ID)
+                || s.display_name == BUILTIN_PLUGIN_DEV_SKILL_ID
+        });
+        if let Some(mut skill) = existing {
+            if skill.body.as_deref() != Some(BUILTIN_PLUGIN_DEV_SKILL_MARKDOWN) {
+                skill.body = Some(BUILTIN_PLUGIN_DEV_SKILL_MARKDOWN.to_owned());
+                skill.content_preview = Some(preview);
+                skill.updated_at_ms = now_ms;
+                SkillRepository::update(&conn, &skill)?;
+            }
+            return Ok(skill);
+        }
+
+        let skill = Skill {
+            id: SkillId::new(),
+            display_name: BUILTIN_PLUGIN_DEV_SKILL_ID.to_owned(),
+            source_kind: SkillSourceKind::Manual,
+            status: SkillStatus::Enabled,
+            scope_kind: SkillScopeKind::Global,
+            project_id: None,
+            workspace_id: None,
+            source_uri: Some("vibex://builtin/skills/vibex-plugin-dev".to_owned()),
+            description: Some(
+                "Built-in guide for authoring, validating, previewing, and publishing Vibex plugins (`vibex-plugin.v1`)."
+                    .to_owned(),
+            ),
+            tags: vec![
+                "builtin".to_owned(),
+                "plugin-dev".to_owned(),
+                BUILTIN_PLUGIN_DEV_SKILL_ID.to_owned(),
+            ],
+            content_preview: Some(preview),
+            body: Some(BUILTIN_PLUGIN_DEV_SKILL_MARKDOWN.to_owned()),
+            provider_matrix: Vec::new(),
+            agent_matrix: Vec::new(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            deleted_at_ms: None,
+        };
+        SkillRepository::insert(&conn, &skill)?;
+        let provider_matrix = [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Acp]
+            .into_iter()
+            .map(|provider_kind| SkillProviderMatrix {
+                provider_kind,
+                enabled: true,
+                updated_at_ms: now_ms,
+            })
+            .collect::<Vec<_>>();
+        SkillRepository::replace_provider_matrix(&conn, &skill.id, &provider_matrix)?;
+        SkillRepository::get(&conn, &skill.id)?.ok_or_else(|| {
+            VibexError::storage("skill_readback_failed", "failed reading builtin skill")
+        })
+    }
+
     /// Executes one structured runtime plugin authoring tool (`plugin_scaffold`,
     /// `plugin_check`, `plugin_preview_load`, `plugin_publish`, `plugin_mine`).
     pub fn execute_authoring_tool(&self, tool_name: &str, args: Value) -> VibexResult<Value> {
+        self.execute_authoring_tool_for_session(tool_name, args, None)
+    }
+
+    /// Session-aware variant of [`Self::execute_authoring_tool`] that tags
+    /// newly attached dev plugins with `created_by_session_id`.
+    pub fn execute_authoring_tool_for_session(
+        &self,
+        tool_name: &str,
+        args: Value,
+        session_id: Option<&str>,
+    ) -> VibexResult<Value> {
         match tool_name {
             "plugin_scaffold" => {
                 let req: PluginScaffoldRequest = serde_json::from_value(args).map_err(|err| {
@@ -575,7 +767,8 @@ impl PluginConfigService {
                     })?;
                 let installed = self.attach_local_plugin(PluginLocalAttachRequest {
                     directory: dir.to_owned(),
-                    created_by_session_id: None,
+                    created_by_session_id: session_id
+                        .and_then(|s| vibex_core::VibexSessionId::parse(s).ok()),
                     approved_permissions: Vec::new(),
                 })?;
                 serde_json::to_value(installed)
@@ -1193,5 +1386,61 @@ mod tests {
             "do-not-overwrite"
         );
         assert!(!has_leftover_staging_dirs(&parent));
+    }
+
+    #[test]
+    fn ensure_builtin_plugin_dev_skill_is_idempotent_and_preserves_user_edits() {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-builtin-skill-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let db_path = home.join("vibex.db");
+        let svc = PluginConfigService::new(&home, &db_path);
+
+        let first = svc.ensure_builtin_plugin_dev_skill().expect("seed skill");
+        assert_eq!(first.display_name, BUILTIN_PLUGIN_DEV_SKILL_ID);
+        assert_eq!(first.status, SkillStatus::Enabled);
+        assert_eq!(
+            first.body.as_deref(),
+            Some(BUILTIN_PLUGIN_DEV_SKILL_MARKDOWN)
+        );
+
+        // Delivered to Claude, Codex, and ACP agents automatically.
+        let conn = svc.open_migrated_db().expect("db");
+        for (agent, provider) in [
+            ("claude", ProviderKind::Claude),
+            ("codex", ProviderKind::Codex),
+            ("antigravity", ProviderKind::Acp),
+        ] {
+            let aid = vibex_core::AgentId::parse(agent).expect("agent id");
+            let skills = SkillRepository::list_enabled_for_agent(&conn, &aid, provider)
+                .expect("list enabled skills");
+            assert!(
+                skills.iter().any(|s| s.id == first.id),
+                "expected builtin vibex-plugin-dev skill enabled for {agent}"
+            );
+        }
+
+        // Calling again is idempotent and preserves an explicit user disable.
+        let mut disabled = first.clone();
+        disabled.status = SkillStatus::Disabled;
+        SkillRepository::update(&conn, &disabled).expect("disable skill");
+        drop(conn);
+
+        let second = svc.ensure_builtin_plugin_dev_skill().expect("re-ensure");
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.status, SkillStatus::Disabled);
+
+        let defs = plugin_authoring_tool_definitions();
+        assert_eq!(defs.len(), 5);
+        for def in &defs {
+            assert!(is_plugin_authoring_tool(&def.name));
+        }
     }
 }

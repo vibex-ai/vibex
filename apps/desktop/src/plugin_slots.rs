@@ -29,6 +29,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     dialog::{DialogAction, DialogClose, DialogFooter},
     h_flex,
+    input::{Input, InputState},
     notification::NotificationType,
     v_flex,
 };
@@ -39,8 +40,9 @@ use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
     InstalledPlugin, PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_MAX_ICON_BYTES, PluginCustomEditorPriority,
     PluginDetailRequest, PluginHookRule, PluginId, PluginLifecycleState,
-    PluginPermissionsUpdateRequest, PluginSetEnabledRequest, PluginSlotKind, PluginUiBundleRequest,
-    PluginViewContribution, WorkspaceId, is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
+    PluginPermissionsUpdateRequest, PluginSecretSetRequest, PluginSetEnabledRequest,
+    PluginSlotKind, PluginUiBundleRequest, PluginViewContribution, WorkspaceId,
+    is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
 };
 
 use crate::app::VibexWorkbench;
@@ -2964,6 +2966,237 @@ impl VibexWorkbench {
                     format!("{title}: {message}")
                 };
                 window.push_notification((kind, text), cx);
+            }
+            PluginUiHostAction::ConfirmDialog {
+                plugin_name,
+                title,
+                message,
+                confirm_label,
+                cancel_label,
+                destructive,
+                responder,
+                ..
+            } => {
+                struct ConfirmResponder(Mutex<Option<tokio::sync::oneshot::Sender<bool>>>);
+                impl ConfirmResponder {
+                    fn send(&self, confirmed: bool) {
+                        if let Some(tx) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            let _ = tx.send(confirmed);
+                        }
+                    }
+                }
+                impl Drop for ConfirmResponder {
+                    fn drop(&mut self) {
+                        self.send(false);
+                    }
+                }
+                let gate = Arc::new(ConfirmResponder(Mutex::new(Some(responder))));
+                let gate_cancel = gate.clone();
+                let gate_confirm = gate.clone();
+                let dialog_title = if title.eq_ignore_ascii_case(&plugin_name) {
+                    title
+                } else {
+                    format!("{title} ({plugin_name})")
+                };
+                let cancel_text = cancel_label
+                    .unwrap_or_else(|| locale::text("Cancel", "取消", "取消").to_owned());
+                let confirm_text = confirm_label
+                    .unwrap_or_else(|| locale::text("Confirm", "确认", "確認").to_owned());
+                window.open_dialog(cx, move |dialog, _, _| {
+                    let gate_cancel = gate_cancel.clone();
+                    let gate_confirm = gate_confirm.clone();
+                    let confirm_btn = if destructive {
+                        Button::new("plugin-confirm-ok")
+                            .danger()
+                            .label(confirm_text.clone())
+                            .on_click(move |_, _, _| gate_confirm.send(true))
+                    } else {
+                        Button::new("plugin-confirm-ok")
+                            .primary()
+                            .label(confirm_text.clone())
+                            .on_click(move |_, _, _| gate_confirm.send(true))
+                    };
+                    dialog
+                        .title(dialog_title.clone())
+                        .child(div().text_sm().child(message.clone()))
+                        .footer(
+                            DialogFooter::new()
+                                .child(
+                                    DialogClose::new().child(
+                                        Button::new("plugin-confirm-cancel")
+                                            .outline()
+                                            .label(cancel_text.clone())
+                                            .on_click(move |_, _, _| gate_cancel.send(false)),
+                                    ),
+                                )
+                                .child(DialogAction::new().child(confirm_btn)),
+                        )
+                });
+            }
+            PluginUiHostAction::RequestSetSecret {
+                plugin_id,
+                plugin_name,
+                setting_key,
+                setting_title,
+                reason,
+                responder,
+            } => {
+                struct SecretResponder(
+                    Mutex<Option<tokio::sync::oneshot::Sender<Result<bool, String>>>>,
+                );
+                impl SecretResponder {
+                    fn send(&self, outcome: Result<bool, String>) {
+                        if let Some(tx) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            let _ = tx.send(outcome);
+                        }
+                    }
+                }
+                impl Drop for SecretResponder {
+                    fn drop(&mut self) {
+                        self.send(Ok(false));
+                    }
+                }
+                let Some(backend) = self.plugin_backend() else {
+                    let _ = responder.send(Err(
+                        "capability/backend_unavailable: active backend is unavailable".to_owned(),
+                    ));
+                    return;
+                };
+                let Some(tokio_handle) = self.plugin_tokio_handle(cx) else {
+                    let _ = responder.send(Err(
+                        "capability/runtime_unavailable: async runtime is unavailable".to_owned(),
+                    ));
+                    return;
+                };
+                let secret_input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(locale::text(
+                            "Enter secret value",
+                            "输入密钥值",
+                            "輸入金鑰值",
+                        ))
+                        .masked(true)
+                });
+                let gate = Arc::new(SecretResponder(Mutex::new(Some(responder))));
+                let gate_cancel = gate.clone();
+                let gate_save = gate.clone();
+                let wb_weak = cx.entity().downgrade();
+                let dialog_title = format!(
+                    "{} · {plugin_name}",
+                    locale::text("Set plugin secret", "配置插件密钥", "設定外掛金鑰")
+                );
+                let body_note = reason.unwrap_or_else(|| {
+                    locale::text(
+                        "This secret is stored securely on the Vibex host and is never returned to plugin code.",
+                        "该密钥仅安全保存在 Vibex 宿主中，永远不会以明文返回给插件脚本。",
+                        "該金鑰僅安全儲存在 Vibex 主機中，永遠不會以明文回傳給外掛腳本。",
+                    )
+                    .to_owned()
+                });
+                let key_label = format!("{setting_title} ({setting_key})");
+                window.open_dialog(cx, move |dialog, _, _| {
+                    let gate_cancel = gate_cancel.clone();
+                    let gate_save = gate_save.clone();
+                    let input_for_view = secret_input.clone();
+                    let input_for_save = secret_input.clone();
+                    let backend = backend.clone();
+                    let tokio_handle = tokio_handle.clone();
+                    let plugin_id = plugin_id.clone();
+                    let setting_key = setting_key.clone();
+                    let wb_weak = wb_weak.clone();
+                    dialog
+                        .title(dialog_title.clone())
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .child(div().text_sm().child(body_note.clone()))
+                                .child(div().text_xs().font_medium().child(key_label.clone()))
+                                .child(Input::new(&input_for_view).mask_toggle()),
+                        )
+                        .footer(
+                            DialogFooter::new()
+                                .child(
+                                    DialogClose::new().child(
+                                        Button::new("plugin-secret-cancel")
+                                            .outline()
+                                            .label(locale::text("Cancel", "取消", "取消"))
+                                            .on_click(move |_, _, _| gate_cancel.send(Ok(false))),
+                                    ),
+                                )
+                                .child(
+                                    DialogAction::new().child(
+                                        Button::new("plugin-secret-save")
+                                            .primary()
+                                            .label(locale::text(
+                                                "Save secret",
+                                                "保存密钥",
+                                                "儲存金鑰",
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                let value =
+                                                    input_for_save.read(cx).value().to_string();
+                                                if value.trim().is_empty() {
+                                                    gate_save.send(Ok(false));
+                                                    return;
+                                                }
+                                                let gate_task = gate_save.clone();
+                                                let backend = backend.clone();
+                                                let plugin_id = plugin_id.clone();
+                                                let setting_key = setting_key.clone();
+                                                let wb_weak = wb_weak.clone();
+                                                let handle = tokio_handle.clone();
+                                                cx.spawn(async move |cx| {
+                                                    let res = handle
+                                                        .spawn(async move {
+                                                            backend
+                                                                .plugin()
+                                                                .set_plugin_secret(
+                                                                    MutationRequest::new(
+                                                                        PluginSecretSetRequest {
+                                                                            plugin_id: plugin_id
+                                                                                .clone(),
+                                                                            setting_key,
+                                                                            plaintext_value: Some(
+                                                                                value,
+                                                                            ),
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .await
+                                                                .map(|_| plugin_id)
+                                                        })
+                                                        .await;
+                                                    match res {
+                                                        Ok(Ok(pid)) => {
+                                                            gate_task.send(Ok(true));
+                                                            let _ =
+                                                                wb_weak.update(cx, |this, cx| {
+                                                                    this.plugin_slots
+                                                                    .notify_plugin_settings_changed(
+                                                                        pid.as_str(),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                        }
+                                                        Ok(Err(err)) => {
+                                                            gate_task.send(Err(format!(
+                                                                "{}: {}",
+                                                                err.code, err.message
+                                                            )));
+                                                        }
+                                                        Err(err) => {
+                                                            gate_task.send(Err(format!(
+                                                                "storage/secret_task_failed: {err}"
+                                                            )));
+                                                        }
+                                                    }
+                                                })
+                                                .detach();
+                                            }),
+                                    ),
+                                ),
+                        )
+                });
             }
             PluginUiHostAction::SetStatusBadge { plugin_id, text } => {
                 match text {

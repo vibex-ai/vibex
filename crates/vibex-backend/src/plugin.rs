@@ -3,17 +3,18 @@
 
 use vibex_core::{
     InstalledPlugin, MarketIcon, PluginAutoUpdateRequest, PluginBatchIdsRequest, PluginBatchResult,
-    PluginCheckReport, PluginDetailRequest, PluginDetailResponse, PluginEnabledThemePayload,
-    PluginId, PluginInstallArchiveBytesRequest, PluginInstallInspectRequest, PluginInstallPlan,
-    PluginInstallRequest, PluginInstalledListResponse, PluginKvDeleteRequest, PluginKvGetRequest,
-    PluginKvListRequest, PluginKvListResponse, PluginKvSetRequest, PluginLocalAttachRequest,
-    PluginLocalCheckRequest, PluginMarketDetail, PluginMarketDetailRequest,
-    PluginMarketSearchRequest, PluginMarketSearchResponse, PluginOAuthCodeExchangeRequest,
-    PluginOAuthConnectParams, PluginOAuthStatus, PluginPermissionsUpdateRequest,
-    PluginPinVersionRequest, PluginProxyHttpRequest, PluginProxyHttpResponse, PluginPublishRequest,
-    PluginPublisherAccount, PluginPublisherDeviceAuthChallenge,
-    PluginPublisherDeviceAuthPollRequest, PluginPublisherDeviceAuthStatus, PluginScaffoldRequest,
-    PluginScaffoldResult, PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
+    PluginCallOwnMcpToolRequest, PluginCheckReport, PluginDetailRequest, PluginDetailResponse,
+    PluginEnabledThemePayload, PluginId, PluginInstallArchiveBytesRequest,
+    PluginInstallInspectRequest, PluginInstallPlan, PluginInstallRequest,
+    PluginInstalledListResponse, PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest,
+    PluginKvListResponse, PluginKvSetRequest, PluginLocalAttachRequest, PluginLocalCheckRequest,
+    PluginMarketDetail, PluginMarketDetailRequest, PluginMarketSearchRequest,
+    PluginMarketSearchResponse, PluginOAuthCodeExchangeRequest, PluginOAuthConnectParams,
+    PluginOAuthStatus, PluginPermissionsUpdateRequest, PluginPinVersionRequest,
+    PluginProxyHttpRequest, PluginProxyHttpResponse, PluginPublishRequest, PluginPublisherAccount,
+    PluginPublisherDeviceAuthChallenge, PluginPublisherDeviceAuthPollRequest,
+    PluginPublisherDeviceAuthStatus, PluginScaffoldRequest, PluginScaffoldResult,
+    PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
     PluginSettingsUpdateRequest, PluginSwitchVersionRequest, PluginThemePreviewPayload,
     PluginThemePreviewRequest, PluginToolsExposedRequest, PluginUiBundleBytes,
     PluginUiBundleRequest, PluginUninstallRequest, PluginUpdateCheckResponse, PluginUpdateRequest,
@@ -319,5 +320,17 @@ pub trait PluginBackend: BackendBound {
 
     fn touch_plugin_last_used(&self, _plugin_id: PluginId) -> BackendFuture<'_, bool> {
         Box::pin(async { Ok(false) })
+    }
+
+    fn call_plugin_own_mcp_tool(
+        &self,
+        _request: PluginCallOwnMcpToolRequest,
+    ) -> BackendFuture<'_, serde_json::Value> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_mcp_call_unavailable",
+                "Plugin MCP tool invocation is unavailable on this backend",
+            ))
+        })
     }
 }

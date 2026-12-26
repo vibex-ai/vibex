@@ -24,11 +24,11 @@ use vibex_core::{
     PLUGIN_MAX_SINGLE_FILE_BYTES, PLUGIN_MAX_THEME_EXTRACTED_BYTES,
     PLUGIN_THEME_ALLOWED_ICON_SLOTS, PLUGIN_THEME_MAX_DECORATIONS, PluginActionKind,
     PluginActionStatus, PluginAdvisory, PluginAutoUpdatePolicy, PluginAutoUpdateRequest,
-    PluginBatchIdsRequest, PluginBatchResult, PluginCategory, PluginCheckFinding,
-    PluginCheckReport, PluginCheckSeverity, PluginDetailResponse, PluginEnabledThemePayload,
-    PluginId, PluginInstalledListResponse, PluginKvDeleteRequest, PluginKvGetRequest,
-    PluginKvListRequest, PluginKvListResponse, PluginKvSetRequest, PluginLifecycleState,
-    PluginLocalAttachRequest, PluginManifest, PluginOAuthCodeExchangeRequest,
+    PluginBatchIdsRequest, PluginBatchResult, PluginCallOwnMcpToolRequest, PluginCategory,
+    PluginCheckFinding, PluginCheckReport, PluginCheckSeverity, PluginDetailResponse,
+    PluginEnabledThemePayload, PluginId, PluginInstalledListResponse, PluginKvDeleteRequest,
+    PluginKvGetRequest, PluginKvListRequest, PluginKvListResponse, PluginKvSetRequest,
+    PluginLifecycleState, PluginLocalAttachRequest, PluginManifest, PluginOAuthCodeExchangeRequest,
     PluginOAuthConnectParams, PluginOAuthContribution, PluginOAuthStatus,
     PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginProxyHttpRequest,
     PluginProxyHttpResponse, PluginResolvedScreenshot, PluginSecretSetRequest, PluginSecretStatus,
@@ -2351,6 +2351,229 @@ impl PluginConfigService {
         Ok(PluginKvListResponse { keys })
     }
 
+    /// Invokes a tool on one of the plugin's own declared `contributes.mcpServers`
+    /// strictly on the authority host, resolving `${secret:...}`, `${setting:...}`,
+    /// and `${oauth:access_token}` placeholders without ever leaking secrets to JS.
+    pub fn call_plugin_own_mcp_tool(&self, req: PluginCallOwnMcpToolRequest) -> VibexResult<Value> {
+        const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(20);
+        const MAX_MCP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+        let tool_name = req.tool_name.trim();
+        if tool_name.is_empty() {
+            return Err(VibexError::validation(
+                "plugin_mcp_tool_name_missing",
+                "`toolName` must be a non-empty string",
+            ));
+        }
+        let arguments = match req.arguments {
+            Value::Null => serde_json::json!({}),
+            Value::Object(map) => Value::Object(map),
+            _ => {
+                return Err(VibexError::validation(
+                    "plugin_mcp_tool_args_invalid",
+                    "`arguments` must be a JSON object",
+                ));
+            }
+        };
+
+        let conn = self.open_migrated_db()?;
+        let plugin = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            )
+        })?;
+        if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+            return Err(VibexError::permission(
+                "plugin_not_enabled",
+                format!("plugin `{}` is not enabled", req.plugin_id),
+            ));
+        }
+        let servers = &plugin.manifest.contributes.mcp_servers;
+        if servers.is_empty() {
+            return Err(VibexError::permission(
+                "plugin_capability_denied",
+                format!("plugin `{}` declares no MCP servers", req.plugin_id),
+            ));
+        }
+
+        let server = match req
+            .server_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(target_id) => servers.iter().find(|s| s.id == target_id).ok_or_else(|| {
+                VibexError::permission(
+                    "plugin_mcp_server_not_found",
+                    format!(
+                        "MCP server `{target_id}` is not declared by plugin `{}`",
+                        req.plugin_id
+                    ),
+                )
+            })?,
+            None if servers.len() == 1 => &servers[0],
+            None => {
+                return Err(VibexError::validation(
+                    "plugin_mcp_server_id_required",
+                    "plugin declares multiple MCP servers; specify `serverId`",
+                ));
+            }
+        };
+
+        let uses_oauth = server.env.values().any(|v| v.contains("${oauth:"))
+            || server.headers.values().any(|v| v.contains("${oauth:"));
+        if uses_oauth && let Some(oauth_cfg) = plugin.manifest.contributes.oauth.as_ref() {
+            self.ensure_fresh_plugin_oauth_access_token_sync(&req.plugin_id, oauth_cfg)?;
+        }
+
+        let mut resolved_secrets: Vec<String> = Vec::new();
+        let mut resolve_checked = |label: &str, tmpl: &str| -> VibexResult<String> {
+            if !tmpl.contains("${") {
+                return Ok(tmpl.to_owned());
+            }
+            let expanded = resolve_plugin_template_on_conn(&conn, &req.plugin_id, tmpl);
+            if tmpl.contains("${secret:") || tmpl.contains("${oauth:") {
+                let trimmed = expanded.trim();
+                if trimmed.is_empty() || trimmed == "Bearer" || trimmed.ends_with("Bearer") {
+                    return Err(VibexError::permission(
+                        "auth_missing_credential",
+                        format!("required credential for `{label}` is not configured"),
+                    ));
+                }
+                collect_template_secret_values_on_conn(
+                    &conn,
+                    &req.plugin_id,
+                    tmpl,
+                    &mut resolved_secrets,
+                );
+                if expanded.len() >= 6 {
+                    resolved_secrets.push(expanded.clone());
+                }
+            }
+            Ok(expanded)
+        };
+
+        let scrub = |mut msg: String, secrets: &[String]| -> String {
+            let mut ordered: Vec<&str> = secrets
+                .iter()
+                .map(String::as_str)
+                .filter(|s| s.len() >= 6)
+                .collect();
+            ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            ordered.dedup();
+            for s in ordered {
+                msg = msg.replace(s, "[REDACTED]");
+            }
+            msg
+        };
+
+        let result = match server.transport.as_str() {
+            "http" | "sse" => {
+                let raw_url = server
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        VibexError::validation(
+                            "plugin_mcp_url_missing",
+                            format!("MCP server `{}` is missing a URL", server.id),
+                        )
+                    })?;
+                if !is_valid_plugin_public_https_url(raw_url) {
+                    return Err(VibexError::permission(
+                        "plugin_network_denied",
+                        format!(
+                            "MCP server `{}` URL must be a public https:// endpoint",
+                            server.id
+                        ),
+                    ));
+                }
+                let mut header_map = reqwest::header::HeaderMap::new();
+                for (k, tmpl) in &server.headers {
+                    let val = resolve_checked(k, tmpl)?;
+                    if val.chars().any(char::is_control) {
+                        return Err(VibexError::validation(
+                            "plugin_invalid_header",
+                            format!("header `{k}` contains control characters"),
+                        ));
+                    }
+                    let name = reqwest::header::HeaderName::from_bytes(k.trim().as_bytes())
+                        .map_err(|_| {
+                            VibexError::validation(
+                                "plugin_invalid_header",
+                                format!("invalid header name `{k}`"),
+                            )
+                        })?;
+                    let hval = reqwest::header::HeaderValue::from_str(&val).map_err(|_| {
+                        VibexError::validation(
+                            "plugin_invalid_header",
+                            format!("invalid header value for `{k}`"),
+                        )
+                    })?;
+                    header_map.insert(name, hval);
+                }
+                call_mcp_http_tool(
+                    raw_url,
+                    header_map,
+                    tool_name,
+                    arguments,
+                    MCP_CALL_TIMEOUT,
+                    MAX_MCP_RESPONSE_BYTES,
+                )
+                .map_err(|err| {
+                    VibexError::new(
+                        err.category,
+                        err.code,
+                        scrub(err.message, &resolved_secrets),
+                    )
+                })
+            }
+            "stdio" => {
+                let command = server
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        VibexError::validation(
+                            "plugin_mcp_command_missing",
+                            format!("stdio MCP server `{}` is missing a command", server.id),
+                        )
+                    })?;
+                let mut env_pairs = Vec::with_capacity(server.env.len());
+                for (k, tmpl) in &server.env {
+                    let val = resolve_checked(k, tmpl)?;
+                    env_pairs.push((k.clone(), val));
+                }
+                call_mcp_stdio_tool(
+                    command,
+                    &server.args,
+                    &env_pairs,
+                    tool_name,
+                    arguments,
+                    MCP_CALL_TIMEOUT,
+                    MAX_MCP_RESPONSE_BYTES,
+                )
+                .map_err(|err| {
+                    VibexError::new(
+                        err.category,
+                        err.code,
+                        scrub(err.message, &resolved_secrets),
+                    )
+                })
+            }
+            other => Err(VibexError::validation(
+                "plugin_mcp_transport_unsupported",
+                format!("unsupported MCP transport `{other}`"),
+            )),
+        }?;
+
+        let _ = self.record_last_used_on_conn(&conn, &req.plugin_id, false);
+        Ok(result)
+    }
+
     fn assert_plugin_storage_granted(&self, plugin_id: &PluginId) -> VibexResult<()> {
         let conn = self.open_migrated_db()?;
         let plugin = PluginRepository::get_plugin(&conn, plugin_id)?.ok_or_else(|| {
@@ -3112,6 +3335,9 @@ impl PluginConfigService {
         let package_root = locate_unpacked_package_root(&stage_dir).inspect_err(|_| {
             let _ = fs::remove_dir_all(&stage_dir);
         })?;
+        verify_package_checksums_if_present(&package_root).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&stage_dir);
+        })?;
         let report = self.check_local_plugin(&package_root).inspect_err(|_| {
             let _ = fs::remove_dir_all(&stage_dir);
         })?;
@@ -3609,6 +3835,368 @@ fn is_plugin_http_request_granted(
     }
 
     false
+}
+
+fn decode_mcp_json_rpc_payload(body: &str, expected_id: u64) -> VibexResult<Value> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(VibexError::provider(
+            "plugin_mcp_empty_response",
+            "MCP server returned an empty response body",
+        ));
+    }
+    let extract = |msg: Value| -> VibexResult<Value> {
+        if let Some(err) = msg.get("error") {
+            let message = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP server returned an error");
+            return Err(VibexError::process("plugin_mcp_rpc_error", message));
+        }
+        Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+    };
+
+    if let Ok(msg) = serde_json::from_str::<Value>(trimmed) {
+        return extract(msg);
+    }
+
+    // Streamable HTTP SSE fallback (`data:` lines).
+    let mut last_msg = None;
+    for line in body.lines() {
+        let Some(rest) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = rest.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        if let Ok(msg) = serde_json::from_str::<Value>(payload) {
+            if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                return extract(msg);
+            }
+            last_msg = Some(msg);
+        }
+    }
+    if let Some(msg) = last_msg {
+        return extract(msg);
+    }
+    Err(VibexError::provider(
+        "plugin_mcp_decode_failed",
+        "failed to decode MCP JSON-RPC response",
+    ))
+}
+
+fn call_mcp_http_tool(
+    url: &str,
+    base_headers: reqwest::header::HeaderMap,
+    tool_name: &str,
+    arguments: Value,
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> VibexResult<Value> {
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .user_agent("Vibex-Plugin-MCP/0.2")
+        .build()
+        .map_err(|err| {
+            VibexError::provider(
+                "plugin_mcp_http_client_failed",
+                format!("failed to build MCP HTTP client: {err}"),
+            )
+        })?;
+
+    let init_payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "vibex-plugin",
+                "version": CURRENT_VIBEX_VERSION,
+            }
+        }
+    });
+    let init_resp = client
+        .post(url)
+        .headers(base_headers.clone())
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .json(&init_payload)
+        .send()
+        .map_err(|err| {
+            VibexError::provider(
+                "plugin_mcp_http_failed",
+                format!("MCP initialize request failed: {err}"),
+            )
+        })?;
+    if !init_resp.status().is_success() {
+        return Err(VibexError::provider(
+            "plugin_mcp_http_status",
+            format!(
+                "MCP server returned HTTP {} on initialize",
+                init_resp.status().as_u16()
+            ),
+        ));
+    }
+    let session_header = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let mut init_bytes = Vec::new();
+    init_resp
+        .take((max_response_bytes + 1) as u64)
+        .read_to_end(&mut init_bytes)
+        .map_err(|err| VibexError::provider("plugin_mcp_http_read_failed", err.to_string()))?;
+    if init_bytes.len() > max_response_bytes {
+        return Err(VibexError::provider(
+            "plugin_mcp_response_too_large",
+            "MCP initialize response exceeded size ceiling",
+        ));
+    }
+    let _ = decode_mcp_json_rpc_payload(&String::from_utf8_lossy(&init_bytes), 1)?;
+
+    let mut req_headers = base_headers;
+    if let Some(session_id) = session_header
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(&session_id)
+    {
+        req_headers.insert(
+            reqwest::header::HeaderName::from_static("mcp-session-id"),
+            val,
+        );
+    }
+
+    // Best-effort `notifications/initialized` per MCP spec.
+    let _ = client
+        .post(url)
+        .headers(req_headers.clone())
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        }))
+        .send();
+
+    let call_payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments,
+        }
+    });
+    let call_resp = client
+        .post(url)
+        .headers(req_headers)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .json(&call_payload)
+        .send()
+        .map_err(|err| {
+            VibexError::provider(
+                "plugin_mcp_http_failed",
+                format!("MCP tools/call request failed: {err}"),
+            )
+        })?;
+    if !call_resp.status().is_success() {
+        return Err(VibexError::provider(
+            "plugin_mcp_http_status",
+            format!(
+                "MCP server returned HTTP {} on tools/call",
+                call_resp.status().as_u16()
+            ),
+        ));
+    }
+    let mut call_bytes = Vec::new();
+    call_resp
+        .take((max_response_bytes + 1) as u64)
+        .read_to_end(&mut call_bytes)
+        .map_err(|err| VibexError::provider("plugin_mcp_http_read_failed", err.to_string()))?;
+    if call_bytes.len() > max_response_bytes {
+        return Err(VibexError::provider(
+            "plugin_mcp_response_too_large",
+            "MCP tools/call response exceeded size ceiling",
+        ));
+    }
+    decode_mcp_json_rpc_payload(&String::from_utf8_lossy(&call_bytes), 2)
+}
+
+fn call_mcp_stdio_tool(
+    command: &str,
+    args: &[String],
+    env_pairs: &[(String, String)],
+    tool_name: &str,
+    arguments: Value,
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> VibexResult<Value> {
+    use std::io::BufRead as _;
+    use std::process::{Command, Stdio};
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in env_pairs {
+        cmd.env(k, v);
+    }
+    let mut child = ChildGuard(cmd.spawn().map_err(|err| {
+        VibexError::process(
+            "plugin_mcp_spawn_failed",
+            format!("failed to start plugin MCP server `{command}`: {err}"),
+        )
+    })?);
+
+    let mut stdin = child.0.stdin.take().ok_or_else(|| {
+        VibexError::process("plugin_mcp_stdio_failed", "MCP child stdin unavailable")
+    })?;
+    let stdout = child.0.stdout.take().ok_or_else(|| {
+        VibexError::process("plugin_mcp_stdio_failed", "MCP child stdout unavailable")
+    })?;
+
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if buf.len() > max_response_bytes {
+                        let _ =
+                            line_tx.send(Err("MCP stdout line exceeded size ceiling".to_owned()));
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if line_tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = line_tx.send(Err(err.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+
+    let write_msg = |stdin: &mut std::process::ChildStdin, msg: &Value| -> VibexResult<()> {
+        let mut line = serde_json::to_string(msg)
+            .map_err(|err| VibexError::storage("plugin_mcp_serialize_failed", err.to_string()))?;
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.flush())
+            .map_err(|err| {
+                VibexError::process(
+                    "plugin_mcp_write_failed",
+                    format!("MCP stdin write failed: {err}"),
+                )
+            })
+    };
+
+    let deadline = Instant::now() + timeout;
+    let recv_for_id = |expected_id: u64| -> VibexResult<Value> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(VibexError::process(
+                    "plugin_mcp_timeout",
+                    "plugin MCP server timed out waiting for JSON-RPC response",
+                ));
+            }
+            let raw = line_rx
+                .recv_timeout(remaining)
+                .map_err(|_| {
+                    VibexError::process(
+                        "plugin_mcp_timeout",
+                        "plugin MCP server closed or timed out before responding",
+                    )
+                })?
+                .map_err(|err| VibexError::process("plugin_mcp_read_failed", err))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                if let Some(err) = msg.get("error") {
+                    let message = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP server returned an error");
+                    return Err(VibexError::process("plugin_mcp_rpc_error", message));
+                }
+                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    };
+
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "vibex-plugin",
+                    "version": CURRENT_VIBEX_VERSION,
+                }
+            }
+        }),
+    )?;
+    let _ = recv_for_id(1)?;
+
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        }),
+    )?;
+
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments,
+            }
+        }),
+    )?;
+    recv_for_id(2)
 }
 
 pub(crate) fn advisory_matches_version(advisory: &PluginAdvisory, version: &str) -> bool {
@@ -4916,6 +5504,156 @@ fn locate_unpacked_package_root(stage_dir: &Path) -> VibexResult<PathBuf> {
     ))
 }
 
+fn verify_package_checksums_if_present(package_root: &Path) -> VibexResult<()> {
+    const MAX_CHECKSUMS_FILE_BYTES: usize = 256 * 1024;
+    let checksum_path = package_root.join("CHECKSUMS.sha256");
+    let meta = match fs::symlink_metadata(&checksum_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!("failed inspecting CHECKSUMS.sha256: {err}"),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VibexError::permission(
+            "plugin_integrity_failed",
+            "CHECKSUMS.sha256 must be a regular file",
+        ));
+    }
+    let raw = read_confined_file_utf8(package_root, "CHECKSUMS.sha256", MAX_CHECKSUMS_FILE_BYTES)
+        .map_err(|err| {
+        VibexError::permission(
+            "plugin_integrity_failed",
+            format!("failed reading CHECKSUMS.sha256: {err}"),
+        )
+    })?;
+
+    let mut expected: BTreeMap<String, String> = BTreeMap::new();
+    for (idx, raw_line) in raw.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((digest_raw, path_raw)) = line.split_once("  ").or_else(|| line.split_once(' '))
+        else {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!("malformed CHECKSUMS.sha256 entry on line {}", idx + 1),
+            ));
+        };
+        let digest = digest_raw.trim().to_ascii_lowercase();
+        let rel = path_raw.trim();
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!(
+                    "invalid SHA-256 digest in CHECKSUMS.sha256 on line {}",
+                    idx + 1
+                ),
+            ));
+        }
+        if !is_safe_plugin_relative_path(rel) || rel == "CHECKSUMS.sha256" {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!("unsafe path `{rel}` in CHECKSUMS.sha256"),
+            ));
+        }
+        if expected.insert(rel.to_owned(), digest).is_some() {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!("duplicate entry `{rel}` in CHECKSUMS.sha256"),
+            ));
+        }
+    }
+
+    if expected.is_empty() {
+        return Err(VibexError::permission(
+            "plugin_integrity_failed",
+            "CHECKSUMS.sha256 contains no file entries",
+        ));
+    }
+
+    let mut actual_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    collect_package_files_for_checksums(package_root, package_root, &mut actual_files)?;
+
+    for rel in actual_files.keys() {
+        if !expected.contains_key(rel) {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!("unlisted file `{rel}` is not covered by CHECKSUMS.sha256"),
+            ));
+        }
+    }
+
+    for (rel, expected_sha) in &expected {
+        let Some(file_path) = actual_files.get(rel) else {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!("file `{rel}` listed in CHECKSUMS.sha256 is missing from archive"),
+            ));
+        };
+        let bytes = fs::read(file_path).map_err(|err| {
+            VibexError::permission(
+                "plugin_integrity_failed",
+                format!("failed reading `{rel}` for checksum verification: {err}"),
+            )
+        })?;
+        let actual_sha = sha256_hex(&bytes);
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                format!(
+                    "CHECKSUMS.sha256 mismatch for `{rel}`: expected {expected_sha}, computed {actual_sha}"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_package_files_for_checksums(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, PathBuf>,
+) -> VibexResult<()> {
+    for entry in fs::read_dir(dir).map_err(|err| {
+        VibexError::permission(
+            "plugin_integrity_failed",
+            format!("failed scanning staged package for checksums: {err}"),
+        )
+    })? {
+        let entry = entry
+            .map_err(|err| VibexError::permission("plugin_integrity_failed", err.to_string()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| VibexError::permission("plugin_integrity_failed", err.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(VibexError::permission(
+                "plugin_integrity_failed",
+                "symbolic links are forbidden inside verified plugin packages",
+            ));
+        }
+        if meta.is_dir() {
+            collect_package_files_for_checksums(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|err| VibexError::permission("plugin_integrity_failed", err.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "CHECKSUMS.sha256" {
+                continue;
+            }
+            out.insert(rel, path);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_theme_preview_from_dir(
     plugin_id: &PluginId,
     plugin_slug: &str,
@@ -5941,5 +6679,299 @@ mod ui_bundle_tests {
             })
             .expect_err("revoked storage must fail closed");
         assert_eq!(err.code, "plugin_capability_denied");
+    }
+
+    #[test]
+    fn stage_archive_bytes_verifies_per_file_checksums_and_rejects_tampering() {
+        use zip::write::SimpleFileOptions;
+
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-plugin-checksums-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let db_path = home.join("vibex.db");
+        let svc = PluginConfigService::new(&home, &db_path);
+
+        let scaffold = svc
+            .scaffold_plugin(vibex_core::PluginScaffoldRequest {
+                template: vibex_core::PluginStarterTemplate::Theme,
+                slug: "checksum-theme".to_owned(),
+                name: "Checksum Theme".to_owned(),
+                publisher: Some("acme".to_owned()),
+                description: None,
+                target_parent_dir: Some(dir.path().to_string_lossy().into_owned()),
+            })
+            .expect("scaffold");
+
+        // 1. Valid archive produced by `build_deterministic_vbxpkg` embeds
+        //    CHECKSUMS.sha256 and passes staging cleanly.
+        let packed = crate::plugin_publish::build_deterministic_vbxpkg(
+            Path::new(&scaffold.directory),
+            &scaffold.manifest,
+        )
+        .expect("pack archive");
+        let staged = svc
+            .stage_archive_bytes(&packed.bytes, Some(&packed.sha256))
+            .expect("valid archive with CHECKSUMS.sha256 must stage");
+        assert_eq!(staged.manifest.slug, "checksum-theme");
+        drop(staged);
+
+        // Helper to clone a zip archive with one entry mutated or added.
+        let repack_with = |override_name: &str, override_bytes: &[u8]| -> Vec<u8> {
+            let mut reader = zip::ZipArchive::new(Cursor::new(&packed.bytes)).expect("open zip");
+            let mut out = Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut out);
+                let opts = SimpleFileOptions::default();
+                let mut replaced = false;
+                for idx in 0..reader.len() {
+                    let mut entry = reader.by_index(idx).expect("entry");
+                    let name = entry.name().expect("entry name").into_owned();
+                    let mut buf = Vec::new();
+                    entry.read_to_end(&mut buf).expect("read entry");
+                    writer.start_file(&name, opts).expect("start");
+                    if name == override_name {
+                        writer.write_all(override_bytes).expect("write override");
+                        replaced = true;
+                    } else {
+                        writer.write_all(&buf).expect("write");
+                    }
+                }
+                if !replaced {
+                    writer.start_file(override_name, opts).expect("start extra");
+                    writer.write_all(override_bytes).expect("write extra");
+                }
+                writer.finish().expect("finish");
+            }
+            out.into_inner()
+        };
+
+        // 2. Tampering with README.md after CHECKSUMS.sha256 generation fails.
+        let tampered_readme = repack_with("README.md", b"# Tampered\n");
+        let err = match svc.stage_archive_bytes(&tampered_readme, None) {
+            Ok(_) => panic!("tampered file must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "plugin_integrity_failed");
+
+        // 3. Smuggling an unlisted file not in CHECKSUMS.sha256 fails.
+        let smuggled = repack_with("evil.txt", b"unlisted payload");
+        let err = match svc.stage_archive_bytes(&smuggled, None) {
+            Ok(_) => panic!("unlisted file must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "plugin_integrity_failed");
+    }
+
+    #[test]
+    fn call_plugin_own_mcp_tool_executes_local_http_mcp_and_blocks_undeclared_server() {
+        use std::io::BufRead as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock mcp server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                let mut auth_header = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(val) = lower.strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                    if lower.starts_with("authorization:") {
+                        auth_header = line
+                            .split_once(':')
+                            .map(|(_, v)| v.trim().to_owned())
+                            .unwrap_or_default();
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let resp_json = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+                    })
+                    .to_string(),
+                    "tools/call" => {
+                        let name = req
+                            .pointer("/params/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let msg = req
+                            .pointer("/params/arguments/msg")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": format!("{name}:{msg}:{auth_header}")
+                                }]
+                            }
+                        })
+                        .to_string()
+                    }
+                    _ => json!({ "jsonrpc": "2.0", "result": {} }).to_string(),
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = stream.write_all(http_resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        // 1. Direct HTTP MCP transport verification (initialize -> initialized -> tools/call).
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_static("Bearer tok-42"),
+        );
+        let http_result = call_mcp_http_tool(
+            &format!("http://{addr}/mcp"),
+            headers,
+            "ping",
+            json!({ "msg": "hello" }),
+            Duration::from_secs(5),
+            1024 * 1024,
+        )
+        .expect("call_mcp_http_tool");
+        assert_eq!(
+            http_result
+                .pointer("/content/0/text")
+                .and_then(Value::as_str),
+            Some("ping:hello:Bearer tok-42")
+        );
+        let _ = server_thread.join();
+
+        // 2. End-to-end `call_plugin_own_mcp_tool` via declared stdio MCP server + undeclared guard.
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-plugin-mcp-call-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let db_path = home.join("vibex.db");
+        let svc = PluginConfigService::new(&home, &db_path);
+
+        let plugin_dir = dir.path().join("own-mcp-plugin");
+        fs::create_dir_all(&plugin_dir).expect("plugin dir");
+        fs::write(plugin_dir.join("README.md"), "# Own MCP\n").expect("readme");
+
+        #[cfg(unix)]
+        let (cmd, args) = (
+            "sh",
+            vec![
+                "-c",
+                r#"read line1; printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}\n'; read line2; read line3; printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"stdio-ok:%s"}]}}\n' "$DEMO_TOKEN""#,
+            ],
+        );
+        #[cfg(not(unix))]
+        let (cmd, args) = ("cmd", vec!["/C", "echo ok"]);
+
+        fs::write(
+            plugin_dir.join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&json!({
+                "schemaVersion": "vibex-plugin.v1",
+                "id": "local.own-mcp",
+                "slug": "own-mcp",
+                "name": "Own MCP",
+                "version": "1.0.0",
+                "minVibexVersion": "0.2.0",
+                "publisher": "local",
+                "license": "MIT",
+                "description": "Plugin with its own MCP server",
+                "category": "mcp_bundle",
+                "contributes": {
+                    "mcpServers": [{
+                        "id": "runner",
+                        "displayName": "Runner MCP",
+                        "transport": "stdio",
+                        "command": cmd,
+                        "args": args,
+                        "env": {
+                            "DEMO_TOKEN": "${setting:api_token_demo}"
+                        }
+                    }],
+                    "settingsSchema": {
+                        "type": "object",
+                        "properties": {
+                            "api_token_demo": { "type": "string" }
+                        }
+                    }
+                },
+                "capabilities": {}
+            }))
+            .expect("manifest"),
+        )
+        .expect("write manifest");
+
+        let attached = svc
+            .attach_local_plugin(PluginLocalAttachRequest {
+                directory: plugin_dir.to_string_lossy().into_owned(),
+                created_by_session_id: None,
+                approved_permissions: Vec::new(),
+            })
+            .expect("attach plugin");
+        let pid = attached.plugin_id;
+        svc.set_plugin_settings(PluginSettingsUpdateRequest {
+            plugin_id: pid.clone(),
+            values: BTreeMap::from([("api_token_demo".to_owned(), json!("tok-42"))]),
+        })
+        .expect("set setting");
+
+        // Undeclared server ID must be refused.
+        let denied = svc
+            .call_plugin_own_mcp_tool(PluginCallOwnMcpToolRequest {
+                plugin_id: pid.clone(),
+                server_id: Some("other-server".to_owned()),
+                tool_name: "ping".to_owned(),
+                arguments: json!({}),
+            })
+            .expect_err("undeclared MCP server must be denied");
+        assert_eq!(denied.code, "plugin_mcp_server_not_found");
+
+        #[cfg(unix)]
+        {
+            let result = svc
+                .call_plugin_own_mcp_tool(PluginCallOwnMcpToolRequest {
+                    plugin_id: pid,
+                    server_id: None,
+                    tool_name: "ping".to_owned(),
+                    arguments: json!({ "msg": "hello" }),
+                })
+                .expect("call own stdio MCP tool");
+            assert_eq!(
+                result.pointer("/content/0/text").and_then(Value::as_str),
+                Some("stdio-ok:tok-42")
+            );
+        }
     }
 }

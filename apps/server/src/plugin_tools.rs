@@ -31,10 +31,11 @@ use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 use vibex_config_switch::{PluginConfigService, validate_agent_tool_arguments};
 use vibex_core::{
-    PluginId, PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest, PluginKvSetRequest,
-    PluginLifecycleState, PluginManifest, PluginProxyHttpRequest, PluginSlotKind, PluginSourceKind,
-    PluginUiBundleRequest, VibexError, VibexUseDynamicToolFuture, VibexUseToolDefinition,
-    is_safe_plugin_relative_path, unix_timestamp_ms,
+    PluginCallOwnMcpToolRequest, PluginId, PluginKvDeleteRequest, PluginKvGetRequest,
+    PluginKvListRequest, PluginKvSetRequest, PluginLifecycleState, PluginManifest,
+    PluginProxyHttpRequest, PluginSlotKind, PluginSourceKind, PluginUiBundleRequest, VibexError,
+    VibexUseDynamicToolFuture, VibexUseToolDefinition, is_safe_plugin_relative_path,
+    unix_timestamp_ms,
 };
 use vibex_desktop_runtime::PluginAgentToolRuntime;
 
@@ -61,6 +62,7 @@ const HEADLESS_HOST_METHODS: &[&str] = &[
     "vibex.auth.status",
     "vibex.mcp.status",
     "vibex.mcp.listOwnTools",
+    "vibex.mcp.callOwnTool",
 ];
 
 static TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -122,6 +124,7 @@ impl HeadlessPluginGrants {
         if !manifest.contributes.mcp_servers.is_empty() {
             allowed_host_rpcs.insert("vibex.mcp.status".to_owned());
             allowed_host_rpcs.insert("vibex.mcp.listOwnTools".to_owned());
+            allowed_host_rpcs.insert("vibex.mcp.callOwnTool".to_owned());
         }
         let has_network_grant = granted_keys
             .iter()
@@ -432,6 +435,46 @@ fn dispatch_headless_rpc(ctx: &Arc<HeadlessRpcContext>, method: &'static str, ca
                 })
                 .collect();
             call.resolve(json!({ "tools": tools }));
+        }
+        "vibex.mcp.callOwnTool" => {
+            let Some(tool_name) = call
+                .data()
+                .get("name")
+                .or_else(|| call.data().get("toolName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                call.reject("validation/missing_tool_name: non-empty `name` string is required");
+                return;
+            };
+            let server_id = call
+                .data()
+                .get("serverId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let arguments = call
+                .data()
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let req = PluginCallOwnMcpToolRequest {
+                plugin_id: ctx.plugin_id.clone(),
+                server_id,
+                tool_name,
+                arguments,
+            };
+            let ctx_clone = Arc::clone(ctx);
+            ctx.tokio_handle.spawn_blocking(move || {
+                let svc = ctx_clone.service();
+                match svc.call_plugin_own_mcp_tool(req) {
+                    Ok(result) => call.resolve(result),
+                    Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
+                }
+            });
         }
         "vibex.agent.tools.respond" => {
             let Some(call_id) = call

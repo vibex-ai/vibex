@@ -5572,6 +5572,7 @@ impl DesktopRuntime {
             sidebar_organization.clone(),
             1,
         );
+        vibex_use.set_home_dir(config.home_dir.clone());
         manager.install_vibex_use_host(
             &(vibex_use.clone() as Arc<dyn vibex_core::VibexUseToolHost>),
         )?;
@@ -6345,6 +6346,21 @@ impl DesktopRuntime {
         })?;
         startup_stage("agent_quota_refresh_spawn", || {
             runtime.spawn_agent_quota_refresh_loop()
+        })?;
+        startup_stage("builtin_plugin_dev_skill", || {
+            let svc = vibex_config_switch::PluginConfigService::new(
+                &runtime.config.home_dir,
+                runtime.providers.service().database_path(),
+            );
+            if let Err(error) = svc.ensure_builtin_plugin_dev_skill() {
+                tracing::warn!(
+                    target: "vibex_plugins",
+                    code = %error.code,
+                    message = %error.message,
+                    "failed to seed built-in vibex-plugin-dev skill"
+                );
+            }
+            Ok(())
         })?;
         startup_stage("plugin_governance_refresh_spawn", || {
             runtime.spawn_plugin_governance_loop()

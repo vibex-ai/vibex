@@ -51,13 +51,14 @@ pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
     "vibex.workspace.readFile",
     "vibex.workspace.writeFile",
     "vibex.workspace.openFileAt",
-    // Git
+    // Git & Forge
     "vibex.git.status",
     "vibex.git.diff",
     "vibex.git.branches",
     "vibex.git.log",
     "vibex.git.stage",
     "vibex.git.commit",
+    "vibex.git.forge.summary",
     // Agent & Bot
     "vibex.agent.activeSession",
     "vibex.agent.usageSnapshot",
@@ -74,6 +75,7 @@ pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
     "vibex.bot.subscribeTimeline",
     // UI
     "vibex.ui.toast",
+    "vibex.ui.confirm",
     "vibex.ui.openSlot",
     "vibex.ui.closeSlot",
     "vibex.ui.openWindow",
@@ -90,6 +92,7 @@ pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
     "vibex.storage.kv.delete",
     "vibex.storage.kv.list",
     "vibex.secrets.has",
+    "vibex.secrets.requestSet",
     "vibex.http.request",
     "vibex.auth.status",
     "vibex.auth.connect",
@@ -97,6 +100,7 @@ pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
     // MCP
     "vibex.mcp.status",
     "vibex.mcp.listOwnTools",
+    "vibex.mcp.callOwnTool",
 ];
 
 /// Returns the authoritative QuickJS resource limits from
@@ -238,6 +242,9 @@ impl EffectivePluginGrants {
             allowed_host_rpcs.insert("vibex.git.stage".to_owned());
             allowed_host_rpcs.insert("vibex.git.commit".to_owned());
         }
+        if has_key("forge.read") {
+            allowed_host_rpcs.insert("vibex.git.forge.summary".to_owned());
+        }
         if has_key("agent.read") {
             for method in [
                 "vibex.agent.activeSession",
@@ -269,11 +276,13 @@ impl EffectivePluginGrants {
         }
         if has_key("notifications") {
             allowed_host_rpcs.insert("vibex.ui.toast".to_owned());
+            allowed_host_rpcs.insert("vibex.ui.confirm".to_owned());
             allowed_host_rpcs.insert("vibex.ui.setStatusBadge".to_owned());
         }
         if !manifest.contributes.views.is_empty() {
-            // A plugin may ask the host to open/close its own declared slots
-            // or dynamically register commands for the command palette.
+            // A plugin may ask the host to open/close its own declared slots,
+            // prompt the user for confirmation, or register commands.
+            allowed_host_rpcs.insert("vibex.ui.confirm".to_owned());
             allowed_host_rpcs.insert("vibex.ui.openSlot".to_owned());
             allowed_host_rpcs.insert("vibex.ui.closeSlot".to_owned());
             allowed_host_rpcs.insert("vibex.ui.registerCommand".to_owned());
@@ -311,6 +320,7 @@ impl EffectivePluginGrants {
         let declares_settings = manifest.contributes.settings_schema.is_some();
         if declares_settings || has_key("storage") {
             allowed_host_rpcs.insert("vibex.secrets.has".to_owned());
+            allowed_host_rpcs.insert("vibex.secrets.requestSet".to_owned());
         }
         if manifest.contributes.oauth.is_some() {
             allowed_host_rpcs.insert("vibex.auth.status".to_owned());
@@ -323,6 +333,7 @@ impl EffectivePluginGrants {
         if has_own_mcp_servers {
             allowed_host_rpcs.insert("vibex.mcp.status".to_owned());
             allowed_host_rpcs.insert("vibex.mcp.listOwnTools".to_owned());
+            allowed_host_rpcs.insert("vibex.mcp.callOwnTool".to_owned());
         }
 
         let mut allowed_http_hosts = Vec::new();
