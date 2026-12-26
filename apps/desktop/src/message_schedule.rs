@@ -733,6 +733,7 @@ impl VibexWorkbench {
             view.update(cx, |view, cx| view.focus_initial(window, cx));
         });
         self.message_schedule_editor = Some(editor);
+        self.sync_remote_composer_queue_edit_holds(cx);
         cx.notify();
     }
 
@@ -761,6 +762,7 @@ impl VibexWorkbench {
         {
             self.mark_composer_queue_for_recheck(&session_id);
         }
+        self.sync_remote_composer_queue_edit_holds(cx);
         cx.notify();
     }
 

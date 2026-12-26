@@ -15634,6 +15634,20 @@ struct PendingNewSession {
     previous_session_id: Option<VibexSessionId>,
 }
 
+/// Deferred remote sidebar filing for a new session created from a folder or
+/// group action. The local organization places the optimistic session
+/// immediately, while remote `MoveItems` / `SetGroupMembers` wait until
+/// `create_session` succeeds (`NewSessionCreateSignal::SessionReady`) so the
+/// remote host does not reject mutations referencing an unpersisted session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingRemoteNewSessionFiling {
+    runtime_id: String,
+    authority_key: String,
+    session_id: VibexSessionId,
+    folder_id: Option<String>,
+    group_id: Option<String>,
+}
+
 #[derive(Clone)]
 struct SubmittedNewSessionDraft {
     content: InputContent,
@@ -16549,6 +16563,10 @@ pub struct VibexWorkbench {
     pending_scoped_new_session_runtime: Option<String>,
     /// Optional project target paired with `pending_scoped_new_session_runtime`.
     pending_scoped_new_session_project: Option<ProjectId>,
+    /// Optional sidebar folder target paired with `pending_scoped_new_session_runtime`.
+    pending_scoped_new_session_folder: Option<String>,
+    /// Optional sidebar session group target paired with `pending_scoped_new_session_runtime`.
+    pending_scoped_new_session_group: Option<String>,
     /// Whether `pending_scoped_new_session_runtime` should also open the project picker menu on arrival.
     pending_scoped_new_project_menu: bool,
     /// Background L1 mirror pump keeping `"local"` live while a remote is focal.
@@ -17026,6 +17044,7 @@ pub struct VibexWorkbench {
     collapsed_project_restore_by_runtime: BTreeMap<String, BTreeSet<String>>,
     selected_session_id: Option<VibexSessionId>,
     pending_new_session: Option<PendingNewSession>,
+    pending_remote_new_session_filings: Vec<PendingRemoteNewSessionFiling>,
     pending_new_session_titles: HashMap<String, String>,
     pending_initial_turn_interrupts: BTreeMap<String, watch::Sender<bool>>,
     /// Sessions whose pending initial-turn interrupt actually acquired
@@ -17117,6 +17136,8 @@ pub struct VibexWorkbench {
     new_session_workspace: NewSessionWorkspaceState,
     new_session_instance_menu_open: bool,
     pending_new_session_workspace_setup: Option<NewSessionOpenTarget>,
+    pending_new_session_folder_setup: Option<String>,
+    pending_new_session_group_setup: Option<String>,
     pending_new_session_open_project_menu: bool,
     new_session_workspace_needs_inferred_target: bool,
     new_session_workspace_mode_menu_open: bool,
@@ -17394,6 +17415,10 @@ pub struct VibexWorkbench {
     sessions_loaded: bool,
     composer_queue_manual_session_ids: BTreeSet<String>,
     composer_queue_paused_session_ids: BTreeSet<String>,
+    /// Sessions temporarily paused on the remote authority solely because this
+    /// client is editing one of their queued messages. Released automatically
+    /// once editing finishes without overriding user-initiated pauses.
+    composer_queue_edit_paused_session_ids: BTreeSet<String>,
     composer_queue_ready_after_continuation_session_ids: BTreeSet<String>,
     composer_queue_flush_scheduled: bool,
     composer_queue_interrupted_session_ids: BTreeSet<String>,
@@ -19579,6 +19604,8 @@ impl VibexWorkbench {
             pending_scoped_session_locate: false,
             pending_scoped_new_session_runtime: None,
             pending_scoped_new_session_project: None,
+            pending_scoped_new_session_folder: None,
+            pending_scoped_new_session_group: None,
             pending_scoped_new_project_menu: false,
             local_sidebar_pump_task: None,
             sidebar_runtime_drop_target: None,
@@ -19790,6 +19817,7 @@ impl VibexWorkbench {
             collapsed_project_restore_by_runtime: BTreeMap::new(),
             selected_session_id: selected_session_id.clone(),
             pending_new_session: None,
+            pending_remote_new_session_filings: Vec::new(),
             pending_new_session_titles: HashMap::new(),
             pending_initial_turn_interrupts: BTreeMap::new(),
             pending_initial_turn_interrupt_locks: BTreeSet::new(),
@@ -19824,6 +19852,8 @@ impl VibexWorkbench {
             new_session_workspace,
             new_session_instance_menu_open: false,
             pending_new_session_workspace_setup: None,
+            pending_new_session_folder_setup: None,
+            pending_new_session_group_setup: None,
             pending_new_session_open_project_menu: false,
             new_session_workspace_needs_inferred_target: false,
             new_session_workspace_mode_menu_open: false,
@@ -19932,6 +19962,7 @@ impl VibexWorkbench {
             sessions_loaded: false,
             composer_queue_manual_session_ids: BTreeSet::new(),
             composer_queue_paused_session_ids: BTreeSet::new(),
+            composer_queue_edit_paused_session_ids: BTreeSet::new(),
             composer_queue_ready_after_continuation_session_ids: BTreeSet::new(),
             composer_queue_flush_scheduled: false,
             composer_queue_interrupted_session_ids: BTreeSet::new(),
@@ -22760,6 +22791,7 @@ impl VibexWorkbench {
         self.composer_queue_edit_attachments.clear();
         self.composer_queue_edit_geometry.input_bounds = None;
         self.composer_queue_edit_in_composer = None;
+        self.composer_queue_edit_paused_session_ids.clear();
         self.composer_queue_drop_target = None;
         self.composer_queue_session_loads.clear();
         if matches!(
@@ -23207,6 +23239,117 @@ impl VibexWorkbench {
         self.enqueue_remote_sidebar_mutation(mutation, cx);
     }
 
+    fn active_composer_queue_edit_session_ids(&self) -> BTreeSet<String> {
+        let mut editing_message_ids = BTreeSet::new();
+        if let Some(id) = self.composer_queue_editing_id {
+            editing_message_ids.insert(id);
+        }
+        if let Some(edit) = self.composer_queue_edit_in_composer {
+            editing_message_ids.insert(edit.message_id);
+        }
+        for view in self.session_views.values() {
+            if let Some(id) = view.composer_queue_editing_id {
+                editing_message_ids.insert(id);
+            }
+            if let Some(edit) = view.composer_queue_edit_in_composer {
+                editing_message_ids.insert(edit.message_id);
+            }
+        }
+        if let Some(MessageScheduleTarget::Queued(id)) = self
+            .message_schedule_editor
+            .as_ref()
+            .map(MessageScheduleEditor::target)
+        {
+            editing_message_ids.insert(*id);
+        }
+        self.composer_queue
+            .iter()
+            .filter(|message| editing_message_ids.contains(&message.id))
+            .map(|message| message.session_id.as_str().to_string())
+            .collect()
+    }
+
+    /// Synchronizes transient remote queue pauses for sessions that have a
+    /// queued message open in an editor on this client.
+    ///
+    /// Remote authorities dispatch queued messages independently when a turn
+    /// finishes. Pausing the session while an editor is open holds dispatch
+    /// until the user finishes editing, and releasing after `SetQueuedSend` /
+    /// `SetScheduledSend` lets the server dispatch the saved revision in order.
+    pub(super) fn sync_remote_composer_queue_edit_holds(&mut self, cx: &mut Context<Self>) {
+        if !self.remote_authority_dispatches_composer_queue() {
+            self.composer_queue_edit_paused_session_ids.clear();
+            return;
+        }
+        let desired = self.active_composer_queue_edit_session_ids();
+        let to_acquire: Vec<String> = desired
+            .iter()
+            .filter(|session_id| {
+                !self
+                    .composer_queue_edit_paused_session_ids
+                    .contains(*session_id)
+                    && !self.composer_queue_paused_session_ids.contains(*session_id)
+            })
+            .cloned()
+            .collect();
+        for session_id in to_acquire {
+            self.composer_queue_edit_paused_session_ids
+                .insert(session_id.clone());
+            self.composer_queue_paused_session_ids
+                .insert(session_id.clone());
+            self.enqueue_remote_queue_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetQueuePaused {
+                    session_id,
+                    paused: true,
+                },
+                cx,
+            );
+        }
+        let to_release: Vec<String> = self
+            .composer_queue_edit_paused_session_ids
+            .iter()
+            .filter(|session_id| !desired.contains(*session_id))
+            .cloned()
+            .collect();
+        for session_id in to_release {
+            self.composer_queue_edit_paused_session_ids
+                .remove(session_id.as_str());
+            self.composer_queue_paused_session_ids
+                .remove(session_id.as_str());
+            self.enqueue_remote_queue_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetQueuePaused {
+                    session_id,
+                    paused: false,
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Releases every edit-induced remote queue pause before detaching from
+    /// the current remote authority so switching instances never leaves a
+    /// remote session paused with no open editor.
+    fn release_remote_composer_queue_edit_holds(&mut self, cx: &mut Context<Self>) {
+        let to_release: Vec<String> =
+            std::mem::take(&mut self.composer_queue_edit_paused_session_ids)
+                .into_iter()
+                .collect();
+        if to_release.is_empty() || !self.remote_authority_dispatches_composer_queue() {
+            return;
+        }
+        for session_id in to_release {
+            self.composer_queue_paused_session_ids
+                .remove(session_id.as_str());
+            self.enqueue_remote_queue_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetQueuePaused {
+                    session_id,
+                    paused: false,
+                },
+                cx,
+            );
+        }
+    }
+
     fn enqueue_remote_composer_queue_message(
         &mut self,
         message: &ComposerQueueMessage,
@@ -23296,6 +23439,7 @@ impl VibexWorkbench {
             &self.ui_state.sidebar.organization,
             &view.organization,
         );
+        let reapplied_pending_filing = self.reapply_pending_remote_new_session_filings(&runtime_id);
         self.ui_state.sidebar.project_order = view.project_order;
         self.ui_state.sidebar.workspace_order = view.workspace_order;
         self.ui_state.sidebar.collapsed_project_ids = view.collapsed_project_ids.clone();
@@ -23358,7 +23502,13 @@ impl VibexWorkbench {
         }
         // `hierarchy_mode` and `session_sort` are global shell preferences and
         // stay controlled by this Desktop shell.
-        let mut mirror_snapshot = snapshot.clone();
+        let mut mirror_snapshot = if reapplied_pending_filing {
+            let active_authority = self.ui_state.sidebar.active_authority().to_string();
+            self.sidebar_organization_view_for(&active_authority)
+                .to_remote()
+        } else {
+            snapshot.clone()
+        };
         if let Some(active) = actively_viewed.as_deref() {
             mirror_snapshot
                 .unread_session_ids
@@ -25529,9 +25679,9 @@ impl VibexWorkbench {
     }
 
     fn sync_remote_group_membership(&mut self, group_id: &str, cx: &mut Context<Self>) {
-        if self.remote_client.is_none() {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
             return;
-        }
+        };
         if let Some(members) = self
             .ui_state
             .sidebar
@@ -25539,6 +25689,23 @@ impl VibexWorkbench {
             .group(group_id)
             .map(|group| group.member_session_ids.clone())
         {
+            if let Some(pending_session_id) = self
+                .pending_new_session
+                .as_ref()
+                .map(|pending| pending.session_id.clone())
+                .filter(|pending_id| members.iter().any(|id| id == pending_id.as_str()))
+            {
+                let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
+                self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+                self.record_pending_remote_new_session_filing(
+                    runtime_id,
+                    authority_key,
+                    pending_session_id,
+                    None,
+                    Some(group_id.to_string()),
+                );
+                return;
+            }
             self.enqueue_remote_sidebar_mutation(
                 vibex_core::RemoteSidebarOrganizationMutation::SetGroupMembers {
                     group_id: group_id.to_string(),
@@ -25553,6 +25720,235 @@ impl VibexWorkbench {
                 },
                 cx,
             );
+        }
+    }
+
+    fn record_pending_remote_new_session_filing(
+        &mut self,
+        runtime_id: String,
+        authority_key: String,
+        session_id: VibexSessionId,
+        folder_id: Option<String>,
+        group_id: Option<String>,
+    ) {
+        if let Some(existing) = self
+            .pending_remote_new_session_filings
+            .iter_mut()
+            .find(|entry| {
+                entry.runtime_id == runtime_id
+                    && entry.authority_key == authority_key
+                    && entry.session_id == session_id
+            })
+        {
+            if folder_id.is_some() {
+                existing.folder_id = folder_id;
+            }
+            if group_id.is_some() {
+                existing.group_id = group_id;
+            }
+            return;
+        }
+        self.pending_remote_new_session_filings
+            .push(PendingRemoteNewSessionFiling {
+                runtime_id,
+                authority_key,
+                session_id,
+                folder_id,
+                group_id,
+            });
+    }
+
+    fn reapply_pending_remote_new_session_filings(&mut self, runtime_id: &str) -> bool {
+        let pending = self
+            .pending_remote_new_session_filings
+            .iter()
+            .filter(|entry| entry.runtime_id == runtime_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            return false;
+        }
+        let session_projects = self.sidebar_session_projects();
+        let session_workspaces = self.sidebar_session_workspaces();
+        let mut applied = false;
+        for entry in pending {
+            if let Some(folder_id) = entry.folder_id.as_deref()
+                && let Some(session_workspace_id) = self
+                    .registered_session(entry.session_id.as_str())
+                    .map(|session| session.workspace_id.as_str().to_string())
+                && self
+                    .ui_state
+                    .sidebar
+                    .organization
+                    .folder(folder_id)
+                    .is_some_and(|folder| {
+                        folder
+                            .workspace_id
+                            .as_deref()
+                            .is_none_or(|workspace_id| workspace_id == session_workspace_id)
+                    })
+                && self.ui_state.sidebar.organization.place_into_folder(
+                    &SidebarOrganizationItem::Session(entry.session_id.as_str().to_string()),
+                    folder_id,
+                    &session_projects,
+                )
+            {
+                self.ui_state
+                    .sidebar
+                    .organization
+                    .collapsed_folder_ids
+                    .remove(folder_id);
+                applied = true;
+            }
+            if let Some(group_id) = entry.group_id.as_deref()
+                && self.ui_state.sidebar.organization.add_sessions_to_group(
+                    group_id,
+                    std::slice::from_ref(&entry.session_id.as_str().to_string()),
+                    &session_workspaces,
+                )
+            {
+                self.ui_state
+                    .sidebar
+                    .organization
+                    .collapsed_group_ids
+                    .remove(group_id);
+                applied = true;
+            }
+        }
+        applied
+    }
+
+    fn flush_pending_remote_new_session_filings(
+        &mut self,
+        pending_session_id: &VibexSessionId,
+        confirmed_session_id: &VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            self.pending_remote_new_session_filings.retain(|entry| {
+                entry.session_id != *pending_session_id && entry.session_id != *confirmed_session_id
+            });
+            return;
+        };
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        for entry in std::mem::take(&mut self.pending_remote_new_session_filings) {
+            if entry.runtime_id == runtime_id
+                && (entry.session_id == *pending_session_id
+                    || entry.session_id == *confirmed_session_id)
+            {
+                ready.push(entry);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        self.pending_remote_new_session_filings = remaining;
+        if ready.is_empty() {
+            return;
+        }
+        let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
+        let session_workspace_id = self
+            .registered_session(confirmed_session_id.as_str())
+            .map(|session| session.workspace_id.as_str().to_string());
+        let session_projects = self.sidebar_session_projects();
+        let session_workspaces = self.sidebar_session_workspaces();
+        let mut enqueued_folder_move = false;
+        let mut changed_groups = BTreeSet::new();
+        for entry in ready {
+            if let Some(folder_id) = entry.folder_id
+                && let Some(workspace_id) = session_workspace_id.as_deref()
+                && self
+                    .ui_state
+                    .sidebar
+                    .organization
+                    .folder(&folder_id)
+                    .is_some_and(|folder| {
+                        folder
+                            .workspace_id
+                            .as_deref()
+                            .is_none_or(|folder_ws| folder_ws == workspace_id)
+                    })
+                && self.ui_state.sidebar.organization.place_into_folder(
+                    &SidebarOrganizationItem::Session(confirmed_session_id.as_str().to_string()),
+                    &folder_id,
+                    &session_projects,
+                )
+            {
+                self.ui_state
+                    .sidebar
+                    .organization
+                    .collapsed_folder_ids
+                    .remove(&folder_id);
+                self.sidebar_store.enqueue_mutation(
+                    &runtime_id,
+                    PendingRemoteSidebarMutation {
+                        mutation: vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                            items: vec![vibex_core::RemoteSidebarItemRef {
+                                kind: vibex_core::RemoteSidebarItemKind::Session,
+                                id: confirmed_session_id.as_str().to_string(),
+                            }],
+                            anchor: Some(vibex_core::RemoteSidebarItemRef {
+                                kind: vibex_core::RemoteSidebarItemKind::Folder,
+                                id: folder_id.clone(),
+                            }),
+                            position: vibex_core::RemoteSidebarDropPosition::Into,
+                            project_id: None,
+                        },
+                        authority_key: authority_key.clone(),
+                        local_created_folder_id: None,
+                        local_created_group_id: None,
+                        local_enqueued_message_id: None,
+                    },
+                );
+                self.sidebar_store.enqueue_mutation(
+                    &runtime_id,
+                    PendingRemoteSidebarMutation {
+                        mutation:
+                            vibex_core::RemoteSidebarOrganizationMutation::SetFolderCollapsed {
+                                folder_id,
+                                collapsed: false,
+                            },
+                        authority_key: authority_key.clone(),
+                        local_created_folder_id: None,
+                        local_created_group_id: None,
+                        local_enqueued_message_id: None,
+                    },
+                );
+                enqueued_folder_move = true;
+            }
+            if let Some(group_id) = entry.group_id
+                && self
+                    .ui_state
+                    .sidebar
+                    .organization
+                    .group(&group_id)
+                    .is_some()
+                && self.ui_state.sidebar.organization.add_sessions_to_group(
+                    &group_id,
+                    std::slice::from_ref(&confirmed_session_id.as_str().to_string()),
+                    &session_workspaces,
+                )
+            {
+                self.ui_state
+                    .sidebar
+                    .organization
+                    .collapsed_group_ids
+                    .remove(&group_id);
+                changed_groups.insert(group_id);
+            }
+        }
+        if enqueued_folder_move || !changed_groups.is_empty() {
+            if !changed_groups.is_empty() {
+                self.sync_user_session_groups(&changed_groups);
+            }
+            self.queue_ui_state();
+            self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+            for group_id in changed_groups {
+                self.sync_remote_group_membership(&group_id, cx);
+            }
+            if enqueued_folder_move {
+                self.drain_remote_sidebar_mutations(cx);
+            }
         }
     }
 
@@ -25732,6 +26128,19 @@ impl VibexWorkbench {
                                     if this.new_session_folder_id.as_deref() == Some(local_id) {
                                         this.new_session_folder_id = Some(server_id.clone());
                                     }
+                                    if this.pending_new_session_folder_setup.as_deref()
+                                        == Some(local_id)
+                                    {
+                                        this.pending_new_session_folder_setup =
+                                            Some(server_id.clone());
+                                    }
+                                    for filing in &mut this.pending_remote_new_session_filings {
+                                        if filing.runtime_id == task_runtime_id
+                                            && filing.folder_id.as_deref() == Some(local_id)
+                                        {
+                                            filing.folder_id = Some(server_id.clone());
+                                        }
+                                    }
                                     let local_item =
                                         SidebarOrganizationItem::Folder(local_id.to_string());
                                     let server_item =
@@ -25829,6 +26238,19 @@ impl VibexWorkbench {
                                 if is_focal {
                                     if this.new_session_group_id.as_deref() == Some(local_id) {
                                         this.new_session_group_id = Some(server_id.clone());
+                                    }
+                                    if this.pending_new_session_group_setup.as_deref()
+                                        == Some(local_id)
+                                    {
+                                        this.pending_new_session_group_setup =
+                                            Some(server_id.clone());
+                                    }
+                                    for filing in &mut this.pending_remote_new_session_filings {
+                                        if filing.runtime_id == task_runtime_id
+                                            && filing.group_id.as_deref() == Some(local_id)
+                                        {
+                                            filing.group_id = Some(server_id.clone());
+                                        }
                                     }
                                     if matches!(
                                         &this.new_session_pane_target,
@@ -25930,6 +26352,7 @@ impl VibexWorkbench {
                             if !this.sidebar_store.has_pending_mutations(&task_runtime_id) {
                                 if is_focal {
                                     this.apply_remote_sidebar_organization_snapshot(&snapshot);
+                                    this.sync_remote_composer_queue_edit_holds(cx);
                                     if !is_unread_mutation {
                                         this.acknowledge_remote_actively_viewed_unread(
                                             &snapshot,
@@ -26122,6 +26545,7 @@ impl VibexWorkbench {
                     } else if let Ok(Ok(snapshot)) = outcome {
                         if is_focal {
                             this.apply_remote_sidebar_organization_snapshot(&snapshot);
+                            this.sync_remote_composer_queue_edit_holds(cx);
                             this.acknowledge_remote_actively_viewed_unread(&snapshot, cx);
                             this.reconcile_sidebar_state();
                         } else {
@@ -30454,6 +30878,8 @@ impl VibexWorkbench {
         self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_session_folder = None;
+        self.pending_scoped_new_session_group = None;
         self.pending_scoped_new_project_menu = false;
         if self
             .bot_shell
@@ -34358,6 +34784,10 @@ impl VibexWorkbench {
     /// retained online in `runtime_pool`, closes its WebSocket transport
     /// cleanly so the remote gateway releases the connection slot immediately.
     fn disconnect_remote_client(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.remote_client.is_none() {
+            return false;
+        }
+        self.release_remote_composer_queue_edit_holds(cx);
         let Some(client) = self.remote_client.take() else {
             return false;
         };
@@ -34514,6 +34944,7 @@ impl VibexWorkbench {
         self.park_ad_hoc_pane_layout();
         self.new_session_pane_target = None;
         self.pending_new_session = None;
+        self.pending_remote_new_session_filings.clear();
         self.park_active_optimistic_submissions(&active_authority);
         self.authority_generation = self.authority_generation.wrapping_add(1);
         // Per-runtime sidebar mutation queues and tasks live in `sidebar_store`
@@ -34521,6 +34952,8 @@ impl VibexWorkbench {
         // finish draining even if the user immediately focuses another machine.
         self.new_session_instance_menu_open = false;
         self.pending_new_session_workspace_setup = None;
+        self.pending_new_session_folder_setup = None;
+        self.pending_new_session_group_setup = None;
         self.pending_new_session_open_project_menu = false;
         self.new_session_workspace_needs_inferred_target = false;
         if !self.new_session_open
@@ -38551,9 +38984,11 @@ impl VibexWorkbench {
     /// the outgoing tab's scroll offset and optionally restoring the incoming
     /// tab's remembered vertical scroll offset.
     ///
-    /// When the sidebar is currently in `Bots` mode and the clicked instance is
-    /// already online, also swaps focal authority to that instance so the
-    /// right-hand Bot conversation switches in lockstep with the left sidebar.
+    /// When triggered by an interactive tab click (`restore_scroll == true`),
+    /// also switches the focal workbench authority (and clears any stale
+    /// in-page config override) to `runtime_id` while preserving the aggregated
+    /// `All` / `Online` sidebar scope so the right-hand canvas, New Session,
+    /// Config Center, Repo Hub, and Bots stay aligned with the selected tab.
     fn select_sidebar_instance_tab(
         &mut self,
         runtime_id: &str,
@@ -38565,11 +39000,38 @@ impl VibexWorkbench {
             return;
         }
         let in_bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let in_tabs_view = self.is_sidebar_instance_tabs_view_active();
+        if restore_scroll
+            && in_tabs_view
+            && let Some(pending) = self
+                .runtime_switch_pending
+                .clone()
+                .filter(|pending| pending != target)
+        {
+            if self.backend.is_some() {
+                self.cancel_pending_runtime_switch(cx);
+            } else {
+                self.clear_pending_runtime_switch_for(&pending);
+                self.runtime_pool.cancel_in_flight_connect(&pending);
+                if self.runtime_registry.active_runtime_id() != pending {
+                    self.drop_legacy_transport_for_runtime(&pending);
+                }
+            }
+        }
+        let target_differs_from_focal = target != self.runtime_registry.active_runtime_id()
+            || (target != LOCAL_RUNTIME_ID && self.remote_client.is_none());
         let should_sync_bot_canvas = in_bot_mode
-            && self.is_sidebar_instance_tabs_view_active()
-            && target != self.runtime_registry.active_runtime_id()
+            && in_tabs_view
+            && target_differs_from_focal
             && self.runtime_switch_pending.is_none()
-            && (target == LOCAL_RUNTIME_ID || self.runtime_pool.has_online_client(target));
+            && (restore_scroll
+                || target == LOCAL_RUNTIME_ID
+                || self.runtime_pool.has_online_client(target));
+        let should_switch_focal_runtime = restore_scroll
+            && in_tabs_view
+            && !in_bot_mode
+            && target_differs_from_focal
+            && self.runtime_switch_pending.is_none();
         let current_tab = self
             .sidebar_multi_instance_selected_tab_id
             .as_deref()
@@ -38577,6 +39039,10 @@ impl VibexWorkbench {
         if current_tab == Some(target) {
             self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
             self.pending_sidebar_tab_scroll = true;
+            if restore_scroll && in_tabs_view {
+                self.config_scope.clear_override();
+                self.config_bound_runtime_id = None;
+            }
             if should_sync_bot_canvas {
                 self.select_scoped_bot_target(
                     target.to_string(),
@@ -38585,15 +39051,22 @@ impl VibexWorkbench {
                 );
                 return;
             }
+            if should_switch_focal_runtime {
+                self.switch_focal_runtime_from_instance_tab(target, cx);
+                return;
+            }
+            if restore_scroll && in_tabs_view {
+                self.sync_config_target_views(cx);
+            }
             cx.notify();
             return;
         }
-        if self.is_sidebar_instance_tabs_view_active() && !in_bot_mode {
+        if in_tabs_view && !in_bot_mode {
             self.save_current_sidebar_instance_tab_scroll_offset();
         }
         self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
         self.sync_sidebar_batch_mode_on_tab_change(target);
-        if self.is_sidebar_instance_tabs_view_active() {
+        if in_tabs_view {
             if in_bot_mode {
                 self.sidebar_last_rendered_instance_tab_id = None;
                 self.cancel_pending_sidebar_instance_tab_scroll_restore();
@@ -38607,6 +39080,10 @@ impl VibexWorkbench {
             }
         }
         self.pending_sidebar_tab_scroll = true;
+        if restore_scroll && in_tabs_view {
+            self.config_scope.clear_override();
+            self.config_bound_runtime_id = None;
+        }
         if should_sync_bot_canvas {
             self.select_scoped_bot_target(
                 target.to_string(),
@@ -38615,7 +39092,31 @@ impl VibexWorkbench {
             );
             return;
         }
+        if should_switch_focal_runtime {
+            self.switch_focal_runtime_from_instance_tab(target, cx);
+            return;
+        }
+        if restore_scroll && in_tabs_view {
+            self.sync_config_target_views(cx);
+        }
         cx.notify();
+    }
+
+    /// Switches focal workbench authority when the user clicks an instance tab
+    /// in `SidebarMultiInstanceLayout::Tabs`, clearing stale scoped navigation
+    /// requests and keeping Management Center / Forge Hub / Settings aligned.
+    fn switch_focal_runtime_from_instance_tab(&mut self, target: &str, cx: &mut Context<Self>) {
+        self.pending_scoped_session_focus = None;
+        self.pending_scoped_session_record_history = false;
+        self.pending_scoped_session_locate = false;
+        self.pending_scoped_new_session_runtime = None;
+        self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_session_folder = None;
+        self.pending_scoped_new_session_group = None;
+        self.pending_scoped_new_project_menu = false;
+        self.switch_to_runtime(target.to_string(), cx);
+        self.sync_config_target_views(cx);
+        self.sync_connections_live_status(cx);
     }
 
     /// Keeps the selected instance tab in `SidebarMultiInstanceLayout::Tabs`
@@ -38741,6 +39242,8 @@ impl VibexWorkbench {
         }
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_session_folder = None;
+        self.pending_scoped_new_session_group = None;
         self.pending_scoped_new_project_menu = false;
         self.bot_shell.pending_scoped_target = None;
         self.pending_scoped_session_focus = Some((runtime_id.clone(), session_id));
@@ -38766,6 +39269,8 @@ impl VibexWorkbench {
         {
             self.pending_scoped_new_session_runtime = None;
             self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_session_folder = None;
+            self.pending_scoped_new_session_group = None;
             self.pending_scoped_new_project_menu = false;
             self.open_new_session(None, window, cx);
             return;
@@ -38781,6 +39286,8 @@ impl VibexWorkbench {
         self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
         self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_session_folder = None;
+        self.pending_scoped_new_session_group = None;
         self.pending_scoped_new_project_menu = false;
         self.switch_to_runtime(runtime_id, cx);
     }
@@ -38803,6 +39310,8 @@ impl VibexWorkbench {
         {
             self.pending_scoped_new_session_runtime = None;
             self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_session_folder = None;
+            self.pending_scoped_new_session_group = None;
             self.pending_scoped_new_project_menu = false;
             self.open_new_project_session(window, cx);
             return;
@@ -38818,6 +39327,8 @@ impl VibexWorkbench {
         self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
         self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_session_folder = None;
+        self.pending_scoped_new_session_group = None;
         self.pending_scoped_new_project_menu = true;
         self.switch_to_runtime(runtime_id, cx);
     }
@@ -38840,6 +39351,8 @@ impl VibexWorkbench {
         {
             self.pending_scoped_new_session_runtime = None;
             self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_session_folder = None;
+            self.pending_scoped_new_session_group = None;
             self.pending_scoped_new_project_menu = false;
             self.open_new_session(Some(NewSessionOpenTarget::Project(project_id)), window, cx);
             return;
@@ -38855,6 +39368,94 @@ impl VibexWorkbench {
         self.pending_scoped_session_locate = false;
         self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
         self.pending_scoped_new_session_project = Some(project_id);
+        self.pending_scoped_new_session_folder = None;
+        self.pending_scoped_new_session_group = None;
+        self.pending_scoped_new_project_menu = false;
+        self.switch_to_runtime(runtime_id, cx);
+    }
+
+    /// Opens the new-session composer targeting a specific sidebar folder on
+    /// `runtime_id`. Swaps focal authority on demand and preserves the folder
+    /// filing destination once the target runtime finishes hydrating.
+    fn open_new_session_on_runtime_folder(
+        &mut self,
+        runtime_id: String,
+        project_id: ProjectId,
+        folder_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime_switch_pending.is_some() {
+            return;
+        }
+        self.reveal_runtime_in_sidebar(&runtime_id, false);
+        if self.runtime_registry.active_runtime_id() == runtime_id.as_str()
+            && (runtime_id == LOCAL_RUNTIME_ID || self.remote_client.is_some())
+        {
+            self.pending_scoped_new_session_runtime = None;
+            self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_session_folder = None;
+            self.pending_scoped_new_session_group = None;
+            self.pending_scoped_new_project_menu = false;
+            self.open_new_session_in_folder(folder_id, window, cx);
+            return;
+        }
+        if !self.ui_state.sidebar.runtime_scope.is_aggregated() {
+            self.ui_state.sidebar.runtime_scope = SidebarRuntimeScope::Single {
+                runtime_id: runtime_id.clone(),
+            };
+            self.queue_ui_state();
+        }
+        self.pending_scoped_session_focus = None;
+        self.pending_scoped_session_record_history = false;
+        self.pending_scoped_session_locate = false;
+        self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
+        self.pending_scoped_new_session_project = Some(project_id);
+        self.pending_scoped_new_session_folder = Some(folder_id);
+        self.pending_scoped_new_session_group = None;
+        self.pending_scoped_new_project_menu = false;
+        self.switch_to_runtime(runtime_id, cx);
+    }
+
+    /// Opens the new-session composer targeting a specific session group on
+    /// `runtime_id`. Swaps focal authority on demand and preserves the group
+    /// filing destination once the target runtime finishes hydrating.
+    fn open_new_session_on_runtime_group(
+        &mut self,
+        runtime_id: String,
+        project_id: ProjectId,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime_switch_pending.is_some() {
+            return;
+        }
+        self.reveal_runtime_in_sidebar(&runtime_id, false);
+        if self.runtime_registry.active_runtime_id() == runtime_id.as_str()
+            && (runtime_id == LOCAL_RUNTIME_ID || self.remote_client.is_some())
+        {
+            self.pending_scoped_new_session_runtime = None;
+            self.pending_scoped_new_session_project = None;
+            self.pending_scoped_new_session_folder = None;
+            self.pending_scoped_new_session_group = None;
+            self.pending_scoped_new_project_menu = false;
+            self.open_new_session_in_group(group_id, window, cx);
+            return;
+        }
+        if !self.ui_state.sidebar.runtime_scope.is_aggregated() {
+            self.ui_state.sidebar.runtime_scope = SidebarRuntimeScope::Single {
+                runtime_id: runtime_id.clone(),
+            };
+            self.queue_ui_state();
+        }
+        self.pending_scoped_session_focus = None;
+        self.pending_scoped_session_record_history = false;
+        self.pending_scoped_session_locate = false;
+        self.pending_scoped_new_session_runtime = Some(runtime_id.clone());
+        self.pending_scoped_new_session_project = Some(project_id);
+        self.pending_scoped_new_session_folder = None;
+        self.pending_scoped_new_session_group = Some(group_id);
         self.pending_scoped_new_project_menu = false;
         self.switch_to_runtime(runtime_id, cx);
     }
@@ -42045,6 +42646,8 @@ impl VibexWorkbench {
                                 }
                             }
                             let mut scoped_new_session_target: Option<Option<ProjectId>> = None;
+                            let mut scoped_new_session_folder: Option<String> = None;
+                            let mut scoped_new_session_group: Option<String> = None;
                             let mut scoped_open_project_menu = false;
                             if let Some(target_rt) =
                                 this.pending_scoped_new_session_runtime.as_ref()
@@ -42053,6 +42656,10 @@ impl VibexWorkbench {
                                 this.pending_scoped_new_session_runtime = None;
                                 scoped_new_session_target =
                                     Some(this.pending_scoped_new_session_project.take());
+                                scoped_new_session_folder =
+                                    this.pending_scoped_new_session_folder.take();
+                                scoped_new_session_group =
+                                    this.pending_scoped_new_session_group.take();
                                 scoped_open_project_menu =
                                     std::mem::take(&mut this.pending_scoped_new_project_menu);
                                 this.new_session_open = true;
@@ -42236,6 +42843,7 @@ impl VibexWorkbench {
                                     .has_in_flight_mutations(&overview_runtime_id)
                             {
                                 this.apply_remote_sidebar_organization_snapshot(snapshot);
+                                this.sync_remote_composer_queue_edit_holds(cx);
                                 this.refresh_active_side_chat_snapshots(cx);
                                 this.acknowledge_remote_actively_viewed_unread(snapshot, cx);
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
@@ -42285,8 +42893,35 @@ impl VibexWorkbench {
                                 );
                             if let Some(explicit_project_id) = scoped_new_session_target {
                                 this.new_session_workspace_needs_inferred_target = false;
-                                let target = explicit_project_id
-                                    .map(NewSessionOpenTarget::Project)
+                                let folder_target =
+                                    scoped_new_session_folder.as_deref().and_then(|folder_id| {
+                                        this.new_session_target_for_folder(folder_id)
+                                    });
+                                let group_target = scoped_new_session_group
+                                    .as_deref()
+                                    .and_then(|group_id| {
+                                        this.ui_state.sidebar.organization.group(group_id).cloned()
+                                    })
+                                    .and_then(|group| {
+                                        vibex_core::WorkspaceId::parse(&group.workspace_id)
+                                            .ok()
+                                            .filter(|workspace_id| {
+                                                this.workspaces.iter().any(|(_, workspace)| {
+                                                    workspace.id == *workspace_id
+                                                })
+                                            })
+                                            .map(NewSessionOpenTarget::Workspace)
+                                            .or_else(|| {
+                                                ProjectId::parse(&group.project_id)
+                                                    .ok()
+                                                    .map(NewSessionOpenTarget::Project)
+                                            })
+                                    });
+                                let target = folder_target
+                                    .or(group_target)
+                                    .or_else(|| {
+                                        explicit_project_id.map(NewSessionOpenTarget::Project)
+                                    })
                                     .or_else(|| {
                                         valid_cached_project.map(NewSessionOpenTarget::Project)
                                     })
@@ -42301,11 +42936,16 @@ impl VibexWorkbench {
                                         this.queue_ui_state();
                                     }
                                     this.pending_new_session_workspace_setup = Some(target);
+                                    this.pending_new_session_folder_setup =
+                                        scoped_new_session_folder;
+                                    this.pending_new_session_group_setup = scoped_new_session_group;
                                 } else {
                                     this.new_session_workspace.project_id = None;
                                     this.new_session_workspace.origin_workspace_id = None;
                                     this.new_session_workspace.fixed_workspace = None;
                                     this.new_session_workspace.eligibility = None;
+                                    this.pending_new_session_folder_setup = None;
+                                    this.pending_new_session_group_setup = None;
                                     this.sync_code_workbench_for_new_session(cx);
                                 }
                                 if scoped_open_project_menu {
@@ -43172,6 +43812,8 @@ impl VibexWorkbench {
         self.composer_queue_manual_session_ids
             .retain(|id| valid_session_ids.contains(id));
         self.composer_queue_paused_session_ids
+            .retain(|id| valid_session_ids.contains(id));
+        self.composer_queue_edit_paused_session_ids
             .retain(|id| valid_session_ids.contains(id));
         self.composer_queue_ready_after_continuation_session_ids
             .retain(|id| valid_session_ids.contains(id));
@@ -61093,6 +61735,7 @@ impl VibexWorkbench {
             // An emptied payload cancels the edit: the queued message keeps
             // its original content and schedule instead of being destroyed.
             self.composer_queue_edit_in_composer = None;
+            self.sync_remote_composer_queue_edit_holds(cx);
             cx.notify();
             return true;
         }
@@ -61120,6 +61763,7 @@ impl VibexWorkbench {
             // The queued entry is already gone (deleted or cleared while the
             // edit sat in the composer); fall through to a normal send.
             self.composer_queue_edit_in_composer = None;
+            self.sync_remote_composer_queue_edit_holds(cx);
             cx.notify();
             return false;
         };
@@ -61163,6 +61807,9 @@ impl VibexWorkbench {
                 cx,
             );
         }
+        // Release the edit hold strictly after `SetQueuedSend` / `SetScheduledSend`
+        // so the remote authority persists the edited content before evaluating.
+        self.sync_remote_composer_queue_edit_holds(cx);
         // A preserved or newly picked deadline still needs its timer armed.
         self.start_message_schedule_timer(window, cx);
         cx.notify();
@@ -62482,6 +63129,7 @@ impl VibexWorkbench {
             });
             self.reset_composer_rephrase();
             self.remember_composer_draft(cx);
+            self.sync_remote_composer_queue_edit_holds(cx);
             cx.notify();
             return;
         }
@@ -62511,6 +63159,7 @@ impl VibexWorkbench {
             );
             input.focus(window, cx);
         });
+        self.sync_remote_composer_queue_edit_holds(cx);
         cx.notify();
     }
 
@@ -62587,6 +63236,7 @@ impl VibexWorkbench {
             self.composer_queue_editing_id = None;
             self.composer_queue_edit_attachments.clear();
             self.composer_queue_edit_geometry.input_bounds = None;
+            self.sync_remote_composer_queue_edit_holds(cx);
             cx.notify();
             return;
         };
@@ -62615,6 +63265,7 @@ impl VibexWorkbench {
             },
             cx,
         );
+        self.sync_remote_composer_queue_edit_holds(cx);
         cx.notify();
     }
 
@@ -62630,6 +63281,7 @@ impl VibexWorkbench {
         }
         self.composer_queue_edit_attachments.clear();
         self.composer_queue_edit_geometry.input_bounds = None;
+        self.sync_remote_composer_queue_edit_holds(cx);
         cx.notify();
     }
 
@@ -62812,6 +63464,7 @@ impl VibexWorkbench {
             // text stays behind as an ordinary draft the user can still send.
             self.composer_queue_edit_in_composer = None;
         }
+        self.sync_remote_composer_queue_edit_holds(cx);
         if !self
             .composer_queue
             .iter()
@@ -62903,6 +63556,8 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.composer_queue_edit_paused_session_ids
+            .remove(session_id.as_str());
         self.composer_queue_paused_session_ids
             .remove(session_id.as_str());
         self.enqueue_remote_queue_mutation(
@@ -63113,6 +63768,7 @@ impl VibexWorkbench {
             self.composer_queue_edit_in_composer = None;
         }
         self.composer_queue_drop_target = None;
+        self.sync_remote_composer_queue_edit_holds(cx);
         self.composer_queue_paused_session_ids
             .remove(session_id.as_str());
         self.composer_queue_ready_after_continuation_session_ids
@@ -67846,6 +68502,10 @@ impl VibexWorkbench {
         let turn_was_locally_pending = self.session_turn_pending(&session_id);
         match queue_behavior {
             ComposerQueueInterruptBehavior::Pause if has_queued_messages => {
+                // An explicit user interrupt supersedes any transient edit hold
+                // so the queue remains paused even after the editor closes.
+                self.composer_queue_edit_paused_session_ids
+                    .remove(session_id.as_str());
                 self.composer_queue_paused_session_ids
                     .insert(session_id.as_str().to_string());
                 if turn_was_locally_pending {
@@ -69281,6 +69941,8 @@ impl VibexWorkbench {
             && self.selected_session_id.as_ref() == Some(session_id);
 
         self.sessions.retain(|session| session.id != *session_id);
+        self.pending_remote_new_session_filings
+            .retain(|entry| entry.session_id != *session_id);
         self.optimistic_runtime_selections
             .remove(session_id.as_str());
         self.pending_new_session_titles.remove(session_id.as_str());
@@ -69915,6 +70577,23 @@ impl VibexWorkbench {
         if let Some(runtime_id) = self.active_remote_runtime_id() {
             let authority_key = self.sidebar_authority_for_runtime(&runtime_id);
             self.sync_focal_optimistic_organization_to_mirror(&runtime_id);
+            if self
+                .pending_new_session
+                .as_ref()
+                .is_some_and(|pending| pending.session_id == *session_id)
+            {
+                // The remote authority has not persisted this session yet; defer
+                // `MoveItems` / `SetFolderCollapsed` until `SessionReady` so the
+                // remote host does not reject the move and roll back local state.
+                self.record_pending_remote_new_session_filing(
+                    runtime_id,
+                    authority_key,
+                    session_id.clone(),
+                    Some(folder_id),
+                    None,
+                );
+                return;
+            }
             self.sidebar_store.enqueue_mutation(
                 &runtime_id,
                 PendingRemoteSidebarMutation {
@@ -71579,6 +72258,11 @@ impl VibexWorkbench {
                             }
                             this.upsert_session_snapshot(session);
                             this.sync_unsynced_remote_composer_queue_messages(cx);
+                            this.flush_pending_remote_new_session_filings(
+                                &pending_session_id,
+                                &session_id,
+                                cx,
+                            );
                             let initial_turn_interrupted = this
                                 .pending_initial_turn_interrupts
                                 .get(session_id.as_str())
@@ -87164,6 +87848,10 @@ impl VibexWorkbench {
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.ui_state.bot_sidebar.enabled && this.bot_shell.bot_mode {
                                 this.open_create_bot_for_sidebar_target(cx);
+                            } else if let Some(target_rt) =
+                                this.selected_sidebar_instance_tab_runtime_id()
+                            {
+                                this.open_new_session_on_runtime(target_rt, window, cx);
                             } else {
                                 this.open_new_session(None, window, cx);
                             }
@@ -92740,7 +93428,10 @@ impl VibexWorkbench {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     if is_focal {
-                                                        this.toggle_sidebar_group(&toggle_group_id, cx);
+                                                        this.toggle_sidebar_group(
+                                                            &toggle_group_id,
+                                                            cx,
+                                                        );
                                                     } else {
                                                         this.toggle_sidebar_group_for_runtime(
                                                             &toggle_rt_id,
@@ -92804,9 +93495,10 @@ impl VibexWorkbench {
                                                         } else if let Some(project_id) =
                                                             new_session_project_id.clone()
                                                         {
-                                                            this.open_new_session_on_runtime_project(
+                                                            this.open_new_session_on_runtime_group(
                                                                 new_session_rt_id.clone(),
                                                                 project_id,
+                                                                new_session_group_id.clone(),
                                                                 window,
                                                                 cx,
                                                             );
@@ -93644,9 +94336,10 @@ impl VibexWorkbench {
                                                         } else if let Some(project_id) =
                                                             new_session_project_id.clone()
                                                         {
-                                                            this.open_new_session_on_runtime_project(
+                                                            this.open_new_session_on_runtime_folder(
                                                                 new_session_rt_id.clone(),
                                                                 project_id,
+                                                                new_session_folder_id.clone(),
                                                                 window,
                                                                 cx,
                                                             );
@@ -119559,7 +120252,10 @@ impl VibexWorkbench {
         }
         let paused = self
             .composer_queue_paused_session_ids
-            .contains(session_id.as_str());
+            .contains(session_id.as_str())
+            && !self
+                .composer_queue_edit_paused_session_ids
+                .contains(session_id.as_str());
         let auto_send =
             composer_queue_auto_send_enabled(&self.composer_queue_manual_session_ids, &session_id);
         let editing_id = self.composer_queue_editing_id;
@@ -144907,12 +145603,21 @@ impl Render for VibexWorkbench {
             });
         }
         if let Some(target) = self.pending_new_session_workspace_setup.take() {
+            let folder_setup = self.pending_new_session_folder_setup.take();
+            let group_setup = self.pending_new_session_group_setup.take();
             let open_project_menu = std::mem::take(&mut self.pending_new_session_open_project_menu);
             let workbench = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 let _ = workbench.update(cx, |this, cx| {
                     if this.new_session_open {
                         this.select_new_session_target(target, window, cx);
+                        if let Some(folder_id) = folder_setup {
+                            this.set_new_session_folder(Some(folder_id.clone()), cx);
+                            this.reveal_sidebar_folder(&folder_id);
+                        } else if let Some(group_id) = group_setup {
+                            this.set_new_session_group(Some(group_id.clone()), cx);
+                            this.reveal_sidebar_group(&group_id);
+                        }
                         if open_project_menu {
                             this.set_new_session_project_menu_open(true, window, cx);
                         }
@@ -197159,6 +197864,365 @@ mod route_picker_tests {
         assert!(
             picker.contains("let panel = is_open.then(|| {"),
             "closed project logo popovers must skip building the 24-button logo picker subtree"
+        );
+    }
+
+    #[gpui::test]
+    fn remote_folder_new_session_defers_move_until_ready_and_preserves_non_focal_folder(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_tokio::init);
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let project_id = ProjectId::parse("project_remote_folder").unwrap();
+        let workspace_id = vibex_core::WorkspaceId::parse("workspace_remote_folder").unwrap();
+        let session_id = VibexSessionId::parse("session_remote_folder_new").unwrap();
+        let folder_id = "folder_target".to_string();
+
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                this.runtime_registry
+                    .runtimes
+                    .push(phase4_test_registered_runtime("remote-a", "Remote A"));
+
+                // 1. Non-focal folder/group "+" preserves folder_id / group_id across runtime switch.
+                this.open_new_session_on_runtime_folder(
+                    "remote-a".to_string(),
+                    project_id.clone(),
+                    folder_id.clone(),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    this.pending_scoped_new_session_runtime.as_deref(),
+                    Some("remote-a")
+                );
+                assert_eq!(
+                    this.pending_scoped_new_session_project.as_ref(),
+                    Some(&project_id)
+                );
+                assert_eq!(
+                    this.pending_scoped_new_session_folder.as_deref(),
+                    Some(folder_id.as_str())
+                );
+                assert_eq!(this.pending_scoped_new_session_group, None);
+                this.boot_task = None;
+                this.runtime_switch_pending = None;
+
+                this.open_new_session_on_runtime_group(
+                    "remote-a".to_string(),
+                    project_id.clone(),
+                    "group_target".to_string(),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    this.pending_scoped_new_session_group.as_deref(),
+                    Some("group_target")
+                );
+                assert_eq!(this.pending_scoped_new_session_folder, None);
+                this.boot_task = None;
+                this.runtime_switch_pending = None;
+
+                // 2. An intermediate remote sidebar snapshot arriving before `SessionReady`
+                //    must preserve the deferred local folder placement.
+                this.runtime_registry.active_runtime_id = "remote-a".to_string();
+                this.activate_sidebar_authority("server:remote-a", cx);
+                this.sessions.push(AgentSession {
+                    id: session_id.clone(),
+                    title: "New in folder".into(),
+                    project_id: project_id.clone(),
+                    workspace_id: workspace_id.clone(),
+                    workspace_root: "/tmp/remote-folder".into(),
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    agent_id: AgentId::parse("codex").unwrap(),
+                    state: AgentSessionState::Idle,
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    last_message_at_ms: 100,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    tools: SessionToolSettings::default(),
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                });
+                let mut remote_snapshot = vibex_core::RemoteSidebarOrganizationSnapshot {
+                    revision: 5,
+                    folders: vec![vibex_core::RemoteSidebarFolder {
+                        id: folder_id.clone(),
+                        name: "0.2.1".to_string(),
+                        project_id: Some(project_id.as_str().to_string()),
+                        workspace_id: None,
+                        auto_archive_after_days: None,
+                    }],
+                    ..Default::default()
+                };
+                remote_snapshot.collapsed_folder_ids.push(folder_id.clone());
+                this.record_pending_remote_new_session_filing(
+                    "remote-a".to_string(),
+                    "server:remote-a".to_string(),
+                    session_id.clone(),
+                    Some(folder_id.clone()),
+                    None,
+                );
+                this.apply_remote_sidebar_organization_snapshot(&remote_snapshot);
+                assert_eq!(
+                    this.ui_state
+                        .sidebar
+                        .organization
+                        .parent_of(&SidebarOrganizationItem::Session(
+                            session_id.as_str().to_string()
+                        )),
+                    Some(folder_id.clone()),
+                    "intermediate remote snapshot must not kick a pending new session out of its target folder"
+                );
+                assert!(
+                    !this
+                        .ui_state
+                        .sidebar
+                        .organization
+                        .collapsed_folder_ids
+                        .contains(&folder_id),
+                    "target folder must remain expanded for the pending new session"
+                );
+            });
+        });
+
+        let source = include_str!("app.rs");
+        let file_folder = source
+            .split_once("    fn file_new_session_in_folder(")
+            .and_then(|(_, tail)| {
+                tail.split_once(
+                    "\n    /// Files a session created from a group row's new-chat action",
+                )
+            })
+            .map(|(body, _)| body)
+            .expect("file_new_session_in_folder should remain inspectable");
+        assert!(
+            file_folder.contains("record_pending_remote_new_session_filing("),
+            "pending remote new sessions must defer MoveItems until SessionReady"
+        );
+        let session_ready = source
+            .split_once("\n                    NewSessionCreateSignal::SessionReady(\n")
+            .and_then(|(_, tail)| {
+                tail.split_once(
+                    "\n                    NewSessionCreateSignal::InitialTurnInterruptSettled(",
+                )
+            })
+            .map(|(body, _)| body)
+            .expect("SessionReady handler should remain inspectable");
+        assert!(
+            session_ready.contains("this.flush_pending_remote_new_session_filings("),
+            "SessionReady must flush deferred remote folder/group filings after create_session succeeds"
+        );
+    }
+
+    #[gpui::test]
+    fn remote_composer_queue_edit_tracks_edit_holds_without_clobbering_user_pause(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let session_a = VibexSessionId::parse("session_queue_edit_a").unwrap();
+        let session_b = VibexSessionId::parse("session_queue_edit_b").unwrap();
+        let runtime = SessionRuntimeSelection::agent_default(
+            AgentId::parse("codex").unwrap(),
+            vibex_core::AgentAuthContextId::new(),
+        );
+
+        workbench.update(cx, |this, _cx| {
+            this.composer_queue.push(ComposerQueueMessage {
+                id: 10,
+                session_id: session_a.clone(),
+                desired_runtime: runtime.clone(),
+                text: "draft a".to_string(),
+                attachments: Vec::new(),
+                command_invocation: None,
+                scheduled_at_ms: None,
+                mentions: Vec::new(),
+                dispatch_key: "dispatch-a".to_string(),
+            });
+            this.composer_queue.push(ComposerQueueMessage {
+                id: 20,
+                session_id: session_b.clone(),
+                desired_runtime: runtime,
+                text: "draft b".to_string(),
+                attachments: Vec::new(),
+                command_invocation: None,
+                scheduled_at_ms: None,
+                mentions: Vec::new(),
+                dispatch_key: "dispatch-b".to_string(),
+            });
+            assert!(this.active_composer_queue_edit_session_ids().is_empty());
+
+            this.composer_queue_editing_id = Some(10);
+            assert_eq!(
+                this.active_composer_queue_edit_session_ids(),
+                BTreeSet::from([session_a.as_str().to_string()])
+            );
+
+            this.composer_queue_editing_id = None;
+            this.composer_queue_edit_in_composer =
+                Some(ComposerQueueEditInComposer { message_id: 20 });
+            assert_eq!(
+                this.active_composer_queue_edit_session_ids(),
+                BTreeSet::from([session_b.as_str().to_string()])
+            );
+
+            this.composer_queue_edit_in_composer = None;
+            assert!(this.active_composer_queue_edit_session_ids().is_empty());
+        });
+
+        let source = include_str!("app.rs");
+        let submit_edit = source
+            .split_once("    fn submit_edited_composer_queue_message(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Remote twin of"))
+            .map(|(body, _)| body)
+            .expect("submit_edited_composer_queue_message should remain inspectable");
+        let set_queued_pos = submit_edit
+            .find("RemoteSidebarOrganizationMutation::SetQueuedSend")
+            .expect("submit_edited_composer_queue_message must enqueue SetQueuedSend");
+        let release_pos = submit_edit
+            .rfind("self.sync_remote_composer_queue_edit_holds(cx);")
+            .expect("submit_edited_composer_queue_message must release remote edit hold");
+        assert!(
+            set_queued_pos < release_pos,
+            "remote edit hold must be released strictly after SetQueuedSend is enqueued"
+        );
+
+        let save_edit = source
+            .split_once("    fn save_composer_queue_edit(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn cancel_composer_queue_edit("))
+            .map(|(body, _)| body)
+            .expect("save_composer_queue_edit should remain inspectable");
+        let save_set_pos = save_edit
+            .find("RemoteSidebarOrganizationMutation::SetQueuedSend")
+            .expect("save_composer_queue_edit must enqueue SetQueuedSend");
+        let save_release_pos = save_edit
+            .rfind("self.sync_remote_composer_queue_edit_holds(cx);")
+            .expect("save_composer_queue_edit must release remote edit hold");
+        assert!(
+            save_set_pos < save_release_pos,
+            "inline edit save must release remote edit hold strictly after SetQueuedSend"
+        );
+
+        let schedule = include_str!("message_schedule.rs");
+        let open_sched = schedule
+            .split_once("    fn open_message_schedule_editor(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Releases the editor"))
+            .map(|(body, _)| body)
+            .expect("open_message_schedule_editor should remain inspectable");
+        assert!(open_sched.contains("self.sync_remote_composer_queue_edit_holds(cx);"));
+        let close_sched = schedule
+            .split_once("    fn close_message_schedule_editor(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// The clock button"))
+            .map(|(body, _)| body)
+            .expect("close_message_schedule_editor should remain inspectable");
+        assert!(close_sched.contains("self.sync_remote_composer_queue_edit_holds(cx);"));
+    }
+
+    #[gpui::test]
+    fn remote_instance_tab_click_switches_focal_runtime_while_preserving_aggregated_scope(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_tokio::init);
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            this.runtime_registry
+                .runtimes
+                .push(phase4_test_registered_runtime("remote-dev", "dev"));
+            this.ui_state.sidebar.runtime_scope = vibex_desktop_model::SidebarRuntimeScope::All;
+            this.ui_state.sidebar.multi_instance_layout =
+                vibex_desktop_model::SidebarMultiInstanceLayout::Tabs;
+            this.config_scope.set_override(LOCAL_RUNTIME_ID.to_string());
+
+            // Clicking a remote instance tab (restore_scroll = true) switches focal authority
+            // instead of only previewing the sidebar mirror, clears stale config overrides,
+            // and preserves `SidebarRuntimeScope::All`.
+            this.select_sidebar_instance_tab("remote-dev", true, cx);
+            assert_eq!(
+                this.sidebar_multi_instance_selected_tab_id.as_deref(),
+                Some("remote-dev")
+            );
+            assert_eq!(this.config_scope.explicit_override, None);
+            assert_eq!(
+                this.ui_state.sidebar.runtime_scope,
+                vibex_desktop_model::SidebarRuntimeScope::All
+            );
+            assert_eq!(
+                this.runtime_switch_pending.as_deref(),
+                Some("remote-dev"),
+                "clicking a non-focal remote instance tab must initiate switch_to_runtime"
+            );
+
+            // Clicking back to the local tab while an offline remote tab is still connecting
+            // cancels the pending switch and returns to local immediately.
+            this.select_sidebar_instance_tab(LOCAL_RUNTIME_ID, true, cx);
+            assert_eq!(this.runtime_switch_pending, None);
+            assert_eq!(
+                this.sidebar_multi_instance_selected_tab_id.as_deref(),
+                Some(LOCAL_RUNTIME_ID)
+            );
+            assert_eq!(this.runtime_registry.active_runtime_id(), LOCAL_RUNTIME_ID);
+            this.boot_task = None;
+        });
+
+        let source = include_str!("app.rs");
+        let top_nav = source
+            .split_once("    fn render_agent_sidebar_top_nav(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_sidebar_header("))
+            .map(|(body, _)| body)
+            .expect("render_agent_sidebar_top_nav should remain inspectable");
+        assert!(
+            top_nav.contains("this.open_new_session_on_runtime(target_rt, window, cx);"),
+            "sidebar New Session button must target the selected instance tab in Tabs view"
         );
     }
 }
