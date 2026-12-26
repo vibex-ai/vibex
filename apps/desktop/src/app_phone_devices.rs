@@ -90,6 +90,10 @@ impl PhoneDevicesHost {
         self.poll_task = None;
     }
 
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     fn apply_payload(&mut self, payload: PhoneDevicesReadPayload) -> bool {
         let changed = self.devices != payload.devices
             || self.connected_devices != payload.connected_devices

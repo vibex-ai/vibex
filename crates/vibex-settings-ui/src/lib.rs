@@ -47,11 +47,12 @@ pub use bridge::{
     OperatorApprovalDefault, OperatorAuditRow, OperatorIssuedSecretBanner, OperatorListenerState,
     OperatorPrincipalRow, PairedPhoneDeviceRow, PendingSshSetupItem, PhoneDeviceTone,
     PhoneDevicesSnapshot, PhoneDevicesStatus, ProvisioningPhase, SettingsBridge, SettingsCommand,
-    SettingsLocale, SettingsSection, SettingsSnapshot, SettingsUiAppearance, ShortcutCategory,
-    ShortcutRowSnapshot, ShortcutsSnapshot, SpeechDownloadSnapshot, SpeechModelRowSnapshot,
-    SpeechRuntimeMetaSnapshot, SshDiscoveredHost, SshLogSnapshot, SshProvisioningDialogSnapshot,
-    StorageUsageBreakdown, StorageUsageSnapshot, ThemePaletteCardSnapshot, ThemeSwatchColors,
-    ThemeVariantSnapshot, WslProvisioningDialogSnapshot,
+    SettingsInstanceOption, SettingsInstanceSwitcherSnapshot, SettingsLocale, SettingsSection,
+    SettingsSnapshot, SettingsUiAppearance, ShortcutCategory, ShortcutRowSnapshot,
+    ShortcutsSnapshot, SpeechDownloadSnapshot, SpeechModelRowSnapshot, SpeechRuntimeMetaSnapshot,
+    SshDiscoveredHost, SshLogSnapshot, SshProvisioningDialogSnapshot, StorageUsageBreakdown,
+    StorageUsageSnapshot, ThemePaletteCardSnapshot, ThemeSwatchColors, ThemeVariantSnapshot,
+    WslProvisioningDialogSnapshot,
 };
 pub use search::{
     SETTINGS_SEARCH_MAX_RESULTS, SettingsSearchCandidate, SettingsSearchVisibility,
@@ -61,9 +62,11 @@ pub use search::{
 };
 pub use theme::{SettingsTheme, SettingsThemePalette, ThemeRgba};
 
-use crate::controls::{begin_page_render, ghost_btn, icon_btn};
+use crate::controls::{anchored_menu_overlay, begin_page_render, ghost_btn, icon_btn};
 use crate::state::{ActiveSettingsModal, OperatorListenerDraft, SettingsUiSignals};
 use crate::theme::{mix_hsla, with_alpha};
+
+const INSTANCE_SWITCHER_DROPDOWN_ID: &str = "settings-header-instance-switcher";
 
 const SETTINGS_HEADER_HEIGHT: f32 = 46.0;
 const SETTINGS_NAVIGATION_WIDTH: f32 = 236.0;
@@ -215,7 +218,7 @@ pub fn SettingsRoot() -> impl IntoElement {
     let active_section_sig = signal(effective_section_for(&initial));
     let last_snap_section = signal(effective_section_for(&initial));
     let can_undo_sig = signal(initial.can_undo);
-    let remote_authority_label_sig = signal(initial.remote_authority_label.clone());
+    let instance_switcher_sig = signal(initial.instance_switcher.clone());
     let ui_font_sig = signal(
         initial
             .ui_appearance
@@ -433,8 +436,8 @@ pub fn SettingsRoot() -> impl IntoElement {
             if snap.can_undo != can_undo_sig.get_untracked() {
                 can_undo_sig.set(snap.can_undo);
             }
-            if snap.remote_authority_label != remote_authority_label_sig.get_untracked() {
-                remote_authority_label_sig.set(snap.remote_authority_label.clone());
+            if snap.instance_switcher != instance_switcher_sig.get_untracked() {
+                instance_switcher_sig.set(snap.instance_switcher.clone());
             }
             let next_font = snap
                 .ui_appearance
@@ -543,12 +546,247 @@ pub fn SettingsRoot() -> impl IntoElement {
             theme,
         );
 
-        // Top content header bar (46px, breadcrumb: Settings > <Section>, borderless tonal)
+        // Top content header bar (46px, breadcrumb: Settings > <Section> [Instance v], borderless tonal)
         let b_header = b_shell.clone();
+        let b_switcher = b_shell.clone();
+        let switcher_ref = element_ref();
+        let header_instance_switcher = dynamic(move || {
+            let sw = instance_switcher_sig.get();
+            if sw.options.len() <= 1 {
+                return view().size(px(0.0)).into_element();
+            }
+            let is_local = sw.active_is_local;
+            let is_connecting = sw.active_is_connecting;
+            let rest_bg = if is_local {
+                theme.surface_subtle
+            } else {
+                theme.tinted_surface(theme.primary)
+            };
+            let open_bg = if is_local {
+                theme.surface_active
+            } else {
+                mix_hsla(rest_bg, theme.primary, if theme.dark { 0.14 } else { 0.10 })
+            };
+            let hover_bg = if is_local {
+                mix_hsla(rest_bg, theme.fg, if theme.dark { 0.08 } else { 0.05 })
+            } else {
+                mix_hsla(rest_bg, theme.primary, if theme.dark { 0.09 } else { 0.06 })
+            };
+            let pill_fg = if is_local { theme.fg } else { theme.primary };
+            let icon_fg = if is_local {
+                theme.fg_muted
+            } else {
+                theme.primary
+            };
+
+            let trigger_open = signals.open_dropdown;
+            let trigger_search = signals.dropdown_search;
+            let mut trigger = button()
+                .element_ref(&switcher_ref)
+                .on_press(move || {
+                    if trigger_open.get_untracked().as_deref()
+                        == Some(INSTANCE_SWITCHER_DROPDOWN_ID)
+                    {
+                        trigger_open.set(None);
+                        trigger_search.set(String::new());
+                    } else {
+                        signals.close_popovers();
+                        trigger_open.set(Some(INSTANCE_SWITCHER_DROPDOWN_ID.to_string()));
+                    }
+                })
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded(px(7.5))
+                .bg(move || {
+                    if trigger_open.get().as_deref() == Some(INSTANCE_SWITCHER_DROPDOWN_ID) {
+                        open_bg
+                    } else {
+                        rest_bg
+                    }
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(5.5))
+                .flex_shrink_0()
+                .transition_all()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(open_bg))
+                .child(
+                    svg(if is_local {
+                        icons::monitor()
+                    } else {
+                        icons::server()
+                    })
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(icon_fg),
+                )
+                .child(
+                    text(sw.active_label.clone())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pill_fg)
+                        .max_w(px(160.0))
+                        .truncate(),
+                );
+            if is_connecting {
+                trigger = trigger.child(
+                    view()
+                        .size(px(6.0))
+                        .rounded(px(999.0))
+                        .flex_shrink_0()
+                        .bg(theme.warning),
+                );
+            }
+            trigger = trigger.child(dynamic(move || {
+                svg(
+                    if trigger_open.get().as_deref() == Some(INSTANCE_SWITCHER_DROPDOWN_ID) {
+                        icons::chevron_up()
+                    } else {
+                        icons::chevron_down()
+                    },
+                )
+                .size(px(11.0))
+                .flex_shrink_0()
+                .text_color(with_alpha(pill_fg, 0.75))
+                .into_element()
+            }));
+
+            let b_menu = b_switcher.clone();
+            let popover_layer = dynamic(move || {
+                if signals.open_dropdown.get().as_deref() != Some(INSTANCE_SWITCHER_DROPDOWN_ID) {
+                    return view().size(px(0.0)).into_element();
+                }
+                let sw_menu = instance_switcher_sig.get();
+                let mut menu_body = view()
+                    .w_full()
+                    .min_w(px(184.0))
+                    .max_w(px(260.0))
+                    .flex_col()
+                    .gap(px(2.0));
+
+                for opt in &sw_menu.options {
+                    let selected = opt.runtime_id == sw_menu.active_runtime_id;
+                    let opt_id = opt.runtime_id.clone();
+                    let b_item = b_menu.clone();
+                    let row_bg: Hsla = if selected {
+                        theme.surface_subtle
+                    } else {
+                        rgba(0x00000000).into()
+                    };
+                    let row_hover = theme.surface_hover;
+                    let check_color = if opt.is_local {
+                        theme.fg
+                    } else {
+                        theme.primary
+                    };
+                    let label_color = if opt.is_online || opt.is_local || opt.is_connecting {
+                        theme.fg
+                    } else {
+                        theme.fg_muted
+                    };
+
+                    let mut check_slot = view()
+                        .w(px(14.0))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center();
+                    if selected {
+                        check_slot = check_slot
+                            .child(svg(icons::check()).size(px(13.0)).text_color(check_color));
+                    }
+
+                    let mut item = button()
+                        .on_press(move || {
+                            signals.open_dropdown.set(None);
+                            signals.dropdown_search.set(String::new());
+                            b_item.send(SettingsCommand::SwitchRuntimeInstance(opt_id.clone()));
+                        })
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(row_bg)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .transition_colors()
+                        .duration(100.0)
+                        .ease_out()
+                        .hover(move |s| s.bg(row_hover))
+                        .child(check_slot)
+                        .child(
+                            text(opt.label.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(label_color)
+                                .truncate(),
+                        );
+
+                    if opt.is_connecting {
+                        item = item.child(
+                            text(loc.tr("Connecting", "连接中", "連線中"))
+                                .text_size(px(11.0))
+                                .text_color(theme.warning)
+                                .flex_shrink_0(),
+                        );
+                    } else if !opt.is_local && !opt.is_online {
+                        item = item.child(
+                            text(loc.tr("Offline", "离线", "離線"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted)
+                                .flex_shrink_0(),
+                        );
+                    } else if opt.is_local
+                        && !matches!(
+                            opt.label.trim().to_ascii_lowercase().as_str(),
+                            "local" | "this machine"
+                        )
+                        && !matches!(opt.label.trim(), "本机" | "本地" | "本機")
+                    {
+                        item = item.child(
+                            text(loc.tr("Local", "本机", "本機"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted)
+                                .flex_shrink_0(),
+                        );
+                    }
+
+                    menu_body = menu_body.child(item);
+                }
+
+                anchored_menu_overlay(
+                    &switcher_ref,
+                    196.0,
+                    theme,
+                    move || {
+                        signals.open_dropdown.set(None);
+                        signals.dropdown_search.set(String::new());
+                    },
+                    menu_body.into_element(),
+                )
+            });
+
+            view()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .child(trigger)
+                .child(popover_layer)
+                .into_element()
+        });
+
         let header_right = dynamic(move || {
             let can_undo = can_undo_sig.get();
-            let remote_label = remote_authority_label_sig.get();
-            let b_local = b_header.clone();
             let b_undo = b_header.clone();
             let b_close = b_header.clone();
             let mut row = view()
@@ -556,40 +794,6 @@ pub fn SettingsRoot() -> impl IntoElement {
                 .items_center()
                 .gap(px(6.0))
                 .flex_shrink_0();
-            if let Some(host) = remote_label {
-                let scope_label = match loc {
-                    SettingsLocale::ZhCn => format!("远端：{host}"),
-                    SettingsLocale::ZhTw => format!("遠端：{host}"),
-                    _ => format!("Remote: {host}"),
-                };
-                row = row.child(
-                    view()
-                        .h(px(26.0))
-                        .px(px(8.0))
-                        .rounded(px(999.0))
-                        .bg(theme.tinted_surface(theme.info))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            text(scope_label)
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.info)
-                                .max_w(px(180.0))
-                                .truncate(),
-                        )
-                        .child(crate::controls::secondary_btn(
-                            loc.tr("Switch to Local", "切回本机", "切回本機"),
-                            None,
-                            false,
-                            false,
-                            20.0,
-                            theme,
-                            move || b_local.send(SettingsCommand::SwitchToLocalRuntime),
-                        )),
-                );
-            }
             if can_undo {
                 row = row.child(icon_btn(
                     icons::rotate_ccw(),
@@ -626,27 +830,36 @@ pub fn SettingsRoot() -> impl IntoElement {
                 view()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(10.0))
                     .min_w(px(0.0))
+                    .flex_1()
                     .child(
-                        text(loc.tr("Settings", "设置", "設定"))
-                            .text_size(px(13.5))
-                            .text_color(theme.fg_muted)
-                            .flex_shrink_0(),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w(px(0.0))
+                            .child(
+                                text(loc.tr("Settings", "设置", "設定"))
+                                    .text_size(px(13.5))
+                                    .text_color(theme.fg_muted)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                svg(icons::chevron_right())
+                                    .size(px(13.0))
+                                    .flex_shrink_0()
+                                    .text_color(with_alpha(theme.fg_muted, 0.65)),
+                            )
+                            .child(
+                                text(move || active_section_sig.get().label(loc))
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            ),
                     )
-                    .child(
-                        svg(icons::chevron_right())
-                            .size(px(13.0))
-                            .flex_shrink_0()
-                            .text_color(with_alpha(theme.fg_muted, 0.65)),
-                    )
-                    .child(
-                        text(move || active_section_sig.get().label(loc))
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg)
-                            .truncate(),
-                    ),
+                    .child(header_instance_switcher),
             )
             .child(header_right);
 
@@ -2195,6 +2408,23 @@ mod tests {
         assert!(
             prod_src.contains("suppress_page_motion_for_reopen"),
             "reopening Settings must not trigger a delayed nested page fade-in during the dialog entrance"
+        );
+    }
+
+    #[test]
+    fn settings_header_instance_switcher_supports_multi_instance_dropdown() {
+        let root_src = include_str!("lib.rs");
+        let prod_src = root_src
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(root_src);
+        assert!(
+            prod_src.contains("SettingsCommand::SwitchRuntimeInstance"),
+            "Settings header switcher must dispatch SwitchRuntimeInstance for any selected host"
+        );
+        assert!(
+            prod_src.contains("anchored_menu_overlay("),
+            "Settings header switcher must open an anchored dropdown menu overlay"
         );
     }
 

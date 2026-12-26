@@ -273,10 +273,11 @@ use vibex_settings_ui::bridge::{
     ConnectionsProbeSnapshot, ConnectionsSnapshot, HelperAiAgentItem, HelperAiCatalogSnapshot,
     HelperAiGatewayModelItem, HelperAiProviderItem, HelperAiTestSnapshot,
     LocalClientsStatusSnapshot, PendingSshSetupItem, ProvisioningPhase, SettingsBridge,
-    SettingsCommand, SettingsLocale, SettingsSection, SettingsSnapshot, SettingsUiAppearance,
-    ShortcutCategory, ShortcutRowSnapshot, ShortcutsSnapshot, SshDiscoveredHost, SshLogSnapshot,
-    SshProvisioningDialogSnapshot, StorageUsageBreakdown, StorageUsageSnapshot,
-    ThemePaletteCardSnapshot, WslProvisioningDialogSnapshot,
+    SettingsCommand, SettingsInstanceOption, SettingsInstanceSwitcherSnapshot, SettingsLocale,
+    SettingsSection, SettingsSnapshot, SettingsUiAppearance, ShortcutCategory, ShortcutRowSnapshot,
+    ShortcutsSnapshot, SshDiscoveredHost, SshLogSnapshot, SshProvisioningDialogSnapshot,
+    StorageUsageBreakdown, StorageUsageSnapshot, ThemePaletteCardSnapshot,
+    WslProvisioningDialogSnapshot,
 };
 use vibex_settings_ui::search::SettingsSearchCandidate;
 use vibex_ui::{
@@ -31144,10 +31145,16 @@ impl VibexWorkbench {
             live.insert(runtime.id.clone(), status_for_runtime(&runtime.id));
         }
         let picker_snapshot = self.build_instance_scope_picker_snapshot();
-        self.settings_view.update(cx, |settings, cx| {
-            settings.connections_live_status = live;
-            settings.instance_scope_picker = picker_snapshot;
-            cx.notify();
+        // `sync_connections_live_status` can run during runtime switches
+        // initiated while `FoundationSettings` is leased on the stack, so
+        // defer the settings view update until the outer lease releases.
+        let settings_view = self.settings_view.clone();
+        cx.defer(move |cx| {
+            settings_view.update(cx, |settings, cx| {
+                settings.connections_live_status = live;
+                settings.instance_scope_picker = picker_snapshot;
+                cx.notify();
+            });
         });
     }
 
@@ -38932,6 +38939,71 @@ impl VibexWorkbench {
             target_os_kind,
             options,
         }
+    }
+
+    /// Builds the multi-instance switcher snapshot displayed in the Settings
+    /// header bar so users can jump between local and any registered remote
+    /// runtime directly from Settings.
+    fn build_settings_instance_switcher_snapshot(&self) -> SettingsInstanceSwitcherSnapshot {
+        let pending_id = self.runtime_switch_pending.as_deref();
+        let active_runtime_id = pending_id
+            .unwrap_or_else(|| self.runtime_registry.active_runtime_id())
+            .to_string();
+        let active_is_local = active_runtime_id == LOCAL_RUNTIME_ID;
+        let active_label = self.runtime_display_label(&active_runtime_id);
+        let active_is_connecting = pending_id.is_some();
+
+        let mut options = Vec::with_capacity(1 + self.runtime_registry.runtimes.len());
+        options.push(SettingsInstanceOption {
+            runtime_id: LOCAL_RUNTIME_ID.to_string(),
+            label: self.local_runtime_label(),
+            is_local: true,
+            is_online: self.is_runtime_online(LOCAL_RUNTIME_ID),
+            is_connecting: pending_id == Some(LOCAL_RUNTIME_ID),
+        });
+        for rt in &self.runtime_registry.runtimes {
+            let is_connecting = pending_id == Some(rt.id.as_str())
+                || matches!(
+                    self.runtime_pool.state(&rt.id),
+                    Some(
+                        RuntimeConnectionState::Connecting { .. }
+                            | RuntimeConnectionState::Reconnecting { .. }
+                    )
+                );
+            options.push(SettingsInstanceOption {
+                runtime_id: rt.id.clone(),
+                label: rt.display_label(),
+                is_local: false,
+                is_online: self.is_runtime_online(&rt.id),
+                is_connecting,
+            });
+        }
+
+        SettingsInstanceSwitcherSnapshot {
+            active_runtime_id,
+            active_label,
+            active_is_local,
+            active_is_connecting,
+            options,
+        }
+    }
+
+    /// Switches the active workbench runtime from the Settings header instance
+    /// switcher while keeping instance-scoped Settings sections aligned and
+    /// preserving any aggregated sidebar scope (`All` / `Online`).
+    fn switch_runtime_from_settings(&mut self, id: String, cx: &mut Context<Self>) {
+        self.config_scope.clear_override();
+        self.config_bound_runtime_id = None;
+        if matches!(
+            self.ui_state.sidebar.runtime_scope,
+            SidebarRuntimeScope::Single { .. }
+        ) {
+            self.select_single_runtime_scope(id, cx);
+        } else {
+            self.switch_to_runtime(id, cx);
+        }
+        self.sync_config_target_views(cx);
+        self.sync_connections_live_status(cx);
     }
 
     /// Selects an explicit in-page configuration target for Management Center,
@@ -138626,10 +138698,13 @@ impl FoundationSettings {
         self.local_clients_task = None;
         self.storage_usage_state = SettingsStorageUsageState::Unloaded;
         self.storage_usage_task = None;
-        self.phone_devices.stop_polling();
+        self.browser_profile_sources = SettingsBrowserProfileSources::Unloaded;
+        self.browser_profile_scan_task = None;
+        self.phone_devices.reset();
         match self.active_section {
             SettingsSection::OperatorAccess => OperatorAccessController::reload(self, cx),
             SettingsSection::Channels => ImChannelsController::reload(self, cx),
+            SettingsSection::Archived => self.request_archived_sessions_load(cx),
             SettingsSection::HelperAi => self.request_helper_ai_catalog_load(cx),
             SettingsSection::ComputeWorkers => self.refresh_compute_workers(cx),
             SettingsSection::General => self.request_local_clients_refresh(cx),
@@ -142361,6 +142436,7 @@ impl FoundationSettings {
                     wb.agent_updates_available(),
                     wb.agent_update_snapshot.clone(),
                     wb.active_remote_authority_label(),
+                    wb.build_settings_instance_switcher_snapshot(),
                 );
                 (
                     appearance,
@@ -142786,6 +142862,7 @@ impl FoundationSettings {
             active_section,
             can_undo: self.has_changes(cx),
             remote_authority_label: agent_update_snapshot.2,
+            instance_switcher: Arc::new(agent_update_snapshot.3),
             focus_search_seq: self.focus_search_seq,
             open_seq: self.open_seq,
             scroll_to_target: self.scroll_to_target.clone(),
@@ -143029,11 +143106,16 @@ impl FoundationSettings {
             SettingsCommand::CloseDialog => {
                 self.close_settings_and_dialogs(window, cx);
             }
-            SettingsCommand::SwitchToLocalRuntime => {
-                let _ = self.workbench.update(cx, |wb, cx| {
-                    wb.select_single_runtime_scope(LOCAL_RUNTIME_ID.to_string(), cx);
+            SettingsCommand::SwitchRuntimeInstance(runtime_id) => {
+                // Defer the runtime switch until `FoundationSettings::update`
+                // releases its GPUI entity lease so workbench sync hooks cannot
+                // double-lease `FoundationSettings`.
+                let workbench = self.workbench.clone();
+                cx.defer(move |cx| {
+                    let _ = workbench.update(cx, |wb, cx| {
+                        wb.switch_runtime_from_settings(runtime_id, cx);
+                    });
                 });
-                cx.notify();
             }
             SettingsCommand::OpenExternalUrl(url) => {
                 let _ = open_external_url(&url);
@@ -179790,6 +179872,76 @@ mod tests {
             LocaleMode::En,
             "undoing settings changes from inside FoundationSettings should restore locale without panicking"
         );
+    }
+
+    /// Switching runtime instances from the Settings header dropdown runs
+    /// inside `FoundationSettings::update`. Both the command dispatch and
+    /// `VibexWorkbench::sync_connections_live_status` must defer so switching
+    /// back to local or to another instance never double-leases
+    /// `FoundationSettings` ("cannot update FoundationSettings while it is
+    /// already being updated").
+    #[gpui::test]
+    fn switching_runtime_instance_from_settings_does_not_reenter_settings_view(
+        cx: &mut TestAppContext,
+    ) {
+        struct SettingsSwitchProbe {
+            workbench: Entity<VibexWorkbench>,
+        }
+
+        impl Render for SettingsSwitchProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.workbench.clone()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let workbench_slot: std::rc::Rc<RefCell<Option<Entity<VibexWorkbench>>>> =
+            std::rc::Rc::new(RefCell::new(None));
+        let slot = workbench_slot.clone();
+        let (_probe, cx) = cx.add_window_view(|window, cx| {
+            let workbench = cx.new(|cx| {
+                let mut ui_state = DesktopUiStateV1::default();
+                ui_state.appearance.locale = LocaleMode::En;
+                ui_state.sidebar.runtime_scope = SidebarRuntimeScope::single("rt-dev");
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx)
+            });
+            *slot.borrow_mut() = Some(workbench.clone());
+            let probe = cx.new(|_| SettingsSwitchProbe {
+                workbench: workbench.clone(),
+            });
+            Root::new(probe, window, cx)
+        });
+        let workbench = workbench_slot
+            .borrow()
+            .clone()
+            .expect("the probe window should hold the workbench");
+        let settings = workbench.read_with(cx, |workbench, _| workbench.settings_view.clone());
+
+        workbench.update(cx, |workbench, _| {
+            workbench.config_scope.set_override("rt-dev");
+        });
+
+        cx.update(|window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.handle_nsh_command(
+                    SettingsCommand::SwitchRuntimeInstance(LOCAL_RUNTIME_ID.to_string()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        let (active_id, scope, override_id) = workbench.read_with(cx, |wb, _| {
+            (
+                wb.runtime_registry.active_runtime_id().to_string(),
+                wb.ui_state.sidebar.runtime_scope.clone(),
+                wb.config_scope.explicit_override.clone(),
+            )
+        });
+        assert_eq!(active_id, LOCAL_RUNTIME_ID);
+        assert_eq!(scope, SidebarRuntimeScope::single(LOCAL_RUNTIME_ID));
+        assert_eq!(override_id, None);
     }
 
     #[test]

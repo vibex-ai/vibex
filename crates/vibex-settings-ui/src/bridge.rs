@@ -1080,6 +1080,26 @@ pub struct AboutSettingsSnapshot {
     pub agent_updates_actionable_count: usize,
 }
 
+/// One selectable runtime instance shown in the Settings header switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsInstanceOption {
+    pub runtime_id: String,
+    pub label: String,
+    pub is_local: bool,
+    pub is_online: bool,
+    pub is_connecting: bool,
+}
+
+/// Snapshot of the multi-instance switcher in the Settings header bar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsInstanceSwitcherSnapshot {
+    pub active_runtime_id: String,
+    pub active_label: String,
+    pub active_is_local: bool,
+    pub active_is_connecting: bool,
+    pub options: Vec<SettingsInstanceOption>,
+}
+
 // ---------------------------------------------------------------------------
 // Root Snapshot
 // ---------------------------------------------------------------------------
@@ -1096,6 +1116,8 @@ pub struct SettingsSnapshot {
     /// Display name of the currently focused remote runtime, or `None` when
     /// Settings is operating on the local runtime.
     pub remote_authority_label: Option<String>,
+    /// Multi-instance switcher metadata for the Settings header bar.
+    pub instance_switcher: Arc<SettingsInstanceSwitcherSnapshot>,
     /// Bumped whenever the desktop host triggers FocusSettingsSearch (`/` or Cmd/Ctrl+F).
     pub focus_search_seq: u64,
     /// Bumped when the dialog opens fresh to reset scroll & local transient state.
@@ -1181,6 +1203,7 @@ impl Default for SettingsSnapshot {
             active_section: SettingsSection::General,
             can_undo: false,
             remote_authority_label: None,
+            instance_switcher: Arc::new(SettingsInstanceSwitcherSnapshot::default()),
             focus_search_seq: 0,
             open_seq: 0,
             scroll_to_target: None,
@@ -1258,7 +1281,7 @@ pub enum SettingsCommand {
     SelectSection(SettingsSection),
     UndoChanges,
     CloseDialog,
-    SwitchToLocalRuntime,
+    SwitchRuntimeInstance(String),
     OpenExternalUrl(String),
     CopyToClipboard {
         text: String,
