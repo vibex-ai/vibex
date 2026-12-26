@@ -669,9 +669,12 @@ pub enum PluginCategory {
     Theme,
     McpBundle,
     BotExtension,
+    #[serde(alias = "connectors")]
+    Connector,
     Development,
     Data,
     Productivity,
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -4446,6 +4449,30 @@ mod tests {
                     repository_urls: &["https://github.com/acme/vibex-plugin-clean-tool"],
                 })
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn plugin_category_serializes_connector_and_other_and_accepts_connectors_alias() {
+        assert_eq!(
+            serde_json::to_value(PluginCategory::Connector).unwrap(),
+            serde_json::json!("connector")
+        );
+        assert_eq!(
+            serde_json::to_value(PluginCategory::Other).unwrap(),
+            serde_json::json!("other")
+        );
+        assert_eq!(
+            serde_json::from_value::<PluginCategory>(serde_json::json!("connector")).unwrap(),
+            PluginCategory::Connector
+        );
+        assert_eq!(
+            serde_json::from_value::<PluginCategory>(serde_json::json!("connectors")).unwrap(),
+            PluginCategory::Connector
+        );
+        assert_eq!(
+            serde_json::from_value::<PluginCategory>(serde_json::json!("other")).unwrap(),
+            PluginCategory::Other
         );
     }
 

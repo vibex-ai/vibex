@@ -482,7 +482,7 @@ pub fn render_create_with_ai_modal(
         (
             PluginCreateStarterTemplate::NativeUi,
             icons::extension_puzzle(),
-            locale.tr("Native UI Plugin", "原生界面插件", "原生介面外掛"),
+            locale.tr("Native Panel Plugin", "原生面板插件", "原生面板外掛"),
             locale.tr(
                 "Sandboxed nsh(js) panel with @vibex/api HostChannel & hot reload.",
                 "带 @vibex/api 沙箱桥接与热重载的 nsh(js) 原生面板。",

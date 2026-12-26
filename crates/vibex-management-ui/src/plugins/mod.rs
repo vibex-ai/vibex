@@ -372,9 +372,9 @@ fn render_plugins_overview(
 
     let summary = Some(if installed_count > 0 {
         locale.tr_fmt(
-            "{enabled} active of {total} installed · themes, native UI & tool bundles",
-            "已启用 {enabled} / {total} 个 · 主题皮肤、原生界面与工具扩展",
-            "已啟用 {enabled} / {total} 個 · 主題外觀、原生介面與工具擴充",
+            "{enabled} active of {total} installed · themes, native panels & connectors",
+            "已启用 {enabled} / {total} 个 · 主题皮肤、原生面板与连接器扩展",
+            "已啟用 {enabled} / {total} 個 · 主題外觀、原生面板與連接器擴充",
             &[
                 ("enabled", enabled_count.to_string()),
                 ("total", installed_count.to_string()),
@@ -383,9 +383,9 @@ fn render_plugins_overview(
     } else {
         locale
             .tr(
-                "Discover themes, native UI panels, and MCP/Skill bundles or create your own",
-                "发现主题皮肤、原生界面插件与 MCP/Skill 能力包，或用 AI 自主创建",
-                "探索主題外觀、原生介面外掛與 MCP/Skill 能力包，或用 AI 自主建立",
+                "Discover themes, native panels, connectors, and MCP/Skill bundles or create your own",
+                "发现主题皮肤、原生面板、连接器与 MCP/Skill 能力包，或用 AI 自主创建",
+                "探索主題外觀、原生面板、連接器與 MCP/Skill 能力包，或用 AI 自主建立",
             )
             .to_string()
     });
@@ -517,9 +517,9 @@ fn render_plugins_overview(
             )
         } else {
             locale.tr(
-                "Safe Mode is active (--safe-mode). Third-party plugins, themes, and UI slots are paused for this session.",
-                "安全模式已开启（--safe-mode）。本次会话暂不加载第三方插件、主题与原生界面槽位。",
-                "安全模式已開啟（--safe-mode）。本次工作階段暫不載入第三方外掛、主題與原生介面槽位。",
+                "Safe Mode is active (--safe-mode). Third-party plugins, themes, and native panel slots are paused for this session.",
+                "安全模式已开启（--safe-mode）。本次会话暂不加载第三方插件、主题与原生面板槽位。",
+                "安全模式已開啟（--safe-mode）。本次工作階段暫不載入第三方外掛、主題與原生面板槽位。",
             )
         };
         stage_col = stage_col.child(callout_banner(
@@ -730,9 +730,11 @@ fn render_discover_view(
         ("theme", PluginCategory::Theme),
         ("mcp_bundle", PluginCategory::McpBundle),
         ("bot_extension", PluginCategory::BotExtension),
+        ("connector", PluginCategory::Connector),
         ("development", PluginCategory::Development),
         ("data", PluginCategory::Data),
         ("productivity", PluginCategory::Productivity),
+        ("other", PluginCategory::Other),
     ];
     let active_cat_id = match cur_category.unwrap_or(PluginCategory::All) {
         PluginCategory::All => "all",
@@ -740,9 +742,11 @@ fn render_discover_view(
         PluginCategory::Theme => "theme",
         PluginCategory::McpBundle => "mcp_bundle",
         PluginCategory::BotExtension => "bot_extension",
+        PluginCategory::Connector => "connector",
         PluginCategory::Development => "development",
         PluginCategory::Data => "data",
         PluginCategory::Productivity => "productivity",
+        PluginCategory::Other => "other",
     };
     let chips: Vec<FilterChipItem> = categories
         .iter()
@@ -754,9 +758,11 @@ fn render_discover_view(
             "theme" => Some(PluginCategory::Theme),
             "mcp_bundle" => Some(PluginCategory::McpBundle),
             "bot_extension" => Some(PluginCategory::BotExtension),
+            "connector" => Some(PluginCategory::Connector),
             "development" => Some(PluginCategory::Development),
             "data" => Some(PluginCategory::Data),
             "productivity" => Some(PluginCategory::Productivity),
+            "other" => Some(PluginCategory::Other),
             _ => None,
         };
         b_search.send(ManagementCommand::SearchPluginMarket {
@@ -1058,6 +1064,8 @@ fn render_discover_card(
     let icon_uri = resolve_plugin_icon_uri(snap, entry.plugin_id.as_str());
     let fallback_icon = if entry.has_themes {
         icons::palette()
+    } else if entry.category == PluginCategory::Connector {
+        icons::plug()
     } else {
         icons::extension_puzzle()
     };
@@ -1731,10 +1739,10 @@ fn render_installed_row(
         .find(|u| u.plugin_id == plugin.plugin_id);
 
     let icon_uri = resolve_plugin_icon_uri(snap, plugin.plugin_id.as_str());
-    let fallback_icon = if plugin.category == PluginCategory::Theme {
-        icons::palette()
-    } else {
-        icons::extension_puzzle()
+    let fallback_icon = match plugin.category {
+        PluginCategory::Theme => icons::palette(),
+        PluginCategory::Connector => icons::plug(),
+        _ => icons::extension_puzzle(),
     };
 
     let mut badges = view()

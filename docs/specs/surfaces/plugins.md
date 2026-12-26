@@ -69,7 +69,7 @@ Directly below the top nav inside the `1120 px` centered stage:
 ### 2.3 Sub-View 1: `Discover` (Public Marketplace Catalog)
 
 Mirrors the visual rhythm of `crates/vibex-management-ui/src/mcp/market.rs` and `skills/market.rs`:
-- **Filter bar**: search input (`Search plugins, themes, and tools`), category filter chips (`All`, `Native UI`, `Themes`, `MCP Bundles`, `Bot Extensions`, `Development`, `Productivity`), trust filter (`All`, `Official & Verified`), and sort dropdown (`Popular`, `Recently updated`, `Newest`).
+- **Filter bar**: search input (`Search plugins, themes, and tools`), category filter chips (`All`, `Native Panels`, `Themes`, `MCP Bundles`, `Bot Extensions`, `Connectors`, `Development`, `Data`, `Productivity`, `Other`), trust filter (`All`, `Official & Verified`), and sort dropdown (`Popular`, `Recently updated`, `Newest`).
 - **1–3 column responsive `card_grid`** (`card_grid_columns`, 16 px gap):
   - **Standard plugin card**: verified icon tile (proxied from `DesktopRuntime`), display name, trust badge, 2-line clamped summary, asset summary chips (e.g., `Panel · MCP · 2 Skills`), popularity footer (GitHub Stars & aggregate Release downloads synced in `catalog.v1.json`), version + publisher handle, and trailing state/action (`Install` / `Installed` / `Update`).
   - **Theme plugin card**: includes a crisp miniature Light/Dark dual palette swatch bar (background, card surface, primary accent, plus wallpaper indicator when bundled) and two compact actions: quiet `Try theme` + `Install`.

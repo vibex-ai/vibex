@@ -48,13 +48,15 @@ pub fn plugins_section_title(locale: NshLocale) -> &'static str {
 pub fn plugin_category_label(category: PluginCategory, locale: NshLocale) -> &'static str {
     match category {
         PluginCategory::All => locale.tr("All", "全部", "全部"),
-        PluginCategory::NativeUi => locale.tr("Native UI", "原生界面", "原生介面"),
+        PluginCategory::NativeUi => locale.tr("Native Panels", "原生面板", "原生面板"),
         PluginCategory::Theme => locale.tr("Themes", "主题皮肤", "主題外觀"),
         PluginCategory::McpBundle => locale.tr("MCP Bundles", "MCP 能力包", "MCP 能力包"),
         PluginCategory::BotExtension => locale.tr("Bot Extensions", "Bot 扩展", "Bot 擴充"),
+        PluginCategory::Connector => locale.tr("Connectors", "连接器", "連接器"),
         PluginCategory::Development => locale.tr("Development", "开发工具", "開發工具"),
         PluginCategory::Data => locale.tr("Data", "数据处理", "資料處理"),
         PluginCategory::Productivity => locale.tr("Productivity", "效率增强", "效率增強"),
+        PluginCategory::Other => locale.tr("Other", "其他", "其他"),
     }
 }
 

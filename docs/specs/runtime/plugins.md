@@ -291,9 +291,11 @@ pub enum PluginCategory {
     Theme,
     McpBundle,
     BotExtension,
+    Connector,
     Development,
     Data,
     Productivity,
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
