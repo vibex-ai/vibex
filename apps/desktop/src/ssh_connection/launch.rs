@@ -344,6 +344,10 @@ if [ -f "$pidfile" ]; then
   rm -f "$pidfile"
 fi
 mkdir -p "$(dirname "$log")"
+# Detach from the transient launch SSH session's transport variables so the
+# long-running daemon matches launchd/systemd and ACP agents do not split-brain
+# credential storage against remote browser auth unsetting SSH_*.
+unset SSH_CONNECTION SSH_CLIENT SSH_TTY
 if command -v setsid >/dev/null 2>&1; then
   nohup setsid "$binary" serve --no-pairing >> "$log" 2>&1 < /dev/null &
 else
@@ -637,6 +641,7 @@ mod tests {
 
     #[test]
     fn start_script_keeps_detach_and_idempotence_markers() {
+        assert!(START_SCRIPT.contains("unset SSH_CONNECTION SSH_CLIENT SSH_TTY"));
         assert!(START_SCRIPT.contains("nohup setsid"));
         assert!(START_SCRIPT.contains("command -v setsid"));
         assert!(START_SCRIPT.contains("nohup \"$binary\" serve"));
@@ -645,6 +650,90 @@ mod tests {
         assert!(START_SCRIPT.contains("launch=pid_alive"));
         assert!(START_SCRIPT.contains("launch=started"));
         assert!(START_SCRIPT.contains("umask 077"));
+    }
+
+    /// A detached `vibex-server` started over SSH outlives the launcher
+    /// connection; keeping `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` causes ACP
+    /// agents such as Antigravity to switch to SSH-only file token storage on
+    /// `session/new` while remote browser auth unsets those variables and uses
+    /// the host keyring.
+    #[test]
+    fn start_script_scrubs_transient_ssh_session_vars_from_detached_daemon() {
+        let _process_guard = crate::ssh_connection::test_support::process_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join("runtime.env");
+        let log_file = dir.path().join("server.log");
+        let pid_file = dir.path().join("runtime.pid");
+        let capture_file = dir.path().join("captured.env");
+        let fake_binary = dir.path().join("fake-vibex-server");
+
+        fs::write(&env_file, "VIBEX_BIND_ADDR='127.0.0.1:8767'\n").unwrap();
+        fs::write(
+            &fake_binary,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"${{1:-}}\" = \"status\" ]; then\n\
+                   echo '{{\"running\":false}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 printf 'SSH_CONNECTION=%s\\nSSH_CLIENT=%s\\nSSH_TTY=%s\\n' \
+                   \"${{SSH_CONNECTION:-<unset>}}\" \
+                   \"${{SSH_CLIENT:-<unset>}}\" \
+                   \"${{SSH_TTY:-<unset>}}\" > \"{}\"\n",
+                capture_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_binary, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-s")
+            .args([
+                env_file.to_str().unwrap(),
+                fake_binary.to_str().unwrap(),
+                log_file.to_str().unwrap(),
+                pid_file.to_str().unwrap(),
+            ])
+            .env("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+            .env("SSH_CLIENT", "10.0.0.1 54321 22")
+            .env("SSH_TTY", "/dev/pts/0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(START_SCRIPT.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "START_SCRIPT failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let outcome = parse_start_output(&String::from_utf8_lossy(&output.stdout)).unwrap();
+        assert_eq!(outcome.state, LaunchState::Started);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let captured = loop {
+            if let Ok(content) = fs::read_to_string(&capture_file)
+                && !content.is_empty()
+            {
+                break content;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detached fake-vibex-server did not write captured env in time"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(
+            captured,
+            "SSH_CONNECTION=<unset>\nSSH_CLIENT=<unset>\nSSH_TTY=<unset>\n"
+        );
     }
 
     /// `serve` prints a pairing code unless told not to, and the log it writes

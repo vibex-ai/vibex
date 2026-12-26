@@ -369,6 +369,36 @@ impl fmt::Debug for PairingJson {
 
 const WORKER_THREAD_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Transient SSH transport variables from a launcher or interactive SSH shell
+/// that must not persist inside the long-running `vibex-server serve` daemon.
+///
+/// Retaining them causes ACP agents (for example Antigravity) to select
+/// SSH-only file token storage during `session/new` and model-catalog
+/// verification while remote browser sign-in (`BrowserLaunchInterceptor`)
+/// unsets them and reads/writes the host keyring — looping on
+/// `provider_authentication_required`.
+const TRANSIENT_SSH_SESSION_ENV_VARS: [&str; 3] = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
+
+fn should_scrub_transient_ssh_env(command: &Command) -> bool {
+    matches!(command, Command::Serve { .. })
+}
+
+/// Removes transient SSH session variables from the process environment before
+/// `vibex-server serve` creates any worker threads.
+///
+/// # Safety
+/// Must only be called while the process is strictly single-threaded (before
+/// constructing the Tokio runtime or spawning background threads).
+unsafe fn scrub_transient_ssh_session_env() {
+    for key in TRANSIENT_SSH_SESSION_ENV_VARS {
+        // SAFETY: caller guarantees single-threaded execution before any worker
+        // threads exist.
+        unsafe {
+            std::env::remove_var(key);
+        }
+    }
+}
+
 fn run_async<F>(future: F) -> Result<(), Box<dyn Error>>
 where
     F: std::future::Future<Output = Result<(), Box<dyn Error>>>,
@@ -552,6 +582,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         });
     }
     let command = Command::parse(arguments)?;
+    if should_scrub_transient_ssh_env(&command) {
+        // SAFETY: `main()` has not built the Tokio runtime or spawned any
+        // threads yet, so mutating the process environment here is sound.
+        unsafe {
+            scrub_transient_ssh_session_env();
+        }
+    }
     match command {
         Command::Help => print_help(),
         Command::Version => println!("vibex-server {VERSION}"),
@@ -2972,6 +3009,33 @@ mod tests {
             assert!(
                 read_lock_owner_metadata(&config).is_none(),
                 "symlinked lock file must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn serve_command_scrubs_transient_ssh_session_env_while_tui_preserves_it() {
+        assert_eq!(
+            TRANSIENT_SSH_SESSION_ENV_VARS,
+            ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        );
+        assert!(should_scrub_transient_ssh_env(
+            &Command::parse(Vec::new()).unwrap()
+        ));
+        assert!(should_scrub_transient_ssh_env(
+            &Command::parse(vec!["serve".to_string(), "--no-pairing".to_string()]).unwrap()
+        ));
+        for args in [
+            vec!["tui".to_string()],
+            vec!["tui".to_string(), "--local".to_string()],
+            vec!["status".to_string(), "--json".to_string()],
+            vec!["stop".to_string()],
+            vec!["config-check".to_string()],
+        ] {
+            let cmd = Command::parse(args).unwrap();
+            assert!(
+                !should_scrub_transient_ssh_env(&cmd),
+                "non-serve command {cmd:?} must keep SSH env intact"
             );
         }
     }
