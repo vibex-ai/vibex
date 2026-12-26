@@ -13,7 +13,7 @@ use nsh_base::{button, input, text_view};
 use nsh_core::{
     RevealOptions, ScrollAlignment,
     animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
-    element::{ImageSrc, overlay, spawn},
+    element::{ImageSrc, overlay, watch_measure},
     geometry::Points,
     prelude::*,
 };
@@ -1266,10 +1266,14 @@ pub(crate) fn compute_anchored_menu_position(
 /// positioned against `anchor` with automatic viewport edge collision flipping,
 /// outside-press dismissal, and Escape cancellation.
 ///
-/// Uses an unanchored full-root `overlay().inset_0()` + `ElementRef::measure`
+/// Uses an unanchored full-root `overlay().inset_0()` + `watch_measure`
 /// rather than `overlay().anchor(...)`: Settings runs inside a GPUI `Dialog`
 /// (deferred priority >= 10), whereas `nsh-platform-gpui` defers `beyond_root`
 /// anchored overlays at priority 1 (behind the opaque Settings dialog).
+/// `watch_measure` resolves both `anchor` and the panel at the end of every
+/// commit round (after refs attach and layout runs), so newly created anchors
+/// in the same render pass settle in the very first commit batch instead of
+/// racing ahead of mount.
 pub fn anchored_menu_overlay(
     anchor: &ElementRef,
     min_width_px: f32,
@@ -1282,20 +1286,45 @@ pub fn anchored_menu_overlay(
     let close_esc = on_close;
 
     let anchor_ref = *anchor;
+    let panel_ref = element_ref();
     let anchor_box = signal::<Option<(f32, f32, f32, f32)>>(None);
     let viewport_size = signal((960.0_f32, 640.0_f32));
     let panel_size = signal((min_width_px, 0.0_f32));
 
-    spawn(async move {
-        if let Some(m) = anchor_ref.measure().await {
-            anchor_box.set(Some((
+    watch_measure(
+        move || anchor_ref.node(),
+        move |m: &Measurement, root: Size<Points>| {
+            let next_anchor = Some((
                 m.page.x.0,
                 m.page.y.0,
                 m.frame.size.width.0,
                 m.frame.size.height.0,
-            )));
-        }
-    });
+            ));
+            if anchor_box.get_untracked() != next_anchor {
+                anchor_box.set(next_anchor);
+            }
+            if root.width.0 > 0.0 && root.height.0 > 0.0 {
+                let (prev_w, prev_h) = viewport_size.get_untracked();
+                if (prev_w - root.width.0).abs() > 0.5 || (prev_h - root.height.0).abs() > 0.5 {
+                    viewport_size.set((root.width.0, root.height.0));
+                }
+            }
+        },
+    );
+
+    watch_measure(
+        move || panel_ref.node(),
+        move |m: &Measurement, _root: Size<Points>| {
+            let w = m.frame.size.width.0;
+            let h = m.frame.size.height.0;
+            if w > 0.0 && h > 0.0 {
+                let (prev_w, prev_h) = panel_size.get_untracked();
+                if (prev_w - w).abs() > 0.5 || (prev_h - h).abs() > 0.5 {
+                    panel_size.set((w, h));
+                }
+            }
+        },
+    );
 
     let enter_motion = motion().entering(
         MotionSpec::new(KeyframeTiming::new(150.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
@@ -1319,6 +1348,7 @@ pub fn anchored_menu_overlay(
     });
 
     let panel = view()
+        .element_ref(&panel_ref)
         .absolute()
         .left(move || px(coords.get().map_or(-10_000.0, |(x, _)| x)))
         .top(move || px(coords.get().map_or(-10_000.0, |(_, y)| y)))
@@ -1336,16 +1366,6 @@ pub fn anchored_menu_overlay(
         .p(px(6.0))
         .flex_col()
         .gap(px(4.0))
-        .on_layout(move |b: &Bounds<Points>| {
-            let w = b.size.width.0;
-            let h = b.size.height.0;
-            if w > 0.0 && h > 0.0 {
-                let (prev_w, prev_h) = panel_size.get_untracked();
-                if (prev_w - w).abs() > 0.5 || (prev_h - h).abs() > 0.5 {
-                    panel_size.set((w, h));
-                }
-            }
-        })
         .bind_motion(&enter_motion)
         .on_press(|_: &PressEvent| {})
         .child(content);

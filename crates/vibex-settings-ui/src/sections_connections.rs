@@ -335,7 +335,6 @@ pub fn render_connections_section(
     ));
 
     // Connections list
-    let open_menu_id = signals.conn_open_row_menu.get();
     let list_items: Vec<AnyElement> = if conn.rows.is_empty() {
         vec![card_block(
             view()
@@ -520,8 +519,6 @@ pub fn render_connections_section(
                 let ssh_has_runtime = row.registered_runtime_id.is_some();
                 let ssh_row_busy = row.ssh_operation.is_some() || row.ssh_maintenance_busy;
 
-                let is_menu_open =
-                    !direct_or_wsl_in_flight && open_menu_id.as_deref() == Some(row.id.as_str());
                 let row_id_toggle = row.id.clone();
                 let menu_anchor = element_ref();
                 let menu_trigger =
@@ -536,7 +533,7 @@ pub fn render_connections_section(
                             false,
                             theme,
                             move || {
-                                let cur = signals.conn_open_row_menu.get();
+                                let cur = signals.conn_open_row_menu.get_untracked();
                                 if cur.as_deref() == Some(row_id_toggle.as_str()) {
                                     signals.conn_open_row_menu.set(None);
                                 } else {
@@ -546,125 +543,128 @@ pub fn render_connections_section(
                             },
                         ));
 
-                let mut menu_box = if direct_or_wsl_in_flight {
+                let menu_box = if direct_or_wsl_in_flight {
                     view().flex_shrink_0()
                 } else {
-                    view().flex_shrink_0().child(menu_trigger)
-                };
-                if is_menu_open {
-                    let mut menu_items = view().w_full().flex_col().gap(px(2.0));
+                    let row_id = row.id.clone();
+                    let row_name = row.name.clone();
+                    let transport = row.transport;
+                    let uses_adopted_home = row.uses_adopted_home;
+                    let ssh_op_none = row.ssh_operation.is_none();
+                    let b_menu = bridge.clone();
 
-                    if row.transport == ConnectionTransport::Ssh {
-                        let b = bridge.clone();
-                        let pid = row.id.clone();
-                        menu_items = menu_items.child(menu_action_item(
-                            loc.tr("Edit SSH profile", "编辑 SSH 配置", "編輯 SSH 設定"),
-                            icons::pencil(),
-                            false,
-                            ssh_row_busy || row_connecting,
-                            theme,
-                            move || {
-                                signals.conn_open_row_menu.set(None);
-                                b.send(SettingsCommand::ConnectionsOpenEditSsh(pid.clone()));
-                            },
-                        ));
-                    }
-
-                    let show_reconnect = match row.transport {
-                        ConnectionTransport::Ssh => !row_connecting && row.ssh_operation.is_none(),
-                        ConnectionTransport::Direct | ConnectionTransport::Wsl => {
-                            !direct_or_wsl_in_flight
+                    let menu_overlay = dynamic(move || {
+                        if signals.conn_open_row_menu.get().as_deref() != Some(row_id.as_str()) {
+                            return view().size(px(0.0)).into_element();
                         }
-                    };
-                    if show_reconnect {
-                        let b = bridge.clone();
-                        let id = row.id.clone();
-                        let tr = row.transport;
-                        menu_items = menu_items.child(menu_action_item(
-                            loc.tr("Reconnect", "重新连接", "重新連線"),
-                            icons::refresh(),
-                            false,
-                            row.transport == ConnectionTransport::Ssh && ssh_row_busy,
-                            theme,
-                            move || {
-                                signals.conn_open_row_menu.set(None);
-                                b.send(SettingsCommand::ConnectionsConnectOrReconnect {
-                                    id: id.clone(),
-                                    transport: tr,
-                                });
-                            },
-                        ));
-                    }
 
-                    if row.transport == ConnectionTransport::Ssh {
-                        if ssh_has_runtime && !row_connecting {
-                            let b_upd = bridge.clone();
-                            let pid_upd = row.id.clone();
+                        let mut menu_items = view().w_full().flex_col().gap(px(2.0));
+
+                        if transport == ConnectionTransport::Ssh {
+                            let b = b_menu.clone();
+                            let pid = row_id.clone();
                             menu_items = menu_items.child(menu_action_item(
-                                loc.tr("Update runtime", "更新远程运行时", "更新遠端執行階段"),
-                                icons::download(),
+                                loc.tr("Edit SSH profile", "编辑 SSH 配置", "編輯 SSH 設定"),
+                                icons::pencil(),
                                 false,
-                                ssh_row_busy,
+                                ssh_row_busy || row_connecting,
                                 theme,
                                 move || {
                                     signals.conn_open_row_menu.set(None);
-                                    b_upd.send(SettingsCommand::ConnectionsUpdateSshRuntime(
-                                        pid_upd.clone(),
-                                    ));
+                                    b.send(SettingsCommand::ConnectionsOpenEditSsh(pid.clone()));
                                 },
                             ));
                         }
 
-                        let b_log = bridge.clone();
-                        let pid_log = row.id.clone();
-                        menu_items = menu_items.child(menu_action_item(
-                            loc.tr("View server log", "查看服务端日志", "檢視伺服器日誌"),
-                            icons::square_terminal(),
-                            false,
-                            false,
-                            theme,
-                            move || {
-                                signals.conn_open_row_menu.set(None);
-                                b_log.send(SettingsCommand::ConnectionsRequestSshLog(
-                                    pid_log.clone(),
-                                ));
-                            },
-                        ));
-
-                        if ssh_has_runtime && !row_connecting {
-                            let pid_un = row.id.clone();
-                            let name_un = row.name.clone();
-                            let adopted = row.uses_adopted_home;
+                        let show_reconnect = match transport {
+                            ConnectionTransport::Ssh => !row_connecting && ssh_op_none,
+                            ConnectionTransport::Direct | ConnectionTransport::Wsl => true,
+                        };
+                        if show_reconnect {
+                            let b = b_menu.clone();
+                            let id = row_id.clone();
                             menu_items = menu_items.child(menu_action_item(
-                                loc.tr(
-                                    "Uninstall runtime",
-                                    "卸载远程运行时",
-                                    "解除安裝遠端執行階段",
-                                ),
-                                icons::trash(),
-                                true,
-                                ssh_row_busy,
+                                loc.tr("Reconnect", "重新连接", "重新連線"),
+                                icons::refresh(),
+                                false,
+                                transport == ConnectionTransport::Ssh && ssh_row_busy,
                                 theme,
                                 move || {
                                     signals.conn_open_row_menu.set(None);
-                                    signals.conn_uninstall_remove_home.set(false);
-                                    signals.active_modal.set(Some(
-                                        ActiveSettingsModal::ConnectionsConfirmUninstall {
-                                            profile_id: pid_un.clone(),
-                                            name: name_un.clone(),
-                                            uses_adopted_home: adopted,
-                                        },
-                                    ));
+                                    b.send(SettingsCommand::ConnectionsConnectOrReconnect {
+                                        id: id.clone(),
+                                        transport,
+                                    });
                                 },
                             ));
                         }
-                    }
 
-                    if !direct_or_wsl_in_flight {
-                        let id_rm = row.id.clone();
-                        let name_rm = row.name.clone();
-                        let tr_rm = row.transport;
-                        let remove_disabled = row.transport == ConnectionTransport::Ssh
+                        if transport == ConnectionTransport::Ssh {
+                            if ssh_has_runtime && !row_connecting {
+                                let b_upd = b_menu.clone();
+                                let pid_upd = row_id.clone();
+                                menu_items = menu_items.child(menu_action_item(
+                                    loc.tr("Update runtime", "更新远程运行时", "更新遠端執行階段"),
+                                    icons::download(),
+                                    false,
+                                    ssh_row_busy,
+                                    theme,
+                                    move || {
+                                        signals.conn_open_row_menu.set(None);
+                                        b_upd.send(SettingsCommand::ConnectionsUpdateSshRuntime(
+                                            pid_upd.clone(),
+                                        ));
+                                    },
+                                ));
+                            }
+
+                            let b_log = b_menu.clone();
+                            let pid_log = row_id.clone();
+                            menu_items = menu_items.child(menu_action_item(
+                                loc.tr("View server log", "查看服务端日志", "檢視伺服器日誌"),
+                                icons::square_terminal(),
+                                false,
+                                false,
+                                theme,
+                                move || {
+                                    signals.conn_open_row_menu.set(None);
+                                    b_log.send(SettingsCommand::ConnectionsRequestSshLog(
+                                        pid_log.clone(),
+                                    ));
+                                },
+                            ));
+
+                            if ssh_has_runtime && !row_connecting {
+                                let pid_un = row_id.clone();
+                                let name_un = row_name.clone();
+                                menu_items = menu_items.child(menu_action_item(
+                                    loc.tr(
+                                        "Uninstall runtime",
+                                        "卸载远程运行时",
+                                        "解除安裝遠端執行階段",
+                                    ),
+                                    icons::trash(),
+                                    true,
+                                    ssh_row_busy,
+                                    theme,
+                                    move || {
+                                        signals.conn_open_row_menu.set(None);
+                                        signals.conn_uninstall_remove_home.set(false);
+                                        signals.active_modal.set(Some(
+                                            ActiveSettingsModal::ConnectionsConfirmUninstall {
+                                                profile_id: pid_un.clone(),
+                                                name: name_un.clone(),
+                                                uses_adopted_home,
+                                            },
+                                        ));
+                                    },
+                                ));
+                            }
+                        }
+
+                        let id_rm = row_id.clone();
+                        let name_rm = row_name.clone();
+                        let remove_disabled = transport == ConnectionTransport::Ssh
                             && (ssh_row_busy || row_connecting);
                         menu_items = menu_items.child(menu_action_item(
                             loc.tr("Remove", "移除", "移除"),
@@ -678,21 +678,26 @@ pub fn render_connections_section(
                                     ActiveSettingsModal::ConnectionsConfirmRemove {
                                         id: id_rm.clone(),
                                         name: name_rm.clone(),
-                                        transport: tr_rm,
+                                        transport,
                                     },
                                 ));
                             },
                         ));
-                    }
 
-                    menu_box = menu_box.child(anchored_menu_overlay(
-                        &menu_anchor,
-                        184.0,
-                        theme,
-                        move || signals.conn_open_row_menu.set(None),
-                        menu_items.into_element(),
-                    ));
-                }
+                        anchored_menu_overlay(
+                            &menu_anchor,
+                            184.0,
+                            theme,
+                            move || signals.conn_open_row_menu.set(None),
+                            menu_items.into_element(),
+                        )
+                    });
+
+                    view()
+                        .flex_shrink_0()
+                        .child(menu_trigger)
+                        .child(menu_overlay)
+                };
 
                 let mut info_col = view()
                     .flex_col()
@@ -1422,7 +1427,6 @@ pub fn render_operator_access_section(
             let snap = snap_sig.get();
             let op = &snap.operator_access;
             let create_open = signals.op_create_open.get();
-            let open_row_menu = signals.op_open_row_menu.get();
             let confirm_state = signals.op_confirm.get();
 
             let mut list = view().w_full().flex_col().gap(px(2.0));
@@ -1446,7 +1450,6 @@ pub fn render_operator_access_section(
                             principal,
                             snap.now_ms,
                             loc,
-                            open_row_menu.as_deref(),
                             confirm_state.as_ref(),
                             op.busy_principal_id.as_deref(),
                             signals,
@@ -2170,7 +2173,6 @@ fn render_operator_principal_row(
     p: &OperatorPrincipalRow,
     now_ms: i64,
     loc: SettingsLocale,
-    open_menu_id: Option<&str>,
     confirm_state: Option<&OperatorTokenConfirm>,
     busy_id: Option<&str>,
     signals: SettingsUiSignals,
@@ -2178,7 +2180,6 @@ fn render_operator_principal_row(
     theme: SettingsTheme,
 ) -> AnyElement {
     let busy = busy_id == Some(p.id.as_str());
-    let is_menu_open = open_menu_id == Some(p.id.as_str());
 
     let mut wrapper = view().w_full().flex_col().gap(px(8.0));
 
@@ -2293,26 +2294,31 @@ fn render_operator_principal_row(
                 }
             },
         ));
-    let mut menu_box = view().flex_shrink_0().child(op_menu_trigger);
+    let pid_menu = p.id.clone();
+    let pname_menu = p.name.clone();
+    let revoked = p.revoked;
+    let draft_edit = (!revoked).then(|| OperatorTokenDraft {
+        editing_principal_id: Some(p.id.clone()),
+        name: p.name.clone(),
+        ttl_days_str: String::new(),
+        scopes: p.scopes.iter().cloned().collect(),
+        default_approval_policy: p.default_approval_policy,
+        allowed_workspaces_csv: p.allowed_workspaces.join(", "),
+        allowed_agents_csv: p.allowed_agents.join(", "),
+        rate_limit_str: p
+            .rate_limit_per_minute
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+        scopes_expanded: true,
+    });
+    let op_menu_overlay = dynamic(move || {
+        if signals.op_open_row_menu.get().as_deref() != Some(pid_menu.as_str()) {
+            return view().size(px(0.0)).into_element();
+        }
 
-    if is_menu_open {
         let mut menu_items = view().w_full().flex_col().gap(px(2.0));
 
-        if !p.revoked {
-            let draft_edit = OperatorTokenDraft {
-                editing_principal_id: Some(p.id.clone()),
-                name: p.name.clone(),
-                ttl_days_str: String::new(),
-                scopes: p.scopes.iter().cloned().collect(),
-                default_approval_policy: p.default_approval_policy,
-                allowed_workspaces_csv: p.allowed_workspaces.join(", "),
-                allowed_agents_csv: p.allowed_agents.join(", "),
-                rate_limit_str: p
-                    .rate_limit_per_minute
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
-                scopes_expanded: true,
-            };
+        if let Some(draft_edit) = draft_edit.clone() {
             menu_items = menu_items.child(menu_action_item(
                 loc.tr("Edit", "编辑", "編輯"),
                 icons::pencil(),
@@ -2327,8 +2333,8 @@ fn render_operator_principal_row(
                 },
             ));
 
-            let pid_rot = p.id.clone();
-            let pname_rot = p.name.clone();
+            let pid_rot = pid_menu.clone();
+            let pname_rot = pname_menu.clone();
             menu_items = menu_items.child(menu_action_item(
                 loc.tr("Rotate token", "轮换令牌", "輪換權杖"),
                 icons::refresh(),
@@ -2345,8 +2351,8 @@ fn render_operator_principal_row(
                 },
             ));
 
-            let pid_rev = p.id.clone();
-            let pname_rev = p.name.clone();
+            let pid_rev = pid_menu.clone();
+            let pname_rev = pname_menu.clone();
             menu_items = menu_items.child(menu_action_item(
                 loc.tr("Revoke", "吊销", "撤銷"),
                 icons::shield_alert(),
@@ -2365,13 +2371,13 @@ fn render_operator_principal_row(
         }
 
         // Backend requires tokens to be revoked before permanent deletion.
-        let pid_del = p.id.clone();
-        let pname_del = p.name.clone();
+        let pid_del = pid_menu.clone();
+        let pname_del = pname_menu.clone();
         menu_items = menu_items.child(menu_action_item(
             loc.tr("Delete", "删除", "刪除"),
             icons::trash(),
             true,
-            !p.revoked,
+            !revoked,
             theme,
             move || {
                 signals.op_open_row_menu.set(None);
@@ -2383,14 +2389,19 @@ fn render_operator_principal_row(
             },
         ));
 
-        menu_box = menu_box.child(anchored_menu_overlay(
+        anchored_menu_overlay(
             &op_menu_anchor,
             164.0,
             theme,
             move || signals.op_open_row_menu.set(None),
             menu_items.into_element(),
-        ));
-    }
+        )
+    });
+
+    let menu_box = view()
+        .flex_shrink_0()
+        .child(op_menu_trigger)
+        .child(op_menu_overlay);
 
     actions = actions.child(menu_box);
 
