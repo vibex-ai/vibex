@@ -364,24 +364,13 @@ fn render_session_tab(
 
     // 2. Token Composition & Prompt Cache Diagnostics
     if let Some(u) = usage {
-        let uncached_input = u.input_tokens.unwrap_or(0);
-        let cache_read = u.cached_read_tokens.unwrap_or(0);
-        let cache_write = u.cached_write_tokens.unwrap_or(0);
-        let output = u.output_tokens.unwrap_or(0);
-        let thought = u.thought_tokens.unwrap_or(0);
-        let visible_output = crate::usage::visible_output_tokens_without_thought_double_count(
-            uncached_input,
-            cache_read,
-            cache_write,
-            output,
-            thought,
-            u.total_tokens,
-        );
-        let total_parts = uncached_input
-            .saturating_add(cache_read)
-            .saturating_add(cache_write)
-            .saturating_add(visible_output)
-            .saturating_add(thought);
+        let breakdown = compute_usage_hover_breakdown(u);
+        let uncached_input = breakdown.uncached_input;
+        let cache_read = breakdown.cache_read;
+        let cache_write = breakdown.cache_write;
+        let visible_output = breakdown.visible_output;
+        let thought = breakdown.thought;
+        let total_parts = breakdown.total_parts;
 
         if total_parts > 0 || u.total_tokens.unwrap_or(0) > 0 {
             let segments: Vec<(&str, u64, Hsla)> = vec![
@@ -489,9 +478,7 @@ fn render_session_tab(
             }
 
             // Prompt cache hit rate strip when input + cache data exists
-            let denom = uncached_input.saturating_add(cache_read);
-            if u.cached_read_tokens.is_some() && denom > 0 {
-                let hit_pct = ((cache_read as f64 / denom as f64) * 100.0).clamp(0.0, 100.0);
+            if let Some(hit_pct) = breakdown.prompt_cache_hit_pct {
                 let hit_color = if hit_pct >= 50.0 {
                     theme.success
                 } else if hit_pct >= 15.0 {
@@ -2759,5 +2746,103 @@ pub fn format_compact_tokens(tokens: u64) -> String {
         format!("{:.1}K", tokens as f64 / 1_000.0)
     } else {
         tokens.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct UsageHoverBreakdown {
+    uncached_input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    visible_output: u64,
+    thought: u64,
+    total_parts: u64,
+    prompt_cache_hit_pct: Option<f64>,
+}
+
+fn compute_usage_hover_breakdown(u: &AgentTokenUsage) -> UsageHoverBreakdown {
+    let raw_input = u.input_tokens.unwrap_or(0);
+    let cache_read = u.cached_read_tokens.unwrap_or(0);
+    let cache_write = u.cached_write_tokens.unwrap_or(0);
+    let output = u.output_tokens.unwrap_or(0);
+    let thought = u.thought_tokens.unwrap_or(0);
+    let uncached_input = crate::usage::uncached_input_tokens_without_cache_double_count(
+        raw_input,
+        cache_read,
+        cache_write,
+        output,
+        u.total_tokens,
+    );
+    let visible_output = crate::usage::visible_output_tokens_without_thought_double_count(
+        uncached_input,
+        cache_read,
+        cache_write,
+        output,
+        thought,
+        u.total_tokens,
+    );
+    let total_parts = uncached_input
+        .saturating_add(cache_read)
+        .saturating_add(cache_write)
+        .saturating_add(visible_output)
+        .saturating_add(thought);
+    let denom = uncached_input.saturating_add(cache_read);
+    let prompt_cache_hit_pct = (u.cached_read_tokens.is_some() && denom > 0)
+        .then(|| ((cache_read as f64 / denom as f64) * 100.0).clamp(0.0, 100.0));
+    UsageHoverBreakdown {
+        uncached_input,
+        cache_read,
+        cache_write,
+        visible_output,
+        thought,
+        total_parts,
+        prompt_cache_hit_pct,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_hover_breakdown_avoids_codex_cache_and_thought_double_count() {
+        // Exact Issue #141 Codex scenario (inclusive input + inclusive reasoning output).
+        let codex_inclusive = AgentTokenUsage {
+            input_tokens: Some(126_900),
+            cached_read_tokens: Some(126_321),
+            output_tokens: Some(1_000),
+            thought_tokens: Some(400),
+            total_tokens: Some(127_900),
+            ..AgentTokenUsage::default()
+        };
+        let breakdown = compute_usage_hover_breakdown(&codex_inclusive);
+        assert_eq!(breakdown.uncached_input, 579);
+        assert_eq!(breakdown.cache_read, 126_321);
+        assert_eq!(breakdown.visible_output, 600);
+        assert_eq!(breakdown.thought, 400);
+        assert_eq!(breakdown.total_parts, 127_900);
+        let hit_pct = breakdown.prompt_cache_hit_pct.expect("cache hit pct");
+        assert!((hit_pct - 99.5437).abs() < 0.01);
+        assert_eq!(format!("{hit_pct:.1}%"), "99.5%");
+
+        // Anthropic / Claude exclusive counters remain untouched.
+        let claude_exclusive = AgentTokenUsage {
+            input_tokens: Some(600),
+            cached_read_tokens: Some(1_400),
+            cached_write_tokens: Some(250),
+            output_tokens: Some(90),
+            thought_tokens: Some(30),
+            total_tokens: Some(2_370),
+            ..AgentTokenUsage::default()
+        };
+        let claude = compute_usage_hover_breakdown(&claude_exclusive);
+        assert_eq!(claude.uncached_input, 600);
+        assert_eq!(claude.cache_read, 1_400);
+        assert_eq!(claude.cache_write, 250);
+        assert_eq!(claude.visible_output, 90);
+        assert_eq!(claude.thought, 30);
+        assert_eq!(claude.total_parts, 2_370);
+        let claude_hit = claude.prompt_cache_hit_pct.expect("claude cache hit");
+        assert!((claude_hit - 70.0).abs() < 0.01);
     }
 }

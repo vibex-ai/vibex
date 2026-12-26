@@ -177,6 +177,11 @@ pub struct AgentUsageReportingContract {
     /// per-request signal available, and summing it is then the difference
     /// between counting one request per turn and counting all of them.
     pub usage_update_is_request_total: bool,
+    /// Whether the adapter's reported `inputTokens` already includes
+    /// `cachedReadTokens` (for example, `codex-acp` forwarding Codex's OpenAI
+    /// `last_token_usage.input_tokens`, which includes `cached_input_tokens`),
+    /// as opposed to exclusive uncached input (Anthropic / Claude, Antigravity).
+    pub input_tokens_include_cached_read: bool,
 }
 
 /// Resolves the usage contract an agent's ACP adapter actually implements.
@@ -196,6 +201,7 @@ pub fn agent_usage_reporting_contract(agent_id: &AgentId) -> AgentUsageReporting
         "antigravity" => AgentUsageReportingContract {
             counter_scope: AgentUsageCounterScope::Turn,
             usage_update_is_request_total: false,
+            input_tokens_include_cached_read: false,
         },
         // claude-agent-acp: `session.accumulatedUsage` is reset on turn
         // activation and summed across the turn's API requests. Its
@@ -203,14 +209,17 @@ pub fn agent_usage_reporting_contract(agent_id: &AgentId) -> AgentUsageReporting
         "claude" => AgentUsageReportingContract {
             counter_scope: AgentUsageCounterScope::Turn,
             usage_update_is_request_total: false,
+            input_tokens_include_cached_read: false,
         },
         // codex-acp: `buildPromptUsage(sessionState.lastTokenUsage)` — the last
         // request only; `totalTokenUsage` is tracked but never sent. Its
         // `usage_update.used` is `lastTokenUsage.totalTokens`, so every model
-        // response emits that request's own total.
+        // response emits that request's own total. OpenAI / Codex reports
+        // `input_tokens` inclusive of `cached_input_tokens`.
         "codex" => AgentUsageReportingContract {
             counter_scope: AgentUsageCounterScope::Request,
             usage_update_is_request_total: true,
+            input_tokens_include_cached_read: true,
         },
         // deepseek-harness-acp: `promptUsage()` returns the window
         // `beginPrompt()` reset at the start of the prompt, so the prompt result
@@ -221,6 +230,7 @@ pub fn agent_usage_reporting_contract(agent_id: &AgentId) -> AgentUsageReporting
         "deepseek-harness" => AgentUsageReportingContract {
             counter_scope: AgentUsageCounterScope::Turn,
             usage_update_is_request_total: true,
+            input_tokens_include_cached_read: false,
         },
         // zcode-acp-server (>=0.33.0): `turnResult()` forwards the backend's
         // `turn.completed` usage object verbatim on the prompt result, and
@@ -231,11 +241,45 @@ pub fn agent_usage_reporting_contract(agent_id: &AgentId) -> AgentUsageReporting
         "zcode" => AgentUsageReportingContract {
             counter_scope: AgentUsageCounterScope::Turn,
             usage_update_is_request_total: false,
+            input_tokens_include_cached_read: false,
         },
         _ => AgentUsageReportingContract {
             counter_scope: AgentUsageCounterScope::Session,
             usage_update_is_request_total: false,
+            input_tokens_include_cached_read: false,
         },
+    }
+}
+
+/// Normalizes `input` to uncached input tokens without double-counting
+/// adapters whose `input_tokens` already includes `cached_read_tokens` (such as
+/// OpenAI / Codex).
+///
+/// When `total_reported` is present and adding `cache_read` on top of
+/// `input + cache_write + output` exceeds `total_reported` while
+/// `input + cache_write + output` fits within `total_reported`, `input` is
+/// proved to include `cache_read`, so `input.saturating_sub(cache_read)` is
+/// returned. Exclusive providers (Anthropic / Claude, Antigravity) and
+/// already-normalized records satisfy
+/// `input + cache_read + cache_write + output <= total_reported` (or
+/// `input < cache_read`) and are returned unchanged, making this helper
+/// strictly idempotent.
+pub fn uncached_input_tokens_without_cache_double_count(
+    input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    total_reported: Option<u64>,
+) -> u64 {
+    let inclusive_sum = input.saturating_add(cache_write).saturating_add(output);
+    let exclusive_sum = inclusive_sum.saturating_add(cache_read);
+    if cache_read > 0
+        && input >= cache_read
+        && total_reported.is_some_and(|total| inclusive_sum <= total && exclusive_sum > total)
+    {
+        input.saturating_sub(cache_read)
+    } else {
+        input
     }
 }
 
@@ -870,5 +914,62 @@ mod tests {
         aggregate.api_requests = None;
         aggregate.api_requests_reported_turns = 0;
         assert!(!aggregate.api_requests_are_complete());
+    }
+
+    #[test]
+    fn uncached_input_avoids_double_counting_inclusive_cached_read_tokens() {
+        // Exact Issue #141 Codex scenario: 126,900 inclusive input, 126,321 cached,
+        // 1,000 output, 127,900 total -> 579 uncached input (99.54% cache hit).
+        let uncached = uncached_input_tokens_without_cache_double_count(
+            126_900,
+            126_321,
+            0,
+            1_000,
+            Some(127_900),
+        );
+        assert_eq!(uncached, 579);
+
+        // Strictly idempotent when already normalized (both high-cache and low-cache).
+        assert_eq!(
+            uncached_input_tokens_without_cache_double_count(579, 126_321, 0, 1_000, Some(127_900),),
+            579
+        );
+        assert_eq!(
+            uncached_input_tokens_without_cache_double_count(8_000, 2_000, 0, 1_000, Some(11_000)),
+            8_000
+        );
+
+        // Low-cache inclusive OpenAI/Codex record still normalizes cleanly.
+        assert_eq!(
+            uncached_input_tokens_without_cache_double_count(10_000, 2_000, 0, 1_000, Some(11_000),),
+            8_000
+        );
+
+        // Anthropic / Claude exclusive records stay untouched across high and low cache.
+        assert_eq!(
+            uncached_input_tokens_without_cache_double_count(600, 1_400, 250, 90, Some(2_370)),
+            600
+        );
+        assert_eq!(
+            uncached_input_tokens_without_cache_double_count(
+                10_000,
+                2_000,
+                500,
+                1_000,
+                Some(13_800),
+            ),
+            10_000
+        );
+        // Exclusive input with inclusive thought where thought == cache_read must not false-positive.
+        assert_eq!(
+            uncached_input_tokens_without_cache_double_count(5_000, 1_000, 0, 2_000, Some(8_000)),
+            5_000
+        );
+
+        // Missing total_tokens fails closed and preserves input verbatim.
+        assert_eq!(
+            uncached_input_tokens_without_cache_double_count(126_900, 126_321, 0, 1_000, None),
+            126_900
+        );
     }
 }

@@ -801,8 +801,15 @@ pub fn build_session_context_map(
 
     // Cache hit diagnostics from live usage snapshot.
     let (cache_read_tokens, uncached_input_tokens, cache_hit_ratio) = if let Some(u) = token_usage {
-        let uncached = u.input_tokens.unwrap_or(0);
+        let raw_input = u.input_tokens.unwrap_or(0);
         let cache_read = u.cached_read_tokens.unwrap_or(0);
+        let uncached = crate::usage::uncached_input_tokens_without_cache_double_count(
+            raw_input,
+            cache_read,
+            u.cached_write_tokens.unwrap_or(0),
+            u.output_tokens.unwrap_or(0),
+            u.total_tokens,
+        );
         let denom = uncached.saturating_add(cache_read);
         if u.cached_read_tokens.is_some() && denom > 0 {
             let ratio = (cache_read as f64 / denom as f64).clamp(0.0, 1.0);
@@ -1574,6 +1581,37 @@ mod tests {
         assert_eq!(high_cache_map.cache_read_tokens, Some(1_017_401));
         let expected_ratio = 1_017_401.0 / (39_903.0 + 1_017_401.0);
         assert!((high_cache_map.cache_hit_ratio.unwrap() - expected_ratio).abs() < 0.0001);
+
+        // Codex inclusive snapshot (exact #141 scenario: 126,900 input incl. 126,321 cached)
+        // must normalize to 579 uncached input and ~99.54% cache hit ratio.
+        let codex_inclusive = AgentTokenUsage {
+            input_tokens: Some(126_900),
+            cached_read_tokens: Some(126_321),
+            output_tokens: Some(1_000),
+            total_tokens: Some(127_900),
+            context_window_used_tokens: Some(126_900),
+            context_window_size_tokens: Some(258_000),
+            ..Default::default()
+        };
+        let codex_map = build_session_context_map(&items, Some(&codex_inclusive));
+        assert_eq!(codex_map.uncached_input_tokens, Some(579));
+        assert_eq!(codex_map.cache_read_tokens, Some(126_321));
+        assert!((codex_map.cache_hit_ratio.unwrap() - (126_321.0 / 126_900.0)).abs() < 0.0001);
+
+        // Anthropic / Claude exclusive snapshot with total_tokens stays untouched.
+        let claude_exclusive = AgentTokenUsage {
+            input_tokens: Some(600),
+            cached_read_tokens: Some(1_400),
+            cached_write_tokens: Some(250),
+            output_tokens: Some(90),
+            thought_tokens: Some(30),
+            total_tokens: Some(2_370),
+            ..Default::default()
+        };
+        let claude_map = build_session_context_map(&items, Some(&claude_exclusive));
+        assert_eq!(claude_map.uncached_input_tokens, Some(600));
+        assert_eq!(claude_map.cache_read_tokens, Some(1_400));
+        assert!((claude_map.cache_hit_ratio.unwrap() - 0.7).abs() < 0.0001);
     }
 
     #[test]

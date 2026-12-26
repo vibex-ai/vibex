@@ -5902,7 +5902,8 @@ impl AcpSessionAttachment {
         }
     }
 
-    fn merge_and_publish_usage(&self, decoded: DecodedAcpUsage, allow_recent: bool) -> bool {
+    fn merge_and_publish_usage(&self, mut decoded: DecodedAcpUsage, allow_recent: bool) -> bool {
+        normalize_decoded_usage_for_agent(&self.process().agent_id, &mut decoded.cumulative);
         let observed_at_ms = unix_timestamp_ms();
         let (changed, event) = {
             let Ok(mut state) = self.state.lock() else {
@@ -29873,6 +29874,42 @@ fn decode_usage_token_fields(
     }
 }
 
+/// Normalizes adapter-reported token counters into Vibex's exclusive-input
+/// contract (`input_tokens` excludes `cached_read_tokens`).
+///
+/// Adapters whose `inputTokens` already includes `cachedReadTokens` (such as
+/// `codex-acp` forwarding Codex's OpenAI `last_token_usage`) have
+/// `cached_read_tokens` subtracted from `input_tokens` so downstream live UI
+/// and SQLite analytics never double-count cached tokens. When `totalTokens`
+/// is present and already proves `inputTokens` is exclusive (guarding against
+/// future upstream adapter changes), `input_tokens` is left unchanged.
+///
+/// For cumulative counters where every turn satisfies
+/// `delta_cached_read <= delta_input_inclusive`, the normalized cumulative
+/// uncached input `sum(delta_input_inclusive - delta_cached_read)` stays
+/// monotonic non-decreasing across turns.
+fn normalize_decoded_usage_for_agent(agent_id: &AgentId, tokens: &mut AgentUsageTokenValues) {
+    if !agent_usage_reporting_contract(agent_id).input_tokens_include_cached_read {
+        return;
+    }
+    let (Some(input), Some(cached_read)) = (tokens.input_tokens, tokens.cached_read_tokens) else {
+        return;
+    };
+    if cached_read == 0 || input < cached_read {
+        return;
+    }
+    let already_exclusive = tokens.total_tokens.is_some_and(|total| {
+        let exclusive_sum = input
+            .saturating_add(cached_read)
+            .saturating_add(tokens.cached_write_tokens.unwrap_or(0))
+            .saturating_add(tokens.output_tokens.unwrap_or(0));
+        exclusive_sum <= total
+    });
+    if !already_exclusive {
+        tokens.input_tokens = Some(input.saturating_sub(cached_read));
+    }
+}
+
 fn decode_context_window_usage(update: &Value) -> AcpUsageDecode {
     let mut diagnostics = Vec::with_capacity(8);
     let used = bounded_usage_token(update, "used", false, true, &mut diagnostics);
@@ -32600,10 +32637,12 @@ mod tests {
         let claude = agent_usage_reporting_contract(&AgentId::parse("claude").unwrap());
         assert_eq!(claude.counter_scope, AgentUsageCounterScope::Turn);
         assert!(!claude.usage_update_is_request_total);
+        assert!(!claude.input_tokens_include_cached_read);
 
         let codex = agent_usage_reporting_contract(&AgentId::parse("codex").unwrap());
         assert_eq!(codex.counter_scope, AgentUsageCounterScope::Request);
         assert!(codex.usage_update_is_request_total);
+        assert!(codex.input_tokens_include_cached_read);
 
         // deepseek-harness-acp sums the prompt window its `beginPrompt()` reset
         // and forwards each completed message's own total through
@@ -32611,6 +32650,7 @@ mod tests {
         let harness = agent_usage_reporting_contract(&AgentId::parse("deepseek-harness").unwrap());
         assert_eq!(harness.counter_scope, AgentUsageCounterScope::Turn);
         assert!(harness.usage_update_is_request_total);
+        assert!(!harness.input_tokens_include_cached_read);
 
         // zcode-acp-server forwards the backend's per-turn usage object on the
         // prompt result (no `_meta.dev.vibex/usageScope` declaration), while its
@@ -32618,16 +32658,116 @@ mod tests {
         let zcode = agent_usage_reporting_contract(&AgentId::parse("zcode").unwrap());
         assert_eq!(zcode.counter_scope, AgentUsageCounterScope::Turn);
         assert!(!zcode.usage_update_is_request_total);
+        assert!(!zcode.input_tokens_include_cached_read);
 
         // agy_acp_server sums per-turn usage on `session/prompt` results while
         // `usage_update.used` reports current context-window occupancy.
         let antigravity = agent_usage_reporting_contract(&AgentId::parse("antigravity").unwrap());
         assert_eq!(antigravity.counter_scope, AgentUsageCounterScope::Turn);
         assert!(!antigravity.usage_update_is_request_total);
+        assert!(!antigravity.input_tokens_include_cached_read);
 
         let unknown = agent_usage_reporting_contract(&AgentId::parse("gemini").unwrap());
         assert_eq!(unknown.counter_scope, AgentUsageCounterScope::Session);
         assert!(!unknown.usage_update_is_request_total);
+        assert!(!unknown.input_tokens_include_cached_read);
+    }
+
+    #[test]
+    fn normalize_decoded_usage_for_codex_avoids_cached_input_double_count_and_stays_monotonic() {
+        let codex = AgentId::parse("codex").unwrap();
+        let claude = AgentId::parse("claude").unwrap();
+
+        // Exact Issue #141 Codex scenario with totalTokens present.
+        let mut codex_with_total = decode_prompt_response_usage(&json!({
+            "usage": {
+                "inputTokens": 126_900,
+                "outputTokens": 1_000,
+                "thoughtTokens": 400,
+                "cachedReadTokens": 126_321,
+                "totalTokens": 127_900
+            }
+        }))
+        .usage
+        .unwrap()
+        .cumulative;
+        normalize_decoded_usage_for_agent(&codex, &mut codex_with_total);
+        assert_eq!(codex_with_total.input_tokens, Some(579));
+        assert_eq!(codex_with_total.cached_read_tokens, Some(126_321));
+        assert_eq!(codex_with_total.output_tokens, Some(1_000));
+        assert_eq!(codex_with_total.thought_tokens, Some(400));
+        assert_eq!(codex_with_total.total_tokens, Some(127_900));
+
+        // Codex scenario when totalTokens is omitted.
+        let mut codex_without_total = decode_prompt_response_usage(&json!({
+            "usage": {
+                "inputTokens": 126_900,
+                "outputTokens": 1_000,
+                "cachedReadTokens": 126_321
+            }
+        }))
+        .usage
+        .unwrap()
+        .cumulative;
+        normalize_decoded_usage_for_agent(&codex, &mut codex_without_total);
+        assert_eq!(codex_without_total.input_tokens, Some(579));
+        assert_eq!(codex_without_total.cached_read_tokens, Some(126_321));
+
+        // Guard: if a future codex-acp switches to exclusive inputTokens,
+        // totalTokens proves inclusivity is absent and inputTokens stays untouched.
+        let mut codex_already_exclusive = AgentUsageTokenValues {
+            input_tokens: Some(8_000),
+            output_tokens: Some(1_000),
+            cached_read_tokens: Some(2_000),
+            total_tokens: Some(11_000),
+            ..AgentUsageTokenValues::default()
+        };
+        normalize_decoded_usage_for_agent(&codex, &mut codex_already_exclusive);
+        assert_eq!(codex_already_exclusive.input_tokens, Some(8_000));
+
+        // Anthropic / Claude exclusive counters are never altered.
+        let mut claude_exclusive = decode_prompt_response_usage(&json!({
+            "usage": {
+                "inputTokens": 600,
+                "outputTokens": 90,
+                "thoughtTokens": 30,
+                "cachedReadTokens": 1_400,
+                "cachedWriteTokens": 250,
+                "totalTokens": 2_370
+            }
+        }))
+        .usage
+        .unwrap()
+        .cumulative;
+        normalize_decoded_usage_for_agent(&claude, &mut claude_exclusive);
+        assert_eq!(claude_exclusive.input_tokens, Some(600));
+        assert_eq!(claude_exclusive.cached_read_tokens, Some(1_400));
+
+        // Multi-turn cumulative inclusive updates remain monotonic non-decreasing
+        // after normalization (including 100% cache hit turns).
+        let cumulative_turns = [
+            (1_000_u64, 0_u64, 200_u64, 1_200_u64, 1_000_u64),
+            (3_000, 1_500, 500, 3_500, 1_500),
+            (5_000, 3_500, 600, 5_600, 1_500),
+        ];
+        let mut previous_uncached = 0_u64;
+        let mut previous_cached = 0_u64;
+        for (input, cached, output, total, expected_uncached) in cumulative_turns {
+            let mut reading = AgentUsageTokenValues {
+                input_tokens: Some(input),
+                cached_read_tokens: Some(cached),
+                output_tokens: Some(output),
+                total_tokens: Some(total),
+                ..AgentUsageTokenValues::default()
+            };
+            normalize_decoded_usage_for_agent(&codex, &mut reading);
+            let uncached = reading.input_tokens.unwrap();
+            assert_eq!(uncached, expected_uncached);
+            assert!(uncached >= previous_uncached);
+            assert!(cached >= previous_cached);
+            previous_uncached = uncached;
+            previous_cached = cached;
+        }
     }
 
     #[test]

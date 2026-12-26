@@ -345,6 +345,10 @@ pub fn compute_period_trend_delta(buckets: &[AgentUsageTrendBucket]) -> Option<f
     Some(((recent as f64 - earlier as f64) / earlier as f64) * 100.0)
 }
 
+/// Normalizes inclusive `input` tokens to uncached input without
+/// double-counting `cache_read` tokens (re-exported from `vibex-core`).
+pub use vibex_core::uncached_input_tokens_without_cache_double_count;
+
 /// Partitions `output` into visible output and thought tokens without
 /// double-counting adapters whose `output_tokens` already includes
 /// `thought_tokens` (such as Antigravity and Codex).
@@ -356,7 +360,14 @@ pub fn visible_output_tokens_without_thought_double_count(
     thought: u64,
     total_reported: Option<u64>,
 ) -> u64 {
-    let base_sum = uncached_input
+    let normalized_input = uncached_input_tokens_without_cache_double_count(
+        uncached_input,
+        cache_read,
+        cache_write,
+        output,
+        total_reported,
+    );
+    let base_sum = normalized_input
         .saturating_add(cache_read)
         .saturating_add(cache_write)
         .saturating_add(output);
@@ -1433,6 +1444,53 @@ mod tests {
         assert_eq!(
             visible_output_tokens_without_thought_double_count(10_000, 0, 0, 3_000, 1_500, None),
             3_000
+        );
+        // Codex with inclusive input (126,900 incl. 126,321 cached) and inclusive
+        // reasoning output (1,000 incl. 400 thought, total 127,900) must avoid
+        // double-counting both cached input and thought tokens.
+        assert_eq!(
+            uncached_input_tokens_without_cache_double_count(
+                126_900,
+                126_321,
+                0,
+                1_000,
+                Some(127_900),
+            ),
+            579
+        );
+        assert_eq!(
+            visible_output_tokens_without_thought_double_count(
+                126_900,
+                126_321,
+                0,
+                1_000,
+                400,
+                Some(127_900),
+            ),
+            600
+        );
+        assert_eq!(
+            visible_output_tokens_without_thought_double_count(
+                579,
+                126_321,
+                0,
+                1_000,
+                400,
+                Some(127_900),
+            ),
+            600
+        );
+        // Anthropic exclusive input + exclusive thought remains untouched.
+        assert_eq!(
+            visible_output_tokens_without_thought_double_count(
+                600,
+                1_400,
+                250,
+                90,
+                30,
+                Some(2_370),
+            ),
+            90
         );
     }
 

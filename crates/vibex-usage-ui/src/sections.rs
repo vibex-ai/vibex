@@ -35,7 +35,8 @@ use crate::{
         format_iso_date, format_reset_countdown, format_timestamp, metric_coverage_label,
         metric_detail, metric_full_value, month_first_day, parse_iso_date, quota_grid_columns,
         quota_is_active, quota_status_label, resolve_today_date, sorted_visible_quotas,
-        summary_columns, usage_metric_compact_text, usage_range_label,
+        summary_columns, uncached_input_tokens_without_cache_double_count,
+        usage_metric_compact_text, usage_range_label,
         visible_output_tokens_without_thought_double_count,
     },
     icons,
@@ -1069,11 +1070,18 @@ fn render_token_composition_card(
     locale: UsageLocale,
     theme: UsageTheme,
 ) -> View {
-    let uncached_input = aggregate.input_tokens.value.unwrap_or(0);
+    let raw_input = aggregate.input_tokens.value.unwrap_or(0);
     let cache_read = aggregate.cached_tokens.value.unwrap_or(0);
     let cache_write = aggregate.cached_write_tokens.value.unwrap_or(0);
     let output = aggregate.output_tokens.value.unwrap_or(0);
     let thought = aggregate.thought_tokens.value.unwrap_or(0);
+    let uncached_input = uncached_input_tokens_without_cache_double_count(
+        raw_input,
+        cache_read,
+        cache_write,
+        output,
+        aggregate.total_tokens.value,
+    );
     let visible_output = visible_output_tokens_without_thought_double_count(
         uncached_input,
         cache_read,

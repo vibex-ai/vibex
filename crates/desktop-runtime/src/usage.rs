@@ -18,6 +18,7 @@ use vibex_core::{
     AgentUsageSortDirection, AgentUsageSortMetric, AgentUsageStatistics,
     AgentUsageStatisticsRequest, AgentUsageTimeZone, AgentUsageTrendBucket,
     AgentUsageWeekdayHourCell, RuntimeBindingId, VibexError, VibexResult, VibexSessionId,
+    agent_usage_reporting_contract, uncached_input_tokens_without_cache_double_count,
     unix_timestamp_ms,
 };
 use vibex_db::{
@@ -260,8 +261,21 @@ impl AgentUsageService {
 }
 
 fn token_usage_from_fact(fact: AgentTurnUsageFact) -> AgentTokenUsage {
+    let input_tokens = fact.cumulative_after.input_tokens.map(|input| {
+        if agent_usage_reporting_contract(&fact.agent_id).input_tokens_include_cached_read {
+            uncached_input_tokens_without_cache_double_count(
+                input,
+                fact.cumulative_after.cached_read_tokens.unwrap_or(0),
+                fact.cumulative_after.cached_write_tokens.unwrap_or(0),
+                fact.cumulative_after.output_tokens.unwrap_or(0),
+                fact.cumulative_after.total_tokens,
+            )
+        } else {
+            input
+        }
+    });
     AgentTokenUsage {
-        input_tokens: fact.cumulative_after.input_tokens,
+        input_tokens,
         output_tokens: fact.cumulative_after.output_tokens,
         thought_tokens: fact.cumulative_after.thought_tokens,
         cached_read_tokens: fact.cumulative_after.cached_read_tokens,
@@ -270,6 +284,37 @@ fn token_usage_from_fact(fact: AgentTurnUsageFact) -> AgentTokenUsage {
         context_window_used_tokens: fact.context_window_used_tokens,
         context_window_size_tokens: fact.context_window_size_tokens,
     }
+}
+
+/// Resolves a fact's uncached input tokens, normalizing historical rows from
+/// inclusive-input adapters (such as Codex v0.2.0 rows where `input_tokens`
+/// included `cached_read_tokens`) while keeping exclusive adapters untouched.
+fn effective_uncached_input_tokens(fact: &AgentTurnUsageFact) -> Option<u64> {
+    let input = fact.delta.input_tokens?;
+    if !agent_usage_reporting_contract(&fact.agent_id).input_tokens_include_cached_read {
+        return Some(input);
+    }
+    let cache_read = fact.delta.cached_read_tokens.unwrap_or(0);
+    let cache_write = fact.delta.cached_write_tokens.unwrap_or(0);
+    let output = fact.delta.output_tokens.unwrap_or(0);
+    // For Request-scoped adapters (Codex) with multiple API requests in one
+    // turn, `fact.delta.total_tokens` is the sum across all requests while
+    // `fact.delta.{input,output,cached_read}` describe only the final request,
+    // whose matching total lives on `fact.cumulative_after`.
+    let breakdown_total = if !fact.counter_scope.is_cumulative() && fact.api_requests.is_some() {
+        fact.cumulative_after
+            .total_tokens
+            .or(fact.delta.total_tokens)
+    } else {
+        fact.delta.total_tokens
+    };
+    Some(uncached_input_tokens_without_cache_double_count(
+        input,
+        cache_read,
+        cache_write,
+        output,
+        breakdown_total,
+    ))
 }
 
 const MAX_CUSTOM_USAGE_RANGE_DAYS: i64 = 3_660;
@@ -1027,7 +1072,7 @@ fn aggregate(facts: &[&AgentUsageFactProjection]) -> VibexResult<AgentUsageAggre
                 .is_some_and(|requests| requests > 1)
     });
     let input_tokens =
-        breakdown_metric(facts, breakdown_is_partial, |fact| fact.delta.input_tokens)?;
+        breakdown_metric(facts, breakdown_is_partial, effective_uncached_input_tokens)?;
     let output_tokens =
         breakdown_metric(facts, breakdown_is_partial, |fact| fact.delta.output_tokens)?;
     let cached_tokens = breakdown_metric(facts, breakdown_is_partial, |fact| {
@@ -1046,9 +1091,10 @@ fn aggregate(facts: &[&AgentUsageFactProjection]) -> VibexResult<AgentUsageAggre
     let mut eligible_requests = 0_u64;
     for projection in facts {
         let fact = &projection.fact;
-        if let (Some(input), Some(cached)) =
-            (fact.delta.input_tokens, fact.delta.cached_read_tokens)
-        {
+        if let (Some(input), Some(cached)) = (
+            effective_uncached_input_tokens(fact),
+            fact.delta.cached_read_tokens,
+        ) {
             cached_read = checked_add(cached_read, cached)?;
             denominator = checked_add(denominator, checked_add(input, cached)?)?;
             eligible_requests = eligible_requests.saturating_add(1);
@@ -2684,5 +2730,173 @@ mod tests {
             .expect("latest_token_usage should refresh after invalidation")
             .expect("updated usage fact should be present");
         assert_eq!(second.total_tokens, Some(300));
+    }
+
+    #[test]
+    fn historical_codex_inclusive_rows_avoid_cache_double_count_without_regressing_claude() {
+        let (directory, service, _seed) = seeded_service();
+
+        // 1. Historical v0.2.0 Codex single-request row (exact #141 numbers:
+        //    126,900 inclusive input, 126,321 cached, 1,000 output, 400 thought, 127,900 total).
+        let codex_session = insert_session(&directory, &service, "codex-hist", "codex");
+        let codex_stream = stream(
+            &service,
+            &codex_session,
+            "codex",
+            ProviderProfileId::new(),
+            "gpt-5.4",
+        );
+        let single_exec = execution(&service, &codex_session, &codex_stream, 9);
+        service
+            .apply_telemetry_event(dispatched_event(single_exec.clone()))
+            .unwrap();
+        let mut single_obs = observation(single_exec, 1, 126_900, 1_000, 126_321, 127_900);
+        single_obs.counter_scope = AgentUsageCounterScope::Request;
+        single_obs.cumulative.thought_tokens = Some(400);
+        service
+            .apply_telemetry_event(AgentUsageTelemetryEvent::Observation(single_obs))
+            .unwrap();
+
+        let restored = service
+            .latest_token_usage(&codex_session.id, Some(&codex_stream.binding_id))
+            .unwrap()
+            .expect("restored Codex snapshot");
+        assert_eq!(restored.input_tokens, Some(579));
+        assert_eq!(restored.cached_read_tokens, Some(126_321));
+        assert_eq!(restored.total_tokens, Some(127_900));
+
+        let codex_single_stats = service
+            .query_statistics_at(
+                AgentUsageStatisticsRequest {
+                    session_ids: vec![codex_session.id.clone()],
+                    ..fixed_request(AgentUsageRange::Today)
+                },
+                dispatched_at(12),
+            )
+            .unwrap();
+        assert_eq!(codex_single_stats.totals.input_tokens.value, Some(579));
+        assert_eq!(codex_single_stats.totals.cached_tokens.value, Some(126_321));
+        assert_eq!(
+            codex_single_stats.totals.cache_hit_rate.denominator_tokens,
+            126_900
+        );
+        assert_eq!(
+            codex_single_stats.totals.cache_hit_rate.basis_points,
+            Some(9_954)
+        );
+
+        // 2. Historical v0.2.0 multi-request Codex row where delta.total_tokens
+        //    is the sum of 3 requests (307,900) while cumulative_after.total_tokens
+        //    is the final request's own total (127,900).
+        let multi_session = insert_session(&directory, &service, "codex-multi", "codex");
+        let multi_stream = stream(
+            &service,
+            &multi_session,
+            "codex",
+            ProviderProfileId::new(),
+            "gpt-5.4",
+        );
+        let multi_exec = execution(&service, &multi_session, &multi_stream, 10);
+        service
+            .apply_telemetry_event(dispatched_event(multi_exec.clone()))
+            .unwrap();
+        for (idx, req_total) in [80_000_u64, 100_000, 127_900].into_iter().enumerate() {
+            let mut sample = observation(multi_exec.clone(), idx as u64 + 1, 0, 0, 0, 0);
+            sample.source = AgentUsageObservationSource::RequestSample;
+            sample.counter_scope = AgentUsageCounterScope::Request;
+            sample.cumulative = AgentUsageTokenValues {
+                total_tokens: Some(req_total),
+                ..AgentUsageTokenValues::default()
+            };
+            service
+                .apply_telemetry_event(AgentUsageTelemetryEvent::Observation(sample))
+                .unwrap();
+        }
+        let mut multi_end = observation(multi_exec, 4, 126_900, 1_000, 126_321, 127_900);
+        multi_end.counter_scope = AgentUsageCounterScope::Request;
+        service
+            .apply_telemetry_event(AgentUsageTelemetryEvent::Observation(multi_end))
+            .unwrap();
+
+        let multi_stats = service
+            .query_statistics_at(
+                AgentUsageStatisticsRequest {
+                    session_ids: vec![multi_session.id.clone()],
+                    ..fixed_request(AgentUsageRange::Today)
+                },
+                dispatched_at(12),
+            )
+            .unwrap();
+        assert_eq!(multi_stats.totals.total_tokens.value, Some(307_900));
+        assert_eq!(multi_stats.totals.input_tokens.value, Some(579));
+        assert_eq!(multi_stats.totals.cached_tokens.value, Some(126_321));
+        assert_eq!(multi_stats.totals.cache_hit_rate.basis_points, Some(9_954));
+
+        // 3. Already-normalized low-cache Codex row (from Layer A) is idempotent.
+        let norm_session = insert_session(&directory, &service, "codex-norm", "codex");
+        let norm_stream = stream(
+            &service,
+            &norm_session,
+            "codex",
+            ProviderProfileId::new(),
+            "gpt-5.4",
+        );
+        let norm_exec = execution(&service, &norm_session, &norm_stream, 11);
+        service
+            .apply_telemetry_event(dispatched_event(norm_exec.clone()))
+            .unwrap();
+        let mut norm_obs = observation(norm_exec, 1, 8_000, 1_000, 2_000, 11_000);
+        norm_obs.counter_scope = AgentUsageCounterScope::Request;
+        service
+            .apply_telemetry_event(AgentUsageTelemetryEvent::Observation(norm_obs))
+            .unwrap();
+
+        let norm_stats = service
+            .query_statistics_at(
+                AgentUsageStatisticsRequest {
+                    session_ids: vec![norm_session.id.clone()],
+                    ..fixed_request(AgentUsageRange::Today)
+                },
+                dispatched_at(12),
+            )
+            .unwrap();
+        assert_eq!(norm_stats.totals.input_tokens.value, Some(8_000));
+        assert_eq!(norm_stats.totals.cached_tokens.value, Some(2_000));
+        assert_eq!(norm_stats.totals.cache_hit_rate.basis_points, Some(2_000));
+
+        // 4. Anthropic / Claude exclusive row remains completely untouched.
+        let claude_session = insert_session(&directory, &service, "claude-excl", "claude");
+        let claude_stream = stream(
+            &service,
+            &claude_session,
+            "claude",
+            ProviderProfileId::new(),
+            "claude-sonnet-4-6",
+        );
+        let claude_exec = execution(&service, &claude_session, &claude_stream, 11);
+        service
+            .apply_telemetry_event(dispatched_event(claude_exec.clone()))
+            .unwrap();
+        let mut claude_obs = observation(claude_exec, 1, 600, 90, 1_400, 2_370);
+        claude_obs.counter_scope = AgentUsageCounterScope::Turn;
+        claude_obs.cumulative.cached_write_tokens = Some(250);
+        claude_obs.cumulative.thought_tokens = Some(30);
+        service
+            .apply_telemetry_event(AgentUsageTelemetryEvent::Observation(claude_obs))
+            .unwrap();
+
+        let claude_stats = service
+            .query_statistics_at(
+                AgentUsageStatisticsRequest {
+                    session_ids: vec![claude_session.id.clone()],
+                    ..fixed_request(AgentUsageRange::Today)
+                },
+                dispatched_at(12),
+            )
+            .unwrap();
+        assert_eq!(claude_stats.totals.input_tokens.value, Some(600));
+        assert_eq!(claude_stats.totals.cached_tokens.value, Some(1_400));
+        assert_eq!(claude_stats.totals.cache_hit_rate.denominator_tokens, 2_000);
+        assert_eq!(claude_stats.totals.cache_hit_rate.basis_points, Some(7_000));
     }
 }

@@ -2722,4 +2722,65 @@ mod tests {
         assert_eq!(checkpoints, 0);
         cleanup(&path);
     }
+
+    #[test]
+    fn normalized_cumulative_uncached_input_stays_monotonic_across_turns() {
+        let path = temp_db("normalized-monotonic");
+        let mut conn = open_database(&path).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let seed = seeded(&conn, "normalized-monotonic");
+
+        // Three cumulative turns where raw input was inclusive of cached_read:
+        // Turn 1: raw (1_000 in, 0 cached, 200 out, 1_200 total) -> normalized (1_000 in, 0 cached)
+        // Turn 2: raw (3_000 in, 1_500 cached, 500 out, 3_500 total) -> normalized (1_500 in, 1_500 cached)
+        // Turn 3: raw (5_000 in, 3_500 cached, 600 out, 5_600 total) -> normalized (1_500 in, 3_500 cached)
+        let turns = [
+            (
+                1_u64, 2_000_i64, 1_000_u64, 0_u64, 200_u64, 1_200_u64, 1_000_u64, 0_u64,
+            ),
+            (2, 3_000, 3_000, 1_500, 500, 3_500, 500, 1_500),
+            (3, 4_000, 5_000, 3_500, 600, 5_600, 0, 2_000),
+        ];
+
+        for (
+            seq,
+            dispatched_at_ms,
+            raw_in,
+            cached,
+            output,
+            total,
+            expected_in_delta,
+            expected_cached_delta,
+        ) in turns
+        {
+            let mut exec = seed.dispatched_at(dispatched_at_ms);
+            if seq > 1 {
+                exec.usage_execution_id = UsageExecutionId::new();
+            }
+            let normalized_in = vibex_core::uncached_input_tokens_without_cache_double_count(
+                raw_in,
+                cached,
+                0,
+                output,
+                Some(total),
+            );
+            let mut obs = observation(exec.clone(), seq, total, AgentUsageCounterOrigin::KnownZero);
+            obs.cumulative = AgentUsageTokenValues {
+                input_tokens: Some(normalized_in),
+                output_tokens: Some(output),
+                cached_read_tokens: Some(cached),
+                total_tokens: Some(total),
+                ..AgentUsageTokenValues::default()
+            };
+            let outcome = AgentUsageRepository::apply_observation(&mut conn, &obs).unwrap();
+            assert!(!outcome.reset_epoch_started);
+            let fact = AgentUsageRepository::get_fact(&conn, &exec.usage_execution_id)
+                .unwrap()
+                .expect("fact persisted");
+            assert_eq!(fact.delta.input_tokens, Some(expected_in_delta));
+            assert_eq!(fact.delta.cached_read_tokens, Some(expected_cached_delta));
+        }
+
+        cleanup(&path);
+    }
 }

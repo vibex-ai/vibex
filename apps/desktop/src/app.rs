@@ -51905,7 +51905,17 @@ impl VibexWorkbench {
 
     fn agent_token_usage_metrics(&self) -> (Option<u64>, Option<u64>, Option<u32>) {
         let usage = self.token_usage.as_ref();
-        let input_tokens = usage.and_then(|usage| usage.input_tokens);
+        let input_tokens = usage.and_then(|usage| {
+            usage.input_tokens.map(|raw_input| {
+                crate::usage::uncached_input_tokens_without_cache_double_count(
+                    raw_input,
+                    usage.cached_read_tokens.unwrap_or(0),
+                    usage.cached_write_tokens.unwrap_or(0),
+                    usage.output_tokens.unwrap_or(0),
+                    usage.total_tokens,
+                )
+            })
+        });
         let output_tokens = usage.and_then(|usage| usage.output_tokens);
         let cache_rate = usage.and_then(cache_hit_fraction).map(token_usage_percent);
         (input_tokens, output_tokens, cache_rate)
@@ -135472,9 +135482,16 @@ fn context_window_usage_fraction(usage: &AgentTokenUsage) -> Option<f32> {
 }
 
 fn cache_hit_fraction(usage: &AgentTokenUsage) -> Option<f32> {
-    let input = usage.input_tokens?;
+    let raw_input = usage.input_tokens?;
     let cached = usage.cached_read_tokens?;
-    let total = input.saturating_add(cached);
+    let uncached_input = crate::usage::uncached_input_tokens_without_cache_double_count(
+        raw_input,
+        cached,
+        usage.cached_write_tokens.unwrap_or(0),
+        usage.output_tokens.unwrap_or(0),
+        usage.total_tokens,
+    );
+    let total = uncached_input.saturating_add(cached);
     if total == 0 {
         return Some(0.0);
     }
@@ -151390,6 +151407,30 @@ mod tests {
         assert_eq!(context_window_usage_fraction(&usage), Some(0.25));
         assert_eq!(cache_hit_fraction(&usage), Some(0.7));
         assert_eq!(token_usage_percent(0.256), 26);
+
+        // Codex inclusive input (exact #141 scenario: 126,900 input incl. 126,321 cached,
+        // 1,000 output, 127,900 total) must report ~99.54% instead of 49.9%.
+        let codex_inclusive = AgentTokenUsage {
+            input_tokens: Some(126_900),
+            cached_read_tokens: Some(126_321),
+            output_tokens: Some(1_000),
+            total_tokens: Some(127_900),
+            ..AgentTokenUsage::default()
+        };
+        let codex_fraction = cache_hit_fraction(&codex_inclusive).expect("codex cache fraction");
+        assert!((codex_fraction - (126_321.0 / 126_900.0) as f32).abs() < 0.0005);
+
+        // Anthropic exclusive usage with total_tokens stays 70%.
+        let claude_exclusive = AgentTokenUsage {
+            input_tokens: Some(600),
+            cached_read_tokens: Some(1_400),
+            cached_write_tokens: Some(250),
+            output_tokens: Some(90),
+            thought_tokens: Some(30),
+            total_tokens: Some(2_370),
+            ..AgentTokenUsage::default()
+        };
+        assert_eq!(cache_hit_fraction(&claude_exclusive), Some(0.7));
     }
 
     #[test]

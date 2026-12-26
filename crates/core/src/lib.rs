@@ -803,6 +803,7 @@ pub use usage::{
     AgentUsageStatisticsRequest, AgentUsageStreamAttribution, AgentUsageTimeZone,
     AgentUsageTokenValues, AgentUsageTrendBucket, AgentUsageTrendMetric, AgentUsageWeekdayHourCell,
     MAX_AGENT_USAGE_TOKEN_VALUE, agent_usage_counter_scope, agent_usage_reporting_contract,
+    uncached_input_tokens_without_cache_double_count,
 };
 pub use vibex_use::{
     AppliedGroupLayout, ApprovalCardView, ApprovalListPage, ApprovalOptionView, DelegationAccepted,

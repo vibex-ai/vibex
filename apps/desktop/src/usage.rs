@@ -41,8 +41,12 @@ use crate::nsh_host::{
     NshHostEnv, build_nsh_theme_palette, current_nsh_appearance, hsla_to_theme_rgba, mount_nsh_view,
 };
 
-/// Re-exported for the Composer's compact GPUI hover popover (`usage_hover.rs`).
-pub(crate) use vibex_usage_ui::format::visible_output_tokens_without_thought_double_count;
+/// Re-exported for the Composer's compact GPUI hover popover (`usage_hover.rs`),
+/// context map (`context_map.rs`), and generation status pill (`app.rs`).
+pub(crate) use vibex_usage_ui::format::{
+    uncached_input_tokens_without_cache_double_count,
+    visible_output_tokens_without_thought_double_count,
+};
 
 /// Trailing debounce applied to background `UsageInvalidated` telemetry bursts
 /// so live agent turns coalesce instead of starving interactive range/filter
