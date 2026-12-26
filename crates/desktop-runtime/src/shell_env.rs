@@ -828,14 +828,11 @@ mod tests {
     #[cfg(unix)]
     fn unix_pid_is_gone_or_zombie(pid: libc::pid_t) -> bool {
         // SAFETY: signal 0 only probes whether `pid` exists.
-        if unsafe { libc::kill(pid, 0) } != 0
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return true;
-        }
+        let gone = unsafe { libc::kill(pid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         #[cfg(target_os = "linux")]
         {
-            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            gone || match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => true,
                 Ok(stat) => stat
                     .rsplit_once(") ")
@@ -846,7 +843,7 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            false
+            gone
         }
     }
 

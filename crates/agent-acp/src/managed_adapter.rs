@@ -2096,19 +2096,22 @@ rl.once('line', (line) => {{
 
     #[cfg(unix)]
     fn unix_pid_is_gone_or_zombie(pid: libc::pid_t) -> bool {
-        if unsafe { libc::kill(pid, 0) } != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return true;
-        }
+        let gone = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         #[cfg(target_os = "linux")]
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
-            && let Some(after_comm) = stat.rsplit_once(')')
-            && after_comm.1.trim_start().starts_with('Z')
         {
-            return true;
+            gone || fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(')')
+                        .map(|(_, after_comm)| after_comm.trim_start().starts_with('Z'))
+                })
+                .unwrap_or(false)
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            gone
+        }
     }
 
     #[cfg(unix)]

@@ -4431,27 +4431,42 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
 
-    let source = source
+    let source_wide = source
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
-    let destination = destination
+    let destination_wide = destination
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
-    let result = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if result == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+
+    let mut attempt = 0u64;
+    loop {
+        let result = unsafe {
+            MoveFileExW(
+                source_wide.as_ptr(),
+                destination_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if fs::symlink_metadata(destination).is_ok_and(|meta| meta.is_dir()) {
+            return Err(err);
+        }
+        let retryable = matches!(
+            err.kind(),
+            io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+        ) || err.raw_os_error() == Some(32);
+        if !retryable || attempt >= 32 {
+            return Err(err);
+        }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
     }
 }
 

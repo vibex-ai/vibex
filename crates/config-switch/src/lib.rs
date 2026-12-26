@@ -16999,7 +16999,7 @@ mod shared_provider_probe_tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "invoked as an isolated subprocess by probe_cli_version AppImage sanitization tests"]
     fn probe_cli_version_appimage_sanitization_helper() {
@@ -17023,19 +17023,16 @@ mod shared_provider_probe_tests {
             "APPDIR must be removed"
         );
         if mode == "with-appdir" {
-            #[cfg(target_os = "linux")]
-            {
-                assert_eq!(
-                    envs.get(std::ffi::OsStr::new("LD_LIBRARY_PATH")),
-                    Some(&Some(std::ffi::OsStr::new("/usr/lib"))),
-                    "mount-local LD_LIBRARY_PATH must be stripped while preserving host paths"
-                );
-                assert_eq!(
-                    envs.get(std::ffi::OsStr::new("PYTHONHOME")),
-                    Some(&None),
-                    "mount-local PYTHONHOME must be removed"
-                );
-            }
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new("LD_LIBRARY_PATH")),
+                Some(&Some(std::ffi::OsStr::new("/usr/lib"))),
+                "mount-local LD_LIBRARY_PATH must be stripped while preserving host paths"
+            );
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new("PYTHONHOME")),
+                Some(&None),
+                "mount-local PYTHONHOME must be removed"
+            );
             assert_eq!(
                 probe_cli_version(&script).expect("probe with appdir"),
                 "2.3.4"
@@ -17053,7 +17050,7 @@ mod shared_provider_probe_tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_cli_version_sanitizes_appimage_environment() {
         let dir = tempdir().unwrap();

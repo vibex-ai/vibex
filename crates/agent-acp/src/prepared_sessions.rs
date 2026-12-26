@@ -587,6 +587,12 @@ fn parse_tasklist_csv_contains_pid(stdout: &[u8], pid: u32) -> bool {
 fn windows_pid_is_alive(pid: u32) -> bool {
     use std::os::windows::process::CommandExt as _;
 
+    // Windows process IDs fit in signed 32-bit integers, and `tasklist /FI "PID eq <pid>"`
+    // rejects values above `i32::MAX` (such as `u32::MAX`) with a non-zero exit status.
+    if i32::try_from(pid).is_err() {
+        return false;
+    }
+
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let filter = format!("PID eq {pid}");
     let mut command = std::process::Command::new("tasklist");

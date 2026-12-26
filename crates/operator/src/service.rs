@@ -5362,12 +5362,43 @@ async fn read_attachment_bytes(
     }
 
     let path = resolve_local_attachment_path(trimmed)?;
+    match tokio::fs::metadata(&path).await {
+        Ok(pre_meta) => {
+            if !pre_meta.is_file() {
+                return Err(VibexError::validation(
+                    "operator_attachment_not_file",
+                    format!(
+                        "attachment reference `{}` is not a regular file",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(VibexError::validation(
+                "operator_attachment_file_missing",
+                format!(
+                    "attachment file `{}` could not be read: {err}",
+                    path.display()
+                ),
+            ));
+        }
+        Err(_) => {}
+    }
     let file = tokio::fs::File::open(&path).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound || !path.exists() {
             VibexError::validation(
                 "operator_attachment_file_missing",
                 format!(
                     "attachment file `{}` could not be read: {err}",
+                    path.display()
+                ),
+            )
+        } else if std::fs::metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+            VibexError::validation(
+                "operator_attachment_not_file",
+                format!(
+                    "attachment reference `{}` is not a regular file",
                     path.display()
                 ),
             )

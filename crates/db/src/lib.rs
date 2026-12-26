@@ -31247,6 +31247,9 @@ mod tests {
 
             let mut conn = open_database(&temp).unwrap();
             apply_migrations(&mut conn).unwrap();
+            // Close the SQLite handle before writing mock WAL/SHM sidecars so
+            // Windows does not hold an open memory-mapped `-shm` section.
+            drop(conn);
             fs::write(&wal_path, b"wal").unwrap();
             fs::write(&shm_path, b"shm").unwrap();
             assert!(db_path.exists());

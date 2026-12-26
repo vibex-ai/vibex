@@ -15500,6 +15500,7 @@ enum AcpRegularFileReadError {
     Stat(std::io::Error),
     NotRegularFile,
     TooLarge,
+    #[cfg(unix)]
     ChangedWhileOpening,
     Read(std::io::Error),
     InvalidUtf8(std::string::FromUtf8Error),
@@ -15582,6 +15583,7 @@ fn read_acp_fs_text_file(path: &Path) -> Result<String, (i64, String)> {
         AcpRegularFileReadError::TooLarge => {
             (-32603, "file exceeds the ACP read size limit".to_string())
         }
+        #[cfg(unix)]
         AcpRegularFileReadError::ChangedWhileOpening => {
             (-32603, "file changed while opening".to_string())
         }

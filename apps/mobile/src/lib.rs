@@ -866,38 +866,36 @@ fn ensure_dir_exists(dir: &Path) -> bool {
         use std::os::unix::fs::DirBuilderExt as _;
         builder.mode(0o700);
     }
-    if builder.create(dir).is_err() || !dir.is_dir() {
-        return false;
-    }
+    let created = builder.create(dir).is_ok() && dir.is_dir();
     #[cfg(unix)]
-    {
+    if created {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
-    true
+    created
 }
 
 fn ensure_private_mobile_dir(dir: &Path, expected_uid: Option<u32>) -> bool {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return false;
-            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                if !meta.file_type().is_dir() {
+                    return false;
+                }
                 if let Some(uid) = expected_uid
                     && meta.uid() != uid
                 {
                     return false;
                 }
-                if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
-                    return false;
-                }
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok()
             }
             #[cfg(not(unix))]
-            let _ = expected_uid;
-            true
+            {
+                let _ = expected_uid;
+                meta.file_type().is_dir()
+            }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut builder = std::fs::DirBuilder::new();

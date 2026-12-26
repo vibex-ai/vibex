@@ -940,7 +940,10 @@ mod tests {
             let mut shm = db_path.as_os_str().to_os_string();
             shm.push("-shm");
             shm_path = std::path::PathBuf::from(shm);
-            let _conn = test_connection(&temp).unwrap();
+            let conn = test_connection(&temp).unwrap();
+            // Close the SQLite handle before writing mock WAL/SHM sidecars so
+            // Windows does not hold an open memory-mapped `-shm` section.
+            drop(conn);
             std::fs::write(&wal_path, b"wal").unwrap();
             std::fs::write(&shm_path, b"shm").unwrap();
             assert!(db_path.exists());

@@ -416,15 +416,13 @@ fn ensure_feasibility_dir(path: &Path) -> bool {
         use std::os::unix::fs::DirBuilderExt as _;
         builder.mode(0o700);
     }
-    if builder.create(path).is_err() || !path.is_dir() {
-        return false;
-    }
+    let created = builder.create(path).is_ok() && path.is_dir();
     #[cfg(unix)]
-    {
+    if created {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
     }
-    true
+    created
 }
 
 fn resolve_feasibility_cwd_from(

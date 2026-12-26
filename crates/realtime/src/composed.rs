@@ -875,7 +875,6 @@ async fn maybe_synthesize_tts(
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn run_wav_stdout_command(
     program: &std::path::Path,
     args: &[String],
@@ -899,7 +898,6 @@ fn kill_unix_process_group(child: &tokio::process::Child) {
     }
 }
 
-#[cfg(any(target_os = "linux", all(unix, test)))]
 async fn run_wav_stdout_command_with_limit(
     program: &std::path::Path,
     args: &[String],
@@ -1844,21 +1842,22 @@ mod tests {
     #[cfg(unix)]
     fn unix_pid_is_gone_or_zombie(pid: libc::pid_t) -> bool {
         // SAFETY: signal 0 only probes process existence without delivering a signal.
-        if unsafe { libc::kill(pid, 0) } != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return true;
-        }
+        let gone = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            && stat
-                .rsplit_once(") ")
-                .and_then(|(_, rest)| rest.chars().next())
-                .is_some_and(|state| matches!(state, 'Z' | 'X'))
         {
-            return true;
+            gone || std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.chars().next())
+                })
+                .is_some_and(|state| matches!(state, 'Z' | 'X'))
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            gone
+        }
     }
 
     #[cfg(unix)]

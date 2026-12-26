@@ -1276,17 +1276,21 @@ mod tests {
 
     #[cfg(unix)]
     fn unix_pid_is_gone_or_zombie(pid: i32) -> bool {
-        if !unix_pid_exists(pid) {
-            return true;
-        }
+        let gone = !unix_pid_exists(pid);
         #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            && let Some(after_comm) = stat.rsplit_once(')')
-            && after_comm.1.trim_start().starts_with('Z')
         {
-            return true;
+            gone || std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(')')
+                        .map(|(_, after_comm)| after_comm.trim_start().starts_with('Z'))
+                })
+                .unwrap_or(false)
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            gone
+        }
     }
 
     #[cfg(unix)]

@@ -580,28 +580,23 @@ mod tests {
     #[cfg(unix)]
     fn unix_pid_is_dead_or_zombie(pid: libc::pid_t) -> bool {
         // SAFETY: signal 0 only checks process existence without delivering a signal.
-        if unsafe { libc::kill(pid, 0) } != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return true;
-        }
+        let gone = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         #[cfg(target_os = "linux")]
         {
-            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
-                Ok(stat) => {
-                    if stat
-                        .rsplit_once(") ")
-                        .and_then(|(_, rest)| rest.chars().next())
-                        .is_some_and(|state| matches!(state, 'Z' | 'X'))
-                    {
-                        return true;
-                    }
-                }
-                Err(_) => {}
+            gone || match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(stat) => stat
+                    .rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.chars().next())
+                    .is_some_and(|state| matches!(state, 'Z' | 'X')),
+                Err(_) => false,
             }
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            gone
+        }
     }
 
     #[cfg(unix)]
