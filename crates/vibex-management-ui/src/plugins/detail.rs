@@ -12,10 +12,10 @@ use vibex_core::{
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, UnderlineTabItem, accent_cta_btn, callout_banner, centered_stage,
-    danger_btn, empty_state, format_compact_number, ghost_btn, icons, kv_row,
+    danger_btn, empty_state, format_compact_number, ghost_btn, icon_btn, icons, kv_row,
     markdown_view_with_image_press, muted_pill, secondary_btn, secret_field, section_card,
     setting_row, skeleton_bar, status_badge, status_pill, text_field, toggle_switch, tonal_tile,
-    workbench_breadcrumb_bar, workbench_underline_tabs,
+    tonal_tooltip, workbench_breadcrumb_bar, workbench_underline_tabs,
 };
 
 use crate::{
@@ -305,7 +305,42 @@ fn render_identity_plate(
     let this_uninstalling =
         super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "uninstall");
 
-    let mut header_actions: Vec<AnyElement> = Vec::new();
+    let is_fav = snap.plugins.favorite_plugin_ids.contains(&plugin_id_str);
+    let pid_fav = plugin_id_str.clone();
+    let b_fav = bridge.clone();
+    let mut header_actions: Vec<AnyElement> = vec![
+        view()
+            .tooltip(tonal_tooltip(
+                if is_fav {
+                    locale.tr("Remove from favorites", "取消收藏", "取消收藏")
+                } else {
+                    locale.tr("Favorite", "收藏", "收藏")
+                },
+                theme,
+            ))
+            .child(icon_btn(
+                if is_fav {
+                    icons::star_filled()
+                } else {
+                    icons::star()
+                },
+                30.0,
+                14.0,
+                if is_fav {
+                    theme.warning
+                } else {
+                    theme.fg_muted
+                },
+                false,
+                theme,
+                move || {
+                    b_fav.send(ManagementCommand::TogglePluginFavorite {
+                        plugin_id: pid_fav.clone(),
+                    });
+                },
+            ))
+            .into_element(),
+    ];
     if let Some(inst) = installed_detail.map(|d| &d.plugin) {
         if let Some(cand) = update_cand {
             let pid = plugin_id_str.clone();
@@ -504,12 +539,8 @@ fn render_identity_plate(
     ];
     if let Some(m) = market_detail {
         specs.push(DetailSpecItem::text(
-            locale.tr("Popularity", "热度", "熱度"),
-            format!(
-                "★ {} · ↓ {}",
-                format_compact_number(m.entry.stars),
-                format_compact_number(m.entry.downloads)
-            ),
+            locale.tr("Downloads", "下载量", "下載量"),
+            format!("↓ {}", format_compact_number(m.entry.downloads)),
             false,
             theme,
         ));

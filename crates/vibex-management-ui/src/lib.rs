@@ -2032,5 +2032,16 @@ mod tests {
             nav::section_title(ManagementSection::Plugins, NshLocale::ZhCn),
             "Plugins"
         );
+
+        // Plugin marketplace hides GitHub star counts (keeps downloads only) and wires user favorites.
+        let plugins_mod = include_str!("plugins/mod.rs");
+        let plugins_detail = include_str!("plugins/detail.rs");
+        let plugins_publish = include_str!("plugins/publish.rs");
+        assert!(!plugins_mod.contains("entry.stars"));
+        assert!(!plugins_detail.contains("m.entry.stars"));
+        assert!(!plugins_publish.contains("item.stars"));
+        assert!(plugins_mod.contains("ManagementCommand::TogglePluginFavorite"));
+        assert!(plugins_detail.contains("ManagementCommand::TogglePluginFavorite"));
+        assert!(plugins_mod.contains("market_favorites_only"));
     }
 }

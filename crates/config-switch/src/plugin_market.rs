@@ -715,16 +715,15 @@ impl PluginConfigService {
 
         match req.sort {
             PluginMarketSortOrder::Popular => matched.sort_by(|(_, a), (_, b)| {
-                b.stars
-                    .cmp(&a.stars)
-                    .then_with(|| b.downloads.cmp(&a.downloads))
+                b.downloads
+                    .cmp(&a.downloads)
                     .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                     .then_with(|| a.plugin_id.cmp(&b.plugin_id))
             }),
             PluginMarketSortOrder::RecentlyUpdated => matched.sort_by(|(_, a), (_, b)| {
                 b.updated_at_ms
                     .cmp(&a.updated_at_ms)
-                    .then_with(|| b.stars.cmp(&a.stars))
+                    .then_with(|| b.downloads.cmp(&a.downloads))
                     .then_with(|| a.plugin_id.cmp(&b.plugin_id))
             }),
             PluginMarketSortOrder::Newest => matched.sort_by(|(a_first, a), (b_first, b)| {
@@ -4030,16 +4029,16 @@ mod tests {
         };
 
         // Intentionally unsorted order in catalog.v1.json:
-        // - community: stars=10, updated=now-1000, first_published=now-1000 (NEWEST)
-        // - official:  stars=50, updated=now-500,  first_published=now-50000 (RECENTLY UPDATED)
-        // - verified:  stars=90, updated=now-2000, first_published=now-80000 (MOST POPULAR)
+        // - community: downloads=5 (high stars=999 ignored), updated=now-1000, first_published=now-1000 (NEWEST)
+        // - official:  downloads=200, updated=now-500,  first_published=now-50000 (RECENTLY UPDATED)
+        // - verified:  downloads=500, updated=now-2000, first_published=now-80000 (MOST POPULAR)
         let catalog = SignedCatalogDocument {
             schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
             generated_at: None,
             generated_at_ms: now_ms,
             entries: vec![
                 SignedCatalogItem {
-                    entry: mk_entry(&m_com, PluginTrustTier::Community, 10, 5, now_ms - 1_000),
+                    entry: mk_entry(&m_com, PluginTrustTier::Community, 999, 5, now_ms - 1_000),
                     manifest: m_com.clone(),
                     icon_url: Some(format!("{base_url}/icon.svg")),
                     readme_url: None,

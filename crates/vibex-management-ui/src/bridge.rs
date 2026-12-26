@@ -382,6 +382,7 @@ pub struct PluginsSlice {
     pub advisories: Vec<PluginAdvisory>,
     pub idle_plugin_ids: Vec<PluginId>,
     pub update_candidates: Vec<PluginUpdateCandidate>,
+    pub favorite_plugin_ids: BTreeSet<String>,
     pub market_entries: Vec<PluginMarketEntry>,
     pub market_total: usize,
     pub market_has_more: bool,
@@ -429,6 +430,7 @@ impl Default for PluginsSlice {
             advisories: Vec::new(),
             idle_plugin_ids: Vec::new(),
             update_candidates: Vec::new(),
+            favorite_plugin_ids: BTreeSet::new(),
             market_entries: Vec::new(),
             market_total: 0,
             market_has_more: false,
@@ -2454,6 +2456,9 @@ pub enum ManagementCommand {
     },
     RefreshPluginMarket,
     LoadMorePluginMarket,
+    TogglePluginFavorite {
+        plugin_id: String,
+    },
     OpenPluginDetail {
         plugin_id: String,
         from_market: bool,

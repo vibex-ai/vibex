@@ -18,10 +18,10 @@ use vibex_core::{
 use vibex_nsh_ui::{
     FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot,
     callout_banner, card_grid, card_grid_columns, centered_stage, danger_btn, empty_state,
-    format_bytes, format_compact_number, ghost_btn, icons, modal_dialog_custom, muted_pill,
-    outline_action_btn, pill_filter_bar, search_bar, search_bar_submit, secondary_btn,
+    format_bytes, format_compact_number, ghost_btn, icon_btn, icons, modal_dialog_custom,
+    muted_pill, outline_action_btn, pill_filter_bar, search_bar, search_bar_submit, secondary_btn,
     section_card, segmented_control, status_badge, status_pill, text_field, toggle_switch,
-    tonal_tile, tonal_tooltip,
+    tonal_tile, tonal_tooltip, with_alpha,
 };
 
 use crate::{
@@ -89,6 +89,7 @@ pub type ScreenshotLightboxState = (Vec<(String, Option<String>)>, usize);
 pub struct PluginsLocalState {
     pub market_query_nonce: Signal<u64>,
     pub market_query: Signal<String>,
+    pub market_favorites_only: Signal<bool>,
     pub installed_search: Signal<String>,
     pub installed_source_filter: Signal<InstalledSourceFilter>,
     pub turned_off_expanded: Signal<bool>,
@@ -123,6 +124,7 @@ impl PluginsLocalState {
         Self {
             market_query_nonce: signal(0),
             market_query: signal(String::new()),
+            market_favorites_only: signal(false),
             installed_search: signal(String::new()),
             installed_source_filter: signal(InstalledSourceFilter::All),
             turned_off_expanded: signal(false),
@@ -537,6 +539,32 @@ fn render_discover_view(
     let cur_category = plugins.market_category;
     let cur_official = plugins.market_official_only;
     let cur_sort = plugins.market_sort;
+    let cur_fav_only = local.market_favorites_only.get();
+    let fav_count = plugins.favorite_plugin_ids.len();
+
+    let fav_label = if fav_count > 0 {
+        format!(
+            "{} ({fav_count})",
+            locale.tr("Favorites", "已收藏", "已收藏")
+        )
+    } else {
+        locale.tr("Favorites", "已收藏", "已收藏").to_string()
+    };
+    let favorites_toggle = ghost_btn(
+        fav_label,
+        Some(if cur_fav_only {
+            icons::star_filled()
+        } else {
+            icons::star()
+        }),
+        cur_fav_only,
+        false,
+        28.0,
+        theme,
+        move || {
+            local.market_favorites_only.set(!cur_fav_only);
+        },
+    );
 
     let b_trust = bridge.clone();
     let trust_toggle = ghost_btn(
@@ -608,6 +636,7 @@ fn render_discover_view(
         .gap(px(8.0))
         .child(switcher)
         .child(toolbar_divider(theme))
+        .child(favorites_toggle)
         .child(trust_toggle)
         .child(sort_btn)
         .child(refresh_btn)
@@ -760,7 +789,70 @@ fn render_discover_view(
         return body.into_element();
     }
 
-    if plugins.market_entries.is_empty() {
+    let visible_entries: Vec<&PluginMarketEntry> = if cur_fav_only {
+        plugins
+            .market_entries
+            .iter()
+            .filter(|entry| {
+                plugins
+                    .favorite_plugin_ids
+                    .contains(entry.plugin_id.as_str())
+            })
+            .collect()
+    } else {
+        plugins.market_entries.iter().collect()
+    };
+
+    if visible_entries.is_empty() {
+        if cur_fav_only {
+            let has_any_favorites = !plugins.favorite_plugin_ids.is_empty();
+            body = body.child(reveal_block(
+                empty_state(
+                    icons::star(),
+                    if has_any_favorites {
+                        locale.tr(
+                            "No favorited plugins match your filter",
+                            "当前筛选条件下暂无已收藏插件",
+                            "目前篩選條件下暫無已收藏外掛",
+                        )
+                    } else {
+                        locale.tr(
+                            "No favorite plugins yet",
+                            "暂无收藏的插件",
+                            "暫無收藏的外掛",
+                        )
+                    },
+                    Some(
+                        if has_any_favorites {
+                            locale.tr(
+                                "Switch category or clear search to view your other saved plugins.",
+                                "可切换分类或清空搜索词，查看其余已收藏插件。",
+                                "可切換分類或清除搜尋詞，檢視其餘已收藏外掛。",
+                            )
+                        } else {
+                            locale.tr(
+                                "Click the star on any plugin card or detail page to save it here.",
+                                "点击插件卡片或详情页上的星标，即可将常用插件收藏到这里。",
+                                "點擊外掛卡片或詳情頁上的星標，即可將常用外掛收藏到這裡。",
+                            )
+                        }
+                        .to_string(),
+                    ),
+                    Some(secondary_btn(
+                        locale.tr("Browse all plugins", "浏览全部插件", "瀏覽全部外掛"),
+                        None,
+                        false,
+                        false,
+                        30.0,
+                        theme,
+                        move || local.market_favorites_only.set(false),
+                    )),
+                    theme,
+                ),
+                2,
+            ));
+            return body.into_element();
+        }
         let b_import_empty = bridge.clone();
         body = body.child(reveal_block(
             empty_state(
@@ -802,9 +894,8 @@ fn render_discover_view(
         return body.into_element();
     }
 
-    let cards: Vec<AnyElement> = plugins
-        .market_entries
-        .iter()
+    let cards: Vec<AnyElement> = visible_entries
+        .into_iter()
         .map(|entry| render_discover_card(snap, entry, locale, theme, bridge.clone()))
         .collect();
     body = body.child(card_grid(cards, columns, 16.0));
@@ -948,13 +1039,49 @@ fn render_discover_card(
     }
 
     let footer_label = format!(
-        "@{} · v{} · ★ {} · ↓ {}",
+        "@{} · v{} · ↓ {}",
         entry.publisher,
         entry.latest_version,
-        format_compact_number(entry.stars),
         format_compact_number(entry.downloads),
     );
     let footer_meta = card_footer_meta_text(footer_label, false, None, theme);
+
+    let is_fav = snap.plugins.favorite_plugin_ids.contains(&plugin_id_str);
+    let id_fav = plugin_id_str.clone();
+    let b_fav = bridge.clone();
+    let fav_btn = Some(
+        view()
+            .tooltip(tonal_tooltip(
+                if is_fav {
+                    locale.tr("Remove from favorites", "取消收藏", "取消收藏")
+                } else {
+                    locale.tr("Favorite", "收藏", "收藏")
+                },
+                theme,
+            ))
+            .child(icon_btn(
+                if is_fav {
+                    icons::star_filled()
+                } else {
+                    icons::star()
+                },
+                24.0,
+                12.5,
+                if is_fav {
+                    theme.warning
+                } else {
+                    with_alpha(theme.fg_muted, 0.70)
+                },
+                false,
+                theme,
+                move || {
+                    b_fav.send(ManagementCommand::TogglePluginFavorite {
+                        plugin_id: id_fav.clone(),
+                    });
+                },
+            ))
+            .into_element(),
+    );
 
     let id_open = plugin_id_str.clone();
     let b_open = bridge.clone();
@@ -1051,7 +1178,7 @@ fn render_discover_card(
         display_name,
         title_badge,
         None,
-        None,
+        fav_btn,
         body_col.into_element(),
         footer_meta,
         trailing_action,
@@ -1484,6 +1611,42 @@ fn render_installed_row(
             },
         ));
     }
+
+    let is_fav = snap.plugins.favorite_plugin_ids.contains(&pid);
+    let pid_fav = pid.clone();
+    let b_fav = bridge.clone();
+    trailing = trailing.child(
+        view()
+            .tooltip(tonal_tooltip(
+                if is_fav {
+                    locale.tr("Remove from favorites", "取消收藏", "取消收藏")
+                } else {
+                    locale.tr("Favorite", "收藏", "收藏")
+                },
+                theme,
+            ))
+            .child(icon_btn(
+                if is_fav {
+                    icons::star_filled()
+                } else {
+                    icons::star()
+                },
+                26.0,
+                13.0,
+                if is_fav {
+                    theme.warning
+                } else {
+                    with_alpha(theme.fg_muted, 0.70)
+                },
+                false,
+                theme,
+                move || {
+                    b_fav.send(ManagementCommand::TogglePluginFavorite {
+                        plugin_id: pid_fav.clone(),
+                    });
+                },
+            )),
+    );
 
     let pid_detail = pid.clone();
     let b_detail = bridge.clone();

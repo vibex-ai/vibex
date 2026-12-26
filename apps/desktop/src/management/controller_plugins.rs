@@ -6,6 +6,7 @@
 //! live try-on coordination.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -53,6 +54,8 @@ pub(super) struct PluginCenterHostState {
     pub advisories: Vec<PluginAdvisory>,
     pub idle_plugin_ids: Vec<PluginId>,
     pub update_candidates: Vec<PluginUpdateCandidate>,
+    pub favorite_plugin_ids: BTreeSet<String>,
+    pub favorites_path: Option<PathBuf>,
     pub market_entries: Vec<PluginMarketEntry>,
     pub market_total: usize,
     pub market_has_more: bool,
@@ -103,6 +106,8 @@ impl PluginCenterHostState {
     pub fn reset_for_instance_switch(&mut self) {
         let diagnostics = self.diagnostics.clone();
         let sub_view = self.sub_view;
+        let favorite_plugin_ids = self.favorite_plugin_ids.clone();
+        let favorites_path = self.favorites_path.clone();
         let next_authority_gen = self.authority_generation.wrapping_add(1);
         let next_market_gen = self.market_generation.wrapping_add(1);
         let next_query_nonce = self.market_query_nonce.wrapping_add(1);
@@ -113,6 +118,8 @@ impl PluginCenterHostState {
             authority_generation: next_authority_gen,
             diagnostics,
             sub_view,
+            favorite_plugin_ids,
+            favorites_path,
             market_generation: next_market_gen,
             market_query_nonce: next_query_nonce,
             install_review_nonce: next_review_nonce,
@@ -134,8 +141,64 @@ impl ManagementCenter {
         self.open_plugin_detail(plugin_id.as_str().to_owned(), false, cx);
     }
 
+    fn plugin_favorites_dir(&self) -> Option<PathBuf> {
+        self.local_home_dir
+            .clone()
+            .or_else(|| self.runtime.as_ref().map(|rt| rt.config().home_dir.clone()))
+    }
+
+    pub(super) fn ensure_plugin_favorites_loaded(&mut self) {
+        if self.plugins.favorites_path.is_none() {
+            let Some(base_dir) = self.plugin_favorites_dir() else {
+                return;
+            };
+            let path = base_dir.join("management-plugin-favorites.json");
+            if let Ok(bytes) =
+                super::read_management_json_bounded(&path, super::MAX_MANAGEMENT_PREFS_JSON_BYTES)
+                && let Ok(ids) = serde_json::from_slice::<Vec<String>>(&bytes)
+            {
+                self.plugins.favorite_plugin_ids = ids
+                    .into_iter()
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty())
+                    .collect();
+            }
+            self.plugins.favorites_path = Some(path);
+        }
+    }
+
+    fn save_plugin_favorites(&self) {
+        let Some(path) = self.plugins.favorites_path.as_ref() else {
+            return;
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(
+            &self
+                .plugins
+                .favorite_plugin_ids
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        ) {
+            let _ = super::write_management_json_atomic(path, &bytes);
+        }
+    }
+
+    fn toggle_plugin_favorite(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let normalized = plugin_id.trim().to_owned();
+        if normalized.is_empty() {
+            return;
+        }
+        self.ensure_plugin_favorites_loaded();
+        if !self.plugins.favorite_plugin_ids.remove(&normalized) {
+            self.plugins.favorite_plugin_ids.insert(normalized);
+        }
+        self.save_plugin_favorites();
+        cx.notify();
+    }
+
     pub(super) fn open_plugins_section(&mut self, cx: &mut Context<Self>) {
         self.plugins.error = None;
+        self.ensure_plugin_favorites_loaded();
         self.refresh_plugins_installed(cx);
         if !self.plugins.initialized {
             self.plugins.initialized = true;
@@ -164,6 +227,7 @@ impl ManagementCenter {
             advisories: p.advisories.clone(),
             idle_plugin_ids: p.idle_plugin_ids.clone(),
             update_candidates: p.update_candidates.clone(),
+            favorite_plugin_ids: p.favorite_plugin_ids.clone(),
             market_entries: p.market_entries.clone(),
             market_total: p.market_total,
             market_has_more: p.market_has_more,
@@ -287,6 +351,10 @@ impl ManagementCenter {
             }
             ManagementCommand::LoadMorePluginMarket => {
                 self.search_plugin_market(true, cx);
+                None
+            }
+            ManagementCommand::TogglePluginFavorite { plugin_id } => {
+                self.toggle_plugin_favorite(plugin_id, cx);
                 None
             }
             ManagementCommand::OpenPluginDetail {
@@ -2884,5 +2952,73 @@ impl ManagementCenter {
                 cx.notify();
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_host_state_reset_preserves_user_favorites_across_instance_switch() {
+        let mut state = PluginCenterHostState::default();
+        state
+            .favorite_plugin_ids
+            .insert("vibex-ai.notion-connector".to_owned());
+        state.favorites_path = Some(PathBuf::from("/tmp/management-plugin-favorites.json"));
+        state.initialized = true;
+
+        state.reset_for_instance_switch();
+
+        assert!(!state.initialized);
+        assert!(
+            state
+                .favorite_plugin_ids
+                .contains("vibex-ai.notion-connector"),
+            "user plugin favorites should survive authority switches"
+        );
+        assert_eq!(
+            state.favorites_path.as_deref(),
+            Some(std::path::Path::new(
+                "/tmp/management-plugin-favorites.json"
+            ))
+        );
+    }
+
+    #[gpui::test]
+    fn toggle_plugin_favorite_persists_and_reloads_from_local_home(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        center.update(cx, |center, cx| {
+            center.local_home_dir = Some(dir.path().to_path_buf());
+            center.toggle_plugin_favorite("vibex-ai.todo".to_owned(), cx);
+            assert!(
+                center
+                    .build_plugins_slice()
+                    .favorite_plugin_ids
+                    .contains("vibex-ai.todo")
+            );
+
+            // Simulate a fresh load from disk.
+            center.plugins.favorite_plugin_ids.clear();
+            center.plugins.favorites_path = None;
+            center.ensure_plugin_favorites_loaded();
+            assert!(
+                center.plugins.favorite_plugin_ids.contains("vibex-ai.todo"),
+                "favorited plugin should reload from management-plugin-favorites.json"
+            );
+
+            // Toggling again removes the favorite and updates disk.
+            center.toggle_plugin_favorite("vibex-ai.todo".to_owned(), cx);
+            assert!(!center.plugins.favorite_plugin_ids.contains("vibex-ai.todo"));
+        });
+
+        let saved: Vec<String> = serde_json::from_slice(
+            &std::fs::read(dir.path().join("management-plugin-favorites.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(saved.is_empty());
     }
 }

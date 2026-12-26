@@ -343,6 +343,8 @@ impl ManagementCenter {
             self.ensure_provider_favorites_loaded();
             self.ensure_dismissed_user_presets_loaded();
             self.schedule_gateway_cooldown_refresh(cx);
+        } else if management_primary_section(self.navigation.active) == ManagementSection::Plugins {
+            self.ensure_plugin_favorites_loaded();
         }
 
         // Keep the interactive CLI auth terminal modal auto-opened whenever a

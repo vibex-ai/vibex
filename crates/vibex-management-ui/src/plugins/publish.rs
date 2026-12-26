@@ -305,14 +305,7 @@ fn render_published_row(
         meta_parts.push(format!("v{}", item.latest_version));
     }
     meta_parts.push(item.repository_url.clone());
-    meta_parts.push(format!("★ {}", format_compact_number(item.stars)));
-    if item.downloads > 0 {
-        meta_parts.push(format!(
-            "{} {}",
-            format_compact_number(item.downloads),
-            locale.tr("installs", "次安装", "次安裝")
-        ));
-    }
+    meta_parts.push(format!("↓ {}", format_compact_number(item.downloads)));
     let meta_line = meta_parts.join(" · ");
 
     let mut title_row = view()
