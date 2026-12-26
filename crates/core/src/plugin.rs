@@ -31,6 +31,16 @@ pub const PLUGIN_API_VERSION: &str = "1.0.0";
 /// Minimum permitted interval for plugin scheduled polling connectors (60s).
 pub const PLUGIN_MIN_SCHEDULE_INTERVAL_SECS: u64 = 60;
 
+/// Reserved plugin setting key prefix storing per-schedule enabled overrides
+/// (`__schedule_enabled.<schedule_id>`).
+pub const PLUGIN_SCHEDULE_ENABLED_SETTING_PREFIX: &str = "__schedule_enabled.";
+
+/// Builds the reserved plugin setting key controlling whether a declared
+/// `contributes.schedules` entry is enabled.
+pub fn plugin_schedule_enabled_setting_key(schedule_id: &str) -> String {
+    format!("{PLUGIN_SCHEDULE_ENABLED_SETTING_PREFIX}{schedule_id}")
+}
+
 /// Hard body limit (2 MiB) for inbound plugin webhooks.
 pub const PLUGIN_WEBHOOK_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -3271,6 +3281,16 @@ pub enum RemotePluginAction {
     ExchangeOAuthCode {
         request: PluginOAuthCodeExchangeRequest,
         idempotency_key: Option<String>,
+    },
+    ConnectOAuthClientCredentials {
+        plugin_id: PluginId,
+        idempotency_key: Option<String>,
+    },
+    StartOAuthDeviceFlow {
+        plugin_id: PluginId,
+    },
+    PollOAuthDeviceFlow {
+        device_code_id: String,
     },
     ClearOAuthTokens {
         plugin_id: PluginId,

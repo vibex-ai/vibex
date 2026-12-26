@@ -48,6 +48,12 @@ pub fn was_auto_safe_mode_triggered() -> bool {
     AUTO_SAFE_MODE_TRIGGERED.load(Ordering::Relaxed)
 }
 
+/// Clears the in-process automatic Safe Mode indicator when the user exits
+/// Safe Mode from Config Center.
+pub fn clear_auto_safe_mode_flag() {
+    AUTO_SAFE_MODE_TRIGGERED.store(false, Ordering::SeqCst);
+}
+
 /// Arms the boot sentinel before plugins are loaded. Returns
 /// [`BootSentinelOutcome::AutoSafeModeTriggered`] when at least
 /// [`BOOT_SENTINEL_CRASH_THRESHOLD`] consecutive prior boots failed to clear

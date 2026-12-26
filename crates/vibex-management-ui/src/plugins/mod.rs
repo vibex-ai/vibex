@@ -507,6 +507,42 @@ fn render_plugins_overview(
         .gap(px(16.0))
         .child(header);
 
+    if plugins.safe_mode {
+        let b_exit_safe = bridge.clone();
+        let safe_msg = if plugins.auto_safe_mode {
+            locale.tr(
+                "Automatic Safe Mode is active after consecutive startup crashes. Third-party plugins and themes are paused so you can disable or uninstall suspect plugins before resuming.",
+                "检测到连续启动异常，Vibex 已自动进入安全模式。第三方插件与主题已暂时停用，你可以在下方禁用或卸载可疑插件后再恢复加载。",
+                "偵測到連續啟動異常，Vibex 已自動進入安全模式。第三方外掛與主題已暫時停用，你可以在下方停用或解除安裝可疑外掛後再恢復載入。",
+            )
+        } else {
+            locale.tr(
+                "Safe Mode is active (--safe-mode). Third-party plugins, themes, and UI slots are paused for this session.",
+                "安全模式已开启（--safe-mode）。本次会话暂不加载第三方插件、主题与原生界面槽位。",
+                "安全模式已開啟（--safe-mode）。本次工作階段暫不載入第三方外掛、主題與原生介面槽位。",
+            )
+        };
+        stage_col = stage_col.child(callout_banner(
+            icons::shield_alert(),
+            safe_msg,
+            theme.warning,
+            Some(secondary_btn(
+                locale.tr(
+                    "Exit Safe Mode & reload",
+                    "退出安全模式并重载插件",
+                    "退出安全模式並重載外掛",
+                ),
+                Some(icons::refresh()),
+                plugins.busy_action.is_some(),
+                false,
+                26.0,
+                theme,
+                move || b_exit_safe.send(ManagementCommand::ExitPluginSafeMode),
+            )),
+            theme,
+        ));
+    }
+
     if let Some(busy_msg) = plugins.busy_message.as_deref() {
         stage_col = stage_col.child(render_busy_progress_banner(busy_msg, theme));
     }

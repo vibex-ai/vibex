@@ -101,12 +101,15 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
 ```json
 {
   "schemaVersion": "vibex-plugin.v1",
+  "apiVersion": "1",
   "id": "acme.api-workbench",
   "slug": "api-workbench",
   "name": "API Workbench",
   "version": "1.4.2",
   "minVibexVersion": "0.2.0",
+  "maxVibexVersion": "<2.0.0",
   "nshRuntimeVersion": "0.11.0",
+  "minNshVersion": "0.11.0",
   "publisher": "acme",
   "license": "MIT",
   "description": "Native HTTP, WebSocket, and GraphQL inspector with workspace env sync.",
@@ -171,9 +174,40 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
         "transport": "stdio",
         "command": "npx",
         "args": ["-y", "@acme/api-workbench-mcp@1.4.2"],
+        "stdioSandbox": "auto",
         "exposeToAgentsByDefault": true
       }
     ],
+    "oauth": {
+      "providerName": "Acme Cloud",
+      "grantFlow": "authorization_code",
+      "redirectMode": "custom_scheme",
+      "authorizeUrl": "https://auth.example.invalid/oauth/authorize",
+      "tokenUrl": "https://auth.example.invalid/oauth/token",
+      "scopes": ["read", "write"],
+      "pkce": true
+    },
+    "webhooks": [
+      {
+        "id": "events",
+        "description": "Acme Events",
+        "authKind": "hmac_sha256",
+        "secretSetting": "webhook_secret",
+        "signatureHeader": "x-acme-signature-256",
+        "deliveryIdHeader": "x-acme-delivery",
+        "handlerTool": "handle_event"
+      }
+    ],
+    "schedules": [
+      {
+        "id": "sync",
+        "description": "Sync Workspace",
+        "intervalSecs": 300,
+        "toolName": "sync_now",
+        "enabledByDefault": false
+      }
+    ],
+    "imChannels": [],
     "skills": ["skills/api-debug/SKILL.md"],
     "prompts": ["prompts/generate-tests.md"],
     "hooks": [],
@@ -211,7 +245,9 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
     "network": {
       "http": [
         { "host": "*.example.invalid", "methods": ["GET", "POST"], "pathPrefixes": ["/v1/"] }
-      ]
+      ],
+      "privateHosts": ["jira.internal:8443", "${setting:enterprise_host}"],
+      "allowInsecureHttp": false
     },
     "storage": true,
     "notifications": true,
@@ -372,7 +408,21 @@ Each mounted plugin view instance runs inside an `nsh_platform_gpui::AppView` ba
 | `max_op_values` | `32,768` per commit batch | Prevents commit queue memory spikes |
 | `max_canvas_ops` | `16,384` per canvas frame | Prevents GPU draw-list exhaustion |
 
-### 5.2 Capability Intersection & Policy Enforcement
+#### 5.1.1 Crash-Loop Boot Sentinel & Automatic Safe Mode (`apps/desktop/src/plugin_host/boot_sentinel.rs`)
+
+Before desktop plugin themes, visual effects, or UI slots load on startup, `begin_boot_watch` atomically increments `<vibex_home>/plugins/boot-sentinel.json`. Once the workbench window runs stably for 5 seconds, `mark_boot_stable` removes the file.
+- If **2 consecutive startups** terminate abnormally before clearing the sentinel, the next startup automatically activates Safe Mode (`--safe-mode` equivalent), skipping all third-party plugin themes, visuals, `nsh(js)` slots, and dev watchers so users are never locked out of Vibex.
+- Config Center (`Plugins`) displays a Safe Mode recovery banner allowing the user to disable or uninstall suspect plugins and click **Exit Safe Mode & reload** (`ManagementCommand::ExitPluginSafeMode`) without restarting.
+
+#### 5.1.2 Per-Plugin HostChannel Rate & Concurrency Ceilings (`apps/desktop/src/plugin_host/router.rs`)
+
+To prevent misbehaving scripts from flooding notifications, exhausting file descriptors, or stalling the host backend, `PluginRpcRateLimiter` enforces per-plugin ceilings:
+- `vibex.ui.toast`: token bucket (burst `3`, refill `1` every `2s`).
+- `vibex.http.request`: max `4` concurrent in-flight requests and `60` requests/min.
+- `vibex.storage.kv.set`: max `10` writes/sec.
+- Total concurrent async `HostChannel` RPCs: max `16` per mounted plugin context.
+
+### 5.2 Capability Intersection, Upgrade Compatibility & Policy Enforcement
 
 Effective permissions for every plugin call are the strict intersection:
 
@@ -381,36 +431,47 @@ EffectiveGrant = ManifestCapabilities ∩ UserApprovedGrants ∩ HostPolicyCeili
 ```
 
 - Everything not explicitly declared in `vibex-plugin.json` is denied closed.
-- Network access (`fetch`, `WebSocket`, `net.connect`) is governed by `nsh_core::access::Capabilities` (explicit host patterns, HTTP method/pathPrefix rules, exact `host:port` for raw sockets; private/loopback/link-local addresses denied unless explicitly approved for local development).
-- Every `nsh/host` RPC method name is validated against the plugin's `capabilities` prefix allowlist before reaching `BackendFacade`.
+- **Startup Compatibility Reconciliation (`reconcile_installed_compatibility`)**: on runtime startup (and lazy initialization), `PluginConfigService` re-checks every installed plugin against `CURRENT_VIBEX_VERSION` (`minVibexVersion` / `maxVibexVersion`), `CURRENT_NSH_RUNTIME_VERSION` (`nshRuntimeVersion` / `minNshVersion`, including SemVer ranges), and `apiVersion` (`"1"`). Incompatible `Enabled` plugins transition non-destructively to `PluginLifecycleState::Incompatible` (disabling Layer 1 projections and evicting pooled MCP workers while preserving settings, permissions, and Keychain secrets), and recover automatically if host compatibility is restored.
+- **Enterprise / Private Network Proxy**: `capabilities.network.privateHosts` permits explicitly user-approved enterprise/LAN targets (exact host, `host:port`, `*.corp.local`, IPv4 CIDR `10.0.0.0/8`, or `${setting:<key>}`). Wildcard `*` is rejected, plain `http://` requires explicit `allowInsecureHttp: true` approval, and cloud instance metadata endpoints (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, `metadata.google.internal`) are unconditionally blocked even if listed.
+- Every `nsh/host` RPC method name is validated against the plugin's `capabilities` prefix allowlist before reaching `BackendFacade`, and `plugin_check` performs static JS/TS analysis warning on undeclared `host.call(...)` invocations.
 
-### 5.3 `@vibex/api` HostChannel Contract
+### 5.3 `@vibex/api` v1 Frozen HostChannel Contract (`crates/core/src/plugin_api_v1.rs`)
 
-All calls follow typed JSON-RPC over `nsh_engine::HostChannel` (`await host.call(method, params)` / `host.on(event, handler)`), forwarded by the desktop `PluginHost` through `BackendFacade` so local and remote runtimes behave identically:
+All calls follow typed JSON-RPC over `nsh_engine::HostChannel` (`await host.call(method, params)` / `host.on(event, handler)`), projected through frozen versioned `*V1` DTO structs in `crates/core/src/plugin_api_v1.rs` (enforced by golden serialization tests) rather than leaking internal domain structs directly:
 
 | Namespace | Methods / Events | Required Capability | Approval / Rate Gate |
 | --- | --- | --- | --- |
-| `vibex.workspace.*` | `listWorkspaces`, `activeWorkspace`, `listFiles`, `readFile`, `writeFile`, `openFileAt(path, line, col)`, event `workspace.changed` | `workspace.read` / `workspace.write` | Scoped strictly to active workspace root; `writeFile` enforces path confinement and optional confirmation |
-| `vibex.git.*` | `status`, `diff`, `branches`, `log`, `stage`, `commit`, `forge.summary` | `git.read` / `git.write` / `forge.read` | Mutating Git/Forge calls traverse `PermissionRequest` approval & write ledger |
-| `vibex.agent.*` & `vibex.bot.*` | `activeSession`, `subscribeTimeline`, `sendMessage`, `postCard`, `usageSnapshot`, `helperAi.complete`, `tools.register` | `agent.read` / `agent.send` / `agent.helper_ai` / `agent.tools` | `helperAi.complete` routes through Vibex's existing [Helper AI](helper-ai.md) service (zero raw API keys exposed); `sendMessage` rate-limited and attributed to plugin |
-| `vibex.ui.*` | `toast`, `confirm`, `openSlot`, `closeSlot`, `openWindow`, `setStatusBadge`, `registerCommand` | `ui.notify` / `ui.windows` / `ui.commands` | Bounded window count (`windows.maxCount`); never alters core chrome outside declared slots |
-| `vibex.theme.*` | `current`, `onChange`, `applyPreview`, `clearPreview`, `registerRuntimeVariant` | `theme.read` / `theme.provide` / `theme.control` | Contrast validation + 2 Hz throttle |
-| `vibex.storage.*` & `vibex.secrets.*` | `kv.get/set/delete/list`, `secrets.has/requestSet`, `http.fetchWithSecret` | `storage` / `secrets` | Strictly namespaced by `plugin_id`; raw secret values never cross into JS unless explicitly permitted by schema |
-| `vibex.mcp.*` | `callOwnTool`, `listOwnTools`, `status` | Declared `contributes.mcpServers` | Bound to plugin's own managed MCP server(s) by default |
+| `vibex.app.*` | `capabilities` (`PluginApiCapabilitiesV1`), `locale`, `settings` | Zero-privilege (`vibex.app.*`) | `capabilities` reports `apiVersion`, `nshRuntimeVersion`, `surface` (`desktop`/`server`/`mobile`/`tui`), supported slots, granted capabilities, and feature flags for progressive enhancement |
+| `vibex.workspace.*` | `listWorkspaces`, `activeWorkspace`, `listFiles`, `readFile`, `writeFile`, `openFileAt(path, line, col)`, event `workspace.changed` | `workspace.read` / `workspace.write` | Scoped strictly to active workspace root; `writeFile` enforces path confinement and atomic writes; projected via `PluginApiWorkspaceV1` / `FileEntryV1` / `FileReadV1` / `FileWriteV1` |
+| `vibex.git.*` | `status` (`PluginApiGitStatusV1`), `diff`, `branches`, `log`, `stage`, `commit`, `forge.summary` | `git.read` / `git.write` / `forge.read` | Mutating Git/Forge calls traverse `PermissionRequest` approval & write ledger |
+| `vibex.agent.*` & `vibex.bot.*` | `activeSession` (`PluginApiSessionV1`), `subscribeTimeline`, `sendMessage`, `postCard`, `usageSnapshot`, `helperAi.complete`, `tools.respond` | `agent.read` / `agent.send` / `agent.helper_ai` / `agent.tools` | `helperAi.complete` routes through Vibex's existing [Helper AI](helper-ai.md) service (zero raw API keys exposed); `sendMessage` rate-limited and attributed to plugin |
+| `vibex.ui.*` | `toast`, `confirm`, `openSlot`, `closeSlot`, `openWindow`, `setStatusBadge`, `registerCommand` | `ui.notify` / `ui.windows` / `ui.commands` | Bounded window count (`windows.maxCount`); toast rate-limited; never alters core chrome outside declared slots |
+| `vibex.theme.*` | `current` (`PluginApiThemeV1`), `onChange`, `applyPreview`, `clearPreview`, `registerRuntimeVariant` | `theme.read` / `theme.provide` / `theme.control` | Contrast validation + 2 Hz throttle |
+| `vibex.storage.*`, `vibex.secrets.*` & `vibex.http.*` | `kv.get/set/delete/list`, `secrets.has/requestSet`, `http.request` (`PluginApiHttpResponseV1`) | `storage` / `secrets` / `network.*` | Strictly namespaced by `plugin_id`; host proxy injects `${secret:...}` and auto-refreshed `${oauth:access_token}` in Rust and scrubs secrets from errors |
+| `vibex.auth.*` | `status` (`PluginApiOAuthStatusV1`), `connect`, `disconnect` | Declared `contributes.oauth` | Supports `authorization_code` (ephemeral loopback, fixed loopback `redirectPorts`, or `vibex://oauth/callback/<slug>` custom scheme registered across Linux/macOS/Windows), `client_credentials`, and RFC 8628 `device_code` |
+| `vibex.mcp.*` | `callOwnTool`, `listOwnTools`, `status` | Declared `contributes.mcpServers` | Bound to plugin's own managed MCP server(s); backed by pooled, sandboxed `stdio` workers or host-signed HTTP/SSE proxy |
 
-### 5.4 Plugin MCP Tool Bridging & `hide_from_agents`
+### 5.4 Plugin MCP Tool Bridging, Secret-Free Proxy & Hardened Stdio Pool
 
 When a plugin declares either `contributes.mcpServers` or lightweight `contributes.agentTools`:
-1. `DesktopRuntime` registers a managed MCP entry tagged `source = plugin:<plugin_id>` in the Agent resource library ([mcp-and-skills.md](mcp-and-skills.md)), reusing the plugin's verified icon and Agent enablement matrix (`mcp_server_agent_matrix`).
-2. Lightweight `agentTools` are served over Vibex's internal loopback MCP bridge (`/mcp/vibex/plugins/<slug>`) with tool names prefixed `<slug>_<tool>` (capped at 64 ASCII chars), argument JSON Schema validation, and per-call timeouts.
-3. Users may toggle `expose_to_agents = false` ("Hide tools from Agents") on any installed plugin: this withdraws its tools from all Agent sessions while keeping the plugin's UI panels, themes, and settings active, and remembers previously enabled Agent matrix rows if re-enabled later.
-4. Disabling or uninstalling the plugin immediately unregisters its MCP entries and terminates managed plugin MCP subprocesses.
+1. **Secret-Free Layer 1 Projection & Default Agent Matrix**: `DesktopRuntime` syncs plugin MCP entries tagged `plugin:<plugin_id>` / `plugin-mcp:<plugin_id>:<server_id>` into SQLite `mcp_servers`. Literal `${secret:...}` and `${oauth:...}` templates are **never expanded into plaintext in SQLite**; startup reconciliation also scrubs any legacy pre-upgrade plaintext rows back to literal templates while preserving user-customized `agent_matrix` overrides. Newly installed MCP servers with `exposeToAgentsByDefault: true` automatically populate enabled `agent_matrix` rows for MCP-capable Agents.
+2. **Loopback HTTP/SSE MCP Authentication Proxy (`crates/desktop-runtime/src/plugin_mcp_proxy.rs`)**: `DesktopRuntime` spawns an authority-owned loopback proxy (`http://127.0.0.1:<ephemeral>/mcp/plugin/<plugin_id>/<server_id>`) guarded by a per-runtime random bearer token checked in constant time. `AgentManager` rewrites plugin HTTP/SSE MCP server URLs to this loopback endpoint so Agent CLIs never receive raw Keychain secrets or stale OAuth tokens. On every request, the proxy resolves fresh Keychain secrets / auto-refreshes OAuth access tokens in host memory, forwards with redirects disabled, supports chunked request bodies, and relays `text/event-stream` SSE responses incrementally via HTTP/1.1 chunked streaming without buffering.
+3. **Hardened Persistent `stdio` MCP Session Pool (`crates/config-switch/src/plugin_mcp_pool.rs`)**: `vibex.mcp.callOwnTool` reuses initialized `stdio` MCP children per `(home_dir, plugin_id, server_id, config_fingerprint)` with 5-minute idle TTL eviction, crash backoff, and immediate teardown on disable/uninstall/config rotation. Every child launches with `env_clear()` (forwarding only a minimal non-credential host allowlist + explicitly declared `env`) and optional OS sandboxing (`stdioSandbox`: `auto` | `required` | `env_scrub_only`) via macOS `/usr/bin/sandbox-exec` (Seatbelt denying `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `Keychains`, and `vibex.db`) or Linux `bwrap` (mounting system dirs plus resolved user toolchain paths such as nvm/fnm/volta/cargo/pyenv/nix read-only while hiding `$HOME` root, sensitive dot-dirs, and `vibex.db`, falling back to `env_scrub_only` under `Auto` if unprivileged user namespaces are unavailable).
+4. **Lightweight `agentTools` & `hide_from_agents`**: `agentTools` are served over Vibex's internal tool bridge with names `<slug>_<tool>` (capped at 64 ASCII chars). Toggling `expose_to_agents = false` withdraws tools from Agents while keeping UI panels and settings active. Disabling or uninstalling immediately tears down pooled MCP processes and unregisters Layer 1 entries.
 
 ### 5.5 Outbound URL Phishing Guard
 
 Any external link declared in a plugin manifest (`homepage`, `repository`, `settingsSchema.helpUrl`, `keysUrl`) or opened via `openUrl`:
 - MUST use `https://` (or explicitly granted scheme), carry a valid host, and contain **no** embedded `username:password@` userinfo segment.
 - Before invoking the OS URL opener, the host presents a confirmation prompt showing the parsed host (converting IDNs to ASCII punycode alongside display form) and full URL so plugins cannot spoof trusted domains.
+
+### 5.6 Event-Driven Connector Runtime (`webhooks`, `schedules`, `hooks`, `imChannels`)
+
+Owned by `crates/desktop-runtime/src/plugin_connectors.rs` and `crates/im-channel/src/plugin_bridge.rs` so connectors work identically across Desktop and headless `vibex-server`:
+1. **Inbound Webhooks (`contributes.webhooks`)**: Mounted at `POST /webhooks/plugins/{slug}/{hook_id}` on `apps/server` (`--webhook-bind`). Enforces a `2 MiB` body cap, constant-time `HMAC-SHA256` / `Bearer` / `StaticHeader` signature verification against Keychain-held `secretSetting`, bounded delivery-ID idempotency deduplication, strips auth headers before forwarding a frozen `PluginApiWebhookEventV1` payload to `handlerTool`.
+2. **Scheduled Polling (`contributes.schedules`)**: Ticked from `DesktopRuntime`'s `ScheduledTaskRunner` loop with a `60s` floor, honoring per-schedule enablement (`__schedule_enabled.<schedule_id>` setting overriding `enabledByDefault`), exponential failure backoff (capped at 15 min), and frozen `PluginApiScheduleTickV1` payloads.
+3. **Authority-Side Lifecycle Hooks (`contributes.hooks`)**: `DesktopRuntime` dispatches declarative JSON hook rules on `agent.turn.completed` (via `AgentManager` notifications), `workspace.file.saved` (via `FileHandle::write`), and `git.committed` (via `GitHandle::commit`), invoking matched `toolName` handlers asynchronously.
+4. **Plugin-Driven IM Channels (`contributes.imChannels` & `ImChannelKind::Plugin`)**: Connector plugins implement arbitrary chat platforms (Slack, Discord, WeCom, DingTalk) without modifying core `ImChannelKind`. `PluginImAdapter` delegates outbound `send_text` / `send_markdown` / `edit_text` / `answer_callback` / `probe` / `create_thread` calls through `RuntimePluginImTransport` to the plugin's declared `outboundTool` / `probeTool`, while normalized `"imInboundEvents"` returned by the plugin's verified webhook or scheduled poller route directly into `ImChannelService::ingest_plugin_inbound`.
 
 ---
 
@@ -665,8 +726,26 @@ pub trait PluginBackend: Send + Sync {
     async fn set_published_visibility(&self, req: MutationRequest<PluginVisibilityRequest>) -> VibexResult<PublishedPluginSummary>;
     async fn withdraw_published_version(&self, req: MutationRequest<PluginWithdrawVersionRequest>) -> VibexResult<()>;
 
-    // Remote client UI bundle hydration (verified by SHA-256)
+    // Remote client UI bundle hydration (verified by SHA-256) & theme sync
     async fn fetch_plugin_ui_bundle(&self, req: PluginUiBundleRequest) -> VibexResult<PluginUiBundleBytes>;
+    async fn list_enabled_plugin_themes(&self) -> VibexResult<Vec<PluginEnabledThemePayload>>;
+
+    // Plugin-level OAuth 2.0 (authorization_code, client_credentials, RFC 8628 device_code)
+    async fn get_plugin_oauth_status(&self, plugin_id: PluginId) -> VibexResult<PluginOAuthStatus>;
+    async fn prepare_plugin_oauth_connect(&self, plugin_id: PluginId) -> VibexResult<PluginOAuthConnectParams>;
+    async fn exchange_plugin_oauth_code(&self, req: MutationRequest<PluginOAuthCodeExchangeRequest>) -> VibexResult<PluginOAuthStatus>;
+    async fn connect_plugin_oauth_client_credentials(&self, req: MutationRequest<PluginId>) -> VibexResult<PluginOAuthStatus>;
+    async fn start_plugin_oauth_device_flow(&self, plugin_id: PluginId) -> VibexResult<PluginOAuthDeviceAuthStart>;
+    async fn poll_plugin_oauth_device_flow(&self, device_code_id: String) -> VibexResult<PluginPublisherDeviceAuthStatus>;
+    async fn clear_plugin_oauth_tokens(&self, req: MutationRequest<PluginId>) -> VibexResult<()>;
+
+    // Authority-hosted secret-injected HTTP proxy, KV storage & pooled own-MCP calls
+    async fn proxy_plugin_http_request(&self, req: PluginProxyHttpRequest) -> VibexResult<PluginProxyHttpResponse>;
+    async fn plugin_kv_get(&self, req: PluginKvGetRequest) -> VibexResult<Value>;
+    async fn plugin_kv_set(&self, req: MutationRequest<PluginKvSetRequest>) -> VibexResult<()>;
+    async fn plugin_kv_delete(&self, req: MutationRequest<PluginKvDeleteRequest>) -> VibexResult<bool>;
+    async fn plugin_kv_list(&self, req: PluginKvListRequest) -> VibexResult<PluginKvListResponse>;
+    async fn call_plugin_own_mcp_tool(&self, req: PluginCallOwnMcpToolRequest) -> VibexResult<Value>;
 }
 ```
 

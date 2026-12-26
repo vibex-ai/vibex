@@ -270,10 +270,13 @@ pub struct SettingsUiSignals {
     // IM Channels
     pub im_selected_channel_id: Signal<Option<String>>,
     pub im_create_open: Signal<bool>,
+    pub im_create_kind: Signal<String>,
     pub im_name_draft: Signal<String>,
     pub im_token_draft: Signal<String>,
     pub im_chat_id_draft: Signal<String>,
     pub im_topic_mode_draft: Signal<bool>,
+    pub im_plugin_choice: Signal<Option<(String, String)>>,
+    pub im_plugin_require_mention: Signal<bool>,
     pub im_create_error: Signal<Option<String>>,
 
     // About
@@ -329,10 +332,13 @@ impl SettingsUiSignals {
             op_confirm: signal(None),
             im_selected_channel_id: signal(None),
             im_create_open: signal(false),
+            im_create_kind: signal("telegram".to_string()),
             im_name_draft: signal(String::new()),
             im_token_draft: signal(String::new()),
             im_chat_id_draft: signal(String::new()),
             im_topic_mode_draft: signal(false),
+            im_plugin_choice: signal(None),
+            im_plugin_require_mention: signal(true),
             im_create_error: signal(None),
             nightly_confirm_open: signal(false),
         }

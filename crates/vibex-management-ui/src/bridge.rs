@@ -327,9 +327,13 @@ pub enum PluginCreateStarterTemplate {
     McpBundle,
 }
 
-/// Active GitHub OAuth 2.0 Device Flow authorization dialog state.
+/// Active OAuth 2.0 Device Flow authorization dialog state (shared by GitHub
+/// Publisher sign-in when `plugin_id` is `None` and plugin connector
+/// `grantFlow: "device_code"` when `plugin_id` is `Some(...)`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginDeviceAuthView {
+    pub plugin_id: Option<String>,
+    pub provider_name: Option<String>,
     pub device_code_id: String,
     pub user_code: String,
     pub verification_uri: String,
@@ -372,6 +376,12 @@ pub struct PluginsSlice {
     /// paired remote or external runtime (disables host-local folder pickers,
     /// AI scaffolding, local-folder publishing, and loopback OAuth).
     pub is_local_authority: bool,
+    /// `true` when Vibex Desktop is currently running in plugin Safe Mode
+    /// (`--safe-mode` or automatic crash-loop recovery).
+    pub safe_mode: bool,
+    /// `true` when Safe Mode was entered automatically by the crash-loop boot
+    /// sentinel after consecutive unclean startups.
+    pub auto_safe_mode: bool,
     pub sub_view: PluginsSubView,
     pub loading: bool,
     pub busy_action: Option<String>,
@@ -420,6 +430,8 @@ impl Default for PluginsSlice {
     fn default() -> Self {
         Self {
             is_local_authority: true,
+            safe_mode: false,
+            auto_safe_mode: false,
             sub_view: PluginsSubView::default(),
             loading: false,
             busy_action: None,
@@ -2617,6 +2629,7 @@ pub enum ManagementCommand {
     FilterMarketByPublisher {
         publisher: String,
     },
+    ExitPluginSafeMode,
 }
 
 // ── Plugin Pure Domain Helpers ───────────────────────────────────────────────

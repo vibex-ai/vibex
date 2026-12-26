@@ -714,6 +714,14 @@ pub struct ImChannelRow {
     pub test_result: Option<(bool, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginImChannelOption {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub channel_id: String,
+    pub display_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImChannelsSnapshot {
     pub has_backend: bool,
@@ -726,6 +734,7 @@ pub struct ImChannelsSnapshot {
     pub last_created_channel_id: Option<String>,
     pub channels: Vec<ImChannelRow>,
     pub recent_sessions: Vec<ImRecentSessionOption>,
+    pub available_plugin_channels: Vec<PluginImChannelOption>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1599,6 +1608,13 @@ pub enum SettingsCommand {
         bot_token: String,
         chat_id: String,
         topic_mode: bool,
+    },
+    ImChannelsCreatePlugin {
+        name: String,
+        plugin_id: String,
+        channel_id: String,
+        chat_id: Option<String>,
+        require_mention_in_groups: bool,
     },
     ImChannelsSetEnabled {
         channel_id: String,

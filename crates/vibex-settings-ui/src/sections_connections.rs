@@ -3322,16 +3322,19 @@ pub fn render_channels_section(
                         )
                     } else {
                         primary_btn(
-                            loc.tr("Add Telegram", "添加 Telegram", "新增 Telegram"),
+                            loc.tr("Add channel", "添加渠道", "新增管道"),
                             Some(icons::plus()),
                             false,
                             28.0,
                             theme,
                             move || {
+                                signals.im_create_kind.set("telegram".to_string());
                                 signals.im_name_draft.set(String::new());
                                 signals.im_token_draft.set(String::new());
                                 signals.im_chat_id_draft.set(String::new());
                                 signals.im_topic_mode_draft.set(false);
+                                signals.im_plugin_choice.set(None);
+                                signals.im_plugin_require_mention.set(true);
                                 signals.im_create_error.set(None);
                                 signals.im_create_open.set(true);
                             },
@@ -3547,9 +3550,9 @@ pub fn render_channels_section(
                                         )
                                         .child(
                                             text(loc.tr(
-                                                "Add a Telegram bot to chat with Vibex sessions remotely.",
-                                                "添加 Telegram 机器人即可在聊天软件中远程对话与审批。",
-                                                "新增 Telegram 機器人即可在通訊軟體中遠端對話與核准。",
+                                                "Add a Telegram bot or a plugin IM connector to chat with Vibex sessions remotely.",
+                                                "添加 Telegram 机器人或插件消息连接器，即可在聊天软件中远程对话与审批。",
+                                                "新增 Telegram 機器人或外掛訊息連接器，即可在通訊軟體中遠端對話與核准。",
                                             ))
                                             .text_size(px(12.0))
                                             .text_color(theme.fg_muted),
@@ -3620,102 +3623,210 @@ fn render_im_create_form(
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let topic_toggle = dynamic(move || {
-        let topic_mode = signals.im_topic_mode_draft.get();
-        toggle_switch(topic_mode, false, theme, move || {
-            signals
-                .im_topic_mode_draft
-                .set(!signals.im_topic_mode_draft.get_untracked());
-        })
-    });
+    let b_outer = bridge.clone();
+    dynamic(move || {
+        let snap = snap_sig.get();
+        let creating = snap.im_channels.creating;
+        let plugin_options = &snap.im_channels.available_plugin_channels;
+        let kind = signals.im_create_kind.get();
+        let is_plugin = kind == "plugin";
 
-    let b_create = bridge.clone();
-    let form_footer = dynamic(move || {
-        let creating = snap_sig.get().im_channels.creating;
-        let err = signals.im_create_error.get();
-        let b_sub = b_create.clone();
-
-        let mut col = view().w_full().flex_col().gap(px(8.0));
-        if let Some(msg) = err {
-            col = col.child(callout_banner(
-                icons::alert_triangle(),
-                msg,
-                theme.danger,
-                None,
-                theme,
-            ));
-        }
-
-        col = col.child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    loc.tr("Cancel", "取消", "取消"),
+        let kind_switcher = view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(if !is_plugin {
+                primary_btn("Telegram", None, false, 26.0, theme, || {})
+            } else {
+                secondary_btn("Telegram", None, false, false, 26.0, theme, move || {
+                    signals.im_create_kind.set("telegram".to_string());
+                    signals.im_create_error.set(None);
+                })
+            })
+            .child(if is_plugin {
+                primary_btn(
+                    loc.tr("Plugin connector", "插件连接器", "外掛連接器"),
                     None,
-                    creating,
-                    true,
-                    28.0,
+                    false,
+                    26.0,
+                    theme,
+                    || {},
+                )
+            } else {
+                let first_opt = plugin_options
+                    .first()
+                    .map(|o| (o.plugin_id.clone(), o.channel_id.clone()));
+                secondary_btn(
+                    loc.tr("Plugin connector", "插件连接器", "外掛連接器"),
+                    None,
+                    false,
+                    false,
+                    26.0,
                     theme,
                     move || {
-                        signals.im_create_open.set(false);
-                        signals.im_create_error.set(None);
-                    },
-                ))
-                .child(primary_btn(
-                    if creating {
-                        loc.tr("Creating", "创建中", "建立中")
-                    } else {
-                        loc.tr("Create channel", "创建渠道", "建立管道")
-                    },
-                    None,
-                    creating,
-                    28.0,
-                    theme,
-                    move || {
-                        let name = signals.im_name_draft.get_untracked().trim().to_string();
-                        let bot_token = signals.im_token_draft.get_untracked().trim().to_string();
-                        let chat_id = signals.im_chat_id_draft.get_untracked().trim().to_string();
-                        if name.is_empty() || bot_token.is_empty() || chat_id.is_empty() {
-                            signals.im_create_error.set(Some(
-                                loc.tr(
-                                    "A channel name, bot token, and chat ID are all required.",
-                                    "渠道名称、Bot Token 和 Chat ID 均为必填项。",
-                                    "管道名稱、Bot Token 與 Chat ID 均為必填項。",
-                                )
-                                .to_string(),
-                            ));
-                            return;
+                        signals.im_create_kind.set("plugin".to_string());
+                        if signals.im_plugin_choice.get_untracked().is_none() {
+                            signals.im_plugin_choice.set(first_opt.clone());
                         }
                         signals.im_create_error.set(None);
-                        b_sub.send(SettingsCommand::ImChannelsCreateTelegram {
-                            name,
-                            bot_token,
-                            chat_id,
-                            topic_mode: signals.im_topic_mode_draft.get_untracked(),
-                        });
                     },
-                )),
-        );
-        col.into_element()
-    });
+                )
+            });
 
-    settings_card(
-        Some(loc.tr(
-            "New Telegram channel",
-            "新建 Telegram 渠道",
-            "新增 Telegram 管道",
-        )),
-        Some(loc.tr(
-            "Create a bot with @BotFather, then enter the bot token and target chat ID. Bot tokens are stored in your system keychain.",
-            "请先通过 @BotFather 创建机器人并获取 Token，再填写目标 Chat ID。Bot Token 会安全存储在系统钥匙串中。",
-            "請先透過 @BotFather 建立機器人並取得 Token，再填寫目標 Chat ID。Bot Token 會安全儲存在系統鑰匙圈中。",
-        )),
-        None,
-        vec![card_block(
+        let err = signals.im_create_error.get();
+        let b_sub = b_outer.clone();
+
+        let body_fields = if is_plugin {
+            if plugin_options.is_empty() {
+                callout_banner(
+                    icons::info(),
+                    loc.tr(
+                        "No enabled plugin declares an IM channel connector (contributes.imChannels). Install and enable a Slack, Discord, WeCom, or DingTalk connector plugin in Config Center -> Plugins first.",
+                        "当前没有已启用的插件声明消息渠道连接器（contributes.imChannels）。请先在“配置中心 → 插件”中安装并启用 Slack / Discord / 企微 / 钉钉等连接器插件。",
+                        "目前沒有已啟用的外掛聲明訊息管道連接器（contributes.imChannels）。請先在「設定中心 → 外掛」中安裝並啟用 Slack / Discord / 企微 / 釘釘等連接器外掛。",
+                    ),
+                    theme.fg_muted,
+                    None,
+                    theme,
+                )
+            } else {
+                let selected_pair = signals.im_plugin_choice.get().or_else(|| {
+                    plugin_options
+                        .first()
+                        .map(|o| (o.plugin_id.clone(), o.channel_id.clone()))
+                });
+                let mut opt_row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+                for opt in plugin_options {
+                    let pair = (opt.plugin_id.clone(), opt.channel_id.clone());
+                    let active = selected_pair.as_ref() == Some(&pair);
+                    let label = format!("{} · {}", opt.plugin_name, opt.display_name);
+                    opt_row = opt_row.child(if active {
+                        primary_btn(label, None, false, 26.0, theme, || {})
+                    } else {
+                        let pair_set = pair.clone();
+                        secondary_btn(label, None, false, false, 26.0, theme, move || {
+                            signals.im_plugin_choice.set(Some(pair_set.clone()));
+                            signals.im_create_error.set(None);
+                        })
+                    });
+                }
+                let mention_on = signals.im_plugin_require_mention.get();
+                let mention_toggle = toggle_switch(mention_on, false, theme, move || {
+                    signals
+                        .im_plugin_require_mention
+                        .set(!signals.im_plugin_require_mention.get_untracked());
+                });
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                text(loc.tr(
+                                    "Connector provider",
+                                    "选择插件连接器",
+                                    "選擇外掛連接器",
+                                ))
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_secondary),
+                            )
+                            .child(opt_row),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(10.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        text(loc.tr("Channel name", "渠道名称", "管道名稱"))
+                                            .text_size(px(11.5))
+                                            .text_color(theme.fg_secondary),
+                                    )
+                                    .child(text_field(
+                                        move || signals.im_name_draft.get(),
+                                        loc.tr(
+                                            "Engineering Slack",
+                                            "研发群 Slack",
+                                            "研發群 Slack",
+                                        ),
+                                        false,
+                                        false,
+                                        false,
+                                        None,
+                                        theme,
+                                        move |v| {
+                                            signals.im_name_draft.set(v);
+                                            signals.im_create_error.set(None);
+                                        },
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        text(loc.tr(
+                                            "Default Chat / Channel ID (optional)",
+                                            "默认会话 / 频道 ID（可选）",
+                                            "預設對話 / 頻道 ID（選填）",
+                                        ))
+                                        .text_size(px(11.5))
+                                        .text_color(theme.fg_secondary),
+                                    )
+                                    .child(text_field(
+                                        move || signals.im_chat_id_draft.get(),
+                                        "C0123456789",
+                                        true,
+                                        false,
+                                        false,
+                                        None,
+                                        theme,
+                                        move |v| {
+                                            signals.im_chat_id_draft.set(v);
+                                            signals.im_create_error.set(None);
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                text(loc.tr(
+                                    "Require @mention or slash command in group chats",
+                                    "群聊中仅响应 @提及 或斜杠命令",
+                                    "群組中僅回應 @提及 或斜線指令",
+                                ))
+                                .text_size(px(12.0))
+                                .text_color(theme.fg_secondary),
+                            )
+                            .child(mention_toggle),
+                    )
+                    .into_element()
+            }
+        } else {
+            let topic_mode = signals.im_topic_mode_draft.get();
+            let topic_toggle = toggle_switch(topic_mode, false, theme, move || {
+                signals
+                    .im_topic_mode_draft
+                    .set(!signals.im_topic_mode_draft.get_untracked());
+            });
             view()
                 .w_full()
                 .flex_col()
@@ -3849,13 +3960,167 @@ fn render_im_create_form(
                                 .child(topic_toggle),
                         ),
                 )
-                .child(form_footer)
-                .into_element(),
-            false,
+                .into_element()
+        };
+
+        let first_plugin_fallback = plugin_options
+            .first()
+            .map(|o| (o.plugin_id.clone(), o.channel_id.clone()));
+        let submit_disabled = creating || (is_plugin && plugin_options.is_empty());
+
+        let mut footer_col = view().w_full().flex_col().gap(px(8.0));
+        if let Some(msg) = err {
+            footer_col = footer_col.child(callout_banner(
+                icons::alert_triangle(),
+                msg,
+                theme.danger,
+                None,
+                theme,
+            ));
+        }
+        footer_col = footer_col.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    loc.tr("Cancel", "取消", "取消"),
+                    None,
+                    creating,
+                    true,
+                    28.0,
+                    theme,
+                    move || {
+                        signals.im_create_open.set(false);
+                        signals.im_create_error.set(None);
+                    },
+                ))
+                .child(primary_btn(
+                    if creating {
+                        loc.tr("Creating", "创建中", "建立中")
+                    } else {
+                        loc.tr("Create channel", "创建渠道", "建立管道")
+                    },
+                    None,
+                    submit_disabled,
+                    28.0,
+                    theme,
+                    move || {
+                        let name = signals.im_name_draft.get_untracked().trim().to_string();
+                        if is_plugin {
+                            let chosen = signals
+                                .im_plugin_choice
+                                .get_untracked()
+                                .or_else(|| first_plugin_fallback.clone());
+                            let Some((plugin_id, channel_id)) = chosen else {
+                                signals.im_create_error.set(Some(
+                                    loc.tr(
+                                        "Select a plugin IM connector first.",
+                                        "请先选择一个插件消息连接器。",
+                                        "請先選擇一個外掛訊息連接器。",
+                                    )
+                                    .to_string(),
+                                ));
+                                return;
+                            };
+                            if name.is_empty() {
+                                signals.im_create_error.set(Some(
+                                    loc.tr(
+                                        "Channel name is required.",
+                                        "请填写渠道名称。",
+                                        "請填寫管道名稱。",
+                                    )
+                                    .to_string(),
+                                ));
+                                return;
+                            }
+                            let chat_id_raw =
+                                signals.im_chat_id_draft.get_untracked().trim().to_string();
+                            let chat_id = (!chat_id_raw.is_empty()).then_some(chat_id_raw);
+                            signals.im_create_error.set(None);
+                            b_sub.send(SettingsCommand::ImChannelsCreatePlugin {
+                                name,
+                                plugin_id,
+                                channel_id,
+                                chat_id,
+                                require_mention_in_groups: signals
+                                    .im_plugin_require_mention
+                                    .get_untracked(),
+                            });
+                            return;
+                        }
+                        let bot_token = signals.im_token_draft.get_untracked().trim().to_string();
+                        let chat_id = signals.im_chat_id_draft.get_untracked().trim().to_string();
+                        if name.is_empty() || bot_token.is_empty() || chat_id.is_empty() {
+                            signals.im_create_error.set(Some(
+                                loc.tr(
+                                    "A channel name, bot token, and chat ID are all required.",
+                                    "渠道名称、Bot Token 和 Chat ID 均为必填项。",
+                                    "管道名稱、Bot Token 與 Chat ID 均為必填項。",
+                                )
+                                .to_string(),
+                            ));
+                            return;
+                        }
+                        signals.im_create_error.set(None);
+                        b_sub.send(SettingsCommand::ImChannelsCreateTelegram {
+                            name,
+                            bot_token,
+                            chat_id,
+                            topic_mode: signals.im_topic_mode_draft.get_untracked(),
+                        });
+                    },
+                )),
+        );
+
+        let card_title = if is_plugin {
+            loc.tr(
+                "New plugin IM channel",
+                "新建插件消息渠道",
+                "新增外掛訊息管道",
+            )
+        } else {
+            loc.tr(
+                "New Telegram channel",
+                "新建 Telegram 渠道",
+                "新增 Telegram 管道",
+            )
+        };
+        let card_sub = if is_plugin {
+            loc.tr(
+                "Connect any enabled plugin declaring contributes.imChannels. Credentials remain inside the plugin's Keychain settings.",
+                "挂载任意已启用且声明了 contributes.imChannels 的连接器插件。凭证继续保留在插件自己的密钥链配置中。",
+                "掛載任意已啟用且聲明了 contributes.imChannels 的連接器外掛。憑證繼續保留在外掛自己的鑰匙圈設定中。",
+            )
+        } else {
+            loc.tr(
+                "Create a bot with @BotFather, then enter the bot token and target chat ID. Bot tokens are stored in your system keychain.",
+                "请先通过 @BotFather 创建机器人并获取 Token，再填写目标 Chat ID。Bot Token 会安全存储在系统钥匙串中。",
+                "請先透過 @BotFather 建立機器人並取得 Token，再填寫目標 Chat ID。Bot Token 會安全儲存在系統鑰匙圈中。",
+            )
+        };
+
+        settings_card(
+            Some(card_title),
+            Some(card_sub),
+            None,
+            vec![card_block(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(kind_switcher)
+                    .child(body_fields)
+                    .child(footer_col)
+                    .into_element(),
+                false,
+                theme,
+            )],
             theme,
-        )],
-        theme,
-    )
+        )
+    })
     .into_element()
 }
 
@@ -4038,11 +4303,14 @@ fn render_im_channel_detail(
                     .text_color(theme.fg),
                 )
                 .child(
-                    text(loc.tr(
-                        "Send /pair <code> in Telegram to authorize your account.",
-                        "在 Telegram 中发送 /pair <配对码> 完成账号授权。",
-                        "在 Telegram 中傳送 /pair <配對碼> 完成帳號授權。",
-                    ))
+                    text(
+                        loc.tr(
+                            "Send /pair <code> in {kind} to authorize your account.",
+                            "在 {kind} 中发送 /pair <配对码> 完成账号授权。",
+                            "在 {kind} 中傳送 /pair <配對碼> 完成帳號授權。",
+                        )
+                        .replace("{kind}", &ch.kind_label),
+                    )
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
                 ),

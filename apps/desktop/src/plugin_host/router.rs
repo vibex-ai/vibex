@@ -21,11 +21,13 @@ use serde_json::{Map, Value, json};
 use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
     AgentUsageStatisticsRequest, CURRENT_NSH_RUNTIME_VERSION, ChangeRequestListQuery,
-    FileReadRequest, FileTreeRequest, FileWriteRequest, GitCommitRequest, GitDiffRequest,
-    GitHistoryRequest, GitStageRequest, HelperCompletionRequest, HelperTarget, IssueListQuery,
-    PLUGIN_API_VERSION, PluginApiCapabilitiesV1, PluginApiSessionV1, PluginApiThemeV1,
-    PluginApiWorkspaceV1, PluginCallOwnMcpToolRequest, PluginDetailRequest, PluginId,
-    PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest, PluginKvSetRequest,
+    FileEntryKind, FileReadRequest, FileTreeRequest, FileWriteRequest, GitChangeKind,
+    GitCommitRequest, GitDiffRequest, GitHistoryRequest, GitStageRequest, HelperCompletionRequest,
+    HelperTarget, IssueListQuery, PLUGIN_API_VERSION, PluginApiCapabilitiesV1,
+    PluginApiFileEntryV1, PluginApiFileReadV1, PluginApiFileWriteV1, PluginApiGitStatusEntryV1,
+    PluginApiGitStatusV1, PluginApiHttpResponseV1, PluginApiOAuthStatusV1, PluginApiSessionV1,
+    PluginApiThemeV1, PluginApiWorkspaceV1, PluginCallOwnMcpToolRequest, PluginDetailRequest,
+    PluginId, PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest, PluginKvSetRequest,
     PluginManifest, PluginOAuthStatus, PluginProxyHttpRequest, PluginSlotKind, WorkspaceId,
     is_cloud_metadata_host, is_valid_plugin_public_https_url,
 };
@@ -950,7 +952,16 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     .list_workspaces()
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                serde_json::to_value(items).map_err(|e| e.to_string())
+                let v1: Vec<PluginApiWorkspaceV1> = items
+                    .into_iter()
+                    .map(|item| PluginApiWorkspaceV1 {
+                        workspace_id: item.workspace.id.as_str().to_owned(),
+                        project_name: item.project.name,
+                        root_path: item.workspace.root_path,
+                        branch: item.git_branch,
+                    })
+                    .collect();
+                serde_json::to_value(v1).map_err(|e| e.to_string())
             });
         }
         "vibex.workspace.listFiles" => {
@@ -988,10 +999,24 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                         })
                         .await;
                     match res {
-                        Ok(entries) => match serde_json::to_value(entries) {
-                            Ok(val) => call.resolve(val),
-                            Err(err) => call.reject(err.to_string()),
-                        },
+                        Ok(entries) => {
+                            let v1: Vec<PluginApiFileEntryV1> = entries
+                                .into_iter()
+                                .map(|entry| PluginApiFileEntryV1 {
+                                    name: entry.name,
+                                    path: entry.path,
+                                    kind: match entry.kind {
+                                        FileEntryKind::Directory => "directory".to_owned(),
+                                        _ => "file".to_owned(),
+                                    },
+                                    size_bytes: entry.size_bytes,
+                                })
+                                .collect();
+                            match serde_json::to_value(v1) {
+                                Ok(val) => call.resolve(val),
+                                Err(err) => call.reject(err.to_string()),
+                            }
+                        }
                         Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
                     }
                 });
@@ -1006,23 +1031,41 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                             }
                         }
                     }
-                    _ => ws.root_path,
+                    _ => ws.root_path.clone(),
                 };
                 match fs::read_dir(&target) {
                     Ok(rd) => {
-                        let mut names: Vec<Value> = rd
+                        let base_rel = requested_path
+                            .as_deref()
+                            .map(|s| s.trim().trim_matches('/'))
+                            .filter(|s| !s.is_empty());
+                        let mut entries: Vec<PluginApiFileEntryV1> = rd
                             .flatten()
                             .take(200)
                             .map(|entry| {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                let path = match base_rel {
+                                    Some(prefix) => format!("{prefix}/{name}"),
+                                    None => name.clone(),
+                                };
                                 let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-                                json!({
-                                    "name": entry.file_name().to_string_lossy(),
-                                    "kind": if is_dir { "directory" } else { "file" },
-                                })
+                                let size_bytes = (!is_dir)
+                                    .then(|| entry.metadata().ok().map(|m| m.len()))
+                                    .flatten();
+                                PluginApiFileEntryV1 {
+                                    name,
+                                    path,
+                                    kind: if is_dir {
+                                        "directory".to_owned()
+                                    } else {
+                                        "file".to_owned()
+                                    },
+                                    size_bytes,
+                                }
                             })
                             .collect();
-                        names.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-                        call.resolve(Value::Array(names));
+                        entries.sort_by(|a, b| a.name.cmp(&b.name));
+                        call.resolve(serde_json::to_value(entries).unwrap_or(Value::Array(vec![])));
                     }
                     Err(err) => call.reject(format!("storage/list_files_failed: {err}")),
                 }
@@ -1057,7 +1100,13 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
                         match read_confined_utf8(&confined) {
                             Ok(content) => {
-                                call.resolve(json!({ "path": rel_path, "content": content }))
+                                let v1 = PluginApiFileReadV1 {
+                                    path: rel_path,
+                                    content,
+                                    revision: None,
+                                    truncated: false,
+                                };
+                                call.resolve(serde_json::to_value(v1).unwrap_or(Value::Null));
                             }
                             Err(msg) => call.reject(msg),
                         }
@@ -1093,7 +1142,13 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     })
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                serde_json::to_value(res).map_err(|e| e.to_string())
+                let v1 = PluginApiFileReadV1 {
+                    path: res.path,
+                    content: res.content.unwrap_or_default(),
+                    revision: (!res.content_revision.is_empty()).then_some(res.content_revision),
+                    truncated: res.truncated,
+                };
+                serde_json::to_value(v1).map_err(|e| e.to_string())
             });
         }
         "vibex.workspace.writeFile" => {
@@ -1137,7 +1192,14 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 Ok(Some(confined)) => {
                     if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
                         match write_confined_workspace_file_atomic(&confined, content.as_bytes()) {
-                            Ok(()) => call.resolve(json!({ "ok": true, "path": rel_path })),
+                            Ok(()) => {
+                                let v1 = PluginApiFileWriteV1 {
+                                    ok: true,
+                                    path: rel_path,
+                                    revision: None,
+                                };
+                                call.resolve(serde_json::to_value(v1).unwrap_or(Value::Null));
+                            }
                             Err(err) => call.reject(format!("storage/write_failed: {err}")),
                         }
                         return;
@@ -1176,7 +1238,12 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     }))
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                serde_json::to_value(res).map_err(|e| e.to_string())
+                let v1 = PluginApiFileWriteV1 {
+                    ok: true,
+                    path: res.path,
+                    revision: (!res.content_revision.is_empty()).then_some(res.content_revision),
+                };
+                serde_json::to_value(v1).map_err(|e| e.to_string())
             });
         }
         "vibex.workspace.openFileAt" => {
@@ -1237,7 +1304,34 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     .git_status(workspace_id)
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                serde_json::to_value(res).map_err(|e| e.to_string())
+                let v1 = PluginApiGitStatusV1 {
+                    branch: res.branch,
+                    clean: !res.dirty,
+                    ahead: 0,
+                    behind: 0,
+                    entries: res
+                        .changes
+                        .into_iter()
+                        .map(|ch| PluginApiGitStatusEntryV1 {
+                            path: ch.path,
+                            status: match ch.kind {
+                                GitChangeKind::Added => "added",
+                                GitChangeKind::Modified => "modified",
+                                GitChangeKind::Deleted => "deleted",
+                                GitChangeKind::Renamed => "renamed",
+                                GitChangeKind::Copied => "copied",
+                                GitChangeKind::TypeChanged => "type_changed",
+                                GitChangeKind::Untracked => "untracked",
+                                GitChangeKind::Unmerged => "unmerged",
+                                GitChangeKind::Unknown => "unknown",
+                            }
+                            .to_owned(),
+                            staged: ch.staged,
+                            unstaged: ch.unstaged,
+                        })
+                        .collect(),
+                };
+                serde_json::to_value(v1).map_err(|e| e.to_string())
             });
         }
         "vibex.git.diff" => {
@@ -2441,7 +2535,8 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                         .proxy_plugin_http_request(req)
                         .await
                         .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                    serde_json::to_value(res).map_err(|e| e.to_string())
+                    let v1 = PluginApiHttpResponseV1::from(res);
+                    serde_json::to_value(v1).map_err(|e| e.to_string())
                 });
                 return;
             }
@@ -2487,10 +2582,12 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 let svc =
                     vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
                 match svc.plugin_oauth_status(&ctx.plugin_id) {
-                    Ok(status) => match serde_json::to_value(status) {
-                        Ok(val) => call.resolve(val),
-                        Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
-                    },
+                    Ok(status) => {
+                        match serde_json::to_value(PluginApiOAuthStatusV1::from(status)) {
+                            Ok(val) => call.resolve(val),
+                            Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                        }
+                    }
                     Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
                 }
                 return;
@@ -2503,24 +2600,25 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                         .get_plugin_oauth_status(plugin_id)
                         .await
                         .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                    serde_json::to_value(status)
+                    serde_json::to_value(PluginApiOAuthStatusV1::from(status))
                         .map_err(|err| format!("auth/serialize_failed: {err}"))
                 });
                 return;
             }
-            call.resolve(json!({
-                "connected": false,
-                "providerName": ctx
+            let fallback = PluginApiOAuthStatusV1 {
+                connected: false,
+                provider_name: ctx
                     .manifest
                     .contributes
                     .oauth
                     .as_ref()
-                    .map(|o| o.provider_name.as_str())
-                    .unwrap_or(&ctx.manifest.name),
-                "accountLabel": Value::Null,
-                "expiresAtMs": Value::Null,
-                "scopes": [],
-            }));
+                    .map(|o| o.provider_name.clone())
+                    .unwrap_or_else(|| ctx.manifest.name.clone()),
+                account_label: None,
+                expires_at_ms: None,
+                scopes: Vec::new(),
+            };
+            call.resolve(serde_json::to_value(fallback).unwrap_or(Value::Null));
         }
         "vibex.auth.connect" => {
             let Some(oauth) = ctx.manifest.contributes.oauth.clone() else {
@@ -2533,10 +2631,12 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 let plugin_id = ctx.plugin_id.clone();
                 handle.spawn(async move {
                     match run_plugin_oauth_connect(&home, &plugin_id, &oauth).await {
-                        Ok(status) => match serde_json::to_value(status) {
-                            Ok(val) => call.resolve(val),
-                            Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
-                        },
+                        Ok(status) => {
+                            match serde_json::to_value(PluginApiOAuthStatusV1::from(status)) {
+                                Ok(val) => call.resolve(val),
+                                Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                            }
+                        }
                         Err(err) => call.reject(err),
                     }
                 });
@@ -2547,16 +2647,33 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 spawn_backend_rpc(ctx, call, move |backend| async move {
                     let params = backend
                         .plugin()
-                        .prepare_plugin_oauth_connect(plugin_id)
+                        .prepare_plugin_oauth_connect(plugin_id.clone())
                         .await
                         .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                    let exchange_req = run_remote_plugin_oauth_connect(params).await?;
-                    let status = backend
-                        .plugin()
-                        .exchange_plugin_oauth_code(MutationRequest::new(exchange_req))
-                        .await
-                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                    serde_json::to_value(status)
+                    let status = match params.oauth.grant_flow {
+                        vibex_core::PluginOAuthGrantFlow::ClientCredentials => backend
+                            .plugin()
+                            .connect_plugin_oauth_client_credentials(MutationRequest::new(
+                                plugin_id,
+                            ))
+                            .await
+                            .map_err(|e| format!("{}: {}", e.code, e.message))?,
+                        vibex_core::PluginOAuthGrantFlow::DeviceCode => {
+                            return Err(
+                                "auth/device_code_requires_settings_ui: connect this plugin from Config Center -> Plugins -> Settings to display the one-time device verification code"
+                                    .to_owned(),
+                            );
+                        }
+                        vibex_core::PluginOAuthGrantFlow::AuthorizationCode => {
+                            let exchange_req = run_remote_plugin_oauth_connect(params).await?;
+                            backend
+                                .plugin()
+                                .exchange_plugin_oauth_code(MutationRequest::new(exchange_req))
+                                .await
+                                .map_err(|e| format!("{}: {}", e.code, e.message))?
+                        }
+                    };
+                    serde_json::to_value(PluginApiOAuthStatusV1::from(status))
                         .map_err(|err| format!("auth/serialize_failed: {err}"))
                 });
                 return;
@@ -2568,10 +2685,12 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 let svc =
                     vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
                 match svc.clear_plugin_oauth_tokens(&ctx.plugin_id) {
-                    Ok(status) => match serde_json::to_value(status) {
-                        Ok(val) => call.resolve(val),
-                        Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
-                    },
+                    Ok(status) => {
+                        match serde_json::to_value(PluginApiOAuthStatusV1::from(status)) {
+                            Ok(val) => call.resolve(val),
+                            Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                        }
+                    }
                     Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
                 }
                 return;
@@ -2602,7 +2721,7 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                             expires_at_ms: None,
                             scopes: Vec::new(),
                         });
-                    serde_json::to_value(status)
+                    serde_json::to_value(PluginApiOAuthStatusV1::from(status))
                         .map_err(|err| format!("auth/serialize_failed: {err}"))
                 });
                 return;

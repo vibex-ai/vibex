@@ -96,6 +96,9 @@ impl PluginChangeHint {
             RemotePluginAction::ExchangeOAuthCode { request, .. } => {
                 Self::Settings(request.plugin_id.clone())
             }
+            RemotePluginAction::ConnectOAuthClientCredentials { plugin_id, .. } => {
+                Self::Settings(plugin_id.clone())
+            }
             RemotePluginAction::ClearOAuthTokens { plugin_id, .. } => {
                 Self::Settings(plugin_id.clone())
             }
@@ -111,6 +114,8 @@ impl PluginChangeHint {
             | RemotePluginAction::ListEnabledThemes
             | RemotePluginAction::GetOAuthStatus { .. }
             | RemotePluginAction::PrepareOAuthConnect { .. }
+            | RemotePluginAction::StartOAuthDeviceFlow { .. }
+            | RemotePluginAction::PollOAuthDeviceFlow { .. }
             | RemotePluginAction::ProxyHttpRequest { .. }
             | RemotePluginAction::KvGet { .. }
             | RemotePluginAction::KvSet { .. }
@@ -329,6 +334,15 @@ fn dispatch_sync(service: &PluginConfigService, action: RemotePluginAction) -> V
         }
         RemotePluginAction::ExchangeOAuthCode { request, .. } => {
             to_json(service.exchange_plugin_oauth_code(request)?)
+        }
+        RemotePluginAction::ConnectOAuthClientCredentials { plugin_id, .. } => {
+            to_json(service.connect_plugin_oauth_client_credentials(&plugin_id)?)
+        }
+        RemotePluginAction::StartOAuthDeviceFlow { plugin_id } => {
+            to_json(service.start_plugin_oauth_device_flow(&plugin_id)?)
+        }
+        RemotePluginAction::PollOAuthDeviceFlow { device_code_id } => {
+            to_json(service.poll_plugin_oauth_device_flow(&device_code_id)?)
         }
         RemotePluginAction::ClearOAuthTokens { plugin_id, .. } => {
             service.clear_plugin_oauth_tokens(&plugin_id)?;

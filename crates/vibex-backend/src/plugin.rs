@@ -10,11 +10,11 @@ use vibex_core::{
     PluginKvListResponse, PluginKvSetRequest, PluginLocalAttachRequest, PluginLocalCheckRequest,
     PluginMarketDetail, PluginMarketDetailRequest, PluginMarketSearchRequest,
     PluginMarketSearchResponse, PluginOAuthCodeExchangeRequest, PluginOAuthConnectParams,
-    PluginOAuthStatus, PluginPermissionsUpdateRequest, PluginPinVersionRequest,
-    PluginProxyHttpRequest, PluginProxyHttpResponse, PluginPublishRequest, PluginPublisherAccount,
-    PluginPublisherDeviceAuthChallenge, PluginPublisherDeviceAuthPollRequest,
-    PluginPublisherDeviceAuthStatus, PluginScaffoldRequest, PluginScaffoldResult,
-    PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
+    PluginOAuthDeviceAuthStart, PluginOAuthStatus, PluginPermissionsUpdateRequest,
+    PluginPinVersionRequest, PluginProxyHttpRequest, PluginProxyHttpResponse, PluginPublishRequest,
+    PluginPublisherAccount, PluginPublisherDeviceAuthChallenge,
+    PluginPublisherDeviceAuthPollRequest, PluginPublisherDeviceAuthStatus, PluginScaffoldRequest,
+    PluginScaffoldResult, PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
     PluginSettingsUpdateRequest, PluginSwitchVersionRequest, PluginThemePreviewPayload,
     PluginThemePreviewRequest, PluginToolsExposedRequest, PluginUiBundleBytes,
     PluginUiBundleRequest, PluginUninstallRequest, PluginUpdateCheckResponse, PluginUpdateRequest,
@@ -245,6 +245,42 @@ pub trait PluginBackend: BackendBound {
             Err(BackendError::unsupported(
                 "plugin_oauth_unavailable",
                 "Plugin OAuth is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn connect_plugin_oauth_client_credentials(
+        &self,
+        _request: MutationRequest<PluginId>,
+    ) -> BackendFuture<'_, PluginOAuthStatus> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_oauth_unavailable",
+                "Plugin OAuth is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn start_plugin_oauth_device_flow(
+        &self,
+        _plugin_id: PluginId,
+    ) -> BackendFuture<'_, PluginOAuthDeviceAuthStart> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_oauth_unavailable",
+                "Plugin OAuth device flow is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn poll_plugin_oauth_device_flow(
+        &self,
+        _device_code_id: String,
+    ) -> BackendFuture<'_, PluginPublisherDeviceAuthStatus> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_oauth_unavailable",
+                "Plugin OAuth device flow is unavailable on this backend",
             ))
         })
     }

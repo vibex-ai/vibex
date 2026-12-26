@@ -163,3 +163,43 @@ test("ensureLinuxAppRun rejects a non-ELF download and cleans up its temporary s
   );
   assert.throws(() => lstatSync(appRunPath), { code: "ENOENT" });
 });
+
+test("desktop packaging registers vibex:// custom URL scheme across macOS, Windows, and Linux", () => {
+  const root = join(import.meta.dirname, "..");
+  const packagerToml = readFileSync(join(root, "apps/desktop/Packager.toml"), "utf8");
+  assert.match(packagerToml, /\[\[deepLinkProtocols\]\]/);
+  assert.match(packagerToml, /schemes\s*=\s*\[\s*"vibex"\s*\]/);
+
+  const nsis = readFileSync(join(root, "apps/desktop/packaging/nsis/installer.nsi"), "utf8");
+  const nsisCode = nsis
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith(";"))
+    .join("\n");
+  assert.ok(
+    !nsisCode.includes("${BUNDLEID}"),
+    "NSIS deep-link template must use defined ${IDENTIFIER} instead of undefined ${BUNDLEID}"
+  );
+  assert.match(
+    nsisCode,
+    /WriteRegStr SHCTX "Software\\Classes\\\\\{\{protocol\}\}" "" "URL:\$\{IDENTIFIER\} protocol"/
+  );
+  assert.match(nsisCode, /\$\{If\} \$R7 ==/);
+
+  const macosSign = readFileSync(join(root, "scripts/sign-macos-app.mjs"), "utf8");
+  assert.match(macosSign, /ensureMacosUrlScheme\(app, "vibex"\)/);
+  assert.match(macosSign, /CFBundleURLTypes/);
+
+  for (const desktopFile of [
+    "apps/desktop/packaging/dev.vibex.desktop.desktop",
+    "apps/desktop/packaging/dev.vibex.desktop.preview.desktop",
+    "apps/desktop/packaging/dev.vibex.desktop.rc.desktop"
+  ]) {
+    const content = readFileSync(join(root, desktopFile), "utf8");
+    assert.match(content, /^Exec=.*%u$/m, `${desktopFile} must pass %u to vibex-desktop`);
+    assert.match(
+      content,
+      /^MimeType=.*x-scheme-handler\/vibex;/m,
+      `${desktopFile} must register x-scheme-handler/vibex`
+    );
+  }
+});

@@ -94,6 +94,40 @@ function infoPlistValue(app, key) {
   return capture("plutil", ["-extract", key, "raw", "-o", "-", plist]).trim();
 }
 
+// Ensures the macOS bundle's Info.plist registers the `vibex://` custom URL
+// scheme (`CFBundleURLTypes`) before `codesign` seals the Info.plist. Runs
+// idempotently so cargo-packager's `[[deepLinkProtocols]]` output is preserved
+// when already present and patched if omitted.
+export function ensureMacosUrlScheme(appPath, scheme = "vibex") {
+  const app = resolve(appPath);
+  const plist = join(app, "Contents", "Info.plist");
+  const identifier = infoPlistValue(app, "CFBundleIdentifier");
+  const existingJson = capture("plutil", ["-convert", "json", "-o", "-", plist]);
+  const parsed = JSON.parse(existingJson);
+  const urlTypes = Array.isArray(parsed.CFBundleURLTypes) ? parsed.CFBundleURLTypes : [];
+  const alreadyRegistered = urlTypes.some(
+    (entry) =>
+      entry &&
+      Array.isArray(entry.CFBundleURLSchemes) &&
+      entry.CFBundleURLSchemes.some(
+        (item) => typeof item === "string" && item.toLowerCase() === scheme.toLowerCase()
+      )
+  );
+  if (alreadyRegistered) {
+    return false;
+  }
+  const nextUrlTypes = [
+    ...urlTypes,
+    {
+      CFBundleTypeRole: "Viewer",
+      CFBundleURLName: identifier,
+      CFBundleURLSchemes: [scheme]
+    }
+  ];
+  run("plutil", ["-replace", "CFBundleURLTypes", "-json", JSON.stringify(nextUrlTypes), plist]);
+  return true;
+}
+
 function isMachO(path) {
   const descriptor = openSync(path, "r");
   try {
@@ -122,6 +156,7 @@ function nestedCode(app, directory, mainExecutable) {
 
 export function signMacosApp(appPath) {
   const app = resolve(appPath);
+  ensureMacosUrlScheme(app, "vibex");
   const identifier = infoPlistValue(app, "CFBundleIdentifier");
   const mainExecutable = join(app, "Contents", "MacOS", infoPlistValue(app, "CFBundleExecutable"));
   if (!existsSync(mainExecutable)) fail(`${app} has no main executable at ${mainExecutable}`);

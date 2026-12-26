@@ -1405,10 +1405,50 @@ impl WorkspaceHandle {
 }
 
 #[derive(Clone)]
+pub(crate) struct PluginLifecycleHookDispatcher {
+    home_dir: PathBuf,
+    db_path: PathBuf,
+    vibex_use: Arc<VibexUseService>,
+}
+
+impl PluginLifecycleHookDispatcher {
+    pub(crate) fn new(
+        home_dir: PathBuf,
+        db_path: PathBuf,
+        vibex_use: Arc<VibexUseService>,
+    ) -> Self {
+        Self {
+            home_dir,
+            db_path,
+            vibex_use,
+        }
+    }
+
+    pub(crate) fn dispatch_background(&self, event_name: &'static str, payload: serde_json::Value) {
+        if self.vibex_use.plugin_tool_runtime().is_none() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let home_dir = self.home_dir.clone();
+        let db_path = self.db_path.clone();
+        let vibex_use = Arc::clone(&self.vibex_use);
+        handle.spawn(async move {
+            let _ = plugin_connectors::dispatch_runtime_plugin_hooks(
+                &home_dir, &db_path, &vibex_use, event_name, payload,
+            )
+            .await;
+        });
+    }
+}
+
+#[derive(Clone)]
 pub struct FileHandle {
     db_path: PathBuf,
     mention_cache: Arc<workbench::MentionFileIndexCache>,
     pub(crate) collaborator_cache: Arc<composer::CollaboratorCache>,
+    pub(crate) plugin_hooks: Option<PluginLifecycleHookDispatcher>,
 }
 
 impl FileHandle {
@@ -1417,7 +1457,13 @@ impl FileHandle {
             db_path,
             mention_cache: Arc::new(workbench::MentionFileIndexCache::default()),
             collaborator_cache: Arc::new(composer::CollaboratorCache::default()),
+            plugin_hooks: None,
         }
+    }
+
+    pub(crate) fn with_plugin_hooks(mut self, dispatcher: PluginLifecycleHookDispatcher) -> Self {
+        self.plugin_hooks = Some(dispatcher);
+        self
     }
 
     pub fn database_path(&self) -> &Path {
@@ -1430,9 +1476,15 @@ pub struct GitHandle {
     db_path: PathBuf,
     mutation_claims: Arc<Mutex<std::collections::BTreeSet<String>>>,
     worktrees: Arc<WorktreeCoordinator>,
+    pub(crate) plugin_hooks: Option<PluginLifecycleHookDispatcher>,
 }
 
 impl GitHandle {
+    pub(crate) fn with_plugin_hooks(mut self, dispatcher: PluginLifecycleHookDispatcher) -> Self {
+        self.plugin_hooks = Some(dispatcher);
+        self
+    }
+
     pub fn database_path(&self) -> &Path {
         &self.db_path
     }
@@ -5526,6 +5578,7 @@ impl DesktopRuntime {
             db_path: db_path.clone(),
             mutation_claims: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             worktrees: Arc::new(WorktreeCoordinator::new(db_path.clone())),
+            plugin_hooks: None,
         };
         let providers = ProviderHandle {
             service: provider_config_service.clone(),
@@ -5593,11 +5646,17 @@ impl DesktopRuntime {
         let peer_pool = PeerPoolHandle::new(db_path.clone());
         bots.attach_forge(forge.clone());
         bots.attach_peer_pool(peer_pool.clone());
+        let plugin_hook_dispatcher = PluginLifecycleHookDispatcher::new(
+            config.home_dir.clone(),
+            db_path.clone(),
+            Arc::clone(&vibex_use),
+        );
+        let git = git.with_plugin_hooks(plugin_hook_dispatcher.clone());
         vibex_use.attach_git(git.clone());
         vibex_use.attach_bots(bots.clone());
         vibex_use.attach_forge(forge.clone());
         vibex_use.attach_peer_pool(peer_pool.clone());
-        let files = FileHandle::new(db_path.clone());
+        let files = FileHandle::new(db_path.clone()).with_plugin_hooks(plugin_hook_dispatcher);
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
         let agent_update_monitor_cell =
             Arc::new(std::sync::OnceLock::<std::sync::Weak<AgentUpdateMonitor>>::new());
@@ -6423,6 +6482,9 @@ impl DesktopRuntime {
         startup_stage("plugin_governance_refresh_spawn", || {
             runtime.spawn_plugin_governance_loop()
         })?;
+        startup_stage("plugin_lifecycle_hooks_spawn", || {
+            runtime.spawn_plugin_lifecycle_hook_listener()
+        })?;
         startup_stage("native_config_watch_spawn", || {
             runtime.spawn_native_config_watch()
         })?;
@@ -6992,6 +7054,7 @@ impl DesktopRuntime {
         let plugin_home_dir = self.config.home_dir.clone();
         let plugin_db_path = self.providers.service().database_path().to_path_buf();
         let plugin_vibex_use = Arc::clone(&self.vibex_use);
+        let plugin_im_channels = Arc::clone(&self.im_channels);
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -7108,6 +7171,7 @@ impl DesktopRuntime {
                         &plugin_home_dir,
                         &plugin_db_path,
                         &tool_runtime,
+                        Some(&plugin_im_channels),
                         &mut plugin_schedule_state,
                         now_ms,
                     )
@@ -7132,6 +7196,52 @@ impl DesktopRuntime {
                             );
                         }
                     }
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    /// Subscribes to authority-side Agent notifications and dispatches
+    /// matching `contributes.hooks` rules (e.g. `agent.turn.completed`) for
+    /// enabled plugins across both Desktop and headless `vibex-server` (P2-2).
+    fn spawn_plugin_lifecycle_hook_listener(&self) -> VibexResult<()> {
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        let mut rx = self.agent.manager().subscribe_notifications();
+        let home_dir = self.config.home_dir.clone();
+        let db_path = self.providers.service().database_path().to_path_buf();
+        let vibex_use = Arc::clone(&self.vibex_use);
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(intent) => {
+                        if matches!(
+                            intent.kind,
+                            vibex_core::AgentNotificationKind::TurnCompleted
+                        ) {
+                            let payload = serde_json::json!({
+                                "sessionId": intent.session_id.as_str(),
+                                "notificationId": intent.notification_id,
+                                "sourceEventId": intent.source_event_id.as_str(),
+                                "createdAtMs": intent.created_at_ms,
+                            });
+                            let _ = plugin_connectors::dispatch_runtime_plugin_hooks(
+                                &home_dir,
+                                &db_path,
+                                &vibex_use,
+                                "agent.turn.completed",
+                                payload,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         }));
@@ -8543,6 +8653,7 @@ impl DesktopRuntime {
             &self.config.home_dir,
             self.providers.service().database_path(),
             &self.vibex_use,
+            Some(&self.im_channels),
             req,
         )
         .await

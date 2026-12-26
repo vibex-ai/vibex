@@ -217,6 +217,8 @@ impl ManagementCenter {
         let p = &self.plugins;
         PluginsSlice {
             is_local_authority: self.runtime.is_some(),
+            safe_mode: crate::is_safe_mode(),
+            auto_safe_mode: crate::plugin_host::was_auto_safe_mode_triggered(),
             sub_view: p.sub_view,
             loading: p.loading,
             busy_action: p.busy_action.clone(),
@@ -710,6 +712,24 @@ impl ManagementCenter {
                 self.plugins.market_category = None;
                 self.plugins.market_official_only = false;
                 self.search_plugin_market(false, cx);
+                cx.notify();
+                None
+            }
+            ManagementCommand::ExitPluginSafeMode => {
+                if let Some(home_dir) = self.plugin_theme_home_dir() {
+                    crate::plugin_host::mark_boot_stable(&home_dir);
+                }
+                crate::disable_safe_mode();
+                self.reload_desktop_plugin_themes(Some(window), cx);
+                self.refresh_plugins_installed(cx);
+                self.plugins.notice = Some(
+                    management_locale_text(
+                        "Exited Safe Mode and reloaded enabled plugins",
+                        "已退出安全模式并重新加载已启用的插件",
+                        "已退出安全模式並重新載入已啟用的外掛",
+                    )
+                    .to_owned(),
+                );
                 cx.notify();
                 None
             }
@@ -2025,35 +2045,59 @@ impl ManagementCenter {
         );
         cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            enum ConnectOutcome {
+                Connected,
+                DeviceFlow(vibex_core::PluginOAuthDeviceAuthStart),
+            }
             let res = management_off_thread(cx, async move {
-                // Fetch non-secret OAuth parameters from the active authority
-                // (local or remote), complete browser sign-in locally on the
-                // desktop loopback listener, then send the authorization code
-                // back to the authority so it performs the token exchange with
-                // its Keychain-held `client_secret`.
                 let params = backend
                     .plugin()
-                    .prepare_plugin_oauth_connect(parsed_id)
+                    .prepare_plugin_oauth_connect(parsed_id.clone())
                     .await?;
-                let exchange_req =
-                    crate::plugin_host::oauth::run_remote_plugin_oauth_connect(params)
-                        .await
-                        .map_err(|msg| {
-                            vibex_backend::BackendError::from(vibex_core::VibexError::process(
-                                "plugin_oauth_failed",
-                                msg,
+                match params.oauth.grant_flow {
+                    vibex_core::PluginOAuthGrantFlow::ClientCredentials => {
+                        backend
+                            .plugin()
+                            .connect_plugin_oauth_client_credentials(MutationRequest::new(
+                                parsed_id,
                             ))
-                        })?;
-                backend
-                    .plugin()
-                    .exchange_plugin_oauth_code(MutationRequest::new(exchange_req))
-                    .await
+                            .await?;
+                        Ok(ConnectOutcome::Connected)
+                    }
+                    vibex_core::PluginOAuthGrantFlow::DeviceCode => {
+                        let start = backend
+                            .plugin()
+                            .start_plugin_oauth_device_flow(parsed_id)
+                            .await?;
+                        Ok(ConnectOutcome::DeviceFlow(start))
+                    }
+                    vibex_core::PluginOAuthGrantFlow::AuthorizationCode => {
+                        // Fetch non-secret OAuth parameters from the active authority
+                        // (local or remote), complete browser sign-in locally on the
+                        // desktop loopback / vibex:// listener, then send the
+                        // authorization code back to the authority so it performs the
+                        // token exchange with its Keychain-held `client_secret`.
+                        let exchange_req =
+                            crate::plugin_host::oauth::run_remote_plugin_oauth_connect(params)
+                                .await
+                                .map_err(|msg| {
+                                    vibex_backend::BackendError::from(
+                                        vibex_core::VibexError::process("plugin_oauth_failed", msg),
+                                    )
+                                })?;
+                        backend
+                            .plugin()
+                            .exchange_plugin_oauth_code(MutationRequest::new(exchange_req))
+                            .await?;
+                        Ok(ConnectOutcome::Connected)
+                    }
+                }
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 this.clear_plugin_busy();
                 match res {
-                    Ok(_) => {
+                    Ok(ConnectOutcome::Connected) => {
                         this.plugins.error = None;
                         this.plugins.notice = Some(format!(
                             "{} {provider_name}",
@@ -2067,6 +2111,25 @@ impl ManagementCenter {
                             plugin_id: plugin_id.clone(),
                         });
                         this.open_plugin_detail(plugin_id, false, cx);
+                    }
+                    Ok(ConnectOutcome::DeviceFlow(start)) => {
+                        let device_code_id = start.device_code_id.clone();
+                        let interval_secs = start.interval_secs.max(2);
+                        let verification_uri = start
+                            .verification_uri_complete
+                            .unwrap_or(start.verification_uri);
+                        this.plugins.device_auth = Some(PluginDeviceAuthView {
+                            plugin_id: Some(plugin_id),
+                            provider_name: Some(provider_name),
+                            device_code_id: start.device_code_id,
+                            user_code: start.user_code,
+                            verification_uri,
+                            interval_secs: start.interval_secs,
+                            expires_at_ms: start.expires_at_ms,
+                            state: PluginPublisherDeviceAuthState::Pending,
+                            message: None,
+                        });
+                        this.start_device_auth_poll_loop(device_code_id, interval_secs, cx);
                     }
                     Err(err) => this.plugins.error = Some(err.message),
                 }
@@ -2857,6 +2920,8 @@ impl ManagementCenter {
                         let device_code_id = challenge.device_code_id.clone();
                         let interval_secs = challenge.interval_secs.max(2);
                         this.plugins.device_auth = Some(PluginDeviceAuthView {
+                            plugin_id: None,
+                            provider_name: Some("GitHub".to_owned()),
                             device_code_id: challenge.device_code_id,
                             user_code: challenge.user_code,
                             verification_uri: challenge.verification_uri,
@@ -2891,26 +2956,36 @@ impl ManagementCenter {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(delay_secs))
                     .await;
-                let still_active = this
+                let active_plugin_id = this
                     .read_with(cx, |this, _| {
                         this.plugins
                             .device_auth
                             .as_ref()
-                            .is_some_and(|a| a.device_code_id == device_code_id)
+                            .filter(|a| a.device_code_id == device_code_id)
+                            .map(|a| a.plugin_id.clone())
                     })
-                    .unwrap_or(false);
-                if !still_active {
+                    .ok()
+                    .flatten();
+                let Some(active_plugin_id) = active_plugin_id else {
                     break;
-                }
+                };
                 let backend_poll = backend.clone();
                 let id_poll = device_code_id.clone();
+                let is_plugin_oauth = active_plugin_id.is_some();
                 let res = management_off_thread(cx, async move {
-                    backend_poll
-                        .plugin()
-                        .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
-                            device_code_id: id_poll,
-                        })
-                        .await
+                    if is_plugin_oauth {
+                        backend_poll
+                            .plugin()
+                            .poll_plugin_oauth_device_flow(id_poll)
+                            .await
+                    } else {
+                        backend_poll
+                            .plugin()
+                            .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
+                                device_code_id: id_poll,
+                            })
+                            .await
+                    }
                 })
                 .await;
 
@@ -2919,17 +2994,42 @@ impl ManagementCenter {
                     if let Ok(status) = res {
                         match status.state {
                             PluginPublisherDeviceAuthState::Authorized => {
+                                let completed_plugin = this
+                                    .plugins
+                                    .device_auth
+                                    .as_ref()
+                                    .and_then(|v| v.plugin_id.clone());
+                                let completed_provider = this
+                                    .plugins
+                                    .device_auth
+                                    .as_ref()
+                                    .and_then(|v| v.provider_name.clone());
                                 this.plugins.device_auth = None;
                                 this.plugins.device_auth_poll_task = None;
-                                this.plugins.notice = status
-                                    .account
-                                    .as_ref()
-                                    .map(|a| format!("Connected GitHub publisher @{}", a.handle));
-                                this.refresh_published_plugins(cx);
-                                if let Some(pending_dir) =
-                                    this.plugins.pending_publish_after_auth.take()
-                                {
-                                    this.open_publish_modal_direct(pending_dir, cx);
+                                if let Some(pid) = completed_plugin {
+                                    let label = completed_provider.unwrap_or_else(|| pid.clone());
+                                    this.plugins.notice = Some(format!(
+                                        "{} {label}",
+                                        management_locale_text(
+                                            "Connected OAuth account:",
+                                            "已完成 OAuth 连接：",
+                                            "已完成 OAuth 連線：",
+                                        )
+                                    ));
+                                    cx.emit(ManagementEvent::PluginSettingsChanged {
+                                        plugin_id: pid.clone(),
+                                    });
+                                    this.open_plugin_detail(pid, false, cx);
+                                } else {
+                                    this.plugins.notice = status.account.as_ref().map(|a| {
+                                        format!("Connected GitHub publisher @{}", a.handle)
+                                    });
+                                    this.refresh_published_plugins(cx);
+                                    if let Some(pending_dir) =
+                                        this.plugins.pending_publish_after_auth.take()
+                                    {
+                                        this.open_publish_modal_direct(pending_dir, cx);
+                                    }
                                 }
                                 done = true;
                             }
@@ -2968,15 +3068,27 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let is_plugin_oauth = self
+            .plugins
+            .device_auth
+            .as_ref()
+            .is_some_and(|a| a.device_code_id == device_code_id && a.plugin_id.is_some());
         let auth_gen = self.plugins.authority_generation;
         cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
-                backend
-                    .plugin()
-                    .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
-                        device_code_id,
-                    })
-                    .await
+                if is_plugin_oauth {
+                    backend
+                        .plugin()
+                        .poll_plugin_oauth_device_flow(device_code_id)
+                        .await
+                } else {
+                    backend
+                        .plugin()
+                        .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
+                            device_code_id,
+                        })
+                        .await
+                }
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -2985,11 +3097,39 @@ impl ManagementCenter {
                 }
                 if let Ok(status) = res {
                     if status.state == PluginPublisherDeviceAuthState::Authorized {
+                        let completed_plugin = this
+                            .plugins
+                            .device_auth
+                            .as_ref()
+                            .and_then(|v| v.plugin_id.clone());
+                        let completed_provider = this
+                            .plugins
+                            .device_auth
+                            .as_ref()
+                            .and_then(|v| v.provider_name.clone());
                         this.plugins.device_auth = None;
                         this.plugins.device_auth_poll_task = None;
-                        this.refresh_published_plugins(cx);
-                        if let Some(pending_dir) = this.plugins.pending_publish_after_auth.take() {
-                            this.open_publish_modal_direct(pending_dir, cx);
+                        if let Some(pid) = completed_plugin {
+                            let label = completed_provider.unwrap_or_else(|| pid.clone());
+                            this.plugins.notice = Some(format!(
+                                "{} {label}",
+                                management_locale_text(
+                                    "Connected OAuth account:",
+                                    "已完成 OAuth 连接：",
+                                    "已完成 OAuth 連線：",
+                                )
+                            ));
+                            cx.emit(ManagementEvent::PluginSettingsChanged {
+                                plugin_id: pid.clone(),
+                            });
+                            this.open_plugin_detail(pid, false, cx);
+                        } else {
+                            this.refresh_published_plugins(cx);
+                            if let Some(pending_dir) =
+                                this.plugins.pending_publish_after_auth.take()
+                            {
+                                this.open_publish_modal_direct(pending_dir, cx);
+                            }
                         }
                     } else if let Some(view) = this.plugins.device_auth.as_mut() {
                         view.state = status.state;

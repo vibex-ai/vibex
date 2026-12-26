@@ -15297,6 +15297,32 @@ impl vibex_backend::PluginBackend for WebRemoteBackend {
         })
     }
 
+    fn connect_plugin_oauth_client_credentials(
+        &self,
+        request: MutationRequest<vibex_core::PluginId>,
+    ) -> BackendFuture<'_, vibex_core::PluginOAuthStatus> {
+        self.plugin_rpc(
+            vibex_core::RemotePluginAction::ConnectOAuthClientCredentials {
+                plugin_id: request.payload,
+                idempotency_key: request.idempotency_key,
+            },
+        )
+    }
+
+    fn start_plugin_oauth_device_flow(
+        &self,
+        plugin_id: vibex_core::PluginId,
+    ) -> BackendFuture<'_, vibex_core::PluginOAuthDeviceAuthStart> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::StartOAuthDeviceFlow { plugin_id })
+    }
+
+    fn poll_plugin_oauth_device_flow(
+        &self,
+        device_code_id: String,
+    ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthStatus> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::PollOAuthDeviceFlow { device_code_id })
+    }
+
     fn clear_plugin_oauth_tokens(
         &self,
         request: MutationRequest<vibex_core::PluginId>,

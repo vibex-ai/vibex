@@ -1271,6 +1271,27 @@ fn render_settings_tab(
                     )
                     .to_owned(),
             }
+        } else if oauth.grant_flow == vibex_core::PluginOAuthGrantFlow::ClientCredentials {
+            locale.tr_fmt(
+                "Connect {provider} directly using the configured Client ID and Client Secret (OAuth 2.0 client_credentials).",
+                "使用已配置的 Client ID 与 Client Secret 直接获取 {provider} 访问令牌（OAuth 2.0 client_credentials）。",
+                "使用已設定的 Client ID 與 Client Secret 直接取得 {provider} 存取權杖（OAuth 2.0 client_credentials）。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        } else if oauth.grant_flow == vibex_core::PluginOAuthGrantFlow::DeviceCode {
+            locale.tr_fmt(
+                "Sign in to {provider} with a one-time device code in your browser (works on desktop and headless servers).",
+                "通过一次性设备码在浏览器中完成 {provider} 授权（同时支持桌面与无头服务端）。",
+                "透過一次性裝置碼在瀏覽器中完成 {provider} 授權（同時支援桌面與無頭伺服器）。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        } else if oauth.redirect_mode == vibex_core::PluginOAuthRedirectMode::CustomScheme {
+            locale.tr_fmt(
+                "Authorize {provider} in your browser using the vibex:// custom callback URL.",
+                "通过浏览器与 vibex:// 自定义协议回调完成 {provider} 授权。",
+                "透過瀏覽器與 vibex:// 自訂協定回呼完成 {provider} 授權。",
+                &[("provider", oauth.provider_name.clone())],
+            )
         } else if is_local {
             locale.tr_fmt(
                 "Authorize {provider} via your browser (local loopback callback) or configure an API token below.",
@@ -1626,6 +1647,121 @@ fn render_settings_tab(
             )),
             None,
             form_rows,
+            theme,
+        ));
+    }
+
+    // Scheduled polling triggers (`contributes.schedules`) with per-schedule enable switches.
+    if !plugin.manifest.contributes.schedules.is_empty() {
+        let mut schedule_rows: Vec<AnyElement> = Vec::new();
+        for sched in &plugin.manifest.contributes.schedules {
+            let setting_key = vibex_core::plugin_schedule_enabled_setting_key(&sched.id);
+            let enabled_now = detail
+                .settings
+                .iter()
+                .find(|s| s.setting_key == setting_key)
+                .and_then(|s| s.value.as_bool())
+                .unwrap_or(sched.enabled_by_default);
+            let pid_sched = pid.clone();
+            let b_sched = bridge.clone();
+            let subtitle = locale.tr_fmt(
+                "Runs tool `{tool}` every {secs}s",
+                "每 {secs} 秒调用工具 `{tool}`",
+                "每 {secs} 秒呼叫工具 `{tool}`",
+                &[
+                    ("tool", sched.tool_name.clone()),
+                    ("secs", sched.interval_secs.max(60).to_string()),
+                ],
+            );
+            let title = if sched.description.trim().is_empty() {
+                sched.id.clone()
+            } else {
+                sched.description.trim().to_owned()
+            };
+            schedule_rows.push(setting_row(
+                title,
+                Some(subtitle),
+                toggle_switch(enabled_now, false, theme, move || {
+                    let mut values = BTreeMap::new();
+                    values.insert(setting_key.clone(), Value::Bool(!enabled_now));
+                    b_sched.send(ManagementCommand::SavePluginSettings {
+                        plugin_id: pid_sched.clone(),
+                        values,
+                    });
+                }),
+                false,
+                false,
+                theme,
+            ));
+        }
+        col = col.child(section_card(
+            Some(locale.tr(
+                "Scheduled triggers",
+                "定时轮询触发器",
+                "定時輪詢觸發器",
+            )),
+            Some(locale.tr(
+                "Runs only while this plugin is enabled. Minimum interval is 60 seconds with automatic failure backoff.",
+                "仅在插件启用时运行；最小间隔 60 秒，失败时自动退避。",
+                "僅在外掛啟用時執行；最小間隔 60 秒，失敗時自動退避。",
+            )),
+            None,
+            schedule_rows,
+            theme,
+        ));
+    }
+
+    // Inbound webhooks (`contributes.webhooks`) summary with route path & secret readiness.
+    if !plugin.manifest.contributes.webhooks.is_empty() {
+        let mut webhook_rows: Vec<AnyElement> = Vec::new();
+        for hook in &plugin.manifest.contributes.webhooks {
+            let route_path = format!("/webhooks/plugins/{}/{}", plugin.slug, hook.id);
+            let secret_ready = detail
+                .secrets
+                .iter()
+                .any(|s| s.setting_key == hook.secret_setting && s.setup_state == "configured");
+            let auth_label = match hook.auth_kind {
+                vibex_core::PluginWebhookAuthKind::HmacSha256 => "HMAC-SHA256",
+                vibex_core::PluginWebhookAuthKind::BearerToken => "Bearer",
+                vibex_core::PluginWebhookAuthKind::StaticHeader => "Header",
+            };
+            let badge_color = if secret_ready {
+                theme.success
+            } else {
+                theme.warning
+            };
+            let badge_text = if secret_ready {
+                locale.tr("Secret ready", "签名密钥已就绪", "簽章金鑰已就緒")
+            } else {
+                locale.tr("Secret required", "需先配置签名密钥", "需先設定簽章金鑰")
+            };
+            let title = if hook.description.trim().is_empty() {
+                hook.id.clone()
+            } else {
+                hook.description.trim().to_owned()
+            };
+            let desc = format!(
+                "POST {route_path} · {auth_label} · secret: {}",
+                hook.secret_setting
+            );
+            webhook_rows.push(setting_row(
+                title,
+                Some(desc),
+                status_pill(badge_text, badge_color, true, theme).into_element(),
+                false,
+                false,
+                theme,
+            ));
+        }
+        col = col.child(section_card(
+            Some(locale.tr("Inbound webhooks", "入站 Webhook", "入站 Webhook")),
+            Some(locale.tr(
+                "Served on vibex-server when --webhook-bind is enabled. Payloads are signature-verified before reaching the plugin sandbox.",
+                "由开启 --webhook-bind 的 vibex-server 接收；所有请求先经宿主常量时间验签后再投递至插件沙箱。",
+                "由開啟 --webhook-bind 的 vibex-server 接收；所有請求先經主機常數時間驗簽後再投遞至外掛沙盒。",
+            )),
+            None,
+            webhook_rows,
             theme,
         ));
     }

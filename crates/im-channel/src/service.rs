@@ -746,6 +746,33 @@ impl ImChannelService {
         })
     }
 
+    /// Resolves all enabled `ImChannelConfig::Plugin` channel IDs bound to
+    /// `(plugin_id, plugin_channel_id)` so connector webhooks and polling
+    /// schedules can deliver inbound messages into `ImChannelService`.
+    pub async fn find_plugin_channel_ids(
+        &self,
+        plugin_id: &str,
+        plugin_channel_id: &str,
+    ) -> VibexResult<Vec<ImChannelId>> {
+        let conn = self.open()?;
+        let records = ImChannelRepository::list(&conn)?;
+        let mut matched = Vec::new();
+        for record in records {
+            if !record.enabled || record.kind != vibex_core::ImChannelKind::Plugin {
+                continue;
+            }
+            if let Ok(envelope) =
+                serde_json::from_str::<ImChannelConfigEnvelope>(&record.config_json)
+                && let ImChannelConfig::Plugin(cfg) = envelope.config
+                && cfg.plugin_id == plugin_id
+                && cfg.channel_id == plugin_channel_id
+            {
+                matched.push(record.channel_id);
+            }
+        }
+        Ok(matched)
+    }
+
     pub async fn test_channel(&self, channel_id: &ImChannelId) -> VibexResult<ImChannelTestReport> {
         let conn = self.open()?;
         let record = ImChannelRepository::get(&conn, channel_id)?.ok_or_else(|| {

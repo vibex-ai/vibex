@@ -5810,6 +5810,7 @@ mod tests {
             db_path: fixture.coordinator.db_path.clone(),
             mutation_claims: Arc::new(Mutex::new(BTreeSet::new())),
             worktrees: Arc::new(fixture.coordinator.clone()),
+            plugin_hooks: None,
         };
         let revert_error = git_handle
             .revert(&vibex_core::GitStageRequest {

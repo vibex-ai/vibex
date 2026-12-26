@@ -19,6 +19,11 @@
 ; value; that mistake is what replaced users' entire Path with the install
 ; directory in earlier builds.
 ;
+;   * the deep-link protocol blocks fix two upstream template bugs so
+;     `[[deepLinkProtocols]]` compiles and cleans up cleanly: `${BUNDLEID}`
+;     (undefined) is replaced with `${IDENTIFIER}`, and compile-time `!if $R7`
+;     in uninstall is replaced with runtime `${If}` / `${EndIf}`.
+;
 ; Everything else — the reinstall page, shortcuts, uninstall registry keys —
 ; is untouched, so an upstream template change is a diff rather than a rewrite.
 ; Re-sync this file when CARGO_PACKAGER_VERSION moves.
@@ -526,7 +531,7 @@ Section Install
   ; Register deep links
   {{#each deep_link_protocols as |protocol| ~}}
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "URL Protocol" ""
-    WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "" "URL:${BUNDLEID} protocol"
+    WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "" "URL:${IDENTIFIER} protocol"
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   {{/each}}
@@ -659,9 +664,9 @@ Section Uninstall
   ; Delete deep links
   {{#each deep_link_protocols as |protocol| ~}}
     ReadRegStr $R7 SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
-    !if $R7 == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+    ${If} $R7 == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
       DeleteRegKey SHCTX "Software\Classes\\{{protocol}}"
-    !endif
+    ${EndIf}
   {{/each}}
 
   ; Delete uninstaller

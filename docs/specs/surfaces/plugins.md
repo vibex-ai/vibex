@@ -87,10 +87,13 @@ Designed to stay scannable even when a user has dozens of plugins installed:
 - **Conditional 30-Day Idle Cleanup Banner**:
   - Shown only when one or more non-essential plugins have zero recorded invocations over the past 30 days and have not been marked `Keep` (`idle_keep_forever == false`).
   - Quiet `callout_banner` listing count (`3 plugins haven't been used in 30 days`) with actions `Review unused` (opens per-plugin checklist modal with `Disable selected`, `Uninstall selected`, and `Keep` so kept plugins are never flagged again).
+- **Safe Mode Recovery Banner** (shown at the top of the Plugins stage whenever `--safe-mode` or automatic crash-loop recovery is active):
+  - Warning-toned `callout_banner` explaining whether Safe Mode was triggered automatically after consecutive startup crashes or launched manually via `--safe-mode`, reminding the user that third-party plugins, themes, and slots are paused while Config Center remains available for recovery.
+  - Inline `Exit Safe Mode & reload` CTA clears `boot-sentinel.json`, exits Safe Mode in-session, and reloads enabled plugins/themes without requiring an app restart.
 - **Security Advisory Alert Banner** (when any installed plugin is in `DisabledByAdvisory`):
   - Danger-toned `callout_banner` naming the affected plugin, version, advisory ID, and plain-text reason, with `View advisory` (phishing-guarded external link) and `Uninstall plugin`.
 - **Two-tier list grouping**:
-  1. **Active / Attention-required plugins** at the top (Enabled, PendingApproval, Error, DisabledByAdvisory).
+  1. **Active / Attention-required plugins** at the top (Enabled, PendingApproval, Error, DisabledByAdvisory, Incompatible). Incompatible plugins remain non-destructive (settings, permissions, and Keychain secrets preserved) with an explicit `Incompatible` badge and required Vibex/`nsh` version diagnostic.
   2. **Collapsible `Turned off (N)` section** at the bottom: collapsed by default (expanded state persisted locally per client), omitted when zero plugins are off or when every filtered result is off. Toggling a plugin moves it smoothly between groups without shifting scroll anchor above the divider.
 - **Per-row controls**:
   - Icon, name, version badge, provenance pill (`Official` / `Local dev` / `Created with AI` — AI-authored plugins include a quiet `Open authoring session` jump link), and quick status badge (`Update to v1.5.0`, `Needs approval`, `Needs config`, `Hot-reload active`).
@@ -133,10 +136,13 @@ Only tabs relevant to the plugin's state and contributions are displayed:
 2. **Settings (`配置`)** *(shown when installed and plugin declares `settingsSchema`, MCP servers, or auto-update controls)*:
    - **Auto-generated schema form** using `vibex-nsh-ui` controls (`text_field`, `multiline_field`, `toggle_switch`, `select_dropdown`, `number_stepper`, `slider_control`) with inline validation errors and reset-to-default control.
    - **Secret fields** (`format: "secret"`): rendered with `secret_field`; displays `Configured in OS Keychain` hint without ever echoing stored plaintext back into forms (matching [auth-and-management-state.md](auth-and-management-state.md)).
-   - **OAuth connection row** (when declared): shows connected account status, `Connect in browser` CTA, and calm reassurance (`Credentials stay in Vibex; Agents cannot read raw tokens`).
+   - **OAuth connection row** (when declared): adapts copy and action flow to `grantFlow` & `redirectMode` — `authorization_code` (ephemeral loopback, fixed loopback `redirectPorts`, or `vibex://oauth/callback/<slug>` custom scheme), `client_credentials` (direct host-side token exchange), and RFC 8628 `device_code` (reusing the one-time code verification dialog with live polling). Always states that tokens stay in the host Keychain and never enter JS or Agents.
+   - **Scheduled triggers card** (when `contributes.schedules` is non-empty): lists each polling schedule, interval (`>= 60s`), and target tool with an inline `toggle_switch` persisting `__schedule_enabled.<schedule_id>`.
+   - **Inbound webhooks card** (when `contributes.webhooks` is non-empty): lists each webhook's route (`POST /webhooks/plugins/<slug>/<hook_id>`), auth scheme (`HMAC-SHA256` / `Bearer` / `Header`), required secret key, and `Secret ready` / `Secret required` status pill.
    - **Agent enablement matrix** (when plugin contributes MCP servers or Skills): reuses `agent_enablement_matrix_card` alongside the `Expose tools to Agents` switch.
    - **Update policy row**: 3-way selector (`Default` | `Auto-update` | `Manual only`), disabled with explanation when the plugin is pinned or loaded from a local folder.
 3. **Permissions (`权限`)**:
+   - Displays dedicated warning `callout_banner` disclosures whenever a plugin declares local `stdio` MCP subprocesses (explaining env scrubbing & OS Seatbelt/`bwrap` sandboxing) or `capabilities.network.privateHosts` (explaining private/LAN access and unconditional cloud metadata blocking).
    - Lists every declared capability in plain localized sentences grouped into three risk tiers: **Read** (`只读`), **Modify** (`可修改`), and **Operate** (`可操作`), plus exact allowed network host/path rules and external commands.
    - Installed plugins display per-capability grant status and allow revoking optional capabilities (clearly stating which feature degrades when revoked).
    - **Upgrade Permission Delta Modal**: whenever an upgrade or local dev reload adds permissions, MCP servers, tools, or settings keys, clicking `Review & update` opens a focused diff dialog highlighting **Added (`新增`)** and **Removed (`移除`)** items side by side; clicking `Approve & update` commits the transaction.
@@ -168,6 +174,7 @@ All `nsh(js)` plugin UIs mount through `PluginHost` (`apps/desktop/src/plugin_ho
 - **Per-slot error boundary**: If a plugin throws during render, exceeds QuickJS `Limits`, or fails to load, the mounted slot replaces **only that slot** with a calm recovery card (`This plugin stopped working`, concise redacted error text, `Reload plugin`, `Open diagnostics`, `Disable plugin`). Other slots and the main workbench stay completely unaffected.
 - **Hidden equals low cost**: Switching away from a plugin tab or collapsing the right rail sends `visibility: "hidden"` over `HostChannel` and pauses frame callbacks / shader animation ticks; closing or disabling disposes the `AppView` (`view.stop()`) and reclaims GPU textures.
 - **Reverse native embedding**: Plugins may embed host-provided `NativeComponent` primitives (such as Vibex's shared Markdown/code viewer or sandboxed preview) without breaking focus or theme cohesion.
+- **Settings → Connections → IM Channels (`crates/vibex-settings-ui`)**: The `Add channel` creation form offers a `Telegram` | `Plugin connector` mode switcher listing all enabled plugins declaring `contributes.imChannels`, allowing users to mount, enable, probe, pair (`/pair <code>`), bind sessions, and delete plugin-backed Slack/Discord/WeCom/DingTalk channels directly alongside built-in IM adapters.
 
 ---
 

@@ -83,17 +83,30 @@ pub const MIN_WIDTH: u32 = 360;
 pub const MIN_HEIGHT: u32 = 620;
 
 static SAFE_MODE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SAFE_MODE_EXITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Enables emergency safe mode (`--safe-mode` / `VIBEX_SAFE_MODE=1`), which
 /// skips loading third-party plugin themes, visual effects, `nsh(js)` views,
 /// and dev watchers while keeping Config Center available for recovery.
 pub fn enable_safe_mode() {
+    SAFE_MODE_EXITED.store(false, std::sync::atomic::Ordering::SeqCst);
     SAFE_MODE_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Exits safe mode for the active desktop session after the user has reviewed
+/// or disabled suspect plugins in Config Center.
+pub fn disable_safe_mode() {
+    SAFE_MODE_ENABLED.store(false, std::sync::atomic::Ordering::SeqCst);
+    SAFE_MODE_EXITED.store(true, std::sync::atomic::Ordering::SeqCst);
+    plugin_host::clear_auto_safe_mode_flag();
+}
+
 /// Returns `true` when Vibex Desktop was launched in `--safe-mode` (or with
-/// `VIBEX_SAFE_MODE=1` / `true`).
+/// `VIBEX_SAFE_MODE=1` / `true`) and the user has not explicitly exited it.
 pub fn is_safe_mode() -> bool {
+    if SAFE_MODE_EXITED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     if SAFE_MODE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }

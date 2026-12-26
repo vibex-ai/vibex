@@ -299,6 +299,16 @@ impl FileHandle {
             self.mention_cache
                 .invalidate_if_path_missing(&request.workspace_id, &response.path);
         }
+        if let Some(hooks) = &self.plugin_hooks {
+            hooks.dispatch_background(
+                "workspace.file.saved",
+                serde_json::json!({
+                    "workspaceId": request.workspace_id.as_str(),
+                    "path": response.path,
+                    "revision": response.content_revision,
+                }),
+            );
+        }
         Ok(response)
     }
 
@@ -524,6 +534,17 @@ impl GitHandle {
         let result = vibex_git::commit(workspace.id.clone(), &workspace.root_path, request)?;
         let status = vibex_git::status(workspace.id, &workspace.root_path)?;
         persist_git_snapshot(&connection, &status)?;
+        if let Some(hooks) = &self.plugin_hooks {
+            hooks.dispatch_background(
+                "git.committed",
+                serde_json::json!({
+                    "workspaceId": result.workspace_id.as_str(),
+                    "shortCommit": result.short_commit,
+                    "summary": result.summary,
+                    "committedAtMs": result.committed_at_ms,
+                }),
+            );
+        }
         Ok(result)
     }
 

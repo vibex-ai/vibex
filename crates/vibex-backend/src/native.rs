@@ -11227,6 +11227,58 @@ impl crate::PluginBackend for NativeBackend {
         })
     }
 
+    fn connect_plugin_oauth_client_credentials(
+        &self,
+        request: MutationRequest<vibex_core::PluginId>,
+    ) -> BackendFuture<'_, vibex_core::PluginOAuthStatus> {
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let plugin_id = request.payload;
+            let plugin_id_for_event = plugin_id.clone();
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.connect_plugin_oauth_client_credentials(&plugin_id)
+            })
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::SettingsChanged {
+                    plugin_id: plugin_id_for_event,
+                },
+            );
+            Ok(result)
+        })
+    }
+
+    fn start_plugin_oauth_device_flow(
+        &self,
+        plugin_id: vibex_core::PluginId,
+    ) -> BackendFuture<'_, vibex_core::PluginOAuthDeviceAuthStart> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.start_plugin_oauth_device_flow(&plugin_id)
+            })
+            .await
+        })
+    }
+
+    fn poll_plugin_oauth_device_flow(
+        &self,
+        device_code_id: String,
+    ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthStatus> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.poll_plugin_oauth_device_flow(&device_code_id)
+            })
+            .await
+        })
+    }
+
     fn clear_plugin_oauth_tokens(
         &self,
         request: MutationRequest<vibex_core::PluginId>,

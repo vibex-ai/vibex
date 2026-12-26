@@ -144247,6 +144247,23 @@ impl FoundationSettings {
                     self, name, bot_token, chat_id, topic_mode, cx,
                 );
             }
+            SettingsCommand::ImChannelsCreatePlugin {
+                name,
+                plugin_id,
+                channel_id,
+                chat_id,
+                require_mention_in_groups,
+            } => {
+                ImChannelsController::create_plugin(
+                    self,
+                    name,
+                    plugin_id,
+                    channel_id,
+                    chat_id,
+                    require_mention_in_groups,
+                    cx,
+                );
+            }
             SettingsCommand::ImChannelsSetEnabled {
                 channel_id,
                 enabled,

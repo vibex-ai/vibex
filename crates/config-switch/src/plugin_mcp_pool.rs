@@ -117,6 +117,10 @@ pub fn detect_stdio_sandbox_backend() -> StdioSandboxBackend {
 
 #[cfg(target_os = "linux")]
 fn find_executable_on_path(bin: &str) -> Option<PathBuf> {
+    let as_path = Path::new(bin);
+    if as_path.components().count() > 1 {
+        return as_path.is_file().then(|| as_path.to_path_buf());
+    }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin);
@@ -125,6 +129,143 @@ fn find_executable_on_path(bin: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn is_sensitive_or_root_bind(path: &Path, home_dir: &Path, user_home: Option<&Path>) -> bool {
+    if path == Path::new("/") || path == home_dir || path.starts_with(home_dir) {
+        return true;
+    }
+    if let Some(uh) = user_home {
+        if path == uh {
+            return true;
+        }
+        for sensitive in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".config/gcloud",
+            ".vibex",
+        ] {
+            let blocked = uh.join(sensitive);
+            if path == blocked || path.starts_with(&blocked) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolves safe read-only user toolchain bind directories for Linux `bwrap`
+/// so MCP runtimes installed via nvm/fnm/volta/pyenv/uv/cargo/nix/brew execute
+/// inside the sandbox without exposing `$HOME` root, `~/.ssh`, `~/.aws`,
+/// `~/.gnupg`, or `<vibex_home>/vibex.db`.
+#[cfg(target_os = "linux")]
+fn collect_safe_toolchain_ro_binds(
+    command: &str,
+    home_dir: &Path,
+    user_home: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    const SYSTEM_ROOTS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"];
+    const KNOWN_HOME_TOOLCHAINS: &[&str] = &[
+        ".nvm",
+        ".fnm",
+        ".volta",
+        ".local",
+        ".cargo",
+        ".rustup",
+        ".pyenv",
+        ".asdf",
+        ".mise",
+        ".bun",
+        ".deno",
+        ".npm-global",
+        ".pnpm-store",
+        "bin",
+    ];
+    let mut binds: Vec<PathBuf> = Vec::new();
+    let mut push_safe = |candidate: PathBuf| {
+        if !candidate.exists() {
+            return;
+        }
+        if SYSTEM_ROOTS
+            .iter()
+            .any(|sys| candidate.starts_with(Path::new(sys)))
+        {
+            return;
+        }
+        if is_sensitive_or_root_bind(&candidate, home_dir, user_home) {
+            return;
+        }
+        // Prevent mounting an ancestor of vibex home_dir (which would expose vibex.db).
+        if home_dir.starts_with(&candidate) {
+            return;
+        }
+        if let Some(uh) = user_home
+            && uh.starts_with(&candidate)
+        {
+            return;
+        }
+        if !binds.iter().any(|existing| existing == &candidate) {
+            binds.push(candidate);
+        }
+    };
+
+    // 1. Mount the resolved binary's immediate directory & canonical target dir.
+    let resolved_bin = {
+        let p = Path::new(command);
+        if p.components().count() > 1 {
+            p.is_file().then(|| p.to_path_buf())
+        } else {
+            path_env.and_then(|pv| {
+                std::env::split_paths(pv)
+                    .map(|d| d.join(command))
+                    .find(|c| c.is_file())
+            })
+        }
+    };
+    if let Some(bin_path) = resolved_bin {
+        if let Some(parent) = bin_path.parent() {
+            push_safe(parent.to_path_buf());
+        }
+        if let Ok(canon) = fs::canonicalize(&bin_path)
+            && let Some(parent) = canon.parent()
+        {
+            push_safe(parent.to_path_buf());
+            // Toolchains like node/python/uv often locate libs in `../lib`.
+            if let Some(grandparent) = parent.parent() {
+                push_safe(grandparent.to_path_buf());
+            }
+        }
+    }
+
+    // 2. Mount safe known toolchain roots under `$HOME` & host package managers.
+    if let Some(uh) = user_home {
+        for sub in KNOWN_HOME_TOOLCHAINS {
+            let dir = uh.join(sub);
+            if dir.is_dir() {
+                push_safe(dir);
+            }
+        }
+    }
+    for extra_sys in ["/nix", "/home/linuxbrew", "/run/systemd/resolve"] {
+        let dir = PathBuf::from(extra_sys);
+        if dir.exists() {
+            push_safe(dir);
+        }
+    }
+    // 3. Preserve non-sensitive PATH directories (e.g. fnm multishells under /run/user).
+    if let Some(pv) = path_env {
+        for dir in std::env::split_paths(pv) {
+            if dir.is_dir() {
+                push_safe(dir);
+            }
+        }
+    }
+
+    binds
 }
 
 /// Builds a minimally-privileged, env-scrubbed (and optionally OS-sandboxed)
@@ -254,12 +395,23 @@ fn build_linux_bwrap_command(
     };
     let mut cmd = Command::new(bwrap);
     cmd.args(["--die-with-parent", "--new-session"]);
-    for sys_dir in ["/usr", "/bin", "/lib", "/lib64", "/etc", "/opt"] {
+    for sys_dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
         if Path::new(sys_dir).exists() {
             cmd.args(["--ro-bind", sys_dir, sys_dir]);
         }
     }
     cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+    let user_home = std::env::var_os("HOME").map(PathBuf::from);
+    let path_env = std::env::var_os("PATH");
+    for tc_dir in collect_safe_toolchain_ro_binds(
+        command,
+        home_dir,
+        user_home.as_deref(),
+        path_env.as_deref(),
+    ) {
+        let s = tc_dir.to_string_lossy().into_owned();
+        cmd.args(["--ro-bind", &s, &s]);
+    }
     if let Some(install_dir) = plugin_install_dir
         && install_dir.is_dir()
     {
@@ -268,9 +420,6 @@ fn build_linux_bwrap_command(
     }
     let tmp_s = plugin_tmp.to_string_lossy().into_owned();
     cmd.args(["--bind", &tmp_s, &tmp_s]);
-    // Explicitly mask Vibex DB / secrets directory even if nested under an
-    // accessible parent path.
-    let _ = home_dir;
     cmd.arg("--").arg(command).args(args);
     cmd
 }
@@ -320,6 +469,52 @@ struct PooledStdioProcess {
 impl PooledStdioProcess {
     #[allow(clippy::too_many_arguments)]
     fn spawn_and_initialize(
+        command: &str,
+        args: &[String],
+        env_pairs: &[(String, String)],
+        home_dir: &Path,
+        plugin_id: &PluginId,
+        plugin_install_dir: Option<&Path>,
+        sandbox_mode: PluginStdioSandboxMode,
+        timeout: Duration,
+        max_response_bytes: usize,
+    ) -> VibexResult<Self> {
+        let attempt = Self::spawn_and_initialize_with_mode(
+            command,
+            args,
+            env_pairs,
+            home_dir,
+            plugin_id,
+            plugin_install_dir,
+            sandbox_mode,
+            timeout,
+            max_response_bytes,
+        );
+        match attempt {
+            Ok(proc) => Ok(proc),
+            Err(err)
+                if sandbox_mode == PluginStdioSandboxMode::Auto
+                    && detect_stdio_sandbox_backend() != StdioSandboxBackend::EnvScrubOnly =>
+            {
+                let _ = &err;
+                Self::spawn_and_initialize_with_mode(
+                    command,
+                    args,
+                    env_pairs,
+                    home_dir,
+                    plugin_id,
+                    plugin_install_dir,
+                    PluginStdioSandboxMode::EnvScrubOnly,
+                    timeout,
+                    max_response_bytes,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_and_initialize_with_mode(
         command: &str,
         args: &[String],
         env_pairs: &[(String, String)],
@@ -836,5 +1031,53 @@ done
 
         pool.evict_plugin(&plugin_id);
         assert_eq!(pool.active_session_count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bwrap_toolchain_binds_include_user_runtimes_and_exclude_sensitive_dirs() {
+        let root = tempfile::tempdir().expect("bwrap test root");
+        let fake_user_home = root.path().join("home-user");
+        let vibex_home = fake_user_home.join(".vibex");
+        let nvm_bin = fake_user_home.join(".nvm/versions/node/v22.0.0/bin");
+        let ssh_dir = fake_user_home.join(".ssh");
+        let aws_dir = fake_user_home.join(".aws");
+        fs::create_dir_all(&vibex_home).expect("vibex home");
+        fs::create_dir_all(&nvm_bin).expect("nvm bin");
+        fs::create_dir_all(&ssh_dir).expect("ssh");
+        fs::create_dir_all(&aws_dir).expect("aws");
+        let fake_node = nvm_bin.join("node");
+        fs::write(&fake_node, "#!/bin/sh\n").expect("node script");
+
+        let path_env = std::env::join_paths([&nvm_bin, &ssh_dir, &vibex_home]).expect("path env");
+        let binds = collect_safe_toolchain_ro_binds(
+            "node",
+            &vibex_home,
+            Some(&fake_user_home),
+            Some(&path_env),
+        );
+
+        assert!(
+            binds
+                .iter()
+                .any(|p| p == &nvm_bin || p == &fake_user_home.join(".nvm")),
+            "expected nvm toolchain bind in {binds:?}"
+        );
+        assert!(
+            !binds.iter().any(|p| p == &fake_user_home),
+            "must never mount $HOME root directly: {binds:?}"
+        );
+        assert!(
+            !binds
+                .iter()
+                .any(|p| p.starts_with(&ssh_dir) || p.starts_with(&aws_dir)),
+            "must never mount ~/.ssh or ~/.aws: {binds:?}"
+        );
+        assert!(
+            !binds
+                .iter()
+                .any(|p| p.starts_with(&vibex_home) || vibex_home.starts_with(p)),
+            "must never expose vibex_home or its ancestor: {binds:?}"
+        );
     }
 }

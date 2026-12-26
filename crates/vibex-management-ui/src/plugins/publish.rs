@@ -698,7 +698,8 @@ pub fn render_create_with_ai_modal(
     )
 }
 
-/// 1-Step GitHub OAuth 2.0 Device Flow authorization modal.
+/// 1-Step OAuth 2.0 Device Flow authorization modal (shared by GitHub
+/// Publisher sign-in and connector plugin `device_code` OAuth flows).
 pub fn render_device_auth_modal(
     auth: &PluginDeviceAuthView,
     locale: NshLocale,
@@ -711,54 +712,70 @@ pub fn render_device_auth_modal(
     let b_poll = bridge;
     let verify_url = auth.verification_uri.clone();
     let device_id = auth.device_code_id.clone();
+    let provider = auth
+        .provider_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("GitHub")
+        .to_owned();
+    let is_plugin_oauth = auth.plugin_id.is_some();
 
     let (status_label, status_color) = match auth.state {
         PluginPublisherDeviceAuthState::Pending => (
-            locale.tr(
-                "Waiting for GitHub approval",
-                "等待你在浏览器中确认授权",
-                "等待你在瀏覽器中確認授權",
+            locale.tr_fmt(
+                "Waiting for {provider} approval",
+                "等待你在浏览器中确认 {provider} 授权",
+                "等待你在瀏覽器中確認 {provider} 授權",
+                &[("provider", provider.clone())],
             ),
             theme.info,
         ),
         PluginPublisherDeviceAuthState::SlowDown => (
-            locale.tr(
-                "Waiting for GitHub (rate limited)",
-                "等待 GitHub 响应",
-                "等待 GitHub 回應",
+            locale.tr_fmt(
+                "Waiting for {provider} (rate limited)",
+                "等待 {provider} 响应",
+                "等待 {provider} 回應",
+                &[("provider", provider.clone())],
             ),
             theme.warning,
         ),
         PluginPublisherDeviceAuthState::Authorized => (
-            locale.tr("Authorized", "授权成功", "授權成功"),
+            locale.tr("Authorized", "授权成功", "授權成功").to_owned(),
             theme.success,
         ),
         PluginPublisherDeviceAuthState::Expired => (
-            locale.tr(
-                "Device code expired",
-                "设备码已过期，请重试",
-                "裝置碼已過期，請重試",
-            ),
+            locale
+                .tr(
+                    "Device code expired",
+                    "设备码已过期，请重试",
+                    "裝置碼已過期，請重試",
+                )
+                .to_owned(),
             theme.danger,
         ),
         PluginPublisherDeviceAuthState::Denied => (
-            locale.tr("Authorization declined", "已拒绝授权", "已拒絕授權"),
+            locale
+                .tr("Authorization declined", "已拒绝授权", "已拒絕授權")
+                .to_owned(),
             theme.danger,
         ),
     };
+
+    let intro_copy = locale.tr_fmt(
+        "Open {provider} verification and enter the one-time code below. Your OAuth token stays strictly inside your OS keychain.",
+        "打开 {provider} 验证页面并输入下方一次性设备码。授权令牌仅保存在系统密钥链中，绝不会暴露给插件脚本。",
+        "開啟 {provider} 驗證頁面並輸入下方一次性裝置碼。授權權杖僅儲存在系統鑰匙圈中，絕不會暴露給外掛腳本。",
+        &[("provider", provider.clone())],
+    );
 
     let body = view()
         .w_full()
         .flex_col()
         .gap(px(14.0))
         .child(
-            text(locale.tr(
-                "Open GitHub verification and enter the 8-character code below. Your OAuth token stays strictly inside your OS keychain.",
-                "打开 GitHub 验证页面并输入下方 8 位设备码。授权令牌仅保存在你的系统钥匙串中，绝不经由第三方服务器。",
-                "開啟 GitHub 驗證頁面並輸入下方 8 位裝置碼。授權權杖僅儲存在你的系統鑰匙圈中，絕不經由第三方伺服器。",
-            ))
-            .text_size(px(12.5))
-            .text_color(theme.fg_secondary),
+            text(intro_copy)
+                .text_size(px(12.5))
+                .text_color(theme.fg_secondary),
         )
         .child(
             tonal_tile(theme)
@@ -787,7 +804,12 @@ pub fn render_device_auth_modal(
                 .justify_between()
                 .child(status_pill(status_label, status_color, true, theme))
                 .child(secondary_btn(
-                    locale.tr("Open GitHub verification", "打开 GitHub 验证页", "開啟 GitHub 驗證頁"),
+                    locale.tr_fmt(
+                        "Open {provider} verification",
+                        "打开 {provider} 验证页",
+                        "開啟 {provider} 驗證頁",
+                        &[("provider", provider.clone())],
+                    ),
                     Some(icons::external_link()),
                     false,
                     true,
@@ -840,16 +862,29 @@ pub fn render_device_auth_modal(
         ))
         .into_element();
 
+    let modal_title = if is_plugin_oauth {
+        locale.tr_fmt(
+            "Connect {provider}",
+            "连接 {provider} 账号",
+            "連接 {provider} 帳號",
+            &[("provider", provider)],
+        )
+    } else {
+        locale
+            .tr(
+                "Connect GitHub account",
+                "连接 GitHub 发布账号",
+                "連接 GitHub 發佈帳號",
+            )
+            .to_owned()
+    };
+
     modal_dialog_custom(
-        text(locale.tr(
-            "Connect GitHub account",
-            "连接 GitHub 发布账号",
-            "連接 GitHub 發佈帳號",
-        ))
-        .text_size(px(15.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.fg)
-        .into_element(),
+        text(modal_title)
+            .text_size(px(15.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.fg)
+            .into_element(),
         480.0,
         body.into_element(),
         Some(footer),

@@ -17,12 +17,12 @@ use vibex_core::{
     AgentSession, DEFAULT_OPERATOR_HOST, DEFAULT_OPERATOR_PORT,
     DEFAULT_OPERATOR_RATE_LIMIT_PER_MINUTE, ImBindingId, ImBindingStatus, ImBindingSummary,
     ImChannelConfig, ImChannelDraft, ImChannelId, ImChannelKind, ImChannelState, ImChannelSummary,
-    ImPairingCodeInfo, ImPairingRequest, ImPrincipalId, ImPrincipalStatus, ImPrincipalSummary,
-    ImSessionDefaults, ImTelegramConfig, OperatorApprovalDecision, OperatorApprovalPolicy,
-    OperatorAuditListRequest, OperatorAuditOutcome, OperatorAuditRecord, OperatorConfig,
-    OperatorIssueTokenRequest, OperatorIssuedToken, OperatorPreset, OperatorPrincipal,
-    OperatorPrincipalId, OperatorPrincipalStatus, OperatorRotateTokenRequest, OperatorScope,
-    OperatorStatusSnapshot, OperatorUpdatePrincipalRequest, VibexSessionId,
+    ImPairingCodeInfo, ImPairingRequest, ImPluginChannelConfig, ImPrincipalId, ImPrincipalStatus,
+    ImPrincipalSummary, ImSessionDefaults, ImTelegramConfig, OperatorApprovalDecision,
+    OperatorApprovalPolicy, OperatorAuditListRequest, OperatorAuditOutcome, OperatorAuditRecord,
+    OperatorConfig, OperatorIssueTokenRequest, OperatorIssuedToken, OperatorPreset,
+    OperatorPrincipal, OperatorPrincipalId, OperatorPrincipalStatus, OperatorRotateTokenRequest,
+    OperatorScope, OperatorStatusSnapshot, OperatorUpdatePrincipalRequest, VibexSessionId,
 };
 use vibex_desktop_model::{ArchivedSessionGroup, ArchivedSidebarFolder, SidebarOrganizationState};
 use vibex_settings_ui::{
@@ -30,9 +30,9 @@ use vibex_settings_ui::{
     ArchivedSessionPreviewSnapshot, ArchivedSnapshot, ImChannelRow, ImChannelsSnapshot,
     ImPairedIdentityRow, ImRecentSessionOption, ImReplyLanguage, ImSessionBindingRow,
     OperatorAccessSnapshot, OperatorApprovalDefault, OperatorAuditRow, OperatorIssuedSecretBanner,
-    OperatorListenerState, OperatorPrincipalRow, SettingsLocale, SettingsThemePalette,
-    SettingsUiAppearance, ThemePaletteCardSnapshot, ThemeRgba, ThemeSwatchColors,
-    ThemeVariantSnapshot,
+    OperatorListenerState, OperatorPrincipalRow, PluginImChannelOption, SettingsLocale,
+    SettingsThemePalette, SettingsUiAppearance, ThemePaletteCardSnapshot, ThemeRgba,
+    ThemeSwatchColors, ThemeVariantSnapshot,
 };
 use vibex_ui::ThemeDefinition;
 
@@ -1293,6 +1293,7 @@ struct ImChannelsReloadPayload {
     principals: HashMap<ImChannelId, Vec<ImPrincipalSummary>>,
     bindings: HashMap<ImChannelId, Vec<ImBindingSummary>>,
     sessions: Vec<AgentSession>,
+    available_plugin_channels: Vec<PluginImChannelOption>,
 }
 
 #[derive(Default)]
@@ -1301,6 +1302,7 @@ pub(crate) struct ImChannelsController {
     principals_by_channel: HashMap<ImChannelId, Vec<ImPrincipalSummary>>,
     bindings_by_channel: HashMap<ImChannelId, Vec<ImBindingSummary>>,
     recent_sessions: Vec<AgentSession>,
+    available_plugin_channels: Vec<PluginImChannelOption>,
     pairings: HashMap<ImChannelId, ImPairingCodeInfo>,
     test_results: HashMap<ImChannelId, (bool, String)>,
     loading: bool,
@@ -1391,11 +1393,34 @@ impl ImChannelsController {
                     bindings.insert(ch.channel_id.clone(), list);
                 }
             }
+            let available_plugin_channels = backend
+                .plugin()
+                .list_installed_plugins()
+                .await
+                .map(|resp| {
+                    let mut opts = Vec::new();
+                    for plugin in resp.plugins {
+                        if plugin.lifecycle_state != vibex_core::PluginLifecycleState::Enabled {
+                            continue;
+                        }
+                        for ch in plugin.manifest.contributes.im_channels {
+                            opts.push(PluginImChannelOption {
+                                plugin_id: plugin.plugin_id.as_str().to_string(),
+                                plugin_name: plugin.display_name.clone(),
+                                channel_id: ch.id,
+                                display_name: ch.display_name,
+                            });
+                        }
+                    }
+                    opts
+                })
+                .unwrap_or_default();
             Ok::<ImChannelsReloadPayload, (bool, String)>(ImChannelsReloadPayload {
                 channels,
                 principals,
                 bindings,
                 sessions,
+                available_plugin_channels,
             })
         });
         host.im_channels_mut().task = Some(cx.spawn(async move |weak: WeakEntity<H>, cx| {
@@ -1414,6 +1439,7 @@ impl ImChannelsController {
                         ctrl.principals_by_channel = payload.principals;
                         ctrl.bindings_by_channel = payload.bindings;
                         ctrl.recent_sessions = payload.sessions;
+                        ctrl.available_plugin_channels = payload.available_plugin_channels;
                         ctrl.error = None;
                     }
                     Err((true, _)) => {
@@ -1525,6 +1551,109 @@ impl ImChannelsController {
                                 "Telegram channel added. Generate a pairing code, then send /pair <code> in a direct message.",
                                 "Telegram 频道已添加。生成配对码，然后在私聊中发送 /pair <配对码>。",
                                 "Telegram 頻道已新增。產生配對碼，然後在私聊中傳送 /pair <配對碼>。",
+                            )
+                            .to_string(),
+                            None,
+                            cx,
+                        );
+                        Self::reload(host, cx);
+                    }
+                    Err(err) => {
+                        host.im_channels_mut().error = Some(err.clone());
+                        host.notify_hint(NotificationType::Error, err, None, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(crate) fn create_plugin<H: SettingsHostAccess>(
+        host: &mut H,
+        name: String,
+        plugin_id: String,
+        channel_id: String,
+        chat_id: Option<String>,
+        require_mention_in_groups: bool,
+        cx: &mut Context<H>,
+    ) {
+        if host.im_channels_mut().creating {
+            return;
+        }
+        if name.trim().is_empty() || plugin_id.trim().is_empty() || channel_id.trim().is_empty() {
+            let msg = locale::text(
+                "A channel name and plugin connector are required.",
+                "需要填写渠道名称并选择插件连接器。",
+                "需要填寫管道名稱並選擇外掛連接器。",
+            )
+            .to_string();
+            host.im_channels_mut().error = Some(msg.clone());
+            host.notify_hint(NotificationType::Error, msg, None, cx);
+            cx.notify();
+            return;
+        }
+        let Some(backend) = host.backend(cx) else {
+            return;
+        };
+        host.im_channels_mut().creating = true;
+        host.im_channels_mut().error = None;
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let draft = ImChannelDraft {
+                display_name: name.trim().to_string(),
+                config: ImChannelConfig::Plugin(ImPluginChannelConfig {
+                    plugin_id: plugin_id.trim().to_string(),
+                    channel_id: channel_id.trim().to_string(),
+                    chat_id: chat_id
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    require_mention_in_groups,
+                    metadata: BTreeMap::new(),
+                }),
+                default_session: None,
+                event_filter: Vec::new(),
+                locale: None,
+            };
+            let channel = backend
+                .management()
+                .create_im_channel(MutationRequest::new(draft))
+                .await
+                .map_err(backend_error)?;
+            let created_id = channel.channel_id.clone();
+            backend
+                .management()
+                .set_im_channel_enabled(MutationRequest::new(
+                    vibex_backend::ImChannelEnabledRequest {
+                        channel_id: created_id.clone(),
+                        enabled: true,
+                    },
+                ))
+                .await
+                .map_err(backend_error)?;
+            Ok::<ImChannelId, String>(created_id)
+        });
+        host.im_channels_mut().task = Some(cx.spawn(async move |weak: WeakEntity<H>, cx| {
+            let outcome = match runner.await {
+                Ok(res) => res,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = weak.update(cx, |host, cx| {
+                host.im_channels_mut().creating = false;
+                match outcome {
+                    Ok(created_id) => {
+                        {
+                            let ctrl = host.im_channels_mut();
+                            ctrl.create_close_seq = ctrl.create_close_seq.wrapping_add(1);
+                            ctrl.last_created_channel_id = Some(created_id.as_str().to_string());
+                            ctrl.loaded = false;
+                            ctrl.loading = false;
+                        }
+                        host.notify_hint(
+                            NotificationType::Success,
+                            locale::text(
+                                "Plugin IM channel added. Generate a pairing code, then send /pair <code> in your chat app.",
+                                "插件消息渠道已添加。请生成配对码，然后在聊天软件中发送 /pair <配对码>。",
+                                "外掛訊息管道已新增。請產生配對碼，然後在通訊軟體中傳送 /pair <配對碼>。",
                             )
                             .to_string(),
                             None,
@@ -2118,6 +2247,7 @@ impl ImChannelsController {
             error: self.error.clone(),
             channels,
             recent_sessions,
+            available_plugin_channels: self.available_plugin_channels.clone(),
             create_close_seq: self.create_close_seq,
             last_created_channel_id: self.last_created_channel_id.clone(),
         }

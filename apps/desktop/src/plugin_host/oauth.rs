@@ -475,6 +475,12 @@ pub async fn run_plugin_oauth_connect(
         .map_err(|err| format!("auth/join_failed: {err}"))?
         .map_err(|err| format!("{}: {}", err.code, err.message));
     }
+    if oauth.grant_flow == PluginOAuthGrantFlow::DeviceCode {
+        return Err(
+            "auth/device_code_requires_settings_ui: connect this plugin from Config Center -> Plugins -> Settings to display the one-time device verification code"
+                .to_owned(),
+        );
+    }
 
     if !is_valid_plugin_public_https_url(&oauth.authorize_url)
         || !is_valid_plugin_public_https_url(&oauth.token_url)

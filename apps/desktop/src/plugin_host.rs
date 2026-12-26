@@ -28,7 +28,8 @@ use vibex_core::{InstalledPlugin, PluginId, PluginSlotKind, PluginSourceKind};
 
 pub use agent_tools::{PendingAgentToolCalls, PluginAgentToolBridge, load_plugin_hooks};
 pub use boot_sentinel::{
-    BootSentinelOutcome, begin_boot_watch, mark_boot_stable, was_auto_safe_mode_triggered,
+    BootSentinelOutcome, begin_boot_watch, clear_auto_safe_mode_flag, mark_boot_stable,
+    was_auto_safe_mode_triggered,
 };
 pub use diagnostics::{
     PluginDiagnosticEntry, PluginDiagnosticLevel, PluginDiagnosticsRegistry,

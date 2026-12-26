@@ -40,6 +40,16 @@ main = true
 path = "vibex"
 main = false
 
+# Register the `vibex://` custom URL scheme for plugin OAuth callbacks
+# (`vibex://oauth/callback/<slug>`) and pairing links on macOS (Info.plist
+# `CFBundleURLTypes`) and Windows (NSIS `Software\Classes\vibex` registry keys).
+# Linux desktop packages register the scheme via the explicit `.desktop` files
+# under `apps/desktop/packaging/`.
+[[deepLinkProtocols]]
+name = "Vibex Protocol"
+schemes = ["vibex"]
+role = "Viewer"
+
 [deb]
 depends = [
   "libc6",

@@ -26,12 +26,15 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use vibex_config_switch::{PluginConfigService, canonical_plugin_tool_name};
 use vibex_core::{
-    PLUGIN_MIN_SCHEDULE_INTERVAL_SECS, PLUGIN_WEBHOOK_MAX_BODY_BYTES, PluginHookRule, PluginId,
-    PluginLifecycleState, PluginWebhookAuthKind, PluginWebhookIngestRequest,
-    PluginWebhookIngestResponse, VibexError, VibexResult, is_safe_plugin_relative_path,
-    unix_timestamp_ms,
+    ImActionId, ImChannelId, InstalledPlugin, PLUGIN_MIN_SCHEDULE_INTERVAL_SECS,
+    PLUGIN_WEBHOOK_MAX_BODY_BYTES, PluginApiScheduleTickV1, PluginApiWebhookEventV1,
+    PluginHookRule, PluginId, PluginLifecycleState, PluginWebhookAuthKind,
+    PluginWebhookIngestRequest, PluginWebhookIngestResponse, VibexError, VibexResult,
+    is_safe_plugin_relative_path, plugin_schedule_enabled_setting_key, unix_timestamp_ms,
 };
-use vibex_im_channel::PluginImTransport;
+use vibex_im_channel::{
+    ImCallback, ImChannelService, ImChatType, ImInboundEvent, PluginImTransport,
+};
 
 use crate::forge_webhook::hmac_sha256_hex;
 use crate::vibex_use::{PluginAgentToolRuntime, VibexUseService};
@@ -88,10 +91,15 @@ fn header_lookup<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Optio
 
 /// Verifies and dispatches an inbound plugin webhook delivery
 /// (`POST /webhooks/plugins/<slug>/<hook_id>`).
+///
+/// If the plugin also declares `contributes.imChannels` and its handler tool
+/// returns normalized `"imInboundEvents"` (or `"imInboundEvent"`), verified
+/// inbound chat messages are routed directly into [`ImChannelService`].
 pub async fn ingest_plugin_webhook(
     home_dir: &Path,
     db_path: &Path,
     vibex_use: &VibexUseService,
+    im_channels: Option<&ImChannelService>,
     req: PluginWebhookIngestRequest,
 ) -> VibexResult<PluginWebhookIngestResponse> {
     if req.body.len() > PLUGIN_WEBHOOK_MAX_BODY_BYTES {
@@ -230,15 +238,16 @@ pub async fn ingest_plugin_webhook(
         safe_headers.insert(lower, v.clone());
     }
 
-    let event_payload = json!({
-        "hookId": webhook.id,
-        "deliveryId": delivery_id,
-        "eventType": event_type,
-        "headers": safe_headers,
-        "bodyText": body_text,
-        "json": parsed_json,
-        "receivedAtMs": now_ms,
-    });
+    let event_v1 = PluginApiWebhookEventV1 {
+        hook_id: webhook.id.clone(),
+        delivery_id: delivery_id.clone(),
+        event_type,
+        headers: safe_headers,
+        body_text,
+        json: parsed_json,
+        received_at_ms: now_ms,
+    };
+    let event_payload = serde_json::to_value(&event_v1).unwrap_or_else(|_| json!({}));
 
     let handler_result = if let Some(handler_tool) = webhook
         .handler_tool
@@ -253,6 +262,10 @@ pub async fn ingest_plugin_webhook(
         None
     };
 
+    if let (Some(im), Some(result_val)) = (im_channels, handler_result.as_ref()) {
+        let _ = forward_plugin_im_inbound_events(im, &plugin, result_val, now_ms).await;
+    }
+
     Ok(PluginWebhookIngestResponse {
         accepted: true,
         duplicate: false,
@@ -261,6 +274,245 @@ pub async fn ingest_plugin_webhook(
         delivery_id,
         handler_result,
     })
+}
+
+/// Evaluates whether a plugin-contributed schedule is enabled, honoring any
+/// explicit boolean setting override (`__schedule_enabled.<schedule_id>`) over
+/// the manifest's `enabledByDefault` flag.
+pub fn is_plugin_schedule_enabled(
+    settings: &[vibex_core::PluginSettingEntry],
+    schedule: &vibex_core::PluginScheduleContribution,
+) -> bool {
+    let key = plugin_schedule_enabled_setting_key(&schedule.id);
+    settings
+        .iter()
+        .find(|entry| entry.setting_key == key)
+        .and_then(|entry| entry.value.as_bool())
+        .unwrap_or(schedule.enabled_by_default)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedPluginImInbound {
+    plugin_channel_id: String,
+    provider_update_id: String,
+    external_chat_id: String,
+    chat_type: ImChatType,
+    thread_key: String,
+    thread_kind: Option<String>,
+    external_user_id: String,
+    sender_display_name: String,
+    external_message_id: Option<String>,
+    text: String,
+    callback: Option<ImCallback>,
+    received_at_ms: i64,
+}
+
+fn parse_plugin_im_inbound_events(
+    plugin: &InstalledPlugin,
+    tool_output: &Value,
+    default_now_ms: i64,
+) -> Vec<ParsedPluginImInbound> {
+    if plugin.manifest.contributes.im_channels.is_empty() {
+        return Vec::new();
+    }
+    let declared_ids: std::collections::BTreeSet<&str> = plugin
+        .manifest
+        .contributes
+        .im_channels
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+
+    let mut raw_items: Vec<&Value> = Vec::new();
+    if let Some(arr) = tool_output.get("imInboundEvents").and_then(Value::as_array) {
+        raw_items.extend(arr.iter().take(64));
+    }
+    if let Some(single) = tool_output.get("imInboundEvent")
+        && single.is_object()
+    {
+        raw_items.push(single);
+    }
+
+    let mut parsed = Vec::new();
+    for (idx, item) in raw_items.into_iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let channel_id = obj
+            .get("channelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (plugin.manifest.contributes.im_channels.len() == 1)
+                    .then(|| plugin.manifest.contributes.im_channels[0].id.as_str())
+            });
+        let Some(channel_id) = channel_id else {
+            continue;
+        };
+        if !declared_ids.contains(channel_id) {
+            continue;
+        }
+        let Some(chat_id) = obj
+            .get("chatId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(sender_id) = obj
+            .get("senderId")
+            .or_else(|| obj.get("userId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let text = obj
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let callback_query_id = obj
+            .get("callbackQueryId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let callback_action_id = obj
+            .get("callbackActionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| ImActionId::parse(raw).ok());
+        let callback = if callback_query_id.is_some() || callback_action_id.is_some() {
+            Some(ImCallback {
+                callback_query_id,
+                action_id: callback_action_id,
+            })
+        } else {
+            None
+        };
+        if text.trim().is_empty() && callback.is_none() {
+            continue;
+        }
+        let chat_type = match obj
+            .get("chatType")
+            .and_then(Value::as_str)
+            .unwrap_or("direct")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "group" => ImChatType::Group,
+            "thread" => ImChatType::Thread,
+            _ => ImChatType::Direct,
+        };
+        let thread_key = obj
+            .get("threadKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let thread_kind = obj
+            .get("threadKind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let sender_display_name = obj
+            .get("senderName")
+            .or_else(|| obj.get("displayName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sender_id)
+            .to_owned();
+        let external_message_id = obj
+            .get("messageId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let received_at_ms = obj
+            .get("receivedAtMs")
+            .or_else(|| obj.get("timestampMs"))
+            .and_then(Value::as_i64)
+            .filter(|t| *t > 0)
+            .unwrap_or(default_now_ms);
+        let provider_update_id = obj
+            .get("updateId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| external_message_id.clone())
+            .unwrap_or_else(|| format!("plug:{}:{received_at_ms}:{idx}", plugin.slug));
+
+        parsed.push(ParsedPluginImInbound {
+            plugin_channel_id: channel_id.to_owned(),
+            provider_update_id,
+            external_chat_id: chat_id.to_owned(),
+            chat_type,
+            thread_key,
+            thread_kind,
+            external_user_id: sender_id.to_owned(),
+            sender_display_name,
+            external_message_id,
+            text,
+            callback,
+            received_at_ms,
+        });
+    }
+    parsed
+}
+
+async fn forward_plugin_im_inbound_events(
+    im_channels: &ImChannelService,
+    plugin: &InstalledPlugin,
+    tool_output: &Value,
+    default_now_ms: i64,
+) -> usize {
+    let parsed = parse_plugin_im_inbound_events(plugin, tool_output, default_now_ms);
+    if parsed.is_empty() {
+        return 0;
+    }
+    let mut delivered = 0usize;
+    let mut channel_cache: HashMap<String, Vec<ImChannelId>> = HashMap::new();
+    for item in parsed {
+        let targets = if let Some(cached) = channel_cache.get(&item.plugin_channel_id) {
+            cached.clone()
+        } else {
+            let found = im_channels
+                .find_plugin_channel_ids(plugin.plugin_id.as_str(), &item.plugin_channel_id)
+                .await
+                .unwrap_or_default();
+            channel_cache.insert(item.plugin_channel_id.clone(), found.clone());
+            found
+        };
+        for channel_id in targets {
+            let event = ImInboundEvent {
+                channel_id,
+                provider_update_id: item.provider_update_id.clone(),
+                external_chat_id: item.external_chat_id.clone(),
+                chat_type: item.chat_type,
+                thread_key: item.thread_key.clone(),
+                thread_kind: item.thread_kind.clone(),
+                external_user_id: item.external_user_id.clone(),
+                sender_display_name: item.sender_display_name.clone(),
+                external_message_id: item.external_message_id.clone(),
+                text: item.text.clone(),
+                attachments: Vec::new(),
+                callback: item.callback.clone(),
+                received_at_ms: item.received_at_ms,
+            };
+            if im_channels.ingest_plugin_inbound(event).await.is_ok() {
+                delivered += 1;
+            }
+        }
+    }
+    delivered
 }
 
 /// Mutable in-memory cadence & backoff tracker owned by the runtime scheduler
@@ -282,12 +534,13 @@ pub struct PluginScheduleTickReport {
 }
 
 /// Evaluates all enabled plugins' `contributes.schedules` once and invokes any
-/// due schedule whose interval has elapsed via the attached
+/// due, enabled schedule whose interval has elapsed via the attached
 /// [`PluginAgentToolRuntime`].
 pub async fn poll_plugin_schedules_once(
     home_dir: &Path,
     db_path: &Path,
     tool_runtime: &Arc<dyn PluginAgentToolRuntime>,
+    im_channels: Option<&ImChannelService>,
     state: &mut PluginScheduleRuntimeState,
     now_ms: i64,
 ) -> VibexResult<PluginScheduleTickReport> {
@@ -301,8 +554,15 @@ pub async fn poll_plugin_schedules_once(
         {
             continue;
         }
+        let settings = svc
+            .get_plugin_detail(&plugin.plugin_id)
+            .map(|d| d.settings)
+            .unwrap_or_default();
         for schedule in &plugin.manifest.contributes.schedules {
             report.evaluated += 1;
+            if !is_plugin_schedule_enabled(&settings, schedule) {
+                continue;
+            }
             let key = (plugin.plugin_id.as_str().to_owned(), schedule.id.clone());
             if let Some(&blocked_until) = state.backoff_until_ms.get(&key)
                 && now_ms < blocked_until
@@ -324,19 +584,24 @@ pub async fn poll_plugin_schedules_once(
             report.dispatched += 1;
 
             let full_tool_name = canonical_plugin_tool_name(&plugin.slug, &schedule.tool_name);
-            let tick_payload = json!({
-                "scheduleId": schedule.id,
-                "triggeredAtMs": now_ms,
-                "arguments": schedule.arguments,
-            });
+            let tick_v1 = PluginApiScheduleTickV1 {
+                schedule_id: schedule.id.clone(),
+                triggered_at_ms: now_ms,
+                arguments: schedule.arguments.clone(),
+            };
+            let tick_payload = serde_json::to_value(&tick_v1).unwrap_or_else(|_| json!({}));
             match tool_runtime
                 .invoke_tool(&full_tool_name, tick_payload)
                 .await
             {
-                Ok(_) => {
+                Ok(maybe_val) => {
                     report.succeeded += 1;
                     state.consecutive_failures.remove(&key);
                     state.backoff_until_ms.remove(&key);
+                    if let (Some(im), Some(result_val)) = (im_channels, maybe_val.as_ref()) {
+                        let _ =
+                            forward_plugin_im_inbound_events(im, &plugin, result_val, now_ms).await;
+                    }
                 }
                 Err(_) => {
                     report.failed += 1;
@@ -529,5 +794,140 @@ impl PluginImTransport for RuntimePluginImTransport {
         .await
         .map_err(|e| format!("{}: {}", e.code, e.message))?
         .ok_or_else(|| format!("plugin IM tool `{full_tool_name}` was not found"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{
+        PluginImChannelContribution, PluginManifest, PluginScheduleContribution,
+        PluginSettingEntry, PluginSourceKind, PluginTrustTier,
+    };
+
+    #[test]
+    fn schedule_enablement_honors_default_and_setting_override() {
+        let sched_off = PluginScheduleContribution {
+            id: "sync".to_owned(),
+            description: "Sync".to_owned(),
+            interval_secs: 60,
+            tool_name: "sync_now".to_owned(),
+            arguments: json!({}),
+            enabled_by_default: false,
+        };
+        let sched_on = PluginScheduleContribution {
+            id: "health".to_owned(),
+            description: "Health".to_owned(),
+            interval_secs: 120,
+            tool_name: "ping".to_owned(),
+            arguments: json!({}),
+            enabled_by_default: true,
+        };
+
+        assert!(!is_plugin_schedule_enabled(&[], &sched_off));
+        assert!(is_plugin_schedule_enabled(&[], &sched_on));
+
+        let overrides = vec![
+            PluginSettingEntry {
+                plugin_id: PluginId::parse("acme.conn").expect("pid"),
+                setting_key: plugin_schedule_enabled_setting_key("sync"),
+                value: json!(true),
+                updated_at_ms: 1,
+            },
+            PluginSettingEntry {
+                plugin_id: PluginId::parse("acme.conn").expect("pid"),
+                setting_key: plugin_schedule_enabled_setting_key("health"),
+                value: json!(false),
+                updated_at_ms: 1,
+            },
+        ];
+        assert!(is_plugin_schedule_enabled(&overrides, &sched_off));
+        assert!(!is_plugin_schedule_enabled(&overrides, &sched_on));
+    }
+
+    #[test]
+    fn parse_plugin_im_inbound_events_filters_undeclared_channels_and_parses_fields() {
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "acme.slack-bridge",
+            "slug": "slack-bridge",
+            "name": "Slack Bridge",
+            "version": "1.0.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "acme",
+            "license": "MIT",
+            "description": "Slack bridge",
+            "category": "productivity",
+            "contributes": {
+                "imChannels": [{
+                    "id": "slack",
+                    "displayName": "Slack",
+                    "outboundTool": "slack_send"
+                }]
+            }
+        }))
+        .expect("manifest");
+        let plugin = InstalledPlugin {
+            plugin_id: manifest.id.clone(),
+            slug: manifest.slug.clone(),
+            display_name: manifest.name.clone(),
+            category: manifest.category,
+            installed_version: manifest.version.clone(),
+            pinned_version: None,
+            source_kind: PluginSourceKind::LocalDirectory,
+            source_uri: None,
+            trust_tier: PluginTrustTier::LocalDev,
+            lifecycle_state: PluginLifecycleState::Enabled,
+            auto_update_policy: vibex_core::PluginAutoUpdatePolicy::Default,
+            expose_tools_to_agents: true,
+            idle_keep_forever: false,
+            created_by_session_id: None,
+            active_content_sha256: String::new(),
+            last_used_at_ms: None,
+            last_error_code: None,
+            last_error_message: None,
+            installed_at_ms: 1,
+            updated_at_ms: 1,
+            manifest,
+        };
+        let output = json!({
+            "imInboundEvents": [
+                {
+                    "channelId": "slack",
+                    "chatId": "C12345",
+                    "chatType": "group",
+                    "threadKey": "1700000.0001",
+                    "senderId": "U999",
+                    "senderName": "Alice",
+                    "messageId": "M42",
+                    "text": "@vibex status"
+                },
+                {
+                    "channelId": "undeclared_channel",
+                    "chatId": "C99999",
+                    "senderId": "U111",
+                    "text": "should be dropped"
+                }
+            ]
+        });
+        let events = parse_plugin_im_inbound_events(&plugin, &output, 1_700_000_000_000);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].plugin_channel_id, "slack");
+        assert_eq!(events[0].external_chat_id, "C12345");
+        assert_eq!(events[0].chat_type, ImChatType::Group);
+        assert_eq!(events[0].thread_key, "1700000.0001");
+        assert_eq!(events[0].external_user_id, "U999");
+        assert_eq!(events[0].sender_display_name, "Alice");
+        assert_eq!(events[0].text, "@vibex status");
+        assert_eq!(events[0].provider_update_id, "M42");
+        let _ = PluginImChannelContribution {
+            id: "slack".to_owned(),
+            display_name: "Slack".to_owned(),
+            outbound_tool: "slack_send".to_owned(),
+            probe_tool: None,
+            webhook_id: None,
+            supports_threads: true,
+            supports_markdown: true,
+        };
     }
 }

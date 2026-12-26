@@ -1192,6 +1192,10 @@ impl PluginConfigService {
             ..Default::default()
         };
 
+        for plugin in &plugins {
+            scrub_legacy_plugin_mcp_secrets_on_conn(&conn, plugin)?;
+        }
+
         for plugin in plugins {
             let compat_err = check_manifest_compatibility_against(
                 &plugin.manifest,
@@ -5256,6 +5260,68 @@ pub(crate) fn active_install_dir_for_plugin(
         })
 }
 
+/// Rewrites any pre-upgrade SQLite `mcp_servers` rows owned by `plugin` whose
+/// `env` or `headers` previously stored expanded `${secret:...}` / `${oauth:...}`
+/// plaintext values back to literal manifest templates, without altering
+/// user-customized `agent_matrix` rows (P0-1).
+fn scrub_legacy_plugin_mcp_secrets_on_conn(
+    conn: &DbConnection,
+    plugin: &InstalledPlugin,
+) -> VibexResult<()> {
+    if plugin.manifest.contributes.mcp_servers.is_empty() {
+        return Ok(());
+    }
+    let owner_tag = format!("plugin:{}", plugin.plugin_id.as_str());
+    let existing = McpServerRepository::list(conn)?;
+    let now_ms = unix_timestamp_ms();
+    for mut server in existing {
+        if !server.tags.iter().any(|t| t == &owner_tag) {
+            continue;
+        }
+        let Some(item_tag) = server
+            .tags
+            .iter()
+            .find(|t| t.starts_with("plugin-mcp:"))
+            .cloned()
+        else {
+            continue;
+        };
+        let Some(contrib) = plugin
+            .manifest
+            .contributes
+            .mcp_servers
+            .iter()
+            .find(|c| format!("plugin-mcp:{}:{}", plugin.plugin_id.as_str(), c.id) == item_tag)
+        else {
+            continue;
+        };
+        let mut changed = false;
+        for entry in &mut server.env {
+            if let Some(tmpl) = contrib.env.get(&entry.name)
+                && (tmpl.contains("${secret:") || tmpl.contains("${oauth:"))
+                && entry.value != *tmpl
+            {
+                entry.value = tmpl.clone();
+                changed = true;
+            }
+        }
+        for entry in &mut server.headers {
+            if let Some(tmpl) = contrib.headers.get(&entry.name)
+                && (tmpl.contains("${secret:") || tmpl.contains("${oauth:"))
+                && entry.value != *tmpl
+            {
+                entry.value = tmpl.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            server.updated_at_ms = now_ms;
+            McpServerRepository::update(conn, &server)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn sync_plugin_layer1_resources(
     conn: &DbConnection,
     plugin: &InstalledPlugin,
@@ -8097,6 +8163,42 @@ export default function App() {
                 .iter()
                 .any(|(k, v)| { k == "Authorization" && v == "Bearer super-secret-token-999" })
         );
+
+        // Simulate a legacy pre-upgrade DB row with expanded plaintext secret
+        // and verify startup reconciliation scrubs it back to literal template.
+        {
+            let conn = svc.open_migrated_db().expect("db for legacy scrub");
+            let mut legacy = McpServerRepository::list(&conn)
+                .expect("list mcps")
+                .into_iter()
+                .find(|m| m.display_name == "SaaS MCP")
+                .expect("synced plugin MCP");
+            for h in &mut legacy.headers {
+                if h.name == "Authorization" {
+                    h.value = "Bearer super-secret-token-999".to_owned();
+                }
+            }
+            McpServerRepository::update(&conn, &legacy).expect("write legacy plaintext");
+        }
+        svc.reconcile_installed_compatibility_for("0.2.0", "0.11.0")
+            .expect("reconcile scrubs legacy plaintext");
+        {
+            let conn = svc.open_migrated_db().expect("db after scrub");
+            let scrubbed = McpServerRepository::list(&conn)
+                .expect("list mcps")
+                .into_iter()
+                .find(|m| m.display_name == "SaaS MCP")
+                .expect("synced plugin MCP");
+            let auth_header = scrubbed
+                .headers
+                .iter()
+                .find(|h| h.name == "Authorization")
+                .expect("auth header");
+            assert_eq!(
+                auth_header.value, "Bearer ${secret:api_key}",
+                "startup reconciliation must scrub legacy plaintext MCP secrets back to literal templates"
+            );
+        }
 
         // P0-3: Simulating host upgrade to nsh 0.12.0 marks plugin Incompatible
         // and disables its MCP server while preserving settings and secrets.
