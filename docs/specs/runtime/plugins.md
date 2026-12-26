@@ -70,7 +70,7 @@ crates/core (src/plugin.rs, src/ids.rs, src/error.rs)
 
 ### 2.2 Dependency & License Policy Compliance
 
-- Enabling `features = ["js"]` on the already-pinned `nsh-platform-gpui = "0.11.0"` adds `nsh-js`, `nsh-package`, `nsh-updater`, and `oxc_sourcemap` from crates.io under Apache-2.0 / MIT licenses, fully compatible with Vibex's `AGPL-3.0-or-later` policy ([rust-dependencies.md](rust-dependencies.md)).
+- Enabling `features = ["js"]` on the already-pinned `nsh-platform-gpui = "0.11.1"` adds `nsh-js`, `nsh-package`, `nsh-updater`, and `oxc_sourcemap` from crates.io under Apache-2.0 / MIT licenses, fully compatible with Vibex's `AGPL-3.0-or-later` policy ([rust-dependencies.md](rust-dependencies.md)).
 - No vendored crates, Git patches, or forks are permitted. After updating `Cargo.toml` and `Cargo.lock`, regenerate license artifacts via `node scripts/check-licenses.mjs --write` and verify `pnpm check:licenses`.
 
 ---

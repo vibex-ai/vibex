@@ -79,7 +79,7 @@ pub const PLUGIN_MAX_AGENT_TOOL_NAME_CHARS: usize = 64;
 pub const PLUGIN_THEME_MAX_DECORATIONS: usize = 8;
 pub const PLUGIN_THEME_MAX_SVG_BYTES: usize = 256 * 1024;
 /// Current `nsh` JS runtime version embedded in Vibex Desktop.
-pub const CURRENT_NSH_RUNTIME_VERSION: &str = "0.11.0";
+pub const CURRENT_NSH_RUNTIME_VERSION: &str = "0.11.1";
 
 /// Returns `true` when a plugin's optional `apiVersion` declaration is
 /// compatible with `current_api_version` (e.g. `"1.0.0"`).
