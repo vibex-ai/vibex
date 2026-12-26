@@ -218,6 +218,33 @@ pub fn settings_search_candidates_with_visibility(
         },
         SettingsSearchCandidate {
             section: SettingsSection::Appearance,
+            title: t(
+                "Sidebar frosted glass opacity",
+                "侧栏毛玻璃不透明度",
+                "側欄毛玻璃不透明度",
+            ),
+            description: t(
+                "Adjust left sidebar frosted-glass tint opacity",
+                "调节左侧栏毛玻璃底色的不透明度",
+                "調節左側欄毛玻璃底色的不透明度",
+            ),
+            keywords: &[
+                "sidebar",
+                "frosted",
+                "glass",
+                "acrylic",
+                "opacity",
+                "alpha",
+                "transparency",
+                "translucent",
+                "侧栏",
+                "毛玻璃",
+                "不透明度",
+                "透明度",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Appearance,
             title: t("Reduced motion", "减弱动态效果", "減少動態效果"),
             description: t(
                 "Minimize UI animations and transitions",

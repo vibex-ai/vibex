@@ -228,7 +228,9 @@ use vibex_desktop_model::{
     PaneTree, PhoneUiState, PredictedSessionInput, PreviewWindowMode,
     RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode, ReasoningExpansionMode,
     RepoHubDefaultTab, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
-    SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS, SUBAGENT_NESTING_LIMIT,
+    SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
+    SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT, SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT,
+    SUBAGENT_NESTING_LIMIT,
     SessionContentWidthMode, SessionGroupSplitPosition, SessionGroupUiState, SessionUiState,
     SidebarHierarchyMode, SidebarModeTabOrder, SidebarMutationOutcome, SidebarMutationRejection,
     SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
@@ -82654,6 +82656,20 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// Update the frosted-glass tint opacity for the docked left sidebar.
+    fn set_sidebar_frosted_glass_opacity_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
+        let clamped = percent.clamp(
+            SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT,
+            SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
+        );
+        if self.ui_state.appearance.sidebar_frosted_glass_opacity_percent == clamped {
+            return;
+        }
+        self.ui_state.appearance.sidebar_frosted_glass_opacity_percent = clamped;
+        self.queue_ui_state();
+        cx.notify();
+    }
+
     /// Records a won AI Souls encounter.
     ///
     /// The unlock is permanent: it is written once and never removed, so a
@@ -141879,6 +141895,12 @@ impl FoundationSettings {
             SettingsCommand::SetSidebarFrostedGlass(enabled) => {
                 let _ = self.workbench.update(cx, |wb, cx| {
                     wb.set_sidebar_frosted_glass(enabled, window, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarFrostedGlassOpacityPercent(percent) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_sidebar_frosted_glass_opacity_percent(percent, cx);
                 });
                 cx.notify();
             }

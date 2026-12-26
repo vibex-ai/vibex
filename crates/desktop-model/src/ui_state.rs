@@ -545,6 +545,12 @@ pub struct AppearanceUiState {
     /// wallpaper.
     #[serde(default = "default_sidebar_frosted_glass")]
     pub sidebar_frosted_glass: bool,
+    /// Opacity of the frosted-glass left sidebar tint, in percent (`20..=95`).
+    ///
+    /// Lower values let more of the blurred desktop or wallpaper shine through
+    /// the sidebar; higher values make the sidebar surface firmer.
+    #[serde(default = "default_sidebar_frosted_glass_opacity_percent")]
+    pub sidebar_frosted_glass_opacity_percent: u16,
     /// Draw the code font's programming ligatures in terminal surfaces.
     ///
     /// Off by default: a ligature collapses several cells' glyphs into one, and
@@ -560,8 +566,16 @@ pub struct AppearanceUiState {
     pub terminal_opacity_percent: u16,
 }
 
+pub const SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT: u16 = 20;
+pub const SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT: u16 = 95;
+pub const SIDEBAR_FROSTED_GLASS_DEFAULT_OPACITY_PERCENT: u16 = 65;
+
 const fn default_sidebar_frosted_glass() -> bool {
     true
+}
+
+const fn default_sidebar_frosted_glass_opacity_percent() -> u16 {
+    SIDEBAR_FROSTED_GLASS_DEFAULT_OPACITY_PERCENT
 }
 
 const fn default_terminal_opacity_percent() -> u16 {
@@ -894,6 +908,7 @@ impl Default for AppearanceUiState {
             theme_selection: ThemeSelection::default(),
             background_image: BackgroundImageUiState::default(),
             sidebar_frosted_glass: default_sidebar_frosted_glass(),
+            sidebar_frosted_glass_opacity_percent: default_sidebar_frosted_glass_opacity_percent(),
             terminal_ligatures: false,
             terminal_opacity_percent: default_terminal_opacity_percent(),
         }
@@ -3358,6 +3373,11 @@ impl DesktopUiStateV1 {
         self.appearance.interface_font.normalize(12);
         self.appearance.code_font.normalize(10);
         self.appearance.background_image.normalize();
+        self.appearance.sidebar_frosted_glass_opacity_percent =
+            self.appearance.sidebar_frosted_glass_opacity_percent.clamp(
+                SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT,
+                SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
+            );
         self.appearance.terminal_opacity_percent =
             self.appearance.terminal_opacity_percent.clamp(60, 100);
         self.network_proxy.proxy_url = bounded_optional(self.network_proxy.proxy_url.take(), 2_048);
@@ -6638,6 +6658,10 @@ mod tests {
         let digest = "a".repeat(64);
         let mut state = DesktopUiStateV1::default();
         assert!(state.appearance.sidebar_frosted_glass);
+        assert_eq!(
+            state.appearance.sidebar_frosted_glass_opacity_percent,
+            SIDEBAR_FROSTED_GLASS_DEFAULT_OPACITY_PERCENT
+        );
         state.appearance.background_image = BackgroundImageUiState {
             file: Some(format!("{digest}.webp")),
             fit: BackgroundImageFit::Contain,
@@ -6645,6 +6669,7 @@ mod tests {
             blur_percent: 35,
         };
         state.appearance.sidebar_frosted_glass = false;
+        state.appearance.sidebar_frosted_glass_opacity_percent = 40;
         store.save(&state).unwrap();
         let loaded = store.load_or_default(2_000).unwrap().state;
         assert_eq!(
@@ -6652,12 +6677,15 @@ mod tests {
             state.appearance.background_image
         );
         assert!(!loaded.appearance.sidebar_frosted_glass);
+        assert_eq!(loaded.appearance.sidebar_frosted_glass_opacity_percent, 40);
 
-        // A veil or blur beyond the authored range comes back inside it, and an
-        // unfit stored name is dropped rather than pointed at a file.
+        // A veil, blur, or frosted opacity beyond the authored range comes back
+        // inside it, and an unfit stored name is dropped rather than pointed at
+        // a file.
         let mut over = state.clone();
         over.appearance.background_image.dim_percent = 400;
         over.appearance.background_image.blur_percent = 250;
+        over.appearance.sidebar_frosted_glass_opacity_percent = 150;
         over.normalize().unwrap();
         assert_eq!(
             over.appearance.background_image.dim_percent,
@@ -6666,6 +6694,17 @@ mod tests {
         assert_eq!(
             over.appearance.background_image.blur_percent,
             BACKGROUND_IMAGE_MAX_BLUR_PERCENT
+        );
+        assert_eq!(
+            over.appearance.sidebar_frosted_glass_opacity_percent,
+            SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT
+        );
+        let mut under = state.clone();
+        under.appearance.sidebar_frosted_glass_opacity_percent = 5;
+        under.normalize().unwrap();
+        assert_eq!(
+            under.appearance.sidebar_frosted_glass_opacity_percent,
+            SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT
         );
         let mut traversal = state.clone();
         traversal.appearance.background_image.file = Some("../../../etc/passwd.png".to_string());

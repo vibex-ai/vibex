@@ -7,7 +7,10 @@ use gpui_component::{
     IconName, Theme, ThemeMode as ComponentThemeMode,
     highlighter::{HighlightTheme, HighlightThemeStyle},
 };
-use vibex_desktop_model::{AppearanceUiState, ThemeMode, ThemeSelection};
+use vibex_desktop_model::{
+    AppearanceUiState, SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
+    SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT, ThemeMode, ThemeSelection,
+};
 use vibex_ui::{
     CODE_TYPOGRAPHY, GpuiThemeMode, INTERFACE_TYPOGRAPHY, RADII, SHADOWS_ENABLED, ThemeColorToken,
     ThemeDefinition, default_theme, semantic_token as catalog_token, theme_index,
@@ -1251,24 +1254,22 @@ pub fn inline_sidebar_surface(
         return semantic_color("sidebar", is_dark);
     }
     let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "sidebar");
-    let alpha = if has_wallpaper {
-        if appearance.high_contrast {
+    let percent = appearance.sidebar_frosted_glass_opacity_percent.clamp(
+        SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT,
+        SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
+    );
+    let base = f32::from(percent) / 100.0;
+    let alpha = if appearance.high_contrast {
+        let floor = if has_wallpaper {
             if is_dark { 0.78 } else { 0.74 }
         } else if is_dark {
-            0.50
+            0.88
         } else {
-            0.42
-        }
-    } else if appearance.high_contrast {
-        if is_dark { 0.88 } else { 0.90 }
-    } else if cfg!(target_os = "linux") {
-        // Slightly firmer tint on Linux so compositors without blur (such as
-        // GNOME Mutter or X11) stay softly translucent yet easily readable.
-        if is_dark { 0.72 } else { 0.78 }
-    } else if is_dark {
-        0.62
+            0.90
+        };
+        base.max(floor)
     } else {
-        0.68
+        base
     };
     authored.alpha(alpha)
 }
@@ -2070,17 +2071,29 @@ mod tests {
 
         let dark_os = inline_sidebar_surface(&appearance, false, true);
         let light_os = inline_sidebar_surface(&appearance, false, false);
-        assert!(dark_os.a > 0.5 && dark_os.a < 0.85);
-        assert!(light_os.a > 0.5 && light_os.a < 0.85);
+        assert!((dark_os.a - 0.65).abs() < 0.001);
+        assert!((light_os.a - 0.65).abs() < 0.001);
 
-        let dark_wp = inline_sidebar_surface(&appearance, true, true);
-        let light_wp = inline_sidebar_surface(&appearance, true, false);
-        assert!(dark_wp.a > 0.35 && dark_wp.a < dark_os.a);
-        assert!(light_wp.a > 0.35 && light_wp.a < light_os.a);
+        appearance.sidebar_frosted_glass_opacity_percent = 30;
+        let low_dark = inline_sidebar_surface(&appearance, false, true);
+        let low_wp = inline_sidebar_surface(&appearance, true, true);
+        assert!((low_dark.a - 0.30).abs() < 0.001);
+        assert!((low_wp.a - 0.30).abs() < 0.001);
 
+        appearance.sidebar_frosted_glass_opacity_percent = 90;
+        assert!((inline_sidebar_surface(&appearance, false, false).a - 0.90).abs() < 0.001);
+
+        // Out-of-range values clamp cleanly to the supported bounds.
+        appearance.sidebar_frosted_glass_opacity_percent = 5;
+        assert!((inline_sidebar_surface(&appearance, false, true).a - 0.20).abs() < 0.001);
+        appearance.sidebar_frosted_glass_opacity_percent = 120;
+        assert!((inline_sidebar_surface(&appearance, false, true).a - 0.95).abs() < 0.001);
+
+        appearance.sidebar_frosted_glass_opacity_percent = 40;
         appearance.high_contrast = true;
-        assert!(inline_sidebar_surface(&appearance, false, true).a > dark_os.a);
-        assert!(inline_sidebar_surface(&appearance, false, false).a > light_os.a);
+        assert!(inline_sidebar_surface(&appearance, false, true).a >= 0.88);
+        assert!(inline_sidebar_surface(&appearance, false, false).a >= 0.90);
+        assert!(inline_sidebar_surface(&appearance, true, true).a >= 0.78);
 
         appearance.sidebar_frosted_glass = false;
         assert!(!sidebar_window_blur_active(&appearance, false));
