@@ -5518,7 +5518,10 @@ fn mistral_vibe_overlay(
         serde_json::json!(mistral_vibe_api_style(model)),
     );
     provider_config.insert("backend".to_string(), serde_json::json!("generic"));
-    // Mistral Vibe's `ProviderConfig` owns `extra_headers`. Values are literal.
+    // Mistral Vibe's `ProviderConfig` owns `extra_headers` (literal values)
+    // and, from 3.2.x onward, `env_http_headers` (mapping header names onto
+    // environment variables resolved per session; ignored by older 2.9.x
+    // Pydantic models).
     let headers = literal_headers(&provider.headers);
     if !headers.is_empty() {
         provider_config.insert(
@@ -5527,6 +5530,18 @@ fn mistral_vibe_overlay(
                 headers
                     .into_iter()
                     .map(|(name, value)| (name, serde_json::json!(value)))
+                    .collect(),
+            ),
+        );
+    }
+    let dynamic = dynamic_headers(&provider.headers);
+    if !dynamic.is_empty() {
+        provider_config.insert(
+            "env_http_headers".to_string(),
+            serde_json::Value::Object(
+                dynamic
+                    .into_iter()
+                    .map(|(name, variable)| (name, serde_json::json!(variable.env_key())))
                     .collect(),
             ),
         );
@@ -7560,15 +7575,36 @@ mod tests {
     }
 
     #[test]
+    fn mistral_vibe_headers_project_literal_and_env_http_headers() {
+        let (mut provider, _, binding, _) = fixture(ConfigOverlayStrategy::MistralVibeToml);
+        provider.headers = vec![
+            literal_header("User-Agent", "vibex/1.0"),
+            dynamic_header("x-opencode-session"),
+        ];
+        let overlay = build_overlay(
+            &ConfigOverlayStrategy::MistralVibeToml,
+            &provider,
+            &binding,
+            provider.endpoints.first(),
+            binding.configured_models.first(),
+            Some("VIBEX_MISTRAL_VIBE_API_KEY"),
+        )
+        .unwrap();
+        let value: toml::Value = toml::from_str(&overlay.content).unwrap();
+        let first_provider = &value["providers"][0];
+        assert_eq!(
+            first_provider["extra_headers"]["User-Agent"].as_str(),
+            Some("vibex/1.0")
+        );
+        assert_eq!(
+            first_provider["env_http_headers"]["x-opencode-session"].as_str(),
+            Some("VIBEX_SESSION_ID")
+        );
+    }
+
+    #[test]
     fn literal_only_header_maps_are_reported_when_a_dynamic_row_is_dropped() {
-        for agent_id in [
-            "cline",
-            "dirac",
-            "factory-droid",
-            "kimi",
-            "mistral-vibe",
-            "qwen-code",
-        ] {
+        for agent_id in ["cline", "dirac", "factory-droid", "kimi", "qwen-code"] {
             let descriptor = provider_descriptor(agent_id);
             let (mut provider, runtime, binding) = typed_projection_fixture(&descriptor);
             provider.headers = vec![dynamic_header("x-opencode-session")];
@@ -11812,8 +11848,8 @@ mod tests {
         let runtime_request = |agent_id: &str, adapter_id: &str, adapter_version: &str| {
             let mut runtime_dependencies = BTreeMap::new();
             let agent_version = if agent_id == "codex" {
-                runtime_dependencies.insert("@openai/codex".to_string(), "0.178.0".to_string());
-                Some("0.178.0".to_string())
+                runtime_dependencies.insert("@openai/codex".to_string(), "0.180.0".to_string());
+                Some("0.180.0".to_string())
             } else {
                 None
             };
@@ -11851,7 +11887,7 @@ mod tests {
             .create_agent_runtime_profile(runtime_request("claude", "claude-agent-acp", "0.71.0"))
             .unwrap();
         let codex_runtime = service
-            .create_agent_runtime_profile(runtime_request("codex", "codex-acp", "2.16.1"))
+            .create_agent_runtime_profile(runtime_request("codex", "codex-acp", "2.18.0"))
             .unwrap();
         for (agent_id, runtime, descriptor_id, endpoint_id) in [
             (

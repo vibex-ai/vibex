@@ -5903,7 +5903,11 @@ impl AcpSessionAttachment {
     }
 
     fn merge_and_publish_usage(&self, mut decoded: DecodedAcpUsage, allow_recent: bool) -> bool {
-        normalize_decoded_usage_for_agent(&self.process().agent_id, &mut decoded.cumulative);
+        normalize_decoded_usage_for_observation(
+            &self.process().agent_id,
+            decoded.source,
+            &mut decoded.cumulative,
+        );
         let observed_at_ms = unix_timestamp_ms();
         let (changed, event) = {
             let Ok(mut state) = self.state.lock() else {
@@ -29875,7 +29879,7 @@ fn decode_usage_token_fields(
 }
 
 /// Normalizes adapter-reported token counters into Vibex's exclusive-input
-/// contract (`input_tokens` excludes `cached_read_tokens`).
+/// contract (`input_tokens` excludes cached read and cached write tokens).
 ///
 /// Adapters whose `inputTokens` already includes `cachedReadTokens` (such as
 /// `codex-acp` forwarding Codex's OpenAI `last_token_usage`) have
@@ -29892,10 +29896,51 @@ fn normalize_decoded_usage_for_agent(agent_id: &AgentId, tokens: &mut AgentUsage
     if !agent_usage_reporting_contract(agent_id).input_tokens_include_cached_read {
         return;
     }
-    let (Some(input), Some(cached_read)) = (tokens.input_tokens, tokens.cached_read_tokens) else {
+    normalize_cache_inclusive_input_tokens(tokens, false);
+}
+
+/// Normalizes decoded usage counters according to both the ACP wire surface and
+/// the Agent's reporting contract.
+///
+/// The ACP `1.26.0` Token Usage RFD (`sessionUpdate: "token_usage"` and
+/// `usage_update.cumulativeUsage`, implemented by `claude-agent-acp@0.120.1`,
+/// `codex-acp@2.18.0`, and `zcode-acp-server@0.120.0` via
+/// `@agentclientprotocol/sdk@2.16.0`) defines `inputTokens` as inclusive of
+/// BOTH `cachedReadTokens` and `cachedWriteTokens`
+/// (`totalTokens = inputTokens + outputTokens`), whereas Vibex's internal
+/// contract keeps `input_tokens` exclusive of cache tokens. Legacy V1
+/// `PromptResponse.usage` keeps its per-Agent contract.
+fn normalize_decoded_usage_for_observation(
+    agent_id: &AgentId,
+    source: AgentUsageObservationSource,
+    tokens: &mut AgentUsageTokenValues,
+) {
+    match source {
+        AgentUsageObservationSource::PromptResponse => {
+            normalize_decoded_usage_for_agent(agent_id, tokens);
+        }
+        AgentUsageObservationSource::RequestSample
+        | AgentUsageObservationSource::SessionUsageUpdate => {
+            normalize_cache_inclusive_input_tokens(tokens, true);
+        }
+    }
+}
+
+fn normalize_cache_inclusive_input_tokens(
+    tokens: &mut AgentUsageTokenValues,
+    include_cached_write: bool,
+) {
+    let Some(input) = tokens.input_tokens else {
         return;
     };
-    if cached_read == 0 || input < cached_read {
+    let cached_read = tokens.cached_read_tokens.unwrap_or(0);
+    let cached_write = if include_cached_write {
+        tokens.cached_write_tokens.unwrap_or(0)
+    } else {
+        0
+    };
+    let cached_to_subtract = cached_read.saturating_add(cached_write);
+    if cached_to_subtract == 0 || input < cached_to_subtract {
         return;
     }
     let already_exclusive = tokens.total_tokens.is_some_and(|total| {
@@ -29906,7 +29951,7 @@ fn normalize_decoded_usage_for_agent(agent_id: &AgentId, tokens: &mut AgentUsage
         exclusive_sum <= total
     });
     if !already_exclusive {
-        tokens.input_tokens = Some(input.saturating_sub(cached_read));
+        tokens.input_tokens = Some(input.saturating_sub(cached_to_subtract));
     }
 }
 
@@ -31552,14 +31597,14 @@ mod tests {
         assert_eq!(identity.event_enricher, AgentEventEnricherKind::Claude);
 
         let codex = test_acp_config("/managed/node", vec!["/managed/codex-acp.js".to_string()]);
-        persist_managed_runtime(&conn, "codex", "codex-acp", "2.16.1", &codex);
+        persist_managed_runtime(&conn, "codex", "codex-acp", "2.18.0", &codex);
         let identity = client
             .effective_adapter_identity(&AgentId::parse("codex").unwrap(), &codex)
             .unwrap();
-        assert_eq!(identity.adapter_version, "2.16.1");
+        assert_eq!(identity.adapter_version, "2.18.0");
         assert_eq!(
             identity.compatibility_identity,
-            "adapter=codex-acp@2.16.1;runtime=@openai/codex@0.178.0"
+            "adapter=codex-acp@2.18.0;runtime=@openai/codex@0.180.0"
         );
         assert!(identity.exact_descriptor);
         assert_eq!(identity.event_enricher, AgentEventEnricherKind::Codex);
@@ -31640,10 +31685,10 @@ mod tests {
         );
         let new = test_acp_config(
             "node",
-            vec!["/managed/opencode/2.6.5/opencode.js".to_string()],
+            vec!["/managed/opencode/2.6.7/opencode.js".to_string()],
         );
         let mut fingerprints = Vec::new();
-        for (config, version) in [(&old, "1.19.3"), (&new, "2.6.5")] {
+        for (config, version) in [(&old, "1.19.3"), (&new, "2.6.7")] {
             client
                 .config_service
                 .update_agent_config(vibex_core::AgentUpdateConfigRequest {
@@ -32742,6 +32787,82 @@ mod tests {
         normalize_decoded_usage_for_agent(&claude, &mut claude_exclusive);
         assert_eq!(claude_exclusive.input_tokens, Some(600));
         assert_eq!(claude_exclusive.cached_read_tokens, Some(1_400));
+
+        // ACP 1.26 `token_usage` and `usage_update.cumulativeUsage` (Claude
+        // 0.120.1, Codex 2.18.0, ZCode 0.120.0) count both `cachedReadTokens`
+        // and `cachedWriteTokens` inside `inputTokens`. Normalize them to
+        // Vibex's exclusive-input contract while keeping already-exclusive
+        // payloads untouched.
+        let mut claude_token_usage = decode_token_usage_update(&json!({
+            "sessionUpdate": "token_usage",
+            "model": "claude-sonnet-4-6",
+            "usage": {
+                "inputTokens": 2_250,
+                "outputTokens": 90,
+                "thoughtTokens": 30,
+                "cachedReadTokens": 1_400,
+                "cachedWriteTokens": 250,
+                "totalTokens": 2_340
+            }
+        }))
+        .usage
+        .unwrap();
+        normalize_decoded_usage_for_observation(
+            &claude,
+            claude_token_usage.source,
+            &mut claude_token_usage.cumulative,
+        );
+        assert_eq!(claude_token_usage.cumulative.input_tokens, Some(600));
+        assert_eq!(
+            claude_token_usage.cumulative.cached_read_tokens,
+            Some(1_400)
+        );
+        assert_eq!(claude_token_usage.cumulative.cached_write_tokens, Some(250));
+        assert_eq!(claude_token_usage.cumulative.total_tokens, Some(2_340));
+
+        let zcode = AgentId::parse("zcode").unwrap();
+        let mut zcode_cumulative = decode_context_window_usage(&json!({
+            "sessionUpdate": "usage_update",
+            "used": 12_000,
+            "size": 200_000,
+            "cumulativeUsage": {
+                "inputTokens": 10_000,
+                "outputTokens": 500,
+                "cachedReadTokens": 8_000,
+                "cachedWriteTokens": 1_200,
+                "totalTokens": 10_500
+            }
+        }))
+        .usage
+        .unwrap();
+        normalize_decoded_usage_for_observation(
+            &zcode,
+            zcode_cumulative.source,
+            &mut zcode_cumulative.cumulative,
+        );
+        assert_eq!(zcode_cumulative.cumulative.input_tokens, Some(800));
+        assert_eq!(zcode_cumulative.cumulative.cached_read_tokens, Some(8_000));
+        assert_eq!(zcode_cumulative.cumulative.cached_write_tokens, Some(1_200));
+
+        // Guard: an already-exclusive `token_usage` payload stays untouched.
+        let mut exclusive_token_usage = decode_token_usage_update(&json!({
+            "sessionUpdate": "token_usage",
+            "usage": {
+                "inputTokens": 600,
+                "outputTokens": 90,
+                "cachedReadTokens": 1_400,
+                "cachedWriteTokens": 250,
+                "totalTokens": 2_340
+            }
+        }))
+        .usage
+        .unwrap();
+        normalize_decoded_usage_for_observation(
+            &claude,
+            exclusive_token_usage.source,
+            &mut exclusive_token_usage.cumulative,
+        );
+        assert_eq!(exclusive_token_usage.cumulative.input_tokens, Some(600));
 
         // Multi-turn cumulative inclusive updates remain monotonic non-decreasing
         // after normalization (including 100% cache hit turns).
@@ -48793,7 +48914,7 @@ for line in sys.stdin:
             ]
         });
         let planner = crate::session_config::SessionConfigPlanner::new(
-            "adapter=claude-agent-acp@0.118.1",
+            "adapter=claude-agent-acp@0.120.1",
             1,
             BTreeMap::new(),
             BTreeMap::new(),
@@ -60789,8 +60910,8 @@ for line in sys.stdin:
             agent_id: process.agent_id.clone(),
             auth_source: process.auth_source.clone(),
             auth_source_revision: 0,
-            adapter_version: "0.118.1".to_string(),
-            compatibility_identity: "claude-agent-acp@0.118.1".to_string(),
+            adapter_version: "0.120.1".to_string(),
+            compatibility_identity: "claude-agent-acp@0.120.1".to_string(),
             event_enricher: AgentEventEnricherKind::Claude,
             workspace_root: workspace.path().to_path_buf(),
             fs_write_roots: Mutex::new(vec![workspace.path().to_path_buf()]),

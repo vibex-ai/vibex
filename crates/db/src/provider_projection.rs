@@ -2674,9 +2674,9 @@ fn legacy_runtime_identity(
             }
             ("codex", None) if looks_managed_adapter_command(command, args, "codex-acp") => (
                 "codex-acp",
-                Some("2.16.1".to_string()),
-                Some("0.178.0".to_string()),
-                BTreeMap::from([("@openai/codex".to_string(), "0.178.0".to_string())]),
+                Some("2.18.0".to_string()),
+                Some("0.180.0".to_string()),
+                BTreeMap::from([("@openai/codex".to_string(), "0.180.0".to_string())]),
                 AgentVersionSource::Managed,
             ),
             ("zcode", None) if looks_managed_adapter_command(command, args, "zcode-acp-server") => {
@@ -3677,10 +3677,10 @@ mod tests {
     #[test]
     fn pinned_catalog_commands_supply_exact_versions_only_for_full_command_matches() {
         for (agent_id, expected_version) in [
-            ("dirac", "0.4.1"),
-            ("factory-droid", "0.153.1"),
+            ("dirac", "0.6.9"),
+            ("factory-droid", "1.42.0"),
             ("pi", "0.0.36"),
-            ("qwen-code", "0.18.4"),
+            ("qwen-code", "0.32.0"),
         ] {
             let entry = acp_agent_catalog_entries()
                 .iter()

@@ -6802,7 +6802,7 @@ fn claude_acp_preset() -> AcpProviderCatalogPreset {
     let mut preset = acp_catalog_preset(
         "claude-agent-acp",
         "Claude Code (ACP)",
-        "Claude Code through the fixed @agentclientprotocol/claude-agent-acp@0.118.1 Adapter managed by the Compatibility Registry.",
+        "Claude Code through the fixed @agentclientprotocol/claude-agent-acp@0.120.1 Adapter managed by the Compatibility Registry.",
         "claude-agent-acp",
         &[],
         &["local", "acp", "claude"],
@@ -6811,7 +6811,7 @@ fn claude_acp_preset() -> AcpProviderCatalogPreset {
     // leave them enabled; gated modes (bypassPermissions, and `auto` when
     // `disableAutoMode` is set) are discovered live by the runtime option
     // catalog probe instead of being promised here. `auto` keeps the same id
-    // through 0.118.1, and the bridge still clamps it per-model.
+    // through 0.120.1, and the bridge still clamps it per-model.
     preset.default_config.modes = ["default", "acceptEdits", "plan", "auto"]
         .into_iter()
         .map(ToString::to_string)
@@ -6823,7 +6823,7 @@ fn codex_acp_preset() -> AcpProviderCatalogPreset {
     let mut preset = acp_catalog_preset(
         "codex-acp",
         "Codex (ACP)",
-        "Codex through the fixed @agentclientprotocol/codex-acp@2.16.1 Adapter managed by the Compatibility Registry.",
+        "Codex through the fixed @agentclientprotocol/codex-acp@2.18.0 Adapter managed by the Compatibility Registry.",
         "codex-acp",
         &[],
         &["local", "acp", "codex"],
@@ -6839,7 +6839,7 @@ fn zcode_acp_preset() -> AcpProviderCatalogPreset {
     acp_catalog_preset(
         "zcode-acp-server",
         "ZCode (ACP)",
-        "ZCode through the fixed zcode-acp-server@0.118.3 Adapter managed by the Compatibility Registry.",
+        "ZCode through the fixed zcode-acp-server@0.120.0 Adapter managed by the Compatibility Registry.",
         "zcode-acp-server",
         &[],
         &["local", "acp", "zcode"],
@@ -10924,7 +10924,7 @@ mod tests {
             );
             if agent_id == "glm-acp-agent" {
                 assert_eq!(config.command, "npx");
-                assert_eq!(config.args, ["-y", "glm-acp-agent@1.1.4"]);
+                assert_eq!(config.args, ["-y", "glm-acp-agent@1.21.1"]);
             }
         }
     }
@@ -11024,7 +11024,7 @@ mod tests {
     fn generic_acp_presets_preserve_commands_and_literal_environment() {
         let presets = bundled_acp_catalog_presets();
         for (preset_id, command, args) in [
-            ("glm-acp-agent", "npx", &["-y", "glm-acp-agent@1.1.4"][..]),
+            ("glm-acp-agent", "npx", &["-y", "glm-acp-agent@1.21.1"][..]),
             (
                 "gemini",
                 "npx",
@@ -11033,12 +11033,7 @@ mod tests {
             (
                 "qwen-code",
                 "npx",
-                &[
-                    "-y",
-                    "@qwen-code/qwen-code@0.18.4",
-                    "--acp",
-                    "--experimental-skills",
-                ][..],
+                &["-y", "@qwen-code/qwen-code@0.32.0", "--acp"][..],
             ),
             ("cursor", "cursor-agent", &["acp"][..]),
             ("kimi-cli", "kimi", &["acp"][..]),
@@ -15952,7 +15947,7 @@ Authorization = "Bearer should-not-be-stored"
         assert_eq!(launch_err.code, "user_cli_version_incompatible");
 
         // Once a usable managed copy is installed, resolution transparently degrades to ManagedCopy.
-        let managed_root = dir.path().join("managed/agents/kimi/2.10.1");
+        let managed_root = dir.path().join("managed/agents/kimi/2.11.0");
         std::fs::create_dir_all(&managed_root).unwrap();
         let managed_bin = managed_root.join("kimi");
         std::fs::write(&managed_bin, b"#!/bin/sh\n").unwrap();
@@ -15968,8 +15963,8 @@ Authorization = "Bearer should-not-be-stored"
                         managed: true,
                         status: vibex_core::AgentManagedInstallStatus::Installed,
                         distribution_kind: Some(vibex_core::AgentManagedDistributionKind::Npm),
-                        installed_version: Some("2.10.1".to_string()),
-                        available_version: Some("2.10.1".to_string()),
+                        installed_version: Some("2.11.0".to_string()),
+                        available_version: Some("2.11.0".to_string()),
                         last_error_code: None,
                         last_error_message: None,
                         updated_at_ms: Some(unix_timestamp_ms()),

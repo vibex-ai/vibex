@@ -236,120 +236,120 @@ pub(crate) fn append_known_terminal_auth_fallback(
     {
         return false;
     }
-    let (acp_tail, replacement_args, terminal_args, title, description): (
-        &[&str],
+    let (acp_tails, replacement_args, terminal_args, title, description): (
+        &[&[&str]],
         &[&str],
         Vec<String>,
         &str,
         &str,
     ) = match agent_id.as_str() {
         "auggie" => (
-            &["--acp"],
+            &[&["--acp"]],
             &["login"],
             Vec::new(),
             "Sign in to Augment CLI",
             "Open the Augment CLI login flow in a terminal.",
         ),
         "kiro" => (
-            &["acp"],
+            &[&["acp"]],
             &["login"],
             Vec::new(),
             "Sign in to Kiro CLI",
             "Open the Kiro CLI login flow in a terminal.",
         ),
         "poolside" => (
-            &["acp"],
+            &[&["acp"]],
             &["login"],
             Vec::new(),
             "Sign in to Poolside CLI",
             "Open the Poolside CLI login flow in a terminal.",
         ),
         "trae" => (
-            &["acp", "serve"],
+            &[&["acp", "serve"]],
             &["login", "--personal"],
             Vec::new(),
             "Sign in to TRAE CLI",
             "Open the TRAE CLI personal login flow in a terminal.",
         ),
         "cortex-code" => (
-            &["acp", "serve"],
+            &[&["acp", "serve"]],
             &["login"],
             Vec::new(),
             "Sign in to Cortex Code",
             "Open the Snowflake Cortex Code login flow in a terminal.",
         ),
         "gitlab-duo" => (
-            &["acp"],
+            &[&["acp"]],
             &["auth", "login"],
             Vec::new(),
             "Sign in to GitLab Duo",
             "Open the GitLab Duo authentication flow in a terminal.",
         ),
         "blackbox" => (
-            &["--experimental-acp"],
+            &[&["--experimental-acp"]],
             &["configure"],
             Vec::new(),
             "Configure Blackbox AI CLI",
             "Open the Blackbox CLI setup and login flow in a terminal.",
         ),
         "bob" => (
-            &["acp"],
+            &[&["acp"]],
             &["login"],
             Vec::new(),
             "Sign in to IBM Bob",
             "Open the IBM Bob login flow in a terminal.",
         ),
         "junie" => (
-            &["--acp", "true"],
+            &[&["--acp=true"], &["--acp", "true"]],
             &["login"],
             Vec::new(),
             "Sign in to Junie",
             "Open the JetBrains Junie login flow in a terminal.",
         ),
         "goose" => (
-            &["acp"],
+            &[&["acp"]],
             &["configure"],
             Vec::new(),
             "Configure goose",
             "Open the goose provider configuration flow in a terminal.",
         ),
         "jcode" => (
-            &["acp"],
+            &[&["acp"]],
             &["login"],
             Vec::new(),
             "Sign in to Jcode",
             "Open the Jcode login flow in a terminal.",
         ),
         "kilo" => (
-            &["acp"],
+            &[&["acp"]],
             &["auth", "login"],
             Vec::new(),
             "Sign in to Kilo",
             "Open the Kilo CLI login flow in a terminal.",
         ),
         "omp" => (
-            &["acp"],
+            &[&["acp"]],
             &["login"],
             Vec::new(),
             "Sign in to OMP",
             "Open the OMP login flow in a terminal.",
         ),
         "qoder" | "qoder-cn" => (
-            &["--acp"],
+            &[&["--acp"]],
             &["login"],
             Vec::new(),
             "Sign in to Qoder CLI",
             "Open the Qoder CLI login flow in a terminal.",
         ),
         "command-code" => (
-            &["acp"],
+            &[&["acp"]],
             &["login"],
             Vec::new(),
             "Sign in to Command Code",
             "Open the Command Code login flow in a terminal.",
         ),
         "openclaw" => (
-            &["acp"],
+            &[&["acp"]],
             &["login"],
             Vec::new(),
             "Sign in to OpenClaw",
@@ -365,17 +365,18 @@ pub(crate) fn append_known_terminal_auth_fallback(
         _ => return false,
     };
     let mut login_args = base_args.to_vec();
-    if !acp_tail.is_empty() {
-        let Some(prefix_len) = login_args.len().checked_sub(acp_tail.len()) else {
+    if !acp_tails.is_empty() {
+        let matched_prefix_len = acp_tails.iter().find_map(|acp_tail| {
+            let prefix_len = login_args.len().checked_sub(acp_tail.len())?;
+            let matches_tail = login_args[prefix_len..]
+                .iter()
+                .zip(acp_tail.iter())
+                .all(|(actual, expected)| actual == expected);
+            matches_tail.then_some(prefix_len)
+        });
+        let Some(prefix_len) = matched_prefix_len else {
             return false;
         };
-        let matches_tail = login_args[prefix_len..]
-            .iter()
-            .zip(acp_tail.iter())
-            .all(|(actual, expected)| actual == expected);
-        if !matches_tail {
-            return false;
-        }
         login_args.truncate(prefix_len);
         login_args.extend(replacement_args.iter().map(|arg| (*arg).to_string()));
     }
@@ -1041,5 +1042,40 @@ mod tests {
         assert_eq!(spec.command, "/managed/antigravity");
         assert_eq!(spec.args, vec!["acp".to_string(), "--login".to_string()]);
         assert_eq!(spec.cwd.as_deref(), Some("/workspace"));
+    }
+
+    #[test]
+    fn junie_synthetic_terminal_login_accepts_both_acp_flag_spellings() {
+        let junie = AgentId::parse("junie").unwrap();
+        for base_args in [
+            vec!["--acp=true".to_string()],
+            vec!["--acp".to_string(), "true".to_string()],
+        ] {
+            let mut parsed = parse_initialize_auth_catalog(
+                junie.clone(),
+                &json!({
+                    "protocolVersion": 1,
+                    "authMethods": []
+                }),
+                "/managed/junie",
+                &base_args,
+                &[],
+                Some("/workspace".to_string()),
+            );
+            assert!(append_known_terminal_auth_fallback(
+                &mut parsed,
+                &junie,
+                "/managed/junie",
+                &base_args,
+                &[],
+                Some("/workspace".to_string()),
+            ));
+            let spec = parsed
+                .terminal_methods
+                .get(KNOWN_TERMINAL_LOGIN_METHOD_ID)
+                .expect("junie synthetic login method must be synthesized");
+            assert_eq!(spec.command, "/managed/junie");
+            assert_eq!(spec.args, vec!["login".to_string()]);
+        }
     }
 }

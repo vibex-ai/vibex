@@ -1103,7 +1103,7 @@ pub fn builtin_agent_user_acp_command_candidates(
         "harn" => vec![cmd("harn", &["serve", "acp"])],
         "hermes" => vec![cmd("hermes", &["acp"])],
         "jcode" => vec![cmd("jcode", &["--no-update", "--no-serverless", "acp"])],
-        "junie" => vec![cmd("junie", &["--acp", "true"])],
+        "junie" => vec![cmd("junie", &["--acp=true"])],
         "kilo" => vec![cmd("kilo", &["acp"])],
         "kimchi" => vec![cmd("kimchi", &["--mode", "acp"])],
         "kimi" => vec![cmd("kimi", &["acp"])],
@@ -1121,7 +1121,7 @@ pub fn builtin_agent_user_acp_command_candidates(
         "poolside" => vec![cmd("pool", &["acp"])],
         "qoder" => vec![cmd("qodercli", &["--acp"]), cmd("qoder", &["--acp"])],
         "qoder-cn" => vec![cmd("qoderclicn", &["--acp"]), cmd("qodercn", &["--acp"])],
-        "qwen-code" => vec![cmd("qwen", &["--acp", "--experimental-skills"])],
+        "qwen-code" => vec![cmd("qwen", &["--acp"])],
         "sigit" => vec![cmd("sigit", &[])],
         "stakpak" => vec![cmd("stakpak", &["acp"])],
         "trae" => vec![
@@ -1445,7 +1445,7 @@ mod tests {
     fn generic_acp_agents_preserve_pinned_commands_and_environment() {
         let definitions = builtin_agent_definitions();
         for (agent_id, command, args) in [
-            ("glm-acp-agent", "npx", &["-y", "glm-acp-agent@1.1.4"][..]),
+            ("glm-acp-agent", "npx", &["-y", "glm-acp-agent@1.21.1"][..]),
             ("cursor", "cursor-agent", &["acp"][..]),
         ] {
             let definition = definitions
@@ -1544,14 +1544,14 @@ mod tests {
 
         assert_eq!(
             installed(AgentManagedDistributionKind::Npm, "0.4.32").rollback_version(&agent),
-            Some("0.4.44")
+            Some("0.4.45")
         );
         assert_eq!(
             installed(AgentManagedDistributionKind::Uvx, "0.4.32").rollback_version(&agent),
-            Some("0.4.44")
+            Some("0.4.45")
         );
         assert_eq!(
-            installed(AgentManagedDistributionKind::Npm, "0.4.44").rollback_version(&agent),
+            installed(AgentManagedDistributionKind::Npm, "0.4.45").rollback_version(&agent),
             None,
             "reinstalling the pinned version is not a rollback"
         );

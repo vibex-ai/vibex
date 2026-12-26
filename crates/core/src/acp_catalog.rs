@@ -76,12 +76,15 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "Google Antigravity",
         "Google's AI coding agent connected through its first-party ACP server",
         // 1.5.0+ moved the ACP server into the unified Antigravity CLI
-        // (`antigravity acp` / `agy acp`), and the ACP Registry 1.5.32 archive
-        // now ships the unified `antigravity` binary instead of the standalone
-        // `agy_acp_server.par`. Keeping the compatibility floor at 1.0.0 lets
-        // existing 1.0.0–1.5.2 `agy_acp_server` installs continue projecting
-        // without version-mismatch errors.
-        "1.5.32",
+        // (`antigravity acp` / `agy acp`), and the ACP Registry 1.5.32+ archive
+        // ships the unified `antigravity` binary instead of the standalone
+        // `agy_acp_server.par`. 1.6.2 keeps the same unified CLI binary,
+        // `--dangerously-skip-permissions` YOLO flag, and `oauth-personal` /
+        // `gemini-api-key` auth surface, adds `additionalDirectories`/`fork`
+        // session capabilities, and passes `--process-per-session` from the
+        // Registry manifest. Keeping the catalog user command on `agy acp` and
+        // the compatibility floor at 1.0.0 preserves older 1.0.0–1.5.x installs.
+        "1.6.2",
         "https://antigravity.google/docs/ide/extensions",
         &["agy", "acp"],
     )
@@ -90,7 +93,7 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "amp-acp",
         "Amp",
         "ACP wrapper for Amp - the frontier coding agent",
-        "0.7.0",
+        "0.14.0",
         "https://github.com/tao12345666333/amp-acp",
         &["amp-acp"],
     ),
@@ -98,9 +101,9 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "auggie",
         "Augment CLI",
         "Augment Code's powerful software agent, backed by industry-leading context engine",
-        "0.30.0",
+        "1.3.1",
         "https://www.augmentcode.com/",
-        &["npx", "-y", "@augmentcode/auggie@0.30.0", "--acp"],
+        &["npx", "-y", "@augmentcode/auggie@1.3.1", "--acp"],
     )
     .with_env(&[("AUGMENT_DISABLE_AUTO_UPDATE", "1")]),
     AcpAgentCatalogEntry::new(
@@ -162,14 +165,16 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // same ACP handshake and the
         // `CODEBUDDY_BASE_URL`/`CODEBUDDY_API_KEY`/`CODEBUDDY_MODEL`
         // projection; its new session branches, Agent Home attachments and
-        // branded env prefix are CLI-side surfaces. 2.191.3 stays additive on
-        // the same ACP and projection contract.
-        "2.191.3",
+        // branded env prefix are CLI-side surfaces. 2.191.3–2.192.0 stay
+        // additive on the same ACP (`@agentclientprotocol/sdk@2.13.2`),
+        // `session/steer`, and projection contract (2.192.0 adds default
+        // `.agents/skills` discovery and configurable fork subagent budgets).
+        "2.192.0",
         "https://www.codebuddy.cn/cli/",
         &[
             "npx",
             "-y",
-            "@tencent-ai/codebuddy-code@2.191.3",
+            "@tencent-ai/codebuddy-code@2.192.0",
             "--acp",
         ],
     )
@@ -178,30 +183,32 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "codewhale",
         "CodeWhale",
         "Terminal coding agent for DeepSeek V4 and open models",
-        "0.8.55",
+        "0.10.5",
         "https://codewhale.net/",
         &["codewhale", "serve", "--acp"],
-    ),
+    )
+    .with_compatible_version("0.8.55"),
     AcpAgentCatalogEntry::new(
         "crow-cli",
         "crow-cli",
         "Minimal ACP Native Coding Agent",
-        "0.1.23",
+        "0.1.56",
         "https://crow-ai.dev/",
         &["crow-cli", "acp"],
-    ),
+    )
+    .with_compatible_version("0.1.23"),
     AcpAgentCatalogEntry::new(
         "cursor",
         "Cursor",
         "Cursor's coding agent",
-        // The Registry's `2026.12.15` build resolves to `2026.12.15-99da7c2`;
+        // The Registry's `2026.12.23` build resolves to `2026.12.23-045d656`;
         // its `cursor/*` extension methods (including blocking
         // `cursor/ask_question` and `cursor/create_plan`) and `cursor-agent acp`
         // entry point are unchanged. The catalog records the Registry's base
         // version, and the installer compares release builds by their core
         // triple so the `-<commit>` suffix can neither sort a build below its
         // own base nor hide an update.
-        "2026.12.15",
+        "2026.12.23",
         "https://docs.cursor.com/en/cli/overview",
         &["cursor-agent", "acp"],
     ),
@@ -209,9 +216,12 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "deepagents",
         "DeepAgents",
         "Batteries-included AI coding and general purpose agent powered by LangChain.",
-        "0.1.15",
+        // The ACP Registry still serves 0.1.7; managed installs resolve
+        // `deepagents-acp` directly from npm (0.1.48 bundles `deepagents@1.18.0`
+        // and `@agentclientprotocol/sdk@^1.3.0`).
+        "0.1.48",
         "https://docs.langchain.com/oss/javascript/deepagents/overview",
-        &["npx", "-y", "deepagents-acp@0.1.15"],
+        &["npx", "-y", "deepagents-acp@0.1.48"],
     ),
     AcpAgentCatalogEntry::new(
         "deepseek-harness",
@@ -263,19 +273,22 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // same `vendor/runtime.json` and `cordis.patch.yml` home patch), fixes
         // picked reasoning effort propagation and default provider route auth
         // gating, and keeps `engines.dsh >= 0.1.7-rc.2` and `engines.node >= 22.15`.
-        "0.4.44",
+        // 0.4.45 bumps the bundled Harness runtime to `0.3.0-rc.4`, fixes `Auto`
+        // permission mode handling, and exits cleanly when the ACP client
+        // disconnects from stdio.
+        "0.4.45",
         "https://github.com/openma-ai/deepseek-harness-acp",
         &[
             "npx",
             "-y",
-            "@openma/deepseek-harness-acp@0.4.44",
+            "@openma/deepseek-harness-acp@0.4.45",
         ],
     )
     // 0.4.33 qualifies every ACP model option id as `route::model`; Vibex keeps
     // the bare id on the wire and reads the qualified spelling back as an alias
     // so 0.4.32 keeps working. The projection floor therefore stays on 0.4.32
     // even though the pin moved past it; that qualification is byte-identical
-    // through 0.4.44, so the floor still describes a release the alias covers.
+    // through 0.4.45, so the floor still describes a release the alias covers.
     .with_compatible_version("0.4.32"),
     AcpAgentCatalogEntry::new(
         "devin",
@@ -289,33 +302,35 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "dimcode",
         "DimCode",
         "A coding agent that puts leading models at your command.",
-        "0.2.7",
+        "0.5.50",
         "https://dimcode.dev/docs/acp.html",
-        &["npx", "-y", "dimcode@0.2.7", "acp"],
+        &["npx", "-y", "dimcode@0.5.50", "acp"],
     ),
     AcpAgentCatalogEntry::new(
         "dirac",
         "Dirac",
         "Reduces API costs by more than 50%, produces better and faster work. Uses Hash anchored parallel edits, AST manipulation and a whole lot of neat optimizations. Fully Open Source.",
-        "0.4.1",
+        "0.6.9",
         "https://dirac.run",
-        &["npx", "-y", "dirac-cli@0.4.1", "--acp"],
-    ),
+        &["npx", "-y", "dirac-cli@0.6.9", "--acp"],
+    )
+    .with_compatible_version("0.4.1"),
     AcpAgentCatalogEntry::new(
         "factory-droid",
         "Factory Droid",
         "Factory Droid - AI coding agent powered by Factory AI",
-        "0.153.1",
+        "1.42.0",
         "https://factory.ai/product/cli",
         &[
             "npx",
             "-y",
-            "droid@0.153.1",
+            "droid@1.42.0",
             "exec",
             "--output-format",
             "acp-daemon",
         ],
     )
+    .with_compatible_version("0.153.1")
     .with_env(&[
         ("DROID_DISABLE_AUTO_UPDATE", "true"),
         ("FACTORY_DROID_AUTO_UPDATE_ENABLED", "false"),
@@ -350,18 +365,24 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "glm-acp-agent",
         "GLM Agent",
         "ACP agent powered by Zhipu AI's GLM Coding Plan models (glm-5.1, glm-5-turbo, glm-4.7, glm-4.5-air). Supports streaming, tool calls, mid-session model switching, image input via Z.AI Coding Plan Vision MCP, and session load/fork/resume with on-disk persistence.",
-        "1.1.4",
-        "https://github.com/stefandevo/glm-acp-agent",
-        &["npx", "-y", "glm-acp-agent@1.1.4"],
-    ),
+        // 1.21.1 keeps the same `ACP_GLM_BASE_URL`/`Z_AI_API_KEY`/`ACP_GLM_MODEL`
+        // projection contract, adds ACP plan updates for `todowrite` and opt-in
+        // `ACP_GLM_REPORT_COST`, and declares `engines.node: ^20.19.0 || ^22.13.0 || >=24`
+        // (tracked by `GLM_MINIMUM_NODE_VERSION` in `agent_install.rs`).
+        "1.21.1",
+        "https://github.com/natchster/glm-acp-agent",
+        &["npx", "-y", "glm-acp-agent@1.21.1"],
+    )
+    .with_compatible_version("1.1.4"),
     AcpAgentCatalogEntry::new(
         "goose",
         "goose",
         "A local, extensible, open source AI agent that automates engineering tasks",
-        "1.33.1",
+        "1.64.0",
         "https://block.github.io/goose/",
         &["goose", "acp"],
-    ),
+    )
+    .with_compatible_version("1.33.1"),
     AcpAgentCatalogEntry::new(
         "grok",
         "Grok Build",
@@ -370,12 +391,12 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // version, auth methods, session capabilities, model state and
         // `reasoningEfforts`, and the `_x.ai/ask_user_question` and
         // `_x.ai/exit_plan_mode` requests the runtime answers. 1.0.78 only adds
-        // `promptCapabilities.image`. 1.0.93 is the release the Registry
-        // publishes for the same `grok --no-auto-update agent stdio` launch
-        // shape; its native binary still documents the root-level
-        // `--no-auto-update` flag and both blocking `_x.ai` requests, so the
-        // dialect and the floor are unchanged through 1.0.117.
-        "1.0.117",
+        // `promptCapabilities.image`. 1.0.93–1.0.120 keep the same
+        // `grok --no-auto-update agent stdio` launch shape and both blocking
+        // `_x.ai` requests; 1.0.120 switched the ACP Registry distribution to
+        // `npx @xai-official/grok@1.0.120`, whose local postinstall extracts
+        // `bin/grok-native` inside the managed staging directory.
+        "1.0.120",
         "https://docs.x.ai/build/overview",
         // xAI's guidance for ACP and headless use is to skip background update
         // checks, because a self-update can swap the binary a live session is
@@ -390,12 +411,12 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "hermes",
         "Hermes",
         "Nous Research self-improving AI agent",
-        // PyPI stops at 0.19.0; upstream ships 0.22.x only as GitHub source
-        // tags with no wheel or sdist, so the uvx channel cannot reach it. The
-        // pin is explicit rather than a "latest" lookup that would keep
-        // returning 0.19.0, and the managed install uses the same constant.
-        // Moving to 0.22 needs a VCS/installer distribution (and a re-check of
-        // its canonical session-MCP reattachment rule).
+        // PyPI stops at 0.19.0; upstream ships 0.22.x–1.1.x only as GitHub
+        // releases/tags with no wheel or sdist on PyPI, so the uvx channel
+        // cannot reach it. The pin is explicit rather than a "latest" lookup
+        // that would keep returning 0.19.0, and the managed install uses the
+        // same constant. Moving past 0.19.0 needs a VCS/installer distribution
+        // (and a re-check of its canonical session-MCP reattachment rule).
         "0.19.0",
         "https://hermes-agent.nousresearch.com/docs/user-guide/features/acp",
         &["hermes", "acp"],
@@ -418,18 +439,19 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "junie",
         "Junie",
         "AI Coding Agent by JetBrains",
-        "1468.30.0",
+        "4327.12.0",
         "https://junie.jetbrains.com/docs/junie-cli-acp.html",
-        &["junie", "--acp", "true"],
+        &["junie", "--acp=true"],
     ),
     AcpAgentCatalogEntry::new(
         "kilo",
         "Kilo",
         "The open source coding agent",
-        "7.2.40",
+        "7.8.32",
         "https://kilo.ai/docs/code-with-ai/platforms/cli",
         &["kilo", "acp"],
-    ),
+    )
+    .with_compatible_version("7.2.40"),
     AcpAgentCatalogEntry::new(
         "kiro",
         "Kiro CLI",
@@ -473,11 +495,11 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // change and the removed experimental subagent `fork` parameter are
         // CLI-side. The floor is 2.2.0, the release the trust variable first
         // verified at, which still excludes the archived CLI.
-        // 2.10.1 keeps the same `KIMI_CODE_HOME`, `KIMI_CODE_TRUST_WORKSPACE`,
-        // `config.toml` provider/model tables, and `model`/`mode`/`thinking`
-        // config options while raising `engines.node` to `>=24.15.0` (tracked
-        // by `KIMI_MINIMUM_NODE_VERSION` in `agent_install.rs`).
-        "2.10.1",
+        // 2.10.1–2.11.0 keep the same `KIMI_CODE_HOME`,
+        // `KIMI_CODE_TRUST_WORKSPACE`, `config.toml` provider/model tables, and
+        // `model`/`mode`/`thinking` config options with `engines.node >= 24.15.0`
+        // (tracked by `KIMI_MINIMUM_NODE_VERSION` in `agent_install.rs`).
+        "2.11.0",
         "https://github.com/MoonshotAI/kimi-code",
         &["kimi", "acp"],
     )
@@ -487,6 +509,10 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "minion-code",
         "Minion Code",
         "An enhanced AI code assistant built on the Minion framework with rich development tools",
+        // Keep 0.1.44 (the ACP Registry release): PyPI 0.1.45 declares
+        // `agent-client-protocol>=0.12.1`, which resolves only to 1.0.0+ where
+        // `acp.helpers` was removed, breaking `minion_code/acp_server/agent.py`
+        // at import time.
         "0.1.44",
         "https://github.com/femto/minion-code",
         &[
@@ -501,26 +527,31 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "mistral-vibe",
         "Mistral Vibe",
         "Mistral's open-source coding assistant",
-        "2.9.3",
+        // 3.2.8 keeps the `vibe-acp` Registry binary and `config.toml`
+        // `ProviderConfig` / `ModelConfig` contract while adding
+        // `env_http_headers` for dynamic per-session request headers.
+        "3.2.8",
         "https://github.com/mistralai/mistral-vibe",
         &["vibe-acp"],
-    ),
+    )
+    .with_compatible_version("2.9.3"),
     AcpAgentCatalogEntry::new(
         "nova",
         "Nova",
         "Nova by Compass AI - a fully-fledged software engineer at your command",
-        "1.1.18",
+        "1.1.71",
         "https://www.compassap.ai/portfolio/nova.html",
-        &["npx", "-y", "@compass-ai/nova@1.1.18", "acp"],
+        &["npx", "-y", "@compass-ai/nova@1.1.71", "acp"],
     ),
     AcpAgentCatalogEntry::new(
         "poolside",
         "Poolside",
         "Poolside's coding agent",
-        "1.0.0",
+        "1.0.16",
         "https://docs.poolside.ai/cli/pool",
         &["pool", "acp"],
-    ),
+    )
+    .with_compatible_version("1.0.0"),
     AcpAgentCatalogEntry::new(
         "pi",
         "Pi",
@@ -543,32 +574,31 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "qoder",
         "Qoder CLI",
         "AI coding assistant with agentic capabilities",
-        "1.0.24",
+        "1.2.6",
         "https://qoder.com",
-        &["npx", "-y", "@qoder-ai/qodercli@1.0.24", "--acp"],
+        &["npx", "-y", "@qoder-ai/qodercli@1.2.6", "--acp"],
     ),
     AcpAgentCatalogEntry::new(
         "qwen-code",
         "Qwen Code",
         "Alibaba's Qwen coding assistant",
-        "0.18.4",
+        // 0.32.0 enables skills by default and deprecates `--experimental-skills`
+        // (matching the ACP Registry `args: ["--acp"]`), while keeping the same
+        // `settings.json` `modelProviders` / `customHeaders` projection contract.
+        "0.32.0",
         "https://qwenlm.github.io/qwen-code-docs/en/users/overview",
-        &[
-            "npx",
-            "-y",
-            "@qwen-code/qwen-code@0.18.4",
-            "--acp",
-            "--experimental-skills",
-        ],
-    ),
+        &["npx", "-y", "@qwen-code/qwen-code@0.32.0", "--acp"],
+    )
+    .with_compatible_version("0.18.4"),
     AcpAgentCatalogEntry::new(
         "stakpak",
         "Stakpak",
         "Open-source DevOps agent in Rust with enterprise-grade security",
-        "0.3.80",
+        "0.3.88",
         "https://stakpak.dev/",
         &["stakpak", "acp"],
-    ),
+    )
+    .with_compatible_version("0.3.80"),
     AcpAgentCatalogEntry::new(
         "vtcode",
         "VT Code",
@@ -582,7 +612,7 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "autohand",
         "Autohand Code",
         "Autohand Code CLI with native ACP support",
-        "0.9.15",
+        "0.9.16",
         "https://github.com/autohandai/code-cli/blob/main/docs/guides/ACP.md",
         &["autohand", "--acp"],
     ),
@@ -590,9 +620,9 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "bob",
         "IBM Bob",
         "IBM Bob AI-powered development partner connected through ACP",
-        "2.1.0",
+        "2.2.0",
         "https://bob.ibm.com/docs/shell/getting-started/install-and-setup",
-        &["npx", "-y", "@ibm/bob@2.1.0", "acp"],
+        &["npx", "-y", "@ibm/bob@2.2.0", "acp"],
     ),
     AcpAgentCatalogEntry::new(
         "cortex-code",
@@ -614,16 +644,17 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "fast-agent",
         "fast-agent",
         "Code and build agents with comprehensive multi-provider support",
-        "0.10.86",
+        "0.11.6",
         "https://fast-agent.ai/acp/",
         &[
             "uvx",
             "--from",
-            "fast-agent-acp==0.10.86",
+            "fast-agent-acp==0.11.6",
             "fast-agent-acp",
             "-x",
         ],
     )
+    .with_compatible_version("0.10.86")
     .with_env(&[("FAST_AGENT_MODEL", "codexplan")]),
     AcpAgentCatalogEntry::new(
         "gitlab-duo",
@@ -637,7 +668,7 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "harn",
         "Harn",
         "Runs .harn agent pipelines as a native ACP coding agent over stdio",
-        "0.10.204",
+        "0.10.205",
         "https://harnlang.com",
         &["harn", "serve", "acp"],
     ),
@@ -645,26 +676,28 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "kimchi",
         "Kimchi",
         "Coding agent powered by multi-model orchestration",
-        "1.68.0",
+        "1.70.1",
         "https://kimchi.dev",
         &["kimchi", "--mode", "acp"],
-    ),
+    )
+    .with_compatible_version("1.68.0"),
     AcpAgentCatalogEntry::new(
         "minimax-code",
         "MiniMax Code",
         "MiniMax AI coding agent with native Agent Client Protocol support",
-        "0.8.9",
+        "0.9.2",
         "https://agent.minimax.io",
-        &["npx", "-y", "@minimax-ai/code-acp@0.8.9", "acp"],
+        &["npx", "-y", "@minimax-ai/code-acp@0.9.2", "acp"],
     ),
     AcpAgentCatalogEntry::new(
         "muse-code",
         "Muse Code",
         "Meta's coding agent built for Muse Spark with ACP support",
-        "1.5.1",
+        "1.5.5",
         "https://dev.meta.ai/docs/muse-code",
         &["muse", "acp"],
     )
+    .with_compatible_version("1.5.1")
     .with_env(&[("MUSE_EXPERIMENTAL_ACP", "on")]),
     AcpAgentCatalogEntry::new(
         "sigit",
@@ -678,26 +711,28 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "trae",
         "TRAE CLI",
         "ByteDance TRAE CLI coding agent connected through ACP",
-        "0.225.0",
+        "0.226.0",
         "https://docs.trae.cn/cli_agent-client-protocol",
         &["traecli", "acp", "serve"],
-    ),
+    )
+    .with_compatible_version("0.225.0"),
     AcpAgentCatalogEntry::new(
         "qoder-cn",
         "Qoder CN",
         "Alibaba Qoder CLI China edition connected through ACP",
-        "1.2.1",
+        "1.2.6",
         "https://docs.qoder.cn/cli/installation",
-        &["npx", "-y", "@qodercn-ai/qoderclicn@1.2.1", "--acp"],
+        &["npx", "-y", "@qodercn-ai/qoderclicn@1.2.6", "--acp"],
     ),
     AcpAgentCatalogEntry::new(
         "omp",
         "OMP",
         "Oh My Pi terminal coding agent with native ACP support",
-        "19.8.4",
+        "19.8.14",
         "https://omp.sh",
         &["omp", "acp"],
-    ),
+    )
+    .with_compatible_version("19.8.4"),
     AcpAgentCatalogEntry::new(
         "openhands",
         "OpenHands",
@@ -710,10 +745,11 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "cagent",
         "Docker Agent",
         "Docker's YAML-driven multi-agent runtime connected through ACP",
-        "1.172.0",
+        "1.174.0",
         "https://docs.docker.com/ai/docker-agent/features/acp/",
         &["docker-agent", "serve", "acp"],
-    ),
+    )
+    .with_compatible_version("1.172.0"),
     AcpAgentCatalogEntry::new(
         "blackbox",
         "Blackbox AI",
@@ -726,18 +762,20 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "openclaw",
         "OpenClaw",
         "OpenClaw gateway bridge agent connected through ACP",
-        "2026.12.16",
+        "2026.12.21",
         "https://docs.openclaw.ai/cli/acp",
         &["openclaw", "acp"],
-    ),
+    )
+    .with_compatible_version("2026.12.16"),
     AcpAgentCatalogEntry::new(
         "command-code",
         "Command Code",
         "Command Code CLI coding agent with native ACP support",
-        "1.100.1",
+        "1.100.3",
         "https://commandcode.ai/docs/acp",
-        &["npx", "-y", "command-code@1.100.1", "acp"],
-    ),
+        &["npx", "-y", "command-code@1.100.3", "acp"],
+    )
+    .with_compatible_version("1.100.1"),
     AcpAgentCatalogEntry::new(
         "autodev",
         "AutoDev",
@@ -972,7 +1010,7 @@ mod tests {
             .iter()
             .find(|entry| entry.id == "antigravity")
             .unwrap();
-        assert_eq!(antigravity.version, "1.5.32");
+        assert_eq!(antigravity.version, "1.6.2");
         assert_eq!(antigravity.command, &["agy", "acp"]);
         assert_eq!(antigravity.compatible_version, Some("1.0.0"));
         assert_eq!(
@@ -991,11 +1029,11 @@ mod tests {
             .iter()
             .find(|entry| entry.id == "deepseek-harness")
             .unwrap();
-        assert_eq!(deepseek.version, "0.4.44");
+        assert_eq!(deepseek.version, "0.4.45");
         assert_eq!(deepseek.compatible_version, Some("0.4.32"));
         assert_eq!(
             deepseek.command,
-            &["npx", "-y", "@openma/deepseek-harness-acp@0.4.44"]
+            &["npx", "-y", "@openma/deepseek-harness-acp@0.4.45"]
         );
         assert!(entries.iter().any(|entry| entry.id == "gitlab-duo"));
         assert!(entries.iter().any(|entry| entry.id == "jcode"));
@@ -1019,7 +1057,7 @@ mod tests {
         );
         assert_eq!(
             acp_agent_verified_version("deepseek-harness"),
-            Some("0.4.44")
+            Some("0.4.45")
         );
         assert_eq!(acp_agent_verified_version("gemini"), Some("0.74.1"));
         assert_eq!(acp_agent_verified_version("devin"), None);
@@ -1038,16 +1076,35 @@ mod tests {
     #[test]
     fn moved_pins_keep_their_compatibility_floor() {
         for (agent_id, pin, floor) in [
-            ("antigravity", "1.5.32", "1.0.0"),
+            ("antigravity", "1.6.2", "1.0.0"),
+            ("cagent", "1.174.0", "1.172.0"),
             ("cline", "3.0.77", "3.0.29"),
-            ("codebuddy-code", "2.191.3", "2.109.0"),
+            ("codebuddy-code", "2.192.0", "2.109.0"),
+            ("codewhale", "0.10.5", "0.8.55"),
+            ("command-code", "1.100.3", "1.100.1"),
             ("copilot", "1.0.129", "1.0.78"),
-            ("deepseek-harness", "0.4.44", "0.4.32"),
+            ("crow-cli", "0.1.56", "0.1.23"),
+            ("deepseek-harness", "0.4.45", "0.4.32"),
+            ("dirac", "0.6.9", "0.4.1"),
+            ("factory-droid", "1.42.0", "0.153.1"),
+            ("fast-agent", "0.11.6", "0.10.86"),
             ("gemini", "0.74.1", "0.47.0"),
-            ("grok", "1.0.117", "1.0.8"),
+            ("glm-acp-agent", "1.21.1", "1.1.4"),
+            ("goose", "1.64.0", "1.33.1"),
+            ("grok", "1.0.120", "1.0.8"),
             ("jcode", "1.11.7", "1.11.0"),
-            ("kimi", "2.10.1", "2.2.0"),
+            ("kilo", "7.8.32", "7.2.40"),
+            ("kimchi", "1.70.1", "1.68.0"),
+            ("kimi", "2.11.0", "2.2.0"),
+            ("mistral-vibe", "3.2.8", "2.9.3"),
+            ("muse-code", "1.5.5", "1.5.1"),
+            ("omp", "19.8.14", "19.8.4"),
+            ("openclaw", "2026.12.21", "2026.12.16"),
             ("pi", "0.0.36", "0.0.33"),
+            ("poolside", "1.0.16", "1.0.0"),
+            ("qwen-code", "0.32.0", "0.18.4"),
+            ("stakpak", "0.3.88", "0.3.80"),
+            ("trae", "0.226.0", "0.225.0"),
         ] {
             let entry = acp_agent_catalog_entries()
                 .iter()

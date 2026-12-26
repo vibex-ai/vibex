@@ -42,8 +42,8 @@ use vibex_db::{
 mod deepseek_runtime;
 
 const ZCODE_ACP_PACKAGE: &str = "zcode-acp-server";
-const ZCODE_ACP_VERSION: &str = "0.118.3";
-/// `zcode-acp-server@0.118.3` declares `engines.node >= 24.0.0`, so managed
+const ZCODE_ACP_VERSION: &str = "0.120.0";
+/// `zcode-acp-server@0.120.0` declares `engines.node >= 24.0.0`, so managed
 /// installs require Node 24+.
 const ZCODE_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(24, 0, 0);
 
@@ -72,6 +72,7 @@ const MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 0, 0);
 const MINIMUM_UV_VERSION: semver::Version = semver::Version::new(0, 5, 0);
 const FAST_AGENT_MINIMUM_UV_VERSION: semver::Version = semver::Version::new(0, 12, 0);
 const DIRAC_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 13, 0);
+const GLM_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 13, 0);
 const NOVA_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 13, 0);
 const DEEPSEEK_HARNESS_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 15, 0);
 const BOB_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 15, 0);
@@ -79,7 +80,7 @@ const AUGGIE_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 19
 const PI_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 19, 0);
 const MINIMAX_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 19, 0);
 const OPENCLAW_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(24, 16, 0);
-/// The npm channel of Kimi Code CLI (`2.10.1`) declares `engines.node >= 24.15.0`;
+/// The npm channel of Kimi Code CLI (`2.11.0`) declares `engines.node >= 24.15.0`;
 /// a managed Node below that line installs successfully and then refuses to
 /// start, so this Agent routes to the Node 24 release channel.
 const KIMI_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(24, 15, 0);
@@ -88,14 +89,16 @@ const PI_CODING_AGENT_PACKAGE: &str = "@earendil-works/pi-coding-agent";
 /// latest". pi-acp 0.0.36 needs pi `>= 0.81.0`, and the 1.x line has already
 /// changed provider wire defaults (`kimi-coding` moved to Chat Completions with
 /// a `/v1` base URL), so a floating install silently crosses major versions.
-const PI_CODING_AGENT_VERSION: &str = "1.10.0";
+const PI_CODING_AGENT_VERSION: &str = "1.12.0";
 const PI_COMMAND_NAME: &str = "pi";
 const NPM_COMPANION_LAUNCHER_NAME: &str = "vibex-acp-companion-launcher.cjs";
 const UVX_LAUNCHER_NAME: &str = "vibex-uvx-launcher.py";
 const UVX_WINDOWS_SUBPROCESS_HOOK_MARKER: &str = "vibex_windows_subprocess_hook_v1";
 const AMP_CLI_PACKAGE: &str = "@ampcode/cli";
 const CODEWHALE_CLI_PACKAGE: &str = "codewhale";
+const DEEPAGENTS_ACP_PACKAGE: &str = "deepagents-acp";
 const DEEPSEEK_HARNESS_ACP_PACKAGE: &str = "@openma/deepseek-harness-acp";
+const GROK_CLI_PACKAGE: &str = "@xai-official/grok";
 const QODER_CN_CLI_PACKAGE: &str = "@qodercn-ai/qoderclicn";
 const COMMAND_CODE_CLI_PACKAGE: &str = "command-code";
 const AUTODEV_CLI_PACKAGE: &str = "@xiuper/cli";
@@ -103,7 +106,7 @@ const CRUSH_ACP_PACKAGE: &str = "crush-acp";
 const OPENCLAW_CLI_PACKAGE: &str = "openclaw";
 const OPENHANDS_PYPI_PACKAGE: &str = "openhands";
 const OPENHANDS_AUTHLIB_PACKAGE: &str = "authlib";
-const OPENHANDS_AUTHLIB_VERSION: &str = "1.9.12";
+const OPENHANDS_AUTHLIB_VERSION: &str = "1.10.0";
 const FAST_AGENT_PYPI_PACKAGE: &str = "fast-agent-acp";
 const HERMES_CLI_PACKAGE: &str = "hermes-agent";
 /// The newest `hermes-agent` release published on PyPI.
@@ -1431,6 +1434,10 @@ impl AgentInstallService {
                     vec!["serve".to_string(), "--acp".to_string()],
                 )
                 .await?
+            }
+            ManagedCliAgent::DeepAgents => {
+                self.load_latest_npm_entry(agent.registry_id(), DEEPAGENTS_ACP_PACKAGE, Vec::new())
+                    .await?
             }
             ManagedCliAgent::DeepSeekHarness => {
                 self.load_latest_npm_entry(
@@ -3720,6 +3727,7 @@ struct RegistryEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ManagedCliAgent {
     Codewhale,
+    DeepAgents,
     DeepSeekHarness,
     Zcode,
     Hermes,
@@ -3742,6 +3750,7 @@ impl ManagedCliAgent {
     fn for_agent(agent_id: &AgentId) -> Option<Self> {
         match agent_id.as_str() {
             "codewhale" => Some(Self::Codewhale),
+            "deepagents" => Some(Self::DeepAgents),
             "deepseek-harness" => Some(Self::DeepSeekHarness),
             "zcode" => Some(Self::Zcode),
             "hermes" => Some(Self::Hermes),
@@ -3765,6 +3774,7 @@ impl ManagedCliAgent {
     fn registry_id(self) -> &'static str {
         match self {
             Self::Codewhale => "codewhale",
+            Self::DeepAgents => "deepagents",
             Self::DeepSeekHarness => "deepseek-harness-acp",
             Self::Zcode => "zcode-acp-server",
             Self::Hermes => "hermes",
@@ -4184,6 +4194,7 @@ pub(crate) fn agent_requires_node_24(agent_id: &AgentId) -> bool {
 fn minimum_node_version(agent_id: &AgentId) -> semver::Version {
     match agent_id.as_str() {
         "dirac" => DIRAC_MINIMUM_NODE_VERSION,
+        "glm-acp-agent" => GLM_MINIMUM_NODE_VERSION,
         "nova" => NOVA_MINIMUM_NODE_VERSION,
         "deepseek-harness" => DEEPSEEK_HARNESS_MINIMUM_NODE_VERSION,
         "bob" => BOB_MINIMUM_NODE_VERSION,
@@ -5119,6 +5130,14 @@ async fn run_trusted_npm_setup(
             "scripts/postinstall-bundled-plugins.mjs",
             Vec::new(),
         )),
+        // `@xai-official/grok` 1.0.120+ ships its native binary brotli-compressed
+        // inside platform `optionalDependencies`. Running `bin/postinstall.js`
+        // outside npm (`npm_config_global` / `npm_config_user_agent` unset)
+        // extracts `bin/grok-native` strictly inside the managed staging
+        // directory without modifying `~/.grok/bin` or replacing the JS
+        // `bin/grok` entrypoint, so `ManifestLaunch::Node` always executes the
+        // managed version instead of falling through to `~/.grok/bin/grok`.
+        "grok" => Some((GROK_CLI_PACKAGE, "bin/postinstall.js", Vec::new())),
         // `@openma/deepseek-harness-acp` 0.4.43+ downloads its standalone
         // `@deepseek-ai/dsh` runtime on first run instead of bundling the
         // tarball inside the npm package. Prefetch it during managed
@@ -5150,6 +5169,9 @@ async fn run_trusted_npm_setup(
         .env("npm_config_userconfig", &npm_config.user)
         .env("npm_config_globalconfig", &npm_config.global)
         .env("npm_config_update_notifier", "false")
+        .env_remove("npm_config_global")
+        .env_remove("npm_config_global_prefix")
+        .env_remove("npm_config_user_agent")
         .env_remove("NPM_TOKEN")
         .env_remove("NODE_AUTH_TOKEN");
     if deepseek_runtime::has_ambient_proxy_env() {
@@ -8037,16 +8059,22 @@ mod tests {
                 registry_id
             );
         }
-        // `zcode-acp-server@0.118.3` declares `engines.node >= 24.0.0`.
+        // `zcode-acp-server@0.120.0` declares `engines.node >= 24.0.0`.
         assert_eq!(
             minimum_node_version(&AgentId::parse("zcode").unwrap()),
             semver::Version::new(24, 0, 0)
         );
-        // Kimi Code CLI's own npm channel (`2.10.1`) declares `engines.node >= 24.15.0`.
+        // `glm-acp-agent@1.21.1` declares `engines.node ^20.19.0 || ^22.13.0 || >=24`.
+        assert_eq!(
+            minimum_node_version(&AgentId::parse("glm-acp-agent").unwrap()),
+            semver::Version::new(22, 13, 0)
+        );
+        // Kimi Code CLI's own npm channel (`2.11.0`) declares `engines.node >= 24.15.0`.
         assert_eq!(
             minimum_node_version(&AgentId::parse("kimi").unwrap()),
             semver::Version::new(24, 15, 0)
         );
+        assert_eq!(ManagedCliAgent::DeepAgents.registry_id(), "deepagents");
         assert_eq!(ManagedCliAgent::Zcode.registry_id(), "zcode-acp-server");
         assert_eq!(ManagedCliAgent::Jcode.registry_id(), "jcode");
         let sums = "\
@@ -8351,7 +8379,7 @@ b8188deb7f65b1297570bfff213e8e891538895ecf7719018e89810132c7372f  jcode-linux-x8
 
         let pinned = pin_entry_to_target(&agent, entry.clone(), ManagedInstallTarget::Verified)
             .expect("the catalog pins this Agent");
-        assert_eq!(pinned.version, "0.4.44");
+        assert_eq!(pinned.version, "0.4.45");
         assert_eq!(
             pinned
                 .distribution
@@ -8359,7 +8387,7 @@ b8188deb7f65b1297570bfff213e8e891538895ecf7719018e89810132c7372f  jcode-linux-x8
                 .as_ref()
                 .expect("npm distribution survives")
                 .package,
-            "@openma/deepseek-harness-acp@0.4.44"
+            "@openma/deepseek-harness-acp@0.4.45"
         );
         assert_eq!(
             parse_exact_npm_spec(
@@ -8367,7 +8395,7 @@ b8188deb7f65b1297570bfff213e8e891538895ecf7719018e89810132c7372f  jcode-linux-x8
                 &pinned.version
             )
             .unwrap(),
-            ("@openma/deepseek-harness-acp", "0.4.44")
+            ("@openma/deepseek-harness-acp", "0.4.45")
         );
 
         let unchanged = pin_entry_to_target(&agent, entry, ManagedInstallTarget::Latest).unwrap();
