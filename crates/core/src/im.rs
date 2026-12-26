@@ -201,6 +201,68 @@ pub struct ImChannelDraft {
     pub locale: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelEnabledRequest {
+    pub channel_id: ImChannelId,
+    pub enabled: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelSecretUpdateRequest {
+    pub channel_id: ImChannelId,
+    pub bot_token: String,
+}
+
+impl std::fmt::Debug for ImChannelSecretUpdateRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImChannelSecretUpdateRequest")
+            .field("channel_id", &self.channel_id)
+            .field("bot_token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelDefaultSessionUpdate {
+    pub channel_id: ImChannelId,
+    pub default_session: Option<ImSessionDefaults>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelEventFilterUpdate {
+    pub channel_id: ImChannelId,
+    pub event_filter: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelLocaleUpdate {
+    pub channel_id: ImChannelId,
+    pub locale: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelAppSecretUpdateRequest {
+    pub channel_id: ImChannelId,
+    pub app_secret: String,
+}
+
+impl std::fmt::Debug for ImChannelAppSecretUpdateRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImChannelAppSecretUpdateRequest")
+            .field("channel_id", &self.channel_id)
+            .field("app_secret", &"<redacted>")
+            .finish()
+    }
+}
+
 /// The event ids an IM channel may forward. `None`/empty means the default set.
 ///
 /// Tool progress is no longer one of them: the live progress line always

@@ -1716,7 +1716,8 @@ impl VibexWorkbench {
         window: &Window,
         cx: &App,
     ) -> Option<SelectionMenuSnapshot> {
-        let helper_ai_enabled = self.ui_state.helper_ai.is_configured();
+        let helper_ai_enabled =
+            self.helper_ai_supported() && self.helper_ai_preferences().is_configured();
 
         // Check borrowed primary view first, then stored views (including open
         // side chats and split panes).
@@ -1893,8 +1894,10 @@ impl VibexWorkbench {
                 let reduced = motion::reduced_motion(cx);
                 self.selection_menu.close(reduced);
             } else {
-                self.selection_menu
-                    .refresh_anchor(fresh_rect, self.ui_state.helper_ai.is_configured());
+                self.selection_menu.refresh_anchor(
+                    fresh_rect,
+                    self.helper_ai_supported() && self.helper_ai_preferences().is_configured(),
+                );
             }
         }
 
@@ -1952,7 +1955,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.ui_state.helper_ai.is_configured() {
+        if !self.helper_ai_supported() || !self.helper_ai_preferences().is_configured() {
             hint_layer::push(
                 window,
                 hint_notification(
@@ -2005,7 +2008,7 @@ impl VibexWorkbench {
         };
 
         let Some(request) = build_selection_translation_request(
-            &self.ui_state.helper_ai,
+            self.helper_ai_preferences(),
             &snapshot.text,
             target_locale,
         ) else {
@@ -2109,7 +2112,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.ui_state.helper_ai.is_configured() {
+        if !self.helper_ai_supported() || !self.helper_ai_preferences().is_configured() {
             hint_layer::push(
                 window,
                 hint_notification(
@@ -2188,7 +2191,7 @@ impl VibexWorkbench {
                 continue;
             }
             let Some(request) = build_turn_message_translation_request(
-                &self.ui_state.helper_ai,
+                self.helper_ai_preferences(),
                 &body,
                 target_locale,
             ) else {

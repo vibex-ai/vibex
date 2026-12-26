@@ -74,9 +74,9 @@ impl CommitAssistBlocked {
                 "請在「設定 → 輔助 AI」中為輔助 AI 選擇模型。",
             ),
             Self::Remote => locale::text(
-                "The Helper AI runs only on a local runtime, so commit messages can't be generated for this remote workspace.",
-                "辅助 AI 仅在本地运行时上可用，因此无法为此远程工作区生成提交信息。",
-                "輔助 AI 僅在本機執行階段上可用，因此無法為此遠端工作區產生提交訊息。",
+                "This remote runtime does not support Helper AI yet. Upgrade the remote Vibex runtime to generate commit messages.",
+                "当前远程运行时版本暂不支持辅助 AI，请升级远程 Vibex 运行时后再生成提交信息。",
+                "目前遠端執行階段版本暫不支援輔助 AI，請升級遠端 Vibex 執行階段後再產生提交訊息。",
             ),
         }
         .to_string()
@@ -130,9 +130,9 @@ impl CommitAssistRun {
 /// would only answer `helper_unavailable`.
 pub(crate) fn commit_assist_run(
     preferences: Option<&HelperAiUiState>,
-    is_local_runtime: bool,
+    helper_ai_supported: bool,
 ) -> Result<CommitAssistRun, CommitAssistBlocked> {
-    if !is_local_runtime {
+    if !helper_ai_supported {
         return Err(CommitAssistBlocked::Remote);
     }
     let Some(preferences) = preferences else {

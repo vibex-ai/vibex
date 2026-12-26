@@ -38,28 +38,9 @@ pub fn application() -> gpui::Application {
     application.with_http_client(http::client())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StorageUsage {
-    pub database_bytes: u64,
-    pub session_bytes: u64,
-    pub terminal_bytes: u64,
-    pub attachment_bytes: u64,
-    pub diagnostic_bytes: u64,
-    pub agent_installation_bytes: u64,
-    pub other_bytes: u64,
-}
-
-impl StorageUsage {
-    pub const fn total_bytes(self) -> u64 {
-        self.database_bytes
-            .saturating_add(self.session_bytes)
-            .saturating_add(self.terminal_bytes)
-            .saturating_add(self.attachment_bytes)
-            .saturating_add(self.diagnostic_bytes)
-            .saturating_add(self.agent_installation_bytes)
-            .saturating_add(self.other_bytes)
-    }
-}
+pub use vibex_core::StorageUsage;
+#[cfg(test)]
+use vibex_desktop_runtime::storage::{StorageBucket, storage_bucket};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeSurfaceCapabilities {
@@ -93,94 +74,7 @@ pub fn ui_state_path(home: &Path) -> PathBuf {
 
 pub fn storage_usage(home: &Path) -> VibexResult<StorageUsage> {
     ensure_existing_absolute_path(home)?;
-    let mut usage = StorageUsage::default();
-    collect_storage_usage(home, home, &mut usage).map_err(|error| {
-        VibexError::storage(
-            "desktop_storage_usage_failed",
-            "failed to inspect desktop storage usage",
-        )
-        .with_diagnostic("errorKind", format!("{:?}", error.kind()))
-    })?;
-    Ok(usage)
-}
-
-fn collect_storage_usage(root: &Path, path: &Path, usage: &mut StorageUsage) -> io::Result<()> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_storage_usage(root, &path, usage)?;
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-        let bytes = entry.metadata()?.len();
-        let relative = path.strip_prefix(root).unwrap_or(&path);
-        let folded = relative.to_string_lossy().to_ascii_lowercase();
-        match storage_bucket(&folded) {
-            StorageBucket::Database => {
-                usage.database_bytes = usage.database_bytes.saturating_add(bytes)
-            }
-            StorageBucket::Attachment => {
-                usage.attachment_bytes = usage.attachment_bytes.saturating_add(bytes)
-            }
-            StorageBucket::Diagnostic => {
-                usage.diagnostic_bytes = usage.diagnostic_bytes.saturating_add(bytes)
-            }
-            StorageBucket::AgentInstallation => {
-                usage.agent_installation_bytes =
-                    usage.agent_installation_bytes.saturating_add(bytes)
-            }
-            StorageBucket::Terminal => {
-                usage.terminal_bytes = usage.terminal_bytes.saturating_add(bytes)
-            }
-            StorageBucket::Session => {
-                usage.session_bytes = usage.session_bytes.saturating_add(bytes)
-            }
-            StorageBucket::Other => usage.other_bytes = usage.other_bytes.saturating_add(bytes),
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StorageBucket {
-    Database,
-    Session,
-    Terminal,
-    Attachment,
-    Diagnostic,
-    AgentInstallation,
-    Other,
-}
-
-fn storage_bucket(relative_path: &str) -> StorageBucket {
-    if relative_path.ends_with("vibex.db")
-        || relative_path.ends_with("vibex.db-wal")
-        || relative_path.ends_with("vibex.db-shm")
-    {
-        StorageBucket::Database
-    } else if relative_path == "acp-agents" || relative_path.starts_with("acp-agents/") {
-        StorageBucket::AgentInstallation
-    } else if relative_path.contains("attachment") || relative_path.contains("upload") {
-        StorageBucket::Attachment
-    } else if relative_path.contains("diagnostic")
-        || relative_path.contains("backup")
-        || relative_path.contains("log")
-    {
-        StorageBucket::Diagnostic
-    } else if relative_path.contains("terminal") || relative_path.contains("pty") {
-        StorageBucket::Terminal
-    } else if relative_path.contains("session") || relative_path.contains("transcript") {
-        StorageBucket::Session
-    } else {
-        StorageBucket::Other
-    }
+    vibex_desktop_runtime::storage::storage_usage(home)
 }
 
 static LAUNCH_AT_LOGIN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -717,6 +717,7 @@ pub struct ImChannelRow {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImChannelsSnapshot {
     pub has_backend: bool,
+    pub unavailable: bool,
     pub loading: bool,
     pub creating: bool,
     pub busy_channel_id: Option<String>,
@@ -1092,6 +1093,9 @@ pub struct SettingsSnapshot {
     pub ui_appearance: SettingsUiAppearance,
     pub active_section: SettingsSection,
     pub can_undo: bool,
+    /// Display name of the currently focused remote runtime, or `None` when
+    /// Settings is operating on the local runtime.
+    pub remote_authority_label: Option<String>,
     /// Bumped whenever the desktop host triggers FocusSettingsSearch (`/` or Cmd/Ctrl+F).
     pub focus_search_seq: u64,
     /// Bumped when the dialog opens fresh to reset scroll & local transient state.
@@ -1176,6 +1180,7 @@ impl Default for SettingsSnapshot {
             ui_appearance: SettingsUiAppearance::default(),
             active_section: SettingsSection::General,
             can_undo: false,
+            remote_authority_label: None,
             focus_search_seq: 0,
             open_seq: 0,
             scroll_to_target: None,
@@ -1253,6 +1258,7 @@ pub enum SettingsCommand {
     SelectSection(SettingsSection),
     UndoChanges,
     CloseDialog,
+    SwitchToLocalRuntime,
     OpenExternalUrl(String),
     CopyToClipboard {
         text: String,

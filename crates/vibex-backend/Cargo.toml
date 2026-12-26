@@ -12,6 +12,7 @@ native = ["dep:tokio", "dep:vibex-desktop-runtime", "dep:vibex-desktop-model", "
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 vibex-browser = { path = "../browser" }
 vibex-core = { path = "../core" }

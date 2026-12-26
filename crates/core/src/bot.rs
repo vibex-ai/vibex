@@ -2709,6 +2709,35 @@ pub enum RemoteBotAction {
     },
     /// Clears recorded steps in the active `Demonstrate` session.
     LiveCoPilotClearDemo,
+    /// Lists files inside a Bot's workspace directory on the authority host.
+    ListBotWorkspaceFiles {
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relative_dir: Option<String>,
+    },
+    /// Reads a bounded text file inside a Bot's workspace directory on the authority host.
+    ReadBotWorkspaceFile {
+        bot_id: BotId,
+        relative_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+    },
+    /// Reads a Bot's managed document (`MEMORY.md`, `SOUL.md`, or topic doc) on the authority host.
+    ReadBotDoc {
+        bot_id: BotId,
+        target: BotDocKind,
+    },
+    /// Writes a Bot's managed document with authority-side secret scrubbing.
+    WriteBotDoc {
+        bot_id: BotId,
+        target: BotDocKind,
+        content: String,
+    },
+    /// Immediately triggers a Bot routine on the authority host.
+    RunBotRoutineNow {
+        bot_id: BotId,
+        task_id: crate::ScheduledTaskId,
+    },
 }
 
 impl RemoteBotAction {
@@ -2745,6 +2774,9 @@ impl RemoteBotAction {
                 | Self::ListBotRoomSharedItems { .. }
                 | Self::LiveCoPilotProbeCapabilities
                 | Self::LiveCoPilotGetSnapshot
+                | Self::ListBotWorkspaceFiles { .. }
+                | Self::ReadBotWorkspaceFile { .. }
+                | Self::ReadBotDoc { .. }
                 | Self::RunDreamDistillation {
                     apply_immediately: false,
                     ..
@@ -2789,6 +2821,9 @@ impl RemoteBotAction {
                 | Self::ListBotRoomSharedItems { .. }
                 | Self::LiveCoPilotProbeCapabilities
                 | Self::LiveCoPilotGetSnapshot
+                | Self::ListBotWorkspaceFiles { .. }
+                | Self::ReadBotWorkspaceFile { .. }
+                | Self::ReadBotDoc { .. }
         )
     }
 
@@ -2805,6 +2840,40 @@ impl RemoteBotAction {
                 | Self::GetPeerCollaborationStatus { .. }
         )
     }
+}
+
+/// One entry inside a Bot's workspace directory on the authority host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotWorkspaceFileEntry {
+    pub name: String,
+    pub path: String,
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+/// Document target inside a Bot's managed home/memory layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BotDocKind {
+    GlobalMemory,
+    Soul,
+    Topic { slug: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDocReadResponse {
+    pub content: String,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDocWriteResponse {
+    pub content: String,
+    pub redacted_count: usize,
 }
 
 /// Authenticated remote RPC envelope for all Bot operations.

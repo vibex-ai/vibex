@@ -120,11 +120,14 @@ The Git panel's commit box has a sparkle button (`generate-commit-message`,
 
 - **Gate.** The target is resolved from `HelperAiUiState` at press time
   (`commit_assist_run`, through `HelperAiUiState::target`, which every helper
-  shares). Source Off, an incomplete source, or a remote runtime sends nothing:
-  the box shows a short hint. Off and incomplete link to Settings → Helper
-  AI; a remote runtime (and `helper_unavailable`) does not, since no setting
-  fixes it. The button is disabled while no change is selected or a
-  Git mutation runs.
+  shares), scoped per authority (`helper_ai_by_authority`). Source Off or an
+  incomplete source sends nothing and shows a short hint linking to Settings →
+  Helper AI. When driving a remote runtime that advertises `helper_ai`, the
+  desktop calls `ManagementBackend::complete_helper_ai` over Remote v2 so the
+  completion runs against the remote authority's Model Gateway and provider
+  credentials without copying secrets to the client; only older runtimes
+  without `helper_ai` report `helper_unavailable`. The button is disabled while
+  no change is selected or a Git mutation runs.
 - **Input.** The changes the commit takes — the panel's selected rows, since a
   commit with paths records their working-tree state — each read through
   `git_diff` (staged and unstaged halves), plus the last 10 commit subjects
@@ -169,7 +172,9 @@ The Git panel's commit box has a sparkle button (`generate-commit-message`,
 The rephraser resolves its target through `HelperAiUiState::target` (via
 `helper_ai_target`), so it sends nothing while the source is Off: the wand
 opens a setup hint pointing at this settings page instead. On a remote runtime
-it shows the `helper_unavailable` copy without making a call. It:
+that advertises `helper_ai`, it runs through `ManagementBackend::complete_helper_ai`
+against the remote authority; on older runtimes without `helper_ai` it shows the
+`helper_unavailable` copy without making a call. It:
 
 - masks inline tokens and attachment markers as `⟦n⟧` placeholders before the
   call and refuses a reply that loses, duplicates or invents one

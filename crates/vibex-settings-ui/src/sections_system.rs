@@ -48,26 +48,51 @@ pub fn render_data_section(
         move || b_ref.send(SettingsCommand::RefreshStorageUsage),
     );
 
+    let remote_host = snap.remote_authority_label.as_deref();
     let storage_body = match &snap.storage_usage {
-        StorageUsageSnapshot::Unloaded | StorageUsageSnapshot::Loading => text(loc.tr(
-            "Calculating local storage usage…",
-            "正在统计本地存储占用…",
-            "正在統計本機儲存空間占用…",
-        ))
-        .text_size(px(12.0))
-        .text_color(theme.fg_muted)
-        .into_element(),
-        StorageUsageSnapshot::Unavailable => callout_banner(
-            icons::alert_triangle(),
-            loc.tr(
-                "Local storage breakdown is currently unavailable.",
-                "当前无法读取本地存储空间统计。",
-                "目前無法讀取本機儲存空間統計。",
-            ),
-            theme.warning,
-            None,
-            theme,
-        ),
+        StorageUsageSnapshot::Unloaded | StorageUsageSnapshot::Loading => {
+            let loading_msg = match remote_host {
+                Some(host) => match loc {
+                    SettingsLocale::ZhCn => format!("正在统计 {host} 的存储占用…"),
+                    SettingsLocale::ZhTw => format!("正在統計 {host} 的儲存空間占用…"),
+                    _ => format!("Calculating storage usage on {host}…"),
+                },
+                None => loc
+                    .tr(
+                        "Calculating local storage usage…",
+                        "正在统计本地存储占用…",
+                        "正在統計本機儲存空間占用…",
+                    )
+                    .to_string(),
+            };
+            text(loading_msg)
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted)
+                .into_element()
+        }
+        StorageUsageSnapshot::Unavailable => {
+            let unavailable_msg = match remote_host {
+                Some(host) => match loc {
+                    SettingsLocale::ZhCn => format!("当前无法读取 {host} 的存储空间统计。"),
+                    SettingsLocale::ZhTw => format!("目前無法讀取 {host} 的儲存空間統計。"),
+                    _ => format!("Storage breakdown on {host} is currently unavailable."),
+                },
+                None => loc
+                    .tr(
+                        "Local storage breakdown is currently unavailable.",
+                        "当前无法读取本地存储空间统计。",
+                        "目前無法讀取本機儲存空間統計。",
+                    )
+                    .to_string(),
+            };
+            callout_banner(
+                icons::alert_triangle(),
+                unavailable_msg,
+                theme.warning,
+                None,
+                theme,
+            )
+        }
         StorageUsageSnapshot::Ready(s) => {
             let tiles: [(&str, u64); 7] = [
                 (loc.tr("Total", "总计", "總計"), s.total_bytes),
@@ -124,20 +149,39 @@ pub fn render_data_section(
         }
     };
 
+    let storage_subtitle = match remote_host {
+        Some(host) => match loc {
+            SettingsLocale::ZhCn => {
+                format!("Vibex 数据库、会话记录、终端日志、附件和诊断文件在 {host} 占用的磁盘空间。")
+            }
+            SettingsLocale::ZhTw => {
+                format!("Vibex 資料庫、工作階段記錄、終端機日誌、附件與診斷檔案在 {host} 占用的磁碟空間。")
+            }
+            _ => format!(
+                "Disk space used on {host} by Vibex databases, sessions, terminal logs, attachments, and diagnostics."
+            ),
+        },
+        None => loc
+            .tr(
+                "Local disk space used by Vibex databases, sessions, terminal logs, attachments, and diagnostics.",
+                "Vibex 数据库、会话记录、终端日志、附件和诊断文件在本地占用的磁盘空间。",
+                "Vibex 資料庫、工作階段記錄、終端機日誌、附件與診斷檔案在本機占用的磁碟空間。",
+            )
+            .to_string(),
+    };
     stack = stack.child(settings_card(
         Some(loc.tr("Storage usage", "存储空间占用", "儲存空間占用")),
-        Some(loc.tr(
-            "Local disk space used by Vibex databases, sessions, terminal logs, attachments, and diagnostics.",
-            "Vibex 数据库、会话记录、终端日志、附件和诊断文件在本地占用的磁盘空间。",
-            "Vibex 資料庫、工作階段記錄、終端機日誌、附件與診斷檔案在本機占用的磁碟空間。",
-        )),
+        Some(storage_subtitle.as_str()),
         Some(refresh_btn),
         vec![card_block(
             storage_body,
             is_highlighted(
                 loc.tr("Storage & data cleanup", "存储与数据清理", "儲存與資料清理"),
                 signals,
-            ) || is_highlighted(loc.tr("Storage usage", "存储空间占用", "儲存空間占用"), signals),
+            ) || is_highlighted(
+                loc.tr("Storage usage", "存储空间占用", "儲存空間占用"),
+                signals,
+            ),
             theme,
         )],
         theme,
@@ -154,16 +198,25 @@ pub fn render_data_section(
             "清理会话与附件",
             "清除工作階段與附件",
         );
-        data_rows.push(setting_row(
-            title,
-            Some(
-                loc.tr(
+        let desc = match remote_host {
+            Some(host) => match loc {
+                SettingsLocale::ZhCn => format!("清除 {host} 上保存的会话历史与上传的附件文件。"),
+                SettingsLocale::ZhTw => {
+                    format!("清除 {host} 上儲存的工作階段歷史與上傳的附件檔案。")
+                }
+                _ => format!("Remove stored session history and uploaded attachments from {host}."),
+            },
+            None => loc
+                .tr(
                     "Remove stored session history and uploaded attachments from this device.",
                     "清除本机保存的会话历史与上传的附件文件。",
                     "清除本機儲存的工作階段歷史與上傳的附件檔案。",
                 )
                 .to_string(),
-            ),
+        };
+        data_rows.push(setting_row(
+            title,
+            Some(desc),
             danger_btn(
                 loc.tr("Clear", "清理", "清除"),
                 Some(icons::trash()),
@@ -1043,8 +1096,7 @@ pub fn render_about_section(
     {
         let (agent_badge_label, agent_badge_color) = if !about.agent_updates_local_available {
             (
-                loc.tr("Local desktop only", "仅限本机运行时", "僅限本機執行階段")
-                    .to_string(),
+                loc.tr("Unavailable", "不可用", "不可用").to_string(),
                 theme.fg_muted,
             )
         } else if about.agent_updates_checking {
@@ -1077,11 +1129,38 @@ pub fn render_about_section(
             format_relative_checked_at(about.agent_updates_last_checked_at_ms, snap.now_ms, loc);
         let scope_note = if !about.agent_updates_local_available {
             loc.tr(
-                "Managed Agent update checks apply to this machine's local desktop runtime. Switch back to Local to check now.",
-                "托管 Agent 更新检查仅适用于本机桌面运行时，请切换回本机后再手动检查。",
-                "託管 Agent 更新檢查僅適用於本機桌面執行階段，請切換回本機後再手動檢查。",
+                "Managed Agent update checks are unavailable on this runtime.",
+                "当前运行时暂不支持托管 Agent 更新检查。",
+                "目前執行階段暫不支援託管 Agent 更新檢查。",
             )
             .to_string()
+        } else if let Some(host) = snap.remote_authority_label.as_deref() {
+            if about.agent_updates_managed_count > 0 {
+                let count = about.agent_updates_managed_count;
+                match loc {
+                    SettingsLocale::ZhCn => {
+                        format!("{last_checked_text} · {host} 上 {count} 个 Vibex 托管 Agent")
+                    }
+                    SettingsLocale::ZhTw => {
+                        format!("{last_checked_text} · {host} 上 {count} 個 Vibex 託管 Agent")
+                    }
+                    _ => {
+                        format!("{last_checked_text} · {count} Vibex-managed on {host}")
+                    }
+                }
+            } else {
+                match loc {
+                    SettingsLocale::ZhCn => {
+                        format!("{last_checked_text} · 仅检查 {host} 上 Vibex 托管安装的 Agent")
+                    }
+                    SettingsLocale::ZhTw => {
+                        format!("{last_checked_text} · 僅檢查 {host} 上 Vibex 託管安裝的 Agent")
+                    }
+                    _ => {
+                        format!("{last_checked_text} · Vibex-managed Agents on {host} only")
+                    }
+                }
+            }
         } else if about.agent_updates_managed_count > 0 {
             let count = about.agent_updates_managed_count;
             match loc {

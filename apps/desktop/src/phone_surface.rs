@@ -24,9 +24,9 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use image::Frame;
 use serde_json::json;
+use vibex_backend::{MutationRequest, PhoneBackend};
 use vibex_core::unix_timestamp_ms;
 use vibex_desktop_model::ComputerPanelMode;
-use vibex_desktop_runtime::PhoneRuntime;
 use vibex_phone::{PhoneActionKind, PhoneStreamResult, PhoneStreamStartRequest};
 
 use crate::locale;
@@ -105,7 +105,7 @@ impl SurfaceMessage {
 
 /// The phone live-preview and interactive control panel.
 pub struct PhoneSurface {
-    runtime: Arc<PhoneRuntime>,
+    phone: Arc<dyn PhoneBackend>,
     tokio: tokio::runtime::Handle,
     mode: ComputerPanelMode,
     /// Whether this surface is currently embedded inside the workbench right
@@ -157,7 +157,7 @@ impl Focusable for PhoneSurface {
 
 impl PhoneSurface {
     pub fn new_in(
-        runtime: Arc<PhoneRuntime>,
+        phone: Arc<dyn PhoneBackend>,
         tokio: tokio::runtime::Handle,
         mode: ComputerPanelMode,
         device_id: String,
@@ -166,7 +166,7 @@ impl PhoneSurface {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut surface = Self {
-            runtime,
+            phone,
             tokio,
             mode,
             docked: false,
@@ -225,7 +225,7 @@ impl PhoneSurface {
     }
 
     fn fetch_device_status(&mut self, cx: &mut Context<Self>) {
-        let runtime = self.runtime.clone();
+        let phone = self.phone.clone();
         let device_id = self.device_id.clone();
         self.status_task = Some(cx.spawn(async move |this, cx| {
             let tokio = match this.update(cx, |surface, _| surface.tokio.clone()) {
@@ -233,7 +233,7 @@ impl PhoneSurface {
                 Err(_) => return,
             };
             let status = tokio
-                .spawn(async move { runtime.device_status(&device_id).await })
+                .spawn(async move { phone.phone_device_status(device_id).await })
                 .await;
             let _ = this.update(cx, |surface, _| {
                 surface.status_task = None;
@@ -267,7 +267,7 @@ impl PhoneSurface {
 
     /// Asks the device to start pushing frames.
     fn open_stream(&mut self, cx: &mut Context<Self>) {
-        let runtime = self.runtime.clone();
+        let phone = self.phone.clone();
         let device_id = self.device_id.clone();
         let request = self.stream_request();
         self.phase = SurfacePhase::Connecting;
@@ -280,7 +280,11 @@ impl PhoneSurface {
                 Err(_) => return,
             };
             let outcome = tokio
-                .spawn(async move { runtime.stream_start(&device_id, request).await })
+                .spawn(async move {
+                    phone
+                        .phone_stream_start(MutationRequest::new((device_id, request)))
+                        .await
+                })
                 .await;
             let outcome = match outcome {
                 Ok(result) => result.map_err(|err| (err.code, err.message)),
@@ -341,44 +345,53 @@ impl PhoneSurface {
         if stream.is_none() && !was_requested {
             return;
         }
-        let runtime = self.runtime.clone();
+        let phone = self.phone.clone();
         let device_id = self.device_id.clone();
         let tokio = self.tokio.clone();
         cx.spawn(async move |_, _| {
             let _ = tokio
-                .spawn(async move { runtime.stream_stop(&device_id).await })
+                .spawn(async move {
+                    let _ = phone
+                        .phone_stream_stop(MutationRequest::new(device_id))
+                        .await;
+                })
                 .await;
         })
         .detach();
     }
 
-    /// Follows the frame broadcast and paints the newest picture.
+    /// Follows the frame subscription (local broadcast or Remote v2 binary
+    /// stream) with latest-value semantics and paints the newest picture.
     fn watch_frames(&mut self, cx: &mut Context<Self>) {
-        let runtime = self.runtime.clone();
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let phone = self.phone.clone();
+        let tokio = self.tokio.clone();
         let device_id = self.device_id.clone();
         self.frame_task = cx.spawn(async move |this, cx| {
-            let mut frames = runtime.subscribe_frames();
-            loop {
-                let mut latest = match frames.recv().await {
-                    Ok(frame) => frame,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            let (tx, mut rx) = tokio::sync::watch::channel::<Option<Vec<u8>>>(None);
+            let _pump = AbortOnDrop(tokio.spawn(async move {
+                let Ok(mut sub) = phone.subscribe_phone_frames(device_id) else {
+                    return;
                 };
-                loop {
-                    match frames.try_recv() {
-                        Ok(newer) => {
-                            if newer.device_id.as_str() == device_id {
-                                latest = newer;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-                        Err(_) => break,
+                while let Ok(Some(frame)) = sub.next().await {
+                    tx.send_replace(Some(frame.bytes));
+                    if tx.is_closed() {
+                        break;
                     }
                 }
-                if latest.device_id.as_str() != device_id {
-                    continue;
+            }));
+            loop {
+                if rx.changed().await.is_err() {
+                    return;
                 }
-                let jpeg = latest.jpeg;
+                let Some(jpeg) = rx.borrow_and_update().clone() else {
+                    continue;
+                };
                 let decoded = cx
                     .background_executor()
                     .spawn(async move { decode_frame(&jpeg) })
@@ -410,7 +423,7 @@ impl PhoneSurface {
         }
         self.stop_inflight = true;
         cx.notify();
-        let runtime = self.runtime.clone();
+        let phone = self.phone.clone();
         let device_id = self.device_id.clone();
         self.stop_task = Some(cx.spawn(async move |this, cx| {
             let tokio = match this.update(cx, |surface, _| surface.tokio.clone()) {
@@ -418,7 +431,11 @@ impl PhoneSurface {
                 Err(_) => return,
             };
             let stopped = tokio
-                .spawn(async move { runtime.stop_device_control(&device_id).await })
+                .spawn(async move {
+                    phone
+                        .phone_stop_device_control(MutationRequest::new(device_id))
+                        .await
+                })
                 .await;
             let stopped = match stopped {
                 Ok(result) => result.map_err(|err| err.message.clone()),
@@ -454,13 +471,15 @@ impl PhoneSurface {
         params: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
-        let runtime = self.runtime.clone();
+        let phone = self.phone.clone();
         let tokio = self.tokio.clone();
         let device_id = self.device_id.clone();
         cx.spawn(async move |_, _| {
             let _ = tokio
                 .spawn(async move {
-                    let _ = runtime.user_act(&device_id, action, params).await;
+                    let _ = phone
+                        .phone_user_act(MutationRequest::new((device_id, action, params)))
+                        .await;
                 })
                 .await;
         })

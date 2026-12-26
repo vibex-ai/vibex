@@ -3,22 +3,24 @@
 
 use vibex_core::{
     InstalledPlugin, MarketIcon, PluginAutoUpdateRequest, PluginBatchIdsRequest, PluginBatchResult,
-    PluginCheckReport, PluginDetailRequest, PluginDetailResponse, PluginId,
-    PluginInstallInspectRequest, PluginInstallPlan, PluginInstallRequest,
-    PluginInstalledListResponse, PluginLocalAttachRequest, PluginLocalCheckRequest,
-    PluginMarketDetail, PluginMarketDetailRequest, PluginMarketSearchRequest,
-    PluginMarketSearchResponse, PluginPermissionsUpdateRequest, PluginPinVersionRequest,
-    PluginPublishRequest, PluginPublisherAccount, PluginPublisherDeviceAuthChallenge,
-    PluginPublisherDeviceAuthPollRequest, PluginPublisherDeviceAuthStatus, PluginSecretSetRequest,
-    PluginSecretStatus, PluginSetEnabledRequest, PluginSettingsUpdateRequest,
-    PluginSwitchVersionRequest, PluginThemePreviewPayload, PluginThemePreviewRequest,
-    PluginToolsExposedRequest, PluginUiBundleBytes, PluginUiBundleRequest, PluginUninstallRequest,
-    PluginUpdateCheckResponse, PluginUpdateRequest, PluginVisibilityRequest,
-    PluginWithdrawVersionRequest, PublishedPluginSummary, PublishedPluginVersion,
-    PublishedPluginsResponse,
+    PluginCheckReport, PluginDetailRequest, PluginDetailResponse, PluginEnabledThemePayload,
+    PluginId, PluginInstallArchiveBytesRequest, PluginInstallInspectRequest, PluginInstallPlan,
+    PluginInstallRequest, PluginInstalledListResponse, PluginLocalAttachRequest,
+    PluginLocalCheckRequest, PluginMarketDetail, PluginMarketDetailRequest,
+    PluginMarketSearchRequest, PluginMarketSearchResponse, PluginOAuthCodeExchangeRequest,
+    PluginOAuthConnectParams, PluginOAuthStatus, PluginPermissionsUpdateRequest,
+    PluginPinVersionRequest, PluginPublishRequest, PluginPublisherAccount,
+    PluginPublisherDeviceAuthChallenge, PluginPublisherDeviceAuthPollRequest,
+    PluginPublisherDeviceAuthStatus, PluginScaffoldRequest, PluginScaffoldResult,
+    PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
+    PluginSettingsUpdateRequest, PluginSwitchVersionRequest, PluginThemePreviewPayload,
+    PluginThemePreviewRequest, PluginToolsExposedRequest, PluginUiBundleBytes,
+    PluginUiBundleRequest, PluginUninstallRequest, PluginUpdateCheckResponse, PluginUpdateRequest,
+    PluginVisibilityRequest, PluginWithdrawVersionRequest, PublishedPluginSummary,
+    PublishedPluginVersion, PublishedPluginsResponse,
 };
 
-use crate::{BackendBound, BackendFuture, MutationRequest};
+use crate::{BackendBound, BackendError, BackendFuture, MutationRequest};
 
 pub trait PluginBackend: BackendBound {
     // -----------------------------------------------------------------------
@@ -180,4 +182,80 @@ pub trait PluginBackend: BackendBound {
         &self,
         request: PluginUiBundleRequest,
     ) -> BackendFuture<'_, PluginUiBundleBytes>;
+
+    fn scaffold_plugin(
+        &self,
+        _request: MutationRequest<PluginScaffoldRequest>,
+    ) -> BackendFuture<'_, PluginScaffoldResult> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_scaffold_unavailable",
+                "Plugin scaffolding is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn install_plugin_archive_bytes(
+        &self,
+        _request: MutationRequest<PluginInstallArchiveBytesRequest>,
+    ) -> BackendFuture<'_, InstalledPlugin> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_archive_upload_unavailable",
+                "Archive upload install is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn list_enabled_plugin_themes(&self) -> BackendFuture<'_, Vec<PluginEnabledThemePayload>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn get_plugin_oauth_status(
+        &self,
+        _plugin_id: PluginId,
+    ) -> BackendFuture<'_, PluginOAuthStatus> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_oauth_unavailable",
+                "Plugin OAuth is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn prepare_plugin_oauth_connect(
+        &self,
+        _plugin_id: PluginId,
+    ) -> BackendFuture<'_, PluginOAuthConnectParams> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_oauth_unavailable",
+                "Plugin OAuth is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn exchange_plugin_oauth_code(
+        &self,
+        _request: MutationRequest<PluginOAuthCodeExchangeRequest>,
+    ) -> BackendFuture<'_, PluginOAuthStatus> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_oauth_unavailable",
+                "Plugin OAuth is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn clear_plugin_oauth_tokens(
+        &self,
+        _request: MutationRequest<PluginId>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "plugin_oauth_unavailable",
+                "Plugin OAuth is unavailable on this backend",
+            ))
+        })
+    }
 }

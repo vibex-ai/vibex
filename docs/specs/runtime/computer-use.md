@@ -24,9 +24,14 @@ UI copy; the phrasing is what keeps the architecture from drifting.
 
 A client never holds an engine connection. A local panel reaches the service
 through the runtime; a paired client reaches approvals through the existing
-permission card, and the live desktop hop for a remote runtime is an explicit
-degradation (`ComputerUnavailableReason::RemoteRuntimeUnsupported`), not a
-silently empty panel.
+permission card, and drives live desktop frames, heartbeat, emergency stop,
+pause/resume, settings, and driver detection/install/upgrade/rollback over
+Remote v2 (`RemoteWorkbenchRequest::ComputerRpc` + `RemoteAttachmentKind::Computer`
+binary `ComputerFrame` stream) whenever the remote host advertises
+`computer_use` and `computer_frames`. Headless remote hosts without a desktop
+session still degrade honestly with `ComputerUnavailableReason::NoDesktopSession`
+(or `PlatformUnsupported` on headless macOS), and older runtimes without
+`computer_use` degrade with `ComputerUnavailableReason::RemoteRuntimeUnsupported`.
 
 ## The engine boundary
 

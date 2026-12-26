@@ -90,7 +90,15 @@ impl PluginChangeHint {
             | RemotePluginAction::SwitchVersion { .. }
             | RemotePluginAction::PinVersion { .. }
             | RemotePluginAction::Uninstall { .. }
-            | RemotePluginAction::AttachLocal { .. } => Self::Catalog,
+            | RemotePluginAction::AttachLocal { .. }
+            | RemotePluginAction::ScaffoldPlugin { .. }
+            | RemotePluginAction::InstallArchiveBytes { .. } => Self::Catalog,
+            RemotePluginAction::ExchangeOAuthCode { request, .. } => {
+                Self::Settings(request.plugin_id.clone())
+            }
+            RemotePluginAction::ClearOAuthTokens { plugin_id, .. } => {
+                Self::Settings(plugin_id.clone())
+            }
             RemotePluginAction::CheckUpdates => Self::CheckUpdates,
             RemotePluginAction::ListInstalled
             | RemotePluginAction::GetDetail { .. }
@@ -100,6 +108,9 @@ impl PluginChangeHint {
             | RemotePluginAction::InspectInstall { .. }
             | RemotePluginAction::CheckLocal { .. }
             | RemotePluginAction::PreviewTheme { .. }
+            | RemotePluginAction::ListEnabledThemes
+            | RemotePluginAction::GetOAuthStatus { .. }
+            | RemotePluginAction::PrepareOAuthConnect { .. }
             | RemotePluginAction::GetPublisherAccount
             | RemotePluginAction::StartPublisherDeviceAuth
             | RemotePluginAction::PollPublisherDeviceAuth { .. }
@@ -272,6 +283,46 @@ fn dispatch_sync(service: &PluginConfigService, action: RemotePluginAction) -> V
         }
         RemotePluginAction::FetchUiBundle { request } => {
             to_json(service.fetch_plugin_ui_bundle(request)?)
+        }
+        RemotePluginAction::ScaffoldPlugin { mut request, .. } => {
+            // Remote clients may only scaffold inside the runtime's managed
+            // `<vibex_home>/plugin-dev/<slug>` directory; ignore any caller path.
+            request.target_parent_dir = None;
+            let mut scaffolded = service.scaffold_plugin(request)?;
+            let approved_permissions: Vec<String> = scaffolded
+                .manifest
+                .capabilities
+                .canonical_keys()
+                .into_iter()
+                .collect();
+            service.attach_local_plugin(vibex_core::PluginLocalAttachRequest {
+                directory: scaffolded.directory.clone(),
+                created_by_session_id: None,
+                approved_permissions,
+            })?;
+            // Redact host-local absolute path from Remote v2 responses.
+            scaffolded.directory = format!("plugins/dev/{}", scaffolded.manifest.slug);
+            to_json(scaffolded)
+        }
+        RemotePluginAction::InstallArchiveBytes {
+            request,
+            idempotency_key,
+        } => to_json(service.install_plugin_archive_bytes(request, idempotency_key.as_deref())?),
+        RemotePluginAction::ListEnabledThemes => {
+            to_json(service.list_enabled_plugin_theme_payloads()?)
+        }
+        RemotePluginAction::GetOAuthStatus { plugin_id } => {
+            to_json(service.plugin_oauth_status(&plugin_id)?)
+        }
+        RemotePluginAction::PrepareOAuthConnect { plugin_id } => {
+            to_json(service.prepare_plugin_oauth_connect(&plugin_id)?)
+        }
+        RemotePluginAction::ExchangeOAuthCode { request, .. } => {
+            to_json(service.exchange_plugin_oauth_code(request)?)
+        }
+        RemotePluginAction::ClearOAuthTokens { plugin_id, .. } => {
+            service.clear_plugin_oauth_tokens(&plugin_id)?;
+            Ok(Value::Null)
         }
     }
 }
@@ -530,5 +581,57 @@ mod tests {
         assert_eq!(remote_preview.plugin_id, local_preview.plugin_id);
         assert_eq!(remote_preview.theme_id, local_preview.theme_id);
         assert_eq!(remote_preview.theme_json, local_preview.theme_json);
+    }
+
+    #[tokio::test]
+    async fn remote_v2_scaffold_plugin_confines_directory_attaches_and_lists_enabled_themes() {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-remote-plugin-scaffold-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let db_path = home.join("vibex.db");
+
+        let scaffold_val = execute_plugin_action(
+            Some(home.clone()),
+            db_path.clone(),
+            RemotePluginAction::ScaffoldPlugin {
+                request: PluginScaffoldRequest {
+                    template: PluginStarterTemplate::Theme,
+                    slug: "remote-harbor".to_owned(),
+                    name: "Remote Harbor".to_owned(),
+                    publisher: Some("local".to_owned()),
+                    description: Some("Theme created remotely".to_owned()),
+                    // Must be ignored by the authority so remote callers cannot
+                    // escape `<vibex_home>/plugin-dev/<slug>`.
+                    target_parent_dir: Some("/tmp/should-be-ignored".to_owned()),
+                },
+                idempotency_key: Some("scaffold-1".to_owned()),
+            },
+        )
+        .await
+        .expect("remote scaffold");
+        let scaffolded: vibex_core::PluginScaffoldResult =
+            serde_json::from_value(scaffold_val).expect("decode scaffold result");
+        assert_eq!(scaffolded.directory, "plugins/dev/remote-harbor");
+        assert!(
+            home.join("plugins/dev/remote-harbor/vibex-plugin.json")
+                .is_file()
+        );
+
+        let themes_val =
+            execute_plugin_action(Some(home), db_path, RemotePluginAction::ListEnabledThemes)
+                .await
+                .expect("list enabled themes");
+        let themes: Vec<vibex_core::PluginEnabledThemePayload> =
+            serde_json::from_value(themes_val).expect("decode enabled themes");
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0].plugin_id, scaffolded.plugin_id);
+        assert!(!themes[0].theme_json.is_empty());
     }
 }

@@ -1,9 +1,10 @@
 use vibex_core::{
     FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
-    FileTreeEntry, FileTreeRequest, FileWriteRequest, WorkspaceId,
+    FileTreeEntry, FileTreeRequest, FileWriteBytesRequest, FileWriteBytesResponse,
+    FileWriteRequest, WorkspaceId,
 };
 
-use crate::{BackendBound, BackendFuture, MutationRequest};
+use crate::{BackendBound, BackendError, BackendFuture, MutationRequest};
 
 pub trait FileBackend: BackendBound {
     /// Resolves an existing file or directory on the client's own machine.
@@ -42,6 +43,18 @@ pub trait FileBackend: BackendBound {
         &self,
         request: MutationRequest<FileWriteRequest>,
     ) -> BackendFuture<'_, FileReadResponse>;
+
+    fn write_file_bytes(
+        &self,
+        _request: MutationRequest<FileWriteBytesRequest>,
+    ) -> BackendFuture<'_, FileWriteBytesResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_write_bytes_unavailable",
+                "Binary file writes are unavailable on this backend",
+            ))
+        })
+    }
 
     fn create_directory(
         &self,

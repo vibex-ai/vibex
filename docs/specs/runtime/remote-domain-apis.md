@@ -1366,3 +1366,60 @@ remote typed request + device proof
   -> audit bounded mutation outcome
   -> keep Relay as ciphertext transport only
 ```
+
+## Scenario: Full Local-to-Remote Workbench, Governance, Plugin, and Multimodal Parity (Remote v2)
+
+### 1. Scope / Trigger
+
+- Trigger: modifying remote parity RPCs, capability flags, or binary frame
+  multiplexing across Workbench, Settings, Connections, Governance, Plugins,
+  Embedded Browser, Phone Control, Computer Use, and Bot Live Stage.
+
+### 2. Capability Flags & Wire Surface
+
+All parity capabilities are conservatively negotiated through
+`RemoteServerInfoV2.enabled_features` and projected into
+`BackendCapabilitySnapshot`:
+
+- **Workbench & Sessions**: `file_write_bytes`, `git_patch_branch`,
+  `agent_tools`, `agent_timeline_display_settings`, `agent_composer_draft`,
+  `local_history`, `helper_ai`.
+- **Connections & Pairing**: `im_channels`, `compute_workers`,
+  `device_connectivity` (with headless-safe route merging and live presence via
+  `list_devices_with_presence`), `device_pairing`, `device_lan_pairing`,
+  `device_zero_config_lan_pairing`.
+- **System Governance & Plugins**: `storage`, `network_proxy`, `agent_updates`,
+  `plugins` (confined `plugins/dev/<slug>` scaffold, `.vbxpkg` archive upload,
+  enabled plugin theme sync, OAuth loopback callback forwarding with host-side
+  Keychain token exchange).
+- **Multimodal Live Panels & Binary Streams**:
+  - `browser` + `browser_frames` → `RemoteWorkbenchRequest::BrowserRpc` +
+    `RemoteAttachmentKind::Browser` / `RemoteBinaryFrameKind::BrowserFrame`
+    (wire framing: `[4-byte BE header_len][JSON BrowserFrameWireHeader][image bytes]`).
+  - `phone_control` + `phone_frames` → `RemoteDeviceRequest::PhoneRpc` +
+    `RemoteAttachmentKind::Phone` / `RemoteBinaryFrameKind::PhoneScreenFrame`
+    (raw JPEG frames keyed by `device_id`, with remote viewer ref-count drop
+    guard stopping the phone stream on disconnect).
+  - `computer_use` + `computer_frames` → `RemoteWorkbenchRequest::ComputerRpc` +
+    `RemoteAttachmentKind::Computer` / `RemoteBinaryFrameKind::ComputerFrame`
+    (wire framing: `[4-byte BE header_len][JSON ComputerFrameWireHeader][image bytes]`,
+    preserving emergency-stop, heartbeat/disconnect key-release guard, and
+    honest headless degradation).
+
+### 3. Security & Privacy Invariants
+
+- **BREACH compression safety**: Every secret-, token-, code-, proxy-,
+  helper-AI-, page-text-, selection-, find-query-, dialog-, or input-bearing RPC
+  must return `is_read_only() == false` so neither Direct `frame_deflate_v1` nor
+  Relay `plaintext_deflate_v1` ever compresses attacker-influenced or sensitive
+  plaintext alongside credentials. All `DeviceManagement` RPCs (including
+  `PhoneRpc`) remain uncompressed unconditionally.
+- **Redacted Debug & Audit**: Typed wire actions (`RemoteBrowserAction`,
+  `RemotePhoneAction`, `RemoteComputerAction`, `RemoteNetworkProxySetRequest`,
+  `RemoteHelperAiCompleteRequest`, IM channel secret updates, plugin OAuth
+  exchange) implement redacted `Debug` output and emit action-name-only audit
+  summaries with zero secrets, typed text, prompt text, or page contents.
+- **Explicit Local vs Remote Scope**: Settings renders a tonal scope indicator
+  naming the active remote authority with a one-click `Switch to Local` action,
+  and device pairing confirms before disabling the remote route currently
+  carrying the operator's own connection.

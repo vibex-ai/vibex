@@ -36,16 +36,17 @@ use crate::automation_graph::{
 use crate::error::VibexError;
 use crate::file::{
     FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
-    FileTreeEntry, FileTreeRequest, FileWriteRequest,
+    FileTreeEntry, FileTreeRequest, FileWriteBytesRequest, FileWriteBytesResponse,
+    FileWriteRequest,
 };
 use crate::git::{
-    GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest, GitBranchCreateRequest,
-    GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest, GitCommitRequest,
-    GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest, GitHistoryResponse,
-    GitMergeRequest, GitMergeResult, GitProjectEligibility, GitRebaseRequest, GitRebaseResult,
-    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStashAction, GitStashDetail,
-    GitStashDetailRequest, GitStashRequest, GitStashResult, GitStatusSummary,
-    GitWorktreeLifecycleSnapshot,
+    GitApplyPatchRequest, GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest,
+    GitBranchCreateRequest, GitBranchDeleteRequest, GitBranchListResponse, GitBranchRenameRequest,
+    GitCommitDetail, GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest,
+    GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult,
+    GitProjectEligibility, GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest,
+    GitRemoteActionResult, GitStageRequest, GitStashAction, GitStashDetail, GitStashDetailRequest,
+    GitStashRequest, GitStashResult, GitStatusSummary, GitWorktreeLifecycleSnapshot,
 };
 use crate::ids::{
     AgentAuthContextId, AgentRuntimeProbeId, CorrelationId, DeviceId, EventId, RequestId,
@@ -650,6 +651,12 @@ pub enum RemoteAgentOperationKind {
     ImportSessionCloneBundle,
     UploadSessionCloneArtifactChunk,
     DownloadSessionCloneArtifactChunk,
+    GetAgentToolPreferences,
+    SetAgentToolEnabled,
+    SetTimelineDisplaySettings,
+    SetComposerDraft,
+    ScanLocalHistory,
+    ImportLocalHistory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1875,6 +1882,12 @@ pub enum RemoteAgentRequest {
     ImportSessionCloneBundle(RemoteAgentImportSessionCloneBundleRequest),
     UploadSessionCloneArtifactChunk(RemoteAgentUploadSessionCloneArtifactChunkRequest),
     DownloadSessionCloneArtifactChunk(RemoteAgentDownloadSessionCloneArtifactChunkRequest),
+    GetAgentToolPreferences(RemoteAgentToolPreferencesRequest),
+    SetAgentToolEnabled(RemoteAgentToolPreferenceUpdateRequest),
+    SetTimelineDisplaySettings(RemoteAgentSetTimelineDisplaySettingsRequest),
+    SetComposerDraft(RemoteAgentSetComposerDraftRequest),
+    ScanLocalHistory(RemoteAgentScanLocalHistoryRequest),
+    ImportLocalHistory(RemoteAgentImportLocalHistoryRequest),
 }
 
 impl RemoteAgentRequest {
@@ -1918,7 +1931,9 @@ impl RemoteAgentRequest {
             | Self::ListSubscriptionQuotas(_)
             | Self::GetRuntimeEvents(_)
             | Self::GetSidebarOrganization(_)
-            | Self::DownloadSessionCloneArtifactChunk(_) => true,
+            | Self::DownloadSessionCloneArtifactChunk(_)
+            | Self::GetAgentToolPreferences(_)
+            | Self::ScanLocalHistory(_) => true,
             Self::BotRpc(request) => request.request.is_read_only(),
             Self::ForgeRpc(request) => request.request.is_read_only(),
             Self::PluginRpc(request) => request.request.is_read_only(),
@@ -1968,7 +1983,11 @@ impl RemoteAgentRequest {
             | Self::MutateSidebarOrganization(_)
             | Self::ExportSessionCloneBundle(_)
             | Self::ImportSessionCloneBundle(_)
-            | Self::UploadSessionCloneArtifactChunk(_) => false,
+            | Self::UploadSessionCloneArtifactChunk(_)
+            | Self::SetAgentToolEnabled(_)
+            | Self::SetTimelineDisplaySettings(_)
+            | Self::SetComposerDraft(_)
+            | Self::ImportLocalHistory(_) => false,
         }
     }
 
@@ -2072,8 +2091,75 @@ impl RemoteAgentRequest {
             Self::DownloadSessionCloneArtifactChunk(_) => {
                 RemoteAgentOperationKind::DownloadSessionCloneArtifactChunk
             }
+            Self::GetAgentToolPreferences(_) => RemoteAgentOperationKind::GetAgentToolPreferences,
+            Self::SetAgentToolEnabled(_) => RemoteAgentOperationKind::SetAgentToolEnabled,
+            Self::SetTimelineDisplaySettings(_) => {
+                RemoteAgentOperationKind::SetTimelineDisplaySettings
+            }
+            Self::SetComposerDraft(_) => RemoteAgentOperationKind::SetComposerDraft,
+            Self::ScanLocalHistory(_) => RemoteAgentOperationKind::ScanLocalHistory,
+            Self::ImportLocalHistory(_) => RemoteAgentOperationKind::ImportLocalHistory,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentToolPreferencesRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentToolPreferencesResponse {
+    pub preferences: crate::AgentToolPreferences,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentToolPreferenceUpdateRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::AgentToolPreferenceUpdateRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSetTimelineDisplaySettingsRequest {
+    pub auth: RemoteAuthProof,
+    pub settings: AgentTimelineDisplaySettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSetComposerDraftRequest {
+    pub auth: RemoteAuthProof,
+    pub session_id: VibexSessionId,
+    pub draft: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentScanLocalHistoryRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentScanLocalHistoryResponse {
+    pub result: crate::LocalHistoryScanResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentImportLocalHistoryRequest {
+    pub auth: RemoteAuthProof,
+    pub selections: Vec<crate::LocalHistorySelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentImportLocalHistoryResponse {
+    pub result: crate::LocalHistoryImportResult,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2090,6 +2176,7 @@ pub enum RemoteWorkbenchOperationKind {
     FileRead,
     FileSearch,
     FileWrite,
+    FileWriteBytes,
     FileDelete,
     FileRename,
     FileCreateDirectory,
@@ -2099,6 +2186,7 @@ pub enum RemoteWorkbenchOperationKind {
     GitStage,
     GitUnstage,
     GitRevert,
+    GitApplyPatch,
     GitCommit,
     GitHistory,
     GitCommitDetail,
@@ -2106,6 +2194,8 @@ pub enum RemoteWorkbenchOperationKind {
     GitBranchList,
     GitBranchCreate,
     GitBranchCheckout,
+    GitBranchDelete,
+    GitBranchRename,
     GitMerge,
     GitRebase,
     GitStash,
@@ -2125,6 +2215,8 @@ pub enum RemoteWorkbenchOperationKind {
     ProjectPortExportStatus,
     ProjectPortDownloadChunk,
     ProjectPortRelease,
+    BrowserRpc,
+    ComputerRpc,
 }
 
 /// Starts packing a project for a Project Port (capability
@@ -2656,6 +2748,40 @@ pub struct RemoteGitBranchCheckoutRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteGitApplyPatchRequest {
+    pub auth: RemoteAuthProof,
+    pub request: GitApplyPatchRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGitBranchDeleteRequest {
+    pub auth: RemoteAuthProof,
+    pub request: GitBranchDeleteRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGitBranchRenameRequest {
+    pub auth: RemoteAuthProof,
+    pub request: GitBranchRenameRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileWriteBytesRequest {
+    pub auth: RemoteAuthProof,
+    pub request: FileWriteBytesRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileWriteBytesResponse {
+    pub result: FileWriteBytesResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteGitMergeRequest {
     pub auth: RemoteAuthProof,
     pub request: GitMergeRequest,
@@ -2811,6 +2937,7 @@ pub enum RemoteWorkbenchRequest {
     FileRead(RemoteFileReadRequest),
     FileSearch(RemoteFileSearchRequest),
     FileWrite(RemoteFileWriteRequest),
+    FileWriteBytes(RemoteFileWriteBytesRequest),
     FileDelete(RemoteFileMutationRequest),
     FileRename(RemoteFileMutationRequest),
     FileCreateDirectory(RemoteFileMutationRequest),
@@ -2820,6 +2947,7 @@ pub enum RemoteWorkbenchRequest {
     GitStage(RemoteGitStageRequest),
     GitUnstage(RemoteGitStageRequest),
     GitRevert(RemoteGitStageRequest),
+    GitApplyPatch(RemoteGitApplyPatchRequest),
     GitCommit(RemoteGitCommitRequest),
     GitHistory(RemoteGitHistoryRequest),
     GitCommitDetail(RemoteGitCommitDetailRequest),
@@ -2827,6 +2955,8 @@ pub enum RemoteWorkbenchRequest {
     GitBranchList(RemoteGitBranchListRequest),
     GitBranchCreate(RemoteGitBranchCreateRequest),
     GitBranchCheckout(RemoteGitBranchCheckoutRequest),
+    GitBranchDelete(RemoteGitBranchDeleteRequest),
+    GitBranchRename(RemoteGitBranchRenameRequest),
     GitMerge(RemoteGitMergeRequest),
     GitRebase(RemoteGitRebaseRequest),
     GitStash(RemoteGitStashRequest),
@@ -2860,6 +2990,8 @@ pub enum RemoteWorkbenchRequest {
     ProjectPortExportStatus(RemoteProjectPortTransferRequest),
     ProjectPortDownloadChunk(RemoteProjectPortChunkRequest),
     ProjectPortRelease(RemoteProjectPortTransferRequest),
+    BrowserRpc(crate::browser::RemoteBrowserRpcRequest),
+    ComputerRpc(crate::computer::RemoteComputerRpcRequest),
 }
 
 impl RemoteWorkbenchRequest {
@@ -2896,12 +3028,15 @@ impl RemoteWorkbenchRequest {
             | Self::ProjectPortExportStatus(_)
             | Self::ProjectPortDownloadChunk(_) => true,
             Self::GitStash(request) => matches!(request.request.action, GitStashAction::List),
+            Self::BrowserRpc(request) => request.action.is_read_only(),
+            Self::ComputerRpc(request) => request.action.is_read_only(),
             Self::OpenWorkspace(_)
             | Self::EnsureTemporarySessionRoot(_)
             | Self::DeleteWorkspace(_)
             | Self::DeleteProject(_)
             | Self::RenameProject(_)
             | Self::FileWrite(_)
+            | Self::FileWriteBytes(_)
             | Self::FileDelete(_)
             | Self::FileRename(_)
             | Self::FileCreateDirectory(_)
@@ -2909,9 +3044,12 @@ impl RemoteWorkbenchRequest {
             | Self::GitStage(_)
             | Self::GitUnstage(_)
             | Self::GitRevert(_)
+            | Self::GitApplyPatch(_)
             | Self::GitCommit(_)
             | Self::GitBranchCreate(_)
             | Self::GitBranchCheckout(_)
+            | Self::GitBranchDelete(_)
+            | Self::GitBranchRename(_)
             | Self::GitMerge(_)
             | Self::GitRebase(_)
             | Self::GitRemoteAction(_)
@@ -2953,6 +3091,7 @@ impl RemoteWorkbenchRequest {
             Self::FileRead(_) => RemoteWorkbenchOperationKind::FileRead,
             Self::FileSearch(_) => RemoteWorkbenchOperationKind::FileSearch,
             Self::FileWrite(_) => RemoteWorkbenchOperationKind::FileWrite,
+            Self::FileWriteBytes(_) => RemoteWorkbenchOperationKind::FileWriteBytes,
             Self::FileDelete(_) => RemoteWorkbenchOperationKind::FileDelete,
             Self::FileRename(_) => RemoteWorkbenchOperationKind::FileRename,
             Self::FileCreateDirectory(_) => RemoteWorkbenchOperationKind::FileCreateDirectory,
@@ -2962,6 +3101,7 @@ impl RemoteWorkbenchRequest {
             Self::GitStage(_) => RemoteWorkbenchOperationKind::GitStage,
             Self::GitUnstage(_) => RemoteWorkbenchOperationKind::GitUnstage,
             Self::GitRevert(_) => RemoteWorkbenchOperationKind::GitRevert,
+            Self::GitApplyPatch(_) => RemoteWorkbenchOperationKind::GitApplyPatch,
             Self::GitCommit(_) => RemoteWorkbenchOperationKind::GitCommit,
             Self::GitHistory(_) => RemoteWorkbenchOperationKind::GitHistory,
             Self::GitCommitDetail(_) => RemoteWorkbenchOperationKind::GitCommitDetail,
@@ -2969,6 +3109,8 @@ impl RemoteWorkbenchRequest {
             Self::GitBranchList(_) => RemoteWorkbenchOperationKind::GitBranchList,
             Self::GitBranchCreate(_) => RemoteWorkbenchOperationKind::GitBranchCreate,
             Self::GitBranchCheckout(_) => RemoteWorkbenchOperationKind::GitBranchCheckout,
+            Self::GitBranchDelete(_) => RemoteWorkbenchOperationKind::GitBranchDelete,
+            Self::GitBranchRename(_) => RemoteWorkbenchOperationKind::GitBranchRename,
             Self::GitMerge(_) => RemoteWorkbenchOperationKind::GitMerge,
             Self::GitRebase(_) => RemoteWorkbenchOperationKind::GitRebase,
             Self::GitStash(_) => RemoteWorkbenchOperationKind::GitStash,
@@ -3008,6 +3150,8 @@ impl RemoteWorkbenchRequest {
                 RemoteWorkbenchOperationKind::ProjectPortDownloadChunk
             }
             Self::ProjectPortRelease(_) => RemoteWorkbenchOperationKind::ProjectPortRelease,
+            Self::BrowserRpc(_) => RemoteWorkbenchOperationKind::BrowserRpc,
+            Self::ComputerRpc(_) => RemoteWorkbenchOperationKind::ComputerRpc,
         }
     }
 }
@@ -3142,6 +3286,58 @@ pub enum RemoteProviderOperationKind {
     DeleteOperatorPrincipal,
     RevealOperatorTokenSecret,
     ListOperatorAudit,
+    DeleteModelProviderProfile,
+    ModelGatewayInflight,
+    ListModelRoutes,
+    ListAllAgentModelRouteBindings,
+    CreateModelRoute,
+    UpdateModelRoute,
+    DeleteModelRoute,
+    BindAgentModelRoute,
+    UnbindAgentModelRoute,
+    SetAgentDefaultModelRoute,
+    ModelCatalogStatus,
+    RefreshModelCatalog,
+    TestModelProviderProxy,
+    ProbeModelProviderEndpoints,
+    GetAgentModelProviderProfileDetail,
+    HelperComplete,
+    RelayStatus,
+    ListImChannels,
+    CreateImChannel,
+    SetImChannelEnabled,
+    SetImChannelBotToken,
+    SetImChannelAppSecret,
+    DeleteImChannel,
+    SetImChannelDefaultSession,
+    SetImChannelEventFilter,
+    SetImChannelLocale,
+    TestImChannel,
+    CreateImPairingCode,
+    ListImPrincipals,
+    RevokeImPrincipal,
+    ListImBindings,
+    RevokeImBinding,
+    ListComputeWorkers,
+    ListComputeJobs,
+    SetComputeWorkerEnabled,
+    CancelComputeJob,
+    CreateComputeWorkerPairingCode,
+    GetStorageUsage,
+    ClearStorage,
+    GetNetworkProxy,
+    SetNetworkProxy,
+    TestNetworkProxy,
+    GetAgentUpdateSnapshot,
+    GetAgentUpdateSettings,
+    SetAgentUpdateSettings,
+    CheckAllAgentUpdates,
+    UpdateAllAgents,
+    UpdateAgent,
+    RollbackAgent,
+    SkipAgentVersion,
+    CancelPendingAgentUpdate,
+    DismissCompletedAgentUpdates,
 }
 
 /// Redacted Agent configuration state for remote management surfaces. Command
@@ -4856,6 +5052,543 @@ pub struct RemoteOperatorAuditListResponse {
     pub records: Vec<crate::OperatorAuditRecord>,
 }
 
+// --- Provider / Model Routes / Catalog / Gateway / Helper AI / Relay / IM / Compute ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelProviderProfileDeleteRequest {
+    pub auth: RemoteAuthProof,
+    pub profile_id: crate::ModelProviderProfileId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelProviderProfileDeleteResponse {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelGatewayInflightRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelGatewayInflightResponse {
+    pub inflight: Vec<crate::GatewayInflight>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelRouteListRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelRouteListResponse {
+    pub routes: Vec<crate::ModelRoute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelRouteBindingListRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelRouteBindingListResponse {
+    pub bindings: Vec<crate::AgentModelRouteBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelRouteCreateRequest {
+    pub auth: RemoteAuthProof,
+    pub route: crate::ModelRoute,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelRouteUpdateRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ModelRouteUpdateRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelRouteResponse {
+    pub route: crate::ModelRoute,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelRouteDeleteRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ModelRouteDeleteRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelRouteDeleteResponse {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelRouteBindRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::AgentModelRouteBindRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelRouteBindResponse {
+    pub binding: crate::AgentModelRouteBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelRouteUnbindRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::AgentModelRouteUnbindRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelRouteUnbindResponse {
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelRouteDefaultRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::AgentModelRouteDefaultRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelRouteDefaultResponse {
+    pub updated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelCatalogStatusRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelCatalogStatusResponse {
+    pub status: crate::ModelCatalogStatus,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelProviderProxyTestRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ModelProviderProxyTestRequest,
+}
+
+impl fmt::Debug for RemoteModelProviderProxyTestRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteModelProviderProxyTestRequest")
+            .field("auth", &self.auth)
+            .field("request", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelProviderEndpointProbeRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ModelProviderEndpointProbeRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelProviderEndpointProbeResponse {
+    pub response: crate::ModelProviderEndpointProbeResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelProviderProfileDetailRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::AgentModelProviderProfileDetailRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelProviderProfileDetailResponse {
+    pub profile: ProviderProfile,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHelperCompleteRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::HelperCompletionRequest,
+}
+
+impl fmt::Debug for RemoteHelperCompleteRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteHelperCompleteRequest")
+            .field("auth", &self.auth)
+            .field("target", &self.request.target)
+            .field("max_tokens", &self.request.max_tokens)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHelperCompleteResponse {
+    pub completion: crate::HelperCompletion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRelayStatusRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRelayStatusResponse {
+    pub status: crate::RelayStatusSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelListRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelListResponse {
+    pub channels: Vec<crate::ImChannelSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelCreateRequest {
+    pub auth: RemoteAuthProof,
+    pub draft: crate::ImChannelDraft,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelResponse {
+    pub channel: crate::ImChannelSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelEnabledRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ImChannelEnabledRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelBotTokenRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ImChannelSecretUpdateRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelAppSecretRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ImChannelAppSecretUpdateRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelIdRequest {
+    pub auth: RemoteAuthProof,
+    pub channel_id: crate::ImChannelId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelDefaultSessionRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ImChannelDefaultSessionUpdate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelEventFilterRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ImChannelEventFilterUpdate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelLocaleRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ImChannelLocaleUpdate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelAckResponse {
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImChannelTestResponse {
+    pub report: crate::ImChannelTestReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImPairingCodeCreateRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::ImPairingRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImPairingCodeResponse {
+    pub pairing: crate::ImPairingCodeInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImPrincipalListResponse {
+    pub principals: Vec<crate::ImPrincipalSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImPrincipalRevokeRequest {
+    pub auth: RemoteAuthProof,
+    pub principal_id: crate::ImPrincipalId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImBindingListResponse {
+    pub bindings: Vec<crate::ImBindingSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteImBindingRevokeRequest {
+    pub auth: RemoteAuthProof,
+    pub binding_id: crate::ImBindingId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteComputeWorkersListRequest {
+    pub auth: RemoteAuthProof,
+    #[serde(default)]
+    pub refresh_statuses: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteComputeWorkersListResponse {
+    pub workers: Vec<crate::ComputeWorkerSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteComputeJobsListRequest {
+    pub auth: RemoteAuthProof,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteComputeJobsListResponse {
+    pub jobs: Vec<crate::ComputeJobSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteComputeWorkerSetEnabledRequest {
+    pub auth: RemoteAuthProof,
+    pub device_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteComputeJobCancelRequest {
+    pub auth: RemoteAuthProof,
+    pub job_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteComputeJobCancelResponse {
+    pub job: crate::ComputeJobSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteComputeWorkerPairingCodeRequest {
+    pub auth: RemoteAuthProof,
+    pub ttl_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteComputeWorkerPairingCodeResponse {
+    pub result: crate::ComputeWorkerPairingCodeResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStorageUsageRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStorageUsageResponse {
+    pub usage: crate::StorageUsage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStorageClearRequest {
+    pub auth: RemoteAuthProof,
+    pub kind: crate::StorageCleanupKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStorageClearResponse {
+    pub report: crate::StorageCleanupReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteNetworkProxyGetRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteNetworkProxySetRequest {
+    pub auth: RemoteAuthProof,
+    pub config: crate::RuntimeNetworkProxyConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteNetworkProxyResponse {
+    pub config: crate::RuntimeNetworkProxyConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteNetworkProxyTestRequest {
+    pub auth: RemoteAuthProof,
+    pub config: crate::RuntimeNetworkProxyConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteNetworkProxyTestResponse {
+    pub result: crate::RuntimeNetworkProxyTestResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentUpdateSnapshotRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentUpdateSnapshotResponse {
+    pub snapshot: crate::AgentUpdateSummarySnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentUpdateSettingsGetRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentUpdateSettingsSetRequest {
+    pub auth: RemoteAuthProof,
+    pub settings: crate::AgentUpdateSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentUpdateSettingsResponse {
+    pub settings: crate::AgentUpdateSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentUpdateCheckAllRequest {
+    pub auth: RemoteAuthProof,
+    pub reason: crate::AgentUpdateCheckReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentUpdateAllRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentUpdateOneRequest {
+    pub auth: RemoteAuthProof,
+    pub agent_id: AgentId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentRollbackOneRequest {
+    pub auth: RemoteAuthProof,
+    pub agent_id: AgentId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSkipVersionRequest {
+    pub auth: RemoteAuthProof,
+    pub agent_id: AgentId,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentCancelPendingUpdateRequest {
+    pub auth: RemoteAuthProof,
+    pub agent_id: AgentId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentDismissCompletedUpdatesRequest {
+    pub auth: RemoteAuthProof,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RemoteProviderRequest {
@@ -4986,6 +5719,58 @@ pub enum RemoteProviderRequest {
     DeleteOperatorPrincipal(RemoteOperatorDeletePrincipalRequest),
     RevealOperatorTokenSecret(RemoteOperatorRevealTokenSecretRequest),
     ListOperatorAudit(RemoteOperatorAuditListRequest),
+    DeleteModelProviderProfile(RemoteModelProviderProfileDeleteRequest),
+    ModelGatewayInflight(RemoteModelGatewayInflightRequest),
+    ListModelRoutes(RemoteModelRouteListRequest),
+    ListAllAgentModelRouteBindings(RemoteAgentModelRouteBindingListRequest),
+    CreateModelRoute(RemoteModelRouteCreateRequest),
+    UpdateModelRoute(RemoteModelRouteUpdateRequest),
+    DeleteModelRoute(RemoteModelRouteDeleteRequest),
+    BindAgentModelRoute(RemoteAgentModelRouteBindRequest),
+    UnbindAgentModelRoute(RemoteAgentModelRouteUnbindRequest),
+    SetAgentDefaultModelRoute(RemoteAgentModelRouteDefaultRequest),
+    ModelCatalogStatus(RemoteModelCatalogStatusRequest),
+    RefreshModelCatalog(RemoteModelCatalogStatusRequest),
+    TestModelProviderProxy(RemoteModelProviderProxyTestRequest),
+    ProbeModelProviderEndpoints(RemoteModelProviderEndpointProbeRequest),
+    GetAgentModelProviderProfileDetail(RemoteAgentModelProviderProfileDetailRequest),
+    HelperComplete(RemoteHelperCompleteRequest),
+    RelayStatus(RemoteRelayStatusRequest),
+    ListImChannels(RemoteImChannelListRequest),
+    CreateImChannel(RemoteImChannelCreateRequest),
+    SetImChannelEnabled(RemoteImChannelEnabledRequest),
+    SetImChannelBotToken(RemoteImChannelBotTokenRequest),
+    SetImChannelAppSecret(RemoteImChannelAppSecretRequest),
+    DeleteImChannel(RemoteImChannelIdRequest),
+    SetImChannelDefaultSession(RemoteImChannelDefaultSessionRequest),
+    SetImChannelEventFilter(RemoteImChannelEventFilterRequest),
+    SetImChannelLocale(RemoteImChannelLocaleRequest),
+    TestImChannel(RemoteImChannelIdRequest),
+    CreateImPairingCode(RemoteImPairingCodeCreateRequest),
+    ListImPrincipals(RemoteImChannelIdRequest),
+    RevokeImPrincipal(RemoteImPrincipalRevokeRequest),
+    ListImBindings(RemoteImChannelIdRequest),
+    RevokeImBinding(RemoteImBindingRevokeRequest),
+    ListComputeWorkers(RemoteComputeWorkersListRequest),
+    ListComputeJobs(RemoteComputeJobsListRequest),
+    SetComputeWorkerEnabled(RemoteComputeWorkerSetEnabledRequest),
+    CancelComputeJob(RemoteComputeJobCancelRequest),
+    CreateComputeWorkerPairingCode(RemoteComputeWorkerPairingCodeRequest),
+    GetStorageUsage(RemoteStorageUsageRequest),
+    ClearStorage(RemoteStorageClearRequest),
+    GetNetworkProxy(RemoteNetworkProxyGetRequest),
+    SetNetworkProxy(RemoteNetworkProxySetRequest),
+    TestNetworkProxy(RemoteNetworkProxyTestRequest),
+    GetAgentUpdateSnapshot(RemoteAgentUpdateSnapshotRequest),
+    GetAgentUpdateSettings(RemoteAgentUpdateSettingsGetRequest),
+    SetAgentUpdateSettings(RemoteAgentUpdateSettingsSetRequest),
+    CheckAllAgentUpdates(RemoteAgentUpdateCheckAllRequest),
+    UpdateAllAgents(RemoteAgentUpdateAllRequest),
+    UpdateAgent(RemoteAgentUpdateOneRequest),
+    RollbackAgent(RemoteAgentRollbackOneRequest),
+    SkipAgentVersion(RemoteAgentSkipVersionRequest),
+    CancelPendingAgentUpdate(RemoteAgentCancelPendingUpdateRequest),
+    DismissCompletedAgentUpdates(RemoteAgentDismissCompletedUpdatesRequest),
 }
 
 impl RemoteProviderRequest {
@@ -5039,7 +5824,21 @@ impl RemoteProviderRequest {
             | Self::HookPreviewInstall(_)
             | Self::OperatorStatus(_)
             | Self::ListOperatorPrincipals(_)
-            | Self::ListOperatorAudit(_) => true,
+            | Self::ListOperatorAudit(_)
+            | Self::ModelGatewayInflight(_)
+            | Self::ListModelRoutes(_)
+            | Self::ListAllAgentModelRouteBindings(_)
+            | Self::ModelCatalogStatus(_)
+            | Self::GetAgentModelProviderProfileDetail(_)
+            | Self::RelayStatus(_)
+            | Self::ListImChannels(_)
+            | Self::ListImPrincipals(_)
+            | Self::ListImBindings(_)
+            | Self::ListComputeWorkers(_)
+            | Self::ListComputeJobs(_)
+            | Self::GetStorageUsage(_)
+            | Self::GetAgentUpdateSnapshot(_)
+            | Self::GetAgentUpdateSettings(_) => true,
             Self::StartRuntimeProbe(_)
             | Self::CancelRuntimeProbe(_)
             | Self::RunHealthProbes(_)
@@ -5123,7 +5922,45 @@ impl RemoteProviderRequest {
             | Self::UpdateOperatorPrincipal(_)
             | Self::RevokeOperatorPrincipal(_)
             | Self::DeleteOperatorPrincipal(_)
-            | Self::RevealOperatorTokenSecret(_) => false,
+            | Self::RevealOperatorTokenSecret(_)
+            | Self::DeleteModelProviderProfile(_)
+            | Self::CreateModelRoute(_)
+            | Self::UpdateModelRoute(_)
+            | Self::DeleteModelRoute(_)
+            | Self::BindAgentModelRoute(_)
+            | Self::UnbindAgentModelRoute(_)
+            | Self::SetAgentDefaultModelRoute(_)
+            | Self::RefreshModelCatalog(_)
+            | Self::TestModelProviderProxy(_)
+            | Self::ProbeModelProviderEndpoints(_)
+            | Self::HelperComplete(_)
+            | Self::CreateImChannel(_)
+            | Self::SetImChannelEnabled(_)
+            | Self::SetImChannelBotToken(_)
+            | Self::SetImChannelAppSecret(_)
+            | Self::DeleteImChannel(_)
+            | Self::SetImChannelDefaultSession(_)
+            | Self::SetImChannelEventFilter(_)
+            | Self::SetImChannelLocale(_)
+            | Self::TestImChannel(_)
+            | Self::CreateImPairingCode(_)
+            | Self::RevokeImPrincipal(_)
+            | Self::RevokeImBinding(_)
+            | Self::SetComputeWorkerEnabled(_)
+            | Self::CancelComputeJob(_)
+            | Self::CreateComputeWorkerPairingCode(_)
+            | Self::ClearStorage(_)
+            | Self::GetNetworkProxy(_)
+            | Self::SetNetworkProxy(_)
+            | Self::TestNetworkProxy(_)
+            | Self::CheckAllAgentUpdates(_)
+            | Self::SetAgentUpdateSettings(_)
+            | Self::UpdateAllAgents(_)
+            | Self::UpdateAgent(_)
+            | Self::RollbackAgent(_)
+            | Self::SkipAgentVersion(_)
+            | Self::CancelPendingAgentUpdate(_)
+            | Self::DismissCompletedAgentUpdates(_) => false,
         }
     }
 
@@ -5171,6 +6008,36 @@ impl RemoteProviderRequest {
                 | Self::UpdateOperatorPrincipal(_)
                 | Self::RevokeOperatorPrincipal(_)
                 | Self::DeleteOperatorPrincipal(_)
+                | Self::DeleteModelProviderProfile(_)
+                | Self::CreateModelRoute(_)
+                | Self::UpdateModelRoute(_)
+                | Self::DeleteModelRoute(_)
+                | Self::BindAgentModelRoute(_)
+                | Self::UnbindAgentModelRoute(_)
+                | Self::SetAgentDefaultModelRoute(_)
+                | Self::CreateImChannel(_)
+                | Self::SetImChannelEnabled(_)
+                | Self::SetImChannelBotToken(_)
+                | Self::SetImChannelAppSecret(_)
+                | Self::DeleteImChannel(_)
+                | Self::SetImChannelDefaultSession(_)
+                | Self::SetImChannelEventFilter(_)
+                | Self::SetImChannelLocale(_)
+                | Self::CreateImPairingCode(_)
+                | Self::RevokeImPrincipal(_)
+                | Self::RevokeImBinding(_)
+                | Self::SetComputeWorkerEnabled(_)
+                | Self::CancelComputeJob(_)
+                | Self::CreateComputeWorkerPairingCode(_)
+                | Self::ClearStorage(_)
+                | Self::SetNetworkProxy(_)
+                | Self::SetAgentUpdateSettings(_)
+                | Self::UpdateAllAgents(_)
+                | Self::UpdateAgent(_)
+                | Self::RollbackAgent(_)
+                | Self::SkipAgentVersion(_)
+                | Self::CancelPendingAgentUpdate(_)
+                | Self::DismissCompletedAgentUpdates(_)
         )
     }
 
@@ -5399,6 +6266,80 @@ impl RemoteProviderRequest {
                 RemoteProviderOperationKind::RevealOperatorTokenSecret
             }
             Self::ListOperatorAudit(_) => RemoteProviderOperationKind::ListOperatorAudit,
+            Self::DeleteModelProviderProfile(_) => {
+                RemoteProviderOperationKind::DeleteModelProviderProfile
+            }
+            Self::ModelGatewayInflight(_) => RemoteProviderOperationKind::ModelGatewayInflight,
+            Self::ListModelRoutes(_) => RemoteProviderOperationKind::ListModelRoutes,
+            Self::ListAllAgentModelRouteBindings(_) => {
+                RemoteProviderOperationKind::ListAllAgentModelRouteBindings
+            }
+            Self::CreateModelRoute(_) => RemoteProviderOperationKind::CreateModelRoute,
+            Self::UpdateModelRoute(_) => RemoteProviderOperationKind::UpdateModelRoute,
+            Self::DeleteModelRoute(_) => RemoteProviderOperationKind::DeleteModelRoute,
+            Self::BindAgentModelRoute(_) => RemoteProviderOperationKind::BindAgentModelRoute,
+            Self::UnbindAgentModelRoute(_) => RemoteProviderOperationKind::UnbindAgentModelRoute,
+            Self::SetAgentDefaultModelRoute(_) => {
+                RemoteProviderOperationKind::SetAgentDefaultModelRoute
+            }
+            Self::ModelCatalogStatus(_) => RemoteProviderOperationKind::ModelCatalogStatus,
+            Self::RefreshModelCatalog(_) => RemoteProviderOperationKind::RefreshModelCatalog,
+            Self::TestModelProviderProxy(_) => RemoteProviderOperationKind::TestModelProviderProxy,
+            Self::ProbeModelProviderEndpoints(_) => {
+                RemoteProviderOperationKind::ProbeModelProviderEndpoints
+            }
+            Self::GetAgentModelProviderProfileDetail(_) => {
+                RemoteProviderOperationKind::GetAgentModelProviderProfileDetail
+            }
+            Self::HelperComplete(_) => RemoteProviderOperationKind::HelperComplete,
+            Self::RelayStatus(_) => RemoteProviderOperationKind::RelayStatus,
+            Self::ListImChannels(_) => RemoteProviderOperationKind::ListImChannels,
+            Self::CreateImChannel(_) => RemoteProviderOperationKind::CreateImChannel,
+            Self::SetImChannelEnabled(_) => RemoteProviderOperationKind::SetImChannelEnabled,
+            Self::SetImChannelBotToken(_) => RemoteProviderOperationKind::SetImChannelBotToken,
+            Self::SetImChannelAppSecret(_) => RemoteProviderOperationKind::SetImChannelAppSecret,
+            Self::DeleteImChannel(_) => RemoteProviderOperationKind::DeleteImChannel,
+            Self::SetImChannelDefaultSession(_) => {
+                RemoteProviderOperationKind::SetImChannelDefaultSession
+            }
+            Self::SetImChannelEventFilter(_) => {
+                RemoteProviderOperationKind::SetImChannelEventFilter
+            }
+            Self::SetImChannelLocale(_) => RemoteProviderOperationKind::SetImChannelLocale,
+            Self::TestImChannel(_) => RemoteProviderOperationKind::TestImChannel,
+            Self::CreateImPairingCode(_) => RemoteProviderOperationKind::CreateImPairingCode,
+            Self::ListImPrincipals(_) => RemoteProviderOperationKind::ListImPrincipals,
+            Self::RevokeImPrincipal(_) => RemoteProviderOperationKind::RevokeImPrincipal,
+            Self::ListImBindings(_) => RemoteProviderOperationKind::ListImBindings,
+            Self::RevokeImBinding(_) => RemoteProviderOperationKind::RevokeImBinding,
+            Self::ListComputeWorkers(_) => RemoteProviderOperationKind::ListComputeWorkers,
+            Self::ListComputeJobs(_) => RemoteProviderOperationKind::ListComputeJobs,
+            Self::SetComputeWorkerEnabled(_) => {
+                RemoteProviderOperationKind::SetComputeWorkerEnabled
+            }
+            Self::CancelComputeJob(_) => RemoteProviderOperationKind::CancelComputeJob,
+            Self::CreateComputeWorkerPairingCode(_) => {
+                RemoteProviderOperationKind::CreateComputeWorkerPairingCode
+            }
+            Self::GetStorageUsage(_) => RemoteProviderOperationKind::GetStorageUsage,
+            Self::ClearStorage(_) => RemoteProviderOperationKind::ClearStorage,
+            Self::GetNetworkProxy(_) => RemoteProviderOperationKind::GetNetworkProxy,
+            Self::SetNetworkProxy(_) => RemoteProviderOperationKind::SetNetworkProxy,
+            Self::TestNetworkProxy(_) => RemoteProviderOperationKind::TestNetworkProxy,
+            Self::GetAgentUpdateSnapshot(_) => RemoteProviderOperationKind::GetAgentUpdateSnapshot,
+            Self::GetAgentUpdateSettings(_) => RemoteProviderOperationKind::GetAgentUpdateSettings,
+            Self::SetAgentUpdateSettings(_) => RemoteProviderOperationKind::SetAgentUpdateSettings,
+            Self::CheckAllAgentUpdates(_) => RemoteProviderOperationKind::CheckAllAgentUpdates,
+            Self::UpdateAllAgents(_) => RemoteProviderOperationKind::UpdateAllAgents,
+            Self::UpdateAgent(_) => RemoteProviderOperationKind::UpdateAgent,
+            Self::RollbackAgent(_) => RemoteProviderOperationKind::RollbackAgent,
+            Self::SkipAgentVersion(_) => RemoteProviderOperationKind::SkipAgentVersion,
+            Self::CancelPendingAgentUpdate(_) => {
+                RemoteProviderOperationKind::CancelPendingAgentUpdate
+            }
+            Self::DismissCompletedAgentUpdates(_) => {
+                RemoteProviderOperationKind::DismissCompletedAgentUpdates
+            }
         }
     }
 }
@@ -7723,5 +8664,262 @@ mod tests {
             assert_eq!(decoded, request);
             assert!(!format!("{request:?}").contains("subscription-quota-auth-token"));
         }
+    }
+
+    #[test]
+    fn remote_parity_requests_preserve_breach_safety_and_redaction() {
+        let auth = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "parity-auth-token-secret".to_string(),
+        };
+
+        let sensitive_provider_requests = [
+            (
+                RemoteProviderRequest::SetImChannelBotToken(RemoteImChannelBotTokenRequest {
+                    auth: auth.clone(),
+                    request: crate::ImChannelSecretUpdateRequest {
+                        channel_id: crate::ImChannelId::new(),
+                        bot_token: "tg-bot-token-super-secret".to_string(),
+                    },
+                }),
+                true,
+            ),
+            (
+                RemoteProviderRequest::SetImChannelAppSecret(RemoteImChannelAppSecretRequest {
+                    auth: auth.clone(),
+                    request: crate::ImChannelAppSecretUpdateRequest {
+                        channel_id: crate::ImChannelId::new(),
+                        app_secret: "feishu-app-secret-value".to_string(),
+                    },
+                }),
+                true,
+            ),
+            (
+                RemoteProviderRequest::CreateImPairingCode(RemoteImPairingCodeCreateRequest {
+                    auth: auth.clone(),
+                    request: crate::ImPairingRequest {
+                        channel_id: crate::ImChannelId::new(),
+                        ttl_ms: Some(60_000),
+                        scope: crate::ImPairingScope::default(),
+                        target_chat_id: None,
+                    },
+                }),
+                true,
+            ),
+            (
+                RemoteProviderRequest::CreateComputeWorkerPairingCode(
+                    RemoteComputeWorkerPairingCodeRequest {
+                        auth: auth.clone(),
+                        ttl_ms: Some(60_000),
+                    },
+                ),
+                true,
+            ),
+            (
+                RemoteProviderRequest::HelperComplete(RemoteHelperCompleteRequest {
+                    auth: auth.clone(),
+                    request: crate::HelperCompletionRequest {
+                        target: crate::HelperTarget::Gateway {
+                            model: "gpt-4o-mini".to_string(),
+                        },
+                        system: String::new(),
+                        user: "prompt".to_string(),
+                        temperature: None,
+                        max_tokens: 64,
+                        timeout: std::time::Duration::from_secs(30),
+                    },
+                }),
+                false,
+            ),
+            (
+                RemoteProviderRequest::TestModelProviderProxy(
+                    RemoteModelProviderProxyTestRequest {
+                        auth: auth.clone(),
+                        request: crate::ModelProviderProxyTestRequest {
+                            model_provider_profile_id: crate::ModelProviderProfileId::new(),
+                            credential_id: RequestId::new(),
+                        },
+                    },
+                ),
+                false,
+            ),
+        ];
+
+        for (req, expected_mutation) in sensitive_provider_requests {
+            assert!(
+                !req.is_read_only(),
+                "sensitive provider request {:?} must not be classified as read-only (BREACH safety)",
+                req.operation_kind()
+            );
+            assert_eq!(
+                req.is_mutation(),
+                expected_mutation,
+                "unexpected is_mutation() for {:?}",
+                req.operation_kind()
+            );
+            let debug_repr = format!("{req:?}");
+            assert!(!debug_repr.contains("parity-auth-token-secret"));
+            assert!(!debug_repr.contains("tg-bot-token-super-secret"));
+            assert!(!debug_repr.contains("feishu-app-secret-value"));
+        }
+
+        let wb_mut = RemoteWorkbenchRequest::FileWriteBytes(RemoteFileWriteBytesRequest {
+            auth: auth.clone(),
+            request: crate::FileWriteBytesRequest {
+                workspace_id: crate::WorkspaceId::new(),
+                path: "img.png".to_string(),
+                bytes_base64: "c2VjcmV0X2J5dGVz".to_string(),
+                offset: 0,
+                truncate: true,
+                create_if_missing: true,
+                overwrite: true,
+            },
+        });
+        assert!(!wb_mut.is_read_only());
+        assert!(!format!("{wb_mut:?}").contains("c2VjcmV0X2J5dGVz"));
+
+        let bot_id = crate::BotId::new();
+        assert!(
+            crate::RemoteBotAction::ListBotWorkspaceFiles {
+                bot_id: bot_id.clone(),
+                relative_dir: None,
+            }
+            .is_read_only()
+        );
+        assert!(
+            crate::RemoteBotAction::ReadBotWorkspaceFile {
+                bot_id: bot_id.clone(),
+                relative_path: "notes.md".to_string(),
+                max_bytes: None,
+            }
+            .is_read_only()
+        );
+        assert!(
+            crate::RemoteBotAction::ReadBotDoc {
+                bot_id: bot_id.clone(),
+                target: crate::BotDocKind::GlobalMemory,
+            }
+            .is_read_only()
+        );
+        assert!(
+            !crate::RemoteBotAction::WriteBotDoc {
+                bot_id: bot_id.clone(),
+                target: crate::BotDocKind::GlobalMemory,
+                content: "hello".to_string(),
+            }
+            .is_read_only()
+        );
+        assert!(
+            !crate::RemoteBotAction::RunBotRoutineNow {
+                bot_id,
+                task_id: crate::ScheduledTaskId::new(),
+            }
+            .is_read_only()
+        );
+
+        // Wave 4: Storage, Network Proxy (BREACH-safe + redacted), Managed Agent Updates,
+        // and Plugin archive/OAuth redaction.
+        let proxy_cfg = crate::RuntimeNetworkProxyConfig {
+            mode: crate::RuntimeNetworkProxyMode::Custom,
+            proxy_url: Some("http://alice:proxy-pass-secret@proxy.internal:8080".to_string()),
+            bypass: "localhost".to_string(),
+        };
+        let wave4_sensitive_requests = [
+            (
+                RemoteProviderRequest::ClearStorage(RemoteStorageClearRequest {
+                    auth: auth.clone(),
+                    kind: crate::StorageCleanupKind::Diagnostics,
+                }),
+                true,
+            ),
+            (
+                RemoteProviderRequest::GetNetworkProxy(RemoteNetworkProxyGetRequest {
+                    auth: auth.clone(),
+                }),
+                false,
+            ),
+            (
+                RemoteProviderRequest::SetNetworkProxy(RemoteNetworkProxySetRequest {
+                    auth: auth.clone(),
+                    config: proxy_cfg.clone(),
+                }),
+                true,
+            ),
+            (
+                RemoteProviderRequest::TestNetworkProxy(RemoteNetworkProxyTestRequest {
+                    auth: auth.clone(),
+                    config: proxy_cfg,
+                }),
+                false,
+            ),
+            (
+                RemoteProviderRequest::CheckAllAgentUpdates(RemoteAgentUpdateCheckAllRequest {
+                    auth: auth.clone(),
+                    reason: crate::AgentUpdateCheckReason::ManualAll,
+                }),
+                false,
+            ),
+            (
+                RemoteProviderRequest::UpdateAllAgents(RemoteAgentUpdateAllRequest {
+                    auth: auth.clone(),
+                }),
+                true,
+            ),
+            (
+                RemoteProviderRequest::SetAgentUpdateSettings(
+                    RemoteAgentUpdateSettingsSetRequest {
+                        auth: auth.clone(),
+                        settings: crate::AgentUpdateSettings::default(),
+                    },
+                ),
+                true,
+            ),
+        ];
+        for (req, expected_mutation) in wave4_sensitive_requests {
+            assert!(
+                !req.is_read_only(),
+                "wave 4 request {:?} must not be read-only (BREACH safety)",
+                req.operation_kind()
+            );
+            assert_eq!(req.is_mutation(), expected_mutation);
+            let debug_repr = format!("{req:?}");
+            assert!(!debug_repr.contains("parity-auth-token-secret"));
+            assert!(!debug_repr.contains("proxy-pass-secret"));
+        }
+        assert!(
+            RemoteProviderRequest::GetStorageUsage(RemoteStorageUsageRequest {
+                auth: auth.clone(),
+            })
+            .is_read_only()
+        );
+        assert!(
+            RemoteProviderRequest::GetAgentUpdateSnapshot(RemoteAgentUpdateSnapshotRequest {
+                auth: auth.clone(),
+            })
+            .is_read_only()
+        );
+        assert!(
+            RemoteProviderRequest::GetAgentUpdateSettings(RemoteAgentUpdateSettingsGetRequest {
+                auth,
+            })
+            .is_read_only()
+        );
+
+        let upload_req = crate::PluginInstallArchiveBytesRequest {
+            file_name: "demo.vbxpkg".to_string(),
+            archive_base64: "c2VjcmV0X2FyY2hpdmVfYnl0ZXM=".to_string(),
+            approved_permissions: Vec::new(),
+        };
+        assert!(!format!("{upload_req:?}").contains("c2VjcmV0X2FyY2hpdmVfYnl0ZXM="));
+
+        let oauth_exchange = crate::PluginOAuthCodeExchangeRequest {
+            plugin_id: crate::PluginId::parse("local.demo").unwrap(),
+            code: "oauth-code-secret-value".to_string(),
+            redirect_uri: "http://127.0.0.1:43210/oauth/callback".to_string(),
+            pkce_verifier: Some("pkce-verifier-secret-value".to_string()),
+        };
+        let oauth_dbg = format!("{oauth_exchange:?}");
+        assert!(!oauth_dbg.contains("oauth-code-secret-value"));
+        assert!(!oauth_dbg.contains("pkce-verifier-secret-value"));
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,9 +9,10 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
 use sha2::{Digest as _, Sha256};
 use vibex_core::{
-    FileEncoding, FileEntryKind, FileLineEnding, FileMutationRequest, FilePreviewKind,
-    FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
-    FileTreeRequest, FileWriteRequest, VibexError, VibexResult, WorkspaceId, unix_timestamp_ms,
+    FILE_WRITE_BYTES_MAX_TOTAL_BYTES, FileEncoding, FileEntryKind, FileLineEnding,
+    FileMutationRequest, FilePreviewKind, FileReadRequest, FileReadResponse, FileSearchRequest,
+    FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteBytesResponse, FileWriteRequest,
+    VibexError, VibexResult, WorkspaceId, unix_timestamp_ms,
 };
 
 const DEFAULT_MAX_READ_BYTES: u64 = 1024 * 1024;
@@ -689,6 +690,134 @@ impl WorkspaceFileService {
             workspace_id: request.workspace_id.clone(),
             path: request.path.clone(),
             max_bytes: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_bytes(
+        &self,
+        workspace_id: &WorkspaceId,
+        relative: &str,
+        bytes: &[u8],
+        offset: u64,
+        truncate: bool,
+        create_if_missing: bool,
+        overwrite: bool,
+    ) -> VibexResult<FileWriteBytesResponse> {
+        self.ensure_workspace(workspace_id)?;
+        let end_offset = offset
+            .checked_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "file_write_bytes_limit_exceeded",
+                    "binary file write offset overflows maximum file size",
+                )
+            })?;
+        if end_offset > FILE_WRITE_BYTES_MAX_TOTAL_BYTES {
+            return Err(VibexError::capability(
+                "file_write_bytes_limit_exceeded",
+                "binary file write exceeds the 64 MiB limit",
+            )
+            .with_diagnostic("endOffset", end_offset.to_string())
+            .with_diagnostic("limitBytes", FILE_WRITE_BYTES_MAX_TOTAL_BYTES.to_string()));
+        }
+        let path = self.resolve_for_write(relative)?;
+        let _mutation = FileMutationGuard::claim([path.clone()])?;
+        let existing_meta = inspect_target_metadata(&path)?;
+        if let Some(meta) = existing_meta.as_ref() {
+            if is_symbolic_link(&path, meta.file_type()) {
+                return Err(VibexError::validation(
+                    "file_write_symlink_rejected",
+                    "file writes do not replace symbolic links",
+                ));
+            }
+            if meta.is_dir() {
+                return Err(VibexError::validation(
+                    "file_write_target_is_directory",
+                    "cannot write file content to a directory",
+                ));
+            }
+            if offset == 0 && !overwrite {
+                return Err(VibexError::conflict(
+                    "file_write_target_exists",
+                    "target file already exists and overwrite is false",
+                ));
+            }
+        } else if !create_if_missing {
+            return Err(VibexError::validation(
+                "file_write_target_missing",
+                "file does not exist and createIfMissing is false",
+            ));
+        }
+
+        let total_size = if offset == 0 && truncate {
+            atomic_replace(&path, bytes)?;
+            bytes.len() as u64
+        } else {
+            let mut options = OpenOptions::new();
+            options.write(true);
+            if create_if_missing {
+                options.create(true);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(unix_o_nofollow_flag());
+            }
+            let mut file = options.open(&path).map_err(|err| {
+                VibexError::storage("file_write_failed", "failed to open file for binary write")
+                    .with_diagnostic("path", path.display().to_string())
+                    .with_diagnostic("error", err.to_string())
+            })?;
+            let current_len = file
+                .metadata()
+                .map_err(|err| {
+                    VibexError::storage("file_metadata_failed", "failed to read file metadata")
+                        .with_diagnostic("error", err.to_string())
+                })?
+                .len();
+            if offset > current_len {
+                return Err(VibexError::validation(
+                    "file_write_bytes_offset_invalid",
+                    "binary write offset cannot exceed current file length",
+                )
+                .with_diagnostic("offset", offset.to_string())
+                .with_diagnostic("currentLen", current_len.to_string()));
+            }
+            file.seek(SeekFrom::Start(offset)).map_err(|err| {
+                VibexError::storage("file_write_failed", "failed to seek file for binary write")
+                    .with_diagnostic("error", err.to_string())
+            })?;
+            file.write_all(bytes).map_err(|err| {
+                VibexError::storage("file_write_failed", "failed to write binary file chunk")
+                    .with_diagnostic("error", err.to_string())
+            })?;
+            if truncate {
+                file.set_len(end_offset).map_err(|err| {
+                    VibexError::storage("file_write_failed", "failed to truncate binary file")
+                        .with_diagnostic("error", err.to_string())
+                })?;
+            }
+            file.sync_all().map_err(|err| {
+                VibexError::storage("file_write_failed", "failed to synchronize binary file")
+                    .with_diagnostic("error", err.to_string())
+            })?;
+            file.metadata()
+                .map_err(|err| {
+                    VibexError::storage("file_metadata_failed", "failed to read file metadata")
+                        .with_diagnostic("error", err.to_string())
+                })?
+                .len()
+        };
+
+        let rel_path = self
+            .relative_path(&path)?
+            .unwrap_or_else(|| relative.to_string());
+        Ok(FileWriteBytesResponse {
+            workspace_id: self.workspace_id.clone(),
+            path: rel_path,
+            bytes_written: bytes.len() as u64,
+            total_size,
         })
     }
 
@@ -3913,6 +4042,120 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(byte_err.code, "file_copy_limit_exceeded");
+
+        cleanup(root);
+    }
+
+    #[test]
+    fn write_bytes_supports_single_and_chunked_writes_and_rejects_unsafe_targets() {
+        let root = temp_root("write-bytes");
+        fs::create_dir_all(root.join("assets")).unwrap();
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+
+        let first = service
+            .write_bytes(
+                &workspace_id,
+                "assets/image.bin",
+                b"hello ",
+                0,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(first.path, "assets/image.bin");
+        assert_eq!(first.bytes_written, 6);
+        assert_eq!(first.total_size, 6);
+
+        let second = service
+            .write_bytes(
+                &workspace_id,
+                "assets/image.bin",
+                b"world!",
+                6,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(second.bytes_written, 6);
+        assert_eq!(second.total_size, 12);
+        assert_eq!(
+            fs::read(root.join("assets/image.bin")).unwrap(),
+            b"hello world!"
+        );
+
+        // Truncating mid-file shrinks length to end_offset.
+        let shrunk = service
+            .write_bytes(
+                &workspace_id,
+                "assets/image.bin",
+                b"!",
+                5,
+                true,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(shrunk.total_size, 6);
+        assert_eq!(fs::read(root.join("assets/image.bin")).unwrap(), b"hello!");
+
+        // Offset beyond current length fails cleanly.
+        let oob = service
+            .write_bytes(
+                &workspace_id,
+                "assets/image.bin",
+                b"x",
+                100,
+                false,
+                false,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(oob.code, "file_write_bytes_offset_invalid");
+
+        // Directory target is rejected.
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        let dir_err = service
+            .write_bytes(&workspace_id, "subdir", b"x", 0, true, true, true)
+            .unwrap_err();
+        assert_eq!(dir_err.code, "file_write_target_is_directory");
+
+        // Exceeding total size limit is rejected before touching disk.
+        let over_limit = service
+            .write_bytes(
+                &workspace_id,
+                "assets/image.bin",
+                b"x",
+                vibex_core::FILE_WRITE_BYTES_MAX_TOTAL_BYTES,
+                false,
+                true,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(over_limit.code, "file_write_bytes_limit_exceeded");
+
+        #[cfg(unix)]
+        {
+            let outside = temp_root("write-bytes-outside");
+            fs::create_dir_all(&outside).unwrap();
+            let target = outside.join("secret.bin");
+            fs::write(&target, b"original").unwrap();
+            std::os::unix::fs::symlink(&target, root.join("link.bin")).unwrap();
+            let link_err = service
+                .write_bytes(&workspace_id, "link.bin", b"pwned", 0, true, true, true)
+                .unwrap_err();
+            assert!(
+                link_err.code == "file_write_symlink_rejected"
+                    || link_err.code == "file_path_outside_workspace"
+                    || link_err.code == "file_symlink_blocked",
+                "unexpected symlink error code: {}",
+                link_err.code
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            cleanup(outside);
+        }
 
         cleanup(root);
     }

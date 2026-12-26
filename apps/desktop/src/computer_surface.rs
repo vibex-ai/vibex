@@ -27,7 +27,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use image::Frame;
-use vibex_backend::BackendFacade;
+use vibex_backend::{BackendFacade, ComputerBackend, MutationRequest};
 use vibex_core::{
     BotLiveCoPilotEvent, BotLiveCoPilotEventKind, BotLiveCoPilotPhase, BotLiveOverlayShape,
     ComputerActionKind, ComputerActionRecord, ComputerAvailability, ComputerExecutionSource,
@@ -36,7 +36,6 @@ use vibex_core::{
     unix_timestamp_ms,
 };
 use vibex_desktop_model::ComputerPanelMode;
-use vibex_desktop_runtime::ComputerRuntime;
 use vibex_realtime::{CIRCLE_MIN_EDGE_PX, normalized_circle_rect};
 
 use crate::locale;
@@ -103,8 +102,8 @@ enum SurfacePhase {
 
 /// The computer-use and virtual-desktop preview surface.
 pub struct ComputerSurface {
-    runtime: Arc<ComputerRuntime>,
-    /// The Tokio handle the runtime's service must be polled inside. GPUI's
+    computer: Arc<dyn ComputerBackend>,
+    /// The Tokio handle backend calls must be polled inside. GPUI's
     /// executor has no reactor, so every call goes through this.
     tokio: tokio::runtime::Handle,
     /// The shell this instance draws. The window owns the choice; the panel
@@ -170,16 +169,16 @@ impl Focusable for ComputerSurface {
 impl ComputerSurface {
     /// Builds the panel in the full window shell and starts its subscriptions.
     pub fn new(
-        runtime: Arc<ComputerRuntime>,
+        computer: Arc<dyn ComputerBackend>,
         tokio: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_in(runtime, tokio, ComputerPanelMode::Window, None, None, cx)
+        Self::new_in(computer, tokio, ComputerPanelMode::Window, None, None, cx)
     }
 
     /// Builds the panel in the requested shell and starts its subscriptions.
     pub fn new_in(
-        runtime: Arc<ComputerRuntime>,
+        computer: Arc<dyn ComputerBackend>,
         tokio: tokio::runtime::Handle,
         mode: ComputerPanelMode,
         agent_session_id: Option<VibexSessionId>,
@@ -187,7 +186,7 @@ impl ComputerSurface {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut surface = Self {
-            runtime,
+            computer,
             tokio,
             mode,
             docked: false,
@@ -252,11 +251,6 @@ impl ComputerSurface {
         self.agent_session_id.as_ref()
     }
 
-    /// Runs one short runtime future on the runtime's own Tokio executor.
-    fn run<F: std::future::Future>(&self, future: F) -> F::Output {
-        self.tokio.block_on(future)
-    }
-
     fn is_virtual_desktop(&self) -> bool {
         self.availability
             .as_ref()
@@ -278,12 +272,19 @@ impl ComputerSurface {
         self.heartbeat_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
-                let alive = this.update(cx, |surface, _| {
-                    surface.runtime.note_heartbeat();
-                });
-                if alive.is_err() {
+                let pair = this
+                    .update(cx, |surface, _| {
+                        (surface.computer.clone(), surface.tokio.clone())
+                    })
+                    .ok();
+                let Some((computer, tokio)) = pair else {
                     return;
-                }
+                };
+                let _ = tokio
+                    .spawn(async move {
+                        let _ = computer.computer_heartbeat().await;
+                    })
+                    .await;
             }
         }));
         self.start_live_copilot_subscription(cx);
@@ -397,7 +398,7 @@ impl ComputerSurface {
 
     fn start_refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_pending = false;
-        let runtime = self.runtime.clone();
+        let computer = self.computer.clone();
         let tokio = self.tokio.clone();
         let agent_session_id = self.agent_session_id.clone();
         let current_watched = self.watched_session_id.clone();
@@ -405,64 +406,99 @@ impl ComputerSurface {
         self.refresh_inflight_task = Some(cx.spawn(async move |this, cx| {
             let outcome = tokio
                 .spawn(async move {
-                    let availability = runtime.availability().await;
-                    let agent_session = match agent_session_id {
-                        Some(agent_id) => match runtime.session_for_agent(&agent_id).await {
-                            Some(session_id) => Some(session_id),
-                            None => runtime.latest_agent_session().await,
-                        },
-                        None => runtime.latest_agent_session().await,
+                    let availability = match computer.computer_availability().await {
+                        Ok(availability) => availability,
+                        Err(err) => ComputerAvailability::unavailable(
+                            ComputerUnavailableReason::RemoteRuntimeUnsupported,
+                            Some(err.message),
+                        ),
                     };
-                    let (session_id, frames) = match agent_session {
-                        Some(session_id) => {
-                            let frames = if !has_frame_task
-                                || current_watched.as_ref() != Some(&session_id)
+                    let agent_session = match agent_session_id {
+                        Some(agent_id) => {
+                            match computer
+                                .computer_session_for_agent(agent_id)
+                                .await
+                                .ok()
+                                .flatten()
                             {
-                                Some(runtime.subscribe_session_frames(&session_id).await)
-                            } else {
-                                None
-                            };
-                            (Some(session_id), frames)
+                                Some(session_id) => Some(session_id),
+                                None => computer
+                                    .latest_computer_agent_session()
+                                    .await
+                                    .ok()
+                                    .flatten(),
+                            }
                         }
+                        None => computer
+                            .latest_computer_agent_session()
+                            .await
+                            .ok()
+                            .flatten(),
+                    };
+                    let session_id = match agent_session {
+                        Some(session_id) => Some(session_id),
                         None => {
                             let reusable = match current_watched.as_ref() {
                                 Some(existing_id)
                                     if has_frame_task
-                                        && runtime
-                                            .service()
-                                            .session_and_ledger(existing_id)
+                                        && computer
+                                            .computer_session_snapshot(existing_id.clone())
                                             .await
+                                            .ok()
+                                            .flatten()
                                             .is_some() =>
                                 {
                                     Some(existing_id.clone())
                                 }
                                 _ => None,
                             };
-                            if let Some(existing_id) = reusable {
-                                (Some(existing_id), None)
-                            } else {
-                                match runtime
-                                    .subscribe_frames(None, computer_tier_for_panel())
+                            match reusable {
+                                Some(existing_id) => Some(existing_id),
+                                None => computer
+                                    .active_computer_session()
                                     .await
-                                {
-                                    Some((id, rx)) => (Some(id), Some(rx)),
-                                    None => (None, None),
-                                }
+                                    .ok()
+                                    .flatten()
+                                    .map(|session| session.session_id),
                             }
                         }
                     };
+                    let need_new_stream = session_id.is_some()
+                        && (!has_frame_task || current_watched.as_ref() != session_id.as_ref());
                     let session_and_ledger = match &session_id {
-                        Some(id) => runtime.service().session_and_ledger(id).await,
+                        Some(id) => {
+                            let session = computer
+                                .computer_session_snapshot(id.clone())
+                                .await
+                                .ok()
+                                .flatten();
+                            match session {
+                                Some(session) => {
+                                    let ledger = computer
+                                        .computer_ledger(id.clone())
+                                        .await
+                                        .unwrap_or_default();
+                                    Some((session, ledger))
+                                }
+                                None => None,
+                            }
+                        }
                         None => None,
                     };
-                    (availability, session_id, frames, session_and_ledger)
+                    (
+                        availability,
+                        session_id,
+                        need_new_stream,
+                        session_and_ledger,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |surface, cx| {
                 surface.refresh_inflight_task = None;
                 let should_refresh_again = surface.refresh_pending;
                 surface.refresh_pending = false;
-                if let Ok((availability, session_id, frames, session_and_ledger)) = outcome {
+                if let Ok((availability, session_id, need_new_stream, session_and_ledger)) = outcome
+                {
                     surface.session_id = session_id.clone();
                     if let Some((session, ledger)) = session_and_ledger {
                         surface.session = Some(session);
@@ -496,9 +532,9 @@ impl ComputerSurface {
                     } else {
                         SurfacePhase::Connecting
                     };
-                    if let Some(frames) = frames {
-                        surface.watched_session_id = session_id;
-                        surface.watch_frames(frames, cx);
+                    if need_new_stream && let Some(sid) = session_id {
+                        surface.watched_session_id = Some(sid.clone());
+                        surface.watch_frames(sid, cx);
                     }
                     cx.notify();
                 }
@@ -509,17 +545,33 @@ impl ComputerSurface {
         }));
     }
 
-    fn watch_frames(
-        &mut self,
-        mut frames: tokio::sync::watch::Receiver<Option<ComputerFrame>>,
-        cx: &mut Context<Self>,
-    ) {
+    fn watch_frames(&mut self, session_id: ComputerSessionId, cx: &mut Context<Self>) {
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let computer = self.computer.clone();
+        let tokio = self.tokio.clone();
         self.frame_task = Some(cx.spawn(async move |this, cx| {
+            let (tx, mut rx) = tokio::sync::watch::channel::<Option<ComputerFrame>>(None);
+            let _pump = AbortOnDrop(tokio.spawn(async move {
+                let Ok(mut sub) = computer.subscribe_computer_frames(Some(session_id)) else {
+                    return;
+                };
+                while let Ok(Some(frame)) = sub.next().await {
+                    tx.send_replace(Some(frame));
+                    if tx.is_closed() {
+                        break;
+                    }
+                }
+            }));
             loop {
-                if frames.changed().await.is_err() {
+                if rx.changed().await.is_err() {
                     return;
                 }
-                let frame = frames.borrow_and_update().clone();
+                let frame = rx.borrow_and_update().clone();
                 let Some(frame) = frame else {
                     continue;
                 };
@@ -555,33 +607,50 @@ impl ComputerSurface {
             "the user pressed stop in the computer panel",
             "用户在电脑操作面板按下了停止",
             "使用者在電腦操作面板按下了停止",
-        );
-        let stop = self.runtime.stop(reason);
-        match self.run(stop) {
-            Ok(()) => {
-                self.stopped_reason = Some(
-                    locale::text("Stopped by the user", "已被用户停止", "已被使用者停止")
-                        .to_string(),
-                );
-                self.message = Some(
-                    locale::text(
-                        "Computer use is stopped. Queued input was dropped and held keys were \
-                         released. Use Re-enable to let the Agent act again.",
-                        "电脑操作已停止：排队中的输入已丢弃，按住的键已释放。使用“重新启用”让 Agent 再次操作。",
-                        "電腦操作已停止：排隊中的輸入已丟棄，按住的鍵已釋放。使用「重新啟用」讓 Agent 再次操作。",
-                    )
-                    .to_string(),
-                );
-            }
-            Err(error) => {
-                self.message = Some(format!(
-                    "{}{}",
-                    locale::text("Stop failed: ", "停止失败：", "停止失敗："),
-                    error.message
-                ));
-            }
-        }
-        self.refresh(cx);
+        )
+        .to_string();
+        let computer = self.computer.clone();
+        let tokio = self.tokio.clone();
+        cx.spawn(async move |this, cx| {
+            let result = tokio
+                .spawn(async move { computer.stop_computer(MutationRequest::new(reason)).await })
+                .await;
+            let _ = this.update(cx, |surface, cx| {
+                match result {
+                    Ok(Ok(())) => {
+                        surface.stopped_reason = Some(
+                            locale::text("Stopped by the user", "已被用户停止", "已被使用者停止")
+                                .to_string(),
+                        );
+                        surface.message = Some(
+                            locale::text(
+                                "Computer use is stopped. Queued input was dropped and held keys were \
+                                 released. Use Re-enable to let the Agent act again.",
+                                "电脑操作已停止：排队中的输入已丢弃，按住的键已释放。使用“重新启用”让 Agent 再次操作。",
+                                "電腦操作已停止：排隊中的輸入已丟棄，按住的鍵已釋放。使用「重新啟用」讓 Agent 再次操作。",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        surface.message = Some(format!(
+                            "{}{}",
+                            locale::text("Stop failed: ", "停止失败：", "停止失敗："),
+                            error.message
+                        ));
+                    }
+                    Err(error) => {
+                        surface.message = Some(format!(
+                            "{}{}",
+                            locale::text("Stop failed: ", "停止失败：", "停止失敗："),
+                            error
+                        ));
+                    }
+                }
+                surface.refresh(cx);
+            });
+        })
+        .detach();
     }
 
     /// Pauses Agent actions without reaching the terminal stop state.
@@ -593,28 +662,49 @@ impl ComputerSurface {
             "the user paused computer use in the panel",
             "用户在电脑操作面板中暂停了操作",
             "使用者在電腦操作面板中暫停了操作",
-        );
-        let pause = self.runtime.pause(&session_id, reason);
-        match self.run(pause) {
-            Ok(()) => {
-                self.message = Some(
-                    locale::text(
-                        "Paused. Agent desktop calls refuse until you resume.",
-                        "已暂停。在你恢复之前，Agent 的桌面调用都会被拒绝。",
-                        "已暫停。在你恢復之前，Agent 的桌面呼叫都會被拒絕。",
-                    )
-                    .to_string(),
-                )
-            }
-            Err(error) => {
-                self.message = Some(format!(
-                    "{}{}",
-                    locale::text("Pause failed: ", "暂停失败：", "暫停失敗："),
-                    error.message
-                ))
-            }
-        }
-        self.refresh(cx);
+        )
+        .to_string();
+        let computer = self.computer.clone();
+        let tokio = self.tokio.clone();
+        cx.spawn(async move |this, cx| {
+            let result = tokio
+                .spawn(async move {
+                    computer
+                        .pause_computer(MutationRequest::new((session_id, reason)))
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |surface, cx| {
+                match result {
+                    Ok(Ok(())) => {
+                        surface.message = Some(
+                            locale::text(
+                                "Paused. Agent desktop calls refuse until you resume.",
+                                "已暂停。在你恢复之前，Agent 的桌面调用都会被拒绝。",
+                                "已暫停。在你恢復之前，Agent 的桌面呼叫都會被拒絕。",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        surface.message = Some(format!(
+                            "{}{}",
+                            locale::text("Pause failed: ", "暂停失败：", "暫停失敗："),
+                            error.message
+                        ));
+                    }
+                    Err(error) => {
+                        surface.message = Some(format!(
+                            "{}{}",
+                            locale::text("Pause failed: ", "暂停失败：", "暫停失敗："),
+                            error
+                        ));
+                    }
+                }
+                surface.refresh(cx);
+            });
+        })
+        .detach();
     }
 
     /// Re-enables after a pause or a stop. Always a human action.
@@ -622,18 +712,38 @@ impl ComputerSurface {
         let Some(session_id) = self.session_id.clone() else {
             return;
         };
-        let resume = self.runtime.resume(&session_id);
-        match self.run(resume) {
-            Ok(()) => self.message = None,
-            Err(error) => {
-                self.message = Some(format!(
-                    "{}{}",
-                    locale::text("Re-enable failed: ", "重新启用失败：", "重新啟用失敗："),
-                    error.message
-                ))
-            }
-        }
-        self.refresh(cx);
+        let computer = self.computer.clone();
+        let tokio = self.tokio.clone();
+        cx.spawn(async move |this, cx| {
+            let result = tokio
+                .spawn(async move {
+                    computer
+                        .resume_computer(MutationRequest::new(session_id))
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |surface, cx| {
+                match result {
+                    Ok(Ok(())) => surface.message = None,
+                    Ok(Err(error)) => {
+                        surface.message = Some(format!(
+                            "{}{}",
+                            locale::text("Re-enable failed: ", "重新启用失败：", "重新啟用失敗："),
+                            error.message
+                        ));
+                    }
+                    Err(error) => {
+                        surface.message = Some(format!(
+                            "{}{}",
+                            locale::text("Re-enable failed: ", "重新启用失败：", "重新啟用失敗："),
+                            error
+                        ));
+                    }
+                }
+                surface.refresh(cx);
+            });
+        })
+        .detach();
     }
 
     /// Asks the owner to reopen the panel in the other shell.
@@ -693,9 +803,9 @@ impl ComputerSurface {
             return;
         };
         let click_count = (event.click_count as u32).clamp(1, 3);
-        let runtime = self.runtime.clone();
+        let computer = self.computer.clone();
         let tokio = self.tokio.clone();
-        let session_id = self.session_id.clone();
+        let button_owned = button.to_string();
         let live_backend = if button == "left" && self.live_copilot_active {
             self.backend.clone()
         } else {
@@ -704,8 +814,13 @@ impl ComputerSurface {
         cx.spawn(async move |_, _| {
             let _ = tokio
                 .spawn(async move {
-                    let _ = runtime
-                        .user_click(session_id.as_ref(), x, y, button, click_count)
+                    let _ = computer
+                        .computer_user_click(MutationRequest::new((
+                            x,
+                            y,
+                            button_owned,
+                            click_count,
+                        )))
                         .await;
                     if let Some(backend) = live_backend {
                         let _ = backend.bot().ingest_bot_live_pointer_click(x, y).await;
@@ -784,14 +899,13 @@ impl ComputerSurface {
         if delta_x.abs() < 0.5 && delta_y.abs() < 0.5 {
             return;
         }
-        let runtime = self.runtime.clone();
+        let computer = self.computer.clone();
         let tokio = self.tokio.clone();
-        let session_id = self.session_id.clone();
         cx.spawn(async move |_, _| {
             let _ = tokio
                 .spawn(async move {
-                    let _ = runtime
-                        .user_scroll(session_id.as_ref(), x, y, delta_x, delta_y)
+                    let _ = computer
+                        .computer_user_scroll(MutationRequest::new((x, y, delta_x, delta_y)))
                         .await;
                 })
                 .await;
@@ -838,16 +952,17 @@ impl ComputerSurface {
                 self.last_escape_at = Some(now);
             }
         }
-        let runtime = self.runtime.clone();
+        let computer = self.computer.clone();
         let tokio = self.tokio.clone();
-        let session_id = self.session_id.clone();
         match map_keystroke(&event.keystroke) {
             MappedKeyInput::Text(text) => {
                 cx.stop_propagation();
                 cx.spawn(async move |_, _| {
                     let _ = tokio
                         .spawn(async move {
-                            let _ = runtime.user_type_text(session_id.as_ref(), text).await;
+                            let _ = computer
+                                .computer_user_type_text(MutationRequest::new(text))
+                                .await;
                         })
                         .await;
                 })
@@ -858,8 +973,8 @@ impl ComputerSurface {
                 cx.spawn(async move |_, _| {
                     let _ = tokio
                         .spawn(async move {
-                            let _ = runtime
-                                .user_press_key(session_id.as_ref(), key, modifiers)
+                            let _ = computer
+                                .computer_user_press_key(MutationRequest::new((key, modifiers)))
                                 .await;
                         })
                         .await;
@@ -1897,12 +2012,6 @@ fn map_keystroke(keystroke: &gpui::Keystroke) -> MappedKeyInput {
     }
 
     MappedKeyInput::Ignore
-}
-
-/// The panel is a human viewer, not an Agent, so it gets the visual tier: the
-/// frames it shows come from the runtime's own capture, not from a tool result.
-fn computer_tier_for_panel() -> vibex_core::ComputerToolTier {
-    vibex_core::ComputerToolTier::Visual
 }
 
 /// The platform name in the reader's language.

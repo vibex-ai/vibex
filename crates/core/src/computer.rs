@@ -1470,6 +1470,285 @@ impl ComputerAvailability {
     }
 }
 
+/// Wire-safe representation of the desktop computer-use driver installation state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ComputerDriverState {
+    Unknown,
+    Installed {
+        path: String,
+        version: Option<String>,
+        responsive: bool,
+    },
+    Missing,
+    Installing,
+    InstallFailed {
+        detail: String,
+    },
+}
+
+impl ComputerDriverState {
+    pub fn is_present(&self) -> bool {
+        matches!(self, Self::Installed { .. })
+    }
+
+    pub fn is_installed(&self) -> bool {
+        matches!(
+            self,
+            Self::Installed {
+                responsive: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Wire-safe computer-use runtime settings sent from Settings › Computer to a
+/// local or remote authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerRuntimeSettingsWire {
+    pub enabled: bool,
+    pub approval_policy: ComputerApprovalPolicy,
+    pub allow_self_target: bool,
+    pub call_timeout_ms: u64,
+    #[serde(default)]
+    pub wayland_opt_in: Option<bool>,
+    #[serde(default)]
+    pub virtual_desktop: bool,
+}
+
+/// Wire metadata packed ahead of raw JPEG/PNG bytes inside a
+/// `RemoteBinaryFrameKind::ComputerFrame` binary frame payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerFrameWireHeader {
+    pub session_id: ComputerSessionId,
+    pub sequence: u64,
+    pub format: String,
+    pub width: u32,
+    pub height: u32,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub scale: f64,
+    pub at_ms: i64,
+}
+
+/// Encodes a [`ComputerFrame`] into a compact binary payload:
+/// `[4-byte BE header_len][JSON ComputerFrameWireHeader][raw image bytes]`.
+pub fn encode_computer_frame_wire(frame: &ComputerFrame) -> Result<Vec<u8>, crate::VibexError> {
+    let header = ComputerFrameWireHeader {
+        session_id: frame.session_id.clone(),
+        sequence: frame.sequence,
+        format: frame.format.clone(),
+        width: frame.width,
+        height: frame.height,
+        origin_x: frame.origin_x,
+        origin_y: frame.origin_y,
+        scale: frame.scale,
+        at_ms: frame.at_ms,
+    };
+    let header_bytes = serde_json::to_vec(&header).map_err(|_| {
+        crate::VibexError::validation(
+            "computer_frame_header_invalid",
+            "failed to serialize computer frame wire header",
+        )
+    })?;
+    let header_len = u32::try_from(header_bytes.len()).map_err(|_| {
+        crate::VibexError::validation(
+            "computer_frame_header_too_large",
+            "computer frame wire header exceeded u32 limit",
+        )
+    })?;
+    let mut out = Vec::with_capacity(4 + header_bytes.len() + frame.bytes.len());
+    out.extend_from_slice(&header_len.to_be_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&frame.bytes);
+    Ok(out)
+}
+
+/// Decodes a binary payload produced by [`encode_computer_frame_wire`].
+pub fn decode_computer_frame_wire(payload: &[u8]) -> Result<ComputerFrame, crate::VibexError> {
+    if payload.len() < 4 {
+        return Err(crate::VibexError::validation(
+            "computer_frame_payload_truncated",
+            "computer frame binary payload is truncated",
+        ));
+    }
+    let header_len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    if header_len == 0 || header_len > 64 * 1024 || payload.len() < 4 + header_len {
+        return Err(crate::VibexError::validation(
+            "computer_frame_header_invalid",
+            "computer frame wire header length is invalid",
+        ));
+    }
+    let header: ComputerFrameWireHeader = serde_json::from_slice(&payload[4..4 + header_len])
+        .map_err(|_| {
+            crate::VibexError::validation(
+                "computer_frame_header_invalid",
+                "computer frame wire header is invalid JSON",
+            )
+        })?;
+    let bytes = payload[4 + header_len..].to_vec();
+    Ok(ComputerFrame {
+        session_id: header.session_id,
+        sequence: header.sequence,
+        format: header.format,
+        bytes,
+        width: header.width,
+        height: header.height,
+        origin_x: header.origin_x,
+        origin_y: header.origin_y,
+        scale: header.scale,
+        at_ms: header.at_ms,
+    })
+}
+
+/// Typed Remote v2 computer-use RPC actions routed over
+/// `RemoteWorkbenchRequest::ComputerRpc`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RemoteComputerAction {
+    Availability,
+    DriverState,
+    DetectDriver,
+    CheckDriverUpdate,
+    DriverRollbackTarget,
+    InstallDriver,
+    UpgradeDriver,
+    RollbackDriver,
+    ApplySettings {
+        settings: ComputerRuntimeSettingsWire,
+    },
+    ActiveSession,
+    SessionForAgent {
+        agent_session_id: VibexSessionId,
+    },
+    LatestAgentSession,
+    ActiveAgentControlSessions,
+    SessionSnapshot {
+        session_id: ComputerSessionId,
+    },
+    Ledger {
+        session_id: ComputerSessionId,
+    },
+    Stop {
+        reason: String,
+    },
+    Pause {
+        session_id: ComputerSessionId,
+        reason: String,
+    },
+    Resume {
+        session_id: ComputerSessionId,
+    },
+    Heartbeat,
+    UserClick {
+        x: f64,
+        y: f64,
+        button: String,
+        click_count: u32,
+    },
+    UserScroll {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    },
+    UserTypeText {
+        text: String,
+    },
+    UserPressKey {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+}
+
+impl RemoteComputerAction {
+    pub const fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Availability
+                | Self::DriverState
+                | Self::DetectDriver
+                | Self::CheckDriverUpdate
+                | Self::DriverRollbackTarget
+                | Self::ActiveSession
+                | Self::SessionForAgent { .. }
+                | Self::LatestAgentSession
+                | Self::ActiveAgentControlSessions
+                | Self::SessionSnapshot { .. }
+                | Self::Ledger { .. }
+        )
+    }
+
+    pub const fn action_name(&self) -> &'static str {
+        match self {
+            Self::Availability => "availability",
+            Self::DriverState => "driver_state",
+            Self::DetectDriver => "detect_driver",
+            Self::CheckDriverUpdate => "check_driver_update",
+            Self::DriverRollbackTarget => "driver_rollback_target",
+            Self::InstallDriver => "install_driver",
+            Self::UpgradeDriver => "upgrade_driver",
+            Self::RollbackDriver => "rollback_driver",
+            Self::ApplySettings { .. } => "apply_settings",
+            Self::ActiveSession => "active_session",
+            Self::SessionForAgent { .. } => "session_for_agent",
+            Self::LatestAgentSession => "latest_agent_session",
+            Self::ActiveAgentControlSessions => "active_agent_control_sessions",
+            Self::SessionSnapshot { .. } => "session_snapshot",
+            Self::Ledger { .. } => "ledger",
+            Self::Stop { .. } => "stop",
+            Self::Pause { .. } => "pause",
+            Self::Resume { .. } => "resume",
+            Self::Heartbeat => "heartbeat",
+            Self::UserClick { .. } => "user_click",
+            Self::UserScroll { .. } => "user_scroll",
+            Self::UserTypeText { .. } => "user_type_text",
+            Self::UserPressKey { .. } => "user_press_key",
+        }
+    }
+}
+
+impl fmt::Debug for RemoteComputerAction {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UserTypeText { text } => formatter
+                .debug_struct("RemoteComputerAction::UserTypeText")
+                .field("text_len", &text.chars().count())
+                .finish(),
+            Self::UserPressKey { modifiers, .. } => formatter
+                .debug_struct("RemoteComputerAction::UserPressKey")
+                .field("key", &"<redacted>")
+                .field("modifier_count", &modifiers.len())
+                .finish(),
+            other => formatter
+                .debug_struct("RemoteComputerAction")
+                .field("action", &other.action_name())
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteComputerRpcRequest {
+    pub auth: crate::remote::RemoteAuthProof,
+    pub action: RemoteComputerAction,
+}
+
+impl fmt::Debug for RemoteComputerRpcRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteComputerRpcRequest")
+            .field("auth", &self.auth)
+            .field("action", &self.action)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1807,5 +2086,52 @@ mod tests {
         let fenced = fence_untrusted_screen_content("[5] Save");
         assert!(fenced.starts_with(COMPUTER_UNTRUSTED_CONTENT_BEGIN));
         assert!(fenced.ends_with(COMPUTER_UNTRUSTED_CONTENT_END));
+    }
+
+    #[test]
+    fn computer_frame_wire_round_trips_and_rejects_corrupt_headers() {
+        let frame = ComputerFrame {
+            session_id: ComputerSessionId::new(),
+            sequence: 19,
+            format: "image/jpeg".to_string(),
+            bytes: vec![0xFF, 0xD8, 0x01, 0x02, 0x03],
+            width: 1920,
+            height: 1080,
+            origin_x: 10.0,
+            origin_y: 20.0,
+            scale: 1.5,
+            at_ms: 123_456,
+        };
+        let encoded = encode_computer_frame_wire(&frame).expect("encode computer frame");
+        let decoded = decode_computer_frame_wire(&encoded).expect("decode computer frame");
+        assert_eq!(decoded, frame);
+        assert!(decode_computer_frame_wire(&[]).is_err());
+        assert!(decode_computer_frame_wire(&[0, 0, 0, 0]).is_err());
+        assert!(decode_computer_frame_wire(&[0, 0, 0, 50, b'{']).is_err());
+    }
+
+    #[test]
+    fn remote_computer_actions_preserve_breach_safety_and_redaction() {
+        assert!(RemoteComputerAction::Availability.is_read_only());
+        assert!(RemoteComputerAction::DriverState.is_read_only());
+        assert!(
+            !RemoteComputerAction::Stop {
+                reason: "emergency".to_string()
+            }
+            .is_read_only()
+        );
+
+        let typed = RemoteComputerAction::UserTypeText {
+            text: "top-secret-desktop-input".to_string(),
+        };
+        assert!(!typed.is_read_only());
+        assert!(!format!("{typed:?}").contains("top-secret-desktop-input"));
+
+        let key = RemoteComputerAction::UserPressKey {
+            key: "SuperSecretKey".to_string(),
+            modifiers: vec!["ctrl".to_string()],
+        };
+        assert!(!key.is_read_only());
+        assert!(!format!("{key:?}").contains("SuperSecretKey"));
     }
 }

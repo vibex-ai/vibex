@@ -12,11 +12,20 @@
 //! - `Direct` clears every proxy hint so nothing is routed through a proxy;
 //! - `Custom` applies the configured URL and bypass list.
 
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use reqwest::{Client, Url};
+use vibex_core::{RuntimeNetworkProxyConfig, RuntimeNetworkProxyMode};
 use vibex_desktop_model::{NetworkProxyMode, NetworkProxyUiState};
+
+const NETWORK_PROXY_FILE: &str = "network-proxy.json";
+const MAX_NETWORK_PROXY_FILE_BYTES: usize = 64 * 1024;
+static NETWORK_PROXY_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const PROXY_ENV_KEYS: [&str; 6] = [
     "HTTP_PROXY",
@@ -278,6 +287,169 @@ pub fn configure(settings: &NetworkProxyUiState) -> Result<NetworkProxyUiState, 
     set_snapshot(normalized.clone());
     apply_proxy_env(&normalized);
     Ok(normalized)
+}
+
+pub fn to_wire(settings: &NetworkProxyUiState) -> RuntimeNetworkProxyConfig {
+    RuntimeNetworkProxyConfig {
+        mode: match settings.mode {
+            NetworkProxyMode::System => RuntimeNetworkProxyMode::System,
+            NetworkProxyMode::Direct => RuntimeNetworkProxyMode::Direct,
+            NetworkProxyMode::Custom => RuntimeNetworkProxyMode::Custom,
+        },
+        proxy_url: settings.proxy_url.clone(),
+        bypass: settings.bypass.clone(),
+    }
+}
+
+pub fn from_wire(config: &RuntimeNetworkProxyConfig) -> NetworkProxyUiState {
+    NetworkProxyUiState {
+        mode: match config.mode {
+            RuntimeNetworkProxyMode::System => NetworkProxyMode::System,
+            RuntimeNetworkProxyMode::Direct => NetworkProxyMode::Direct,
+            RuntimeNetworkProxyMode::Custom => NetworkProxyMode::Custom,
+        },
+        proxy_url: config.proxy_url.clone(),
+        bypass: config.bypass.clone(),
+    }
+}
+
+pub fn persisted_path(home: &Path) -> PathBuf {
+    home.join(NETWORK_PROXY_FILE)
+}
+
+/// Loads persisted runtime proxy settings from `<home>/network-proxy.json`, if
+/// present and valid.
+pub fn load_persisted(home: &Path) -> Result<Option<NetworkProxyUiState>, String> {
+    let path = persisted_path(home);
+    let bytes = match crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &path,
+        MAX_NETWORK_PROXY_FILE_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => return Ok(None),
+        Err(_) => return Err("failed to read persisted network proxy settings".to_string()),
+    };
+    let wire: RuntimeNetworkProxyConfig = serde_json::from_slice(&bytes)
+        .map_err(|_| "persisted network proxy settings are invalid JSON".to_string())?;
+    normalize_settings(&from_wire(&wire)).map(Some)
+}
+
+/// Atomically persists normalized runtime proxy settings to
+/// `<home>/network-proxy.json` with owner-only (`0o600`) permissions because
+/// proxy URLs may contain credentials.
+pub fn save_persisted(
+    home: &Path,
+    settings: &NetworkProxyUiState,
+) -> Result<NetworkProxyUiState, String> {
+    let normalized = normalize_settings(settings)?;
+    let path = persisted_path(home);
+    let payload = serde_json::to_vec_pretty(&to_wire(&normalized))
+        .map_err(|_| "failed to serialize network proxy settings".to_string())?;
+    write_private_file_atomic(&path, &payload)
+        .map_err(|_| "failed to persist network proxy settings".to_string())?;
+    Ok(normalized)
+}
+
+/// Applies `settings` to the live process AND persists them to
+/// `<home>/network-proxy.json` so restarts (especially headless `vibex-server`)
+/// retain the operator's proxy choice.
+pub fn configure_persisted(
+    home: &Path,
+    settings: &NetworkProxyUiState,
+) -> Result<NetworkProxyUiState, String> {
+    let normalized = save_persisted(home, settings)?;
+    set_snapshot(normalized.clone());
+    apply_proxy_env(&normalized);
+    Ok(normalized)
+}
+
+/// Initializes proxy settings from `<home>/network-proxy.json` when no explicit
+/// deployment environment variable (`VIBEX_NETWORK_PROXY_MODE`) was supplied.
+pub fn initialize_from_persisted(home: &Path) -> Result<Option<NetworkProxyUiState>, String> {
+    let Some(settings) = load_persisted(home)? else {
+        return Ok(None);
+    };
+    initialize(&settings).map(Some)
+}
+
+fn create_unique_private_proxy_temp(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "network proxy path must include a file name",
+            )
+        })?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NETWORK_PROXY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary network proxy file",
+    ))
+}
+
+fn write_private_file_atomic(path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let (tmp_path, mut file) = create_unique_private_proxy_temp(path)?;
+    let write_result = file.write_all(payload).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    let rename_result = match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(path)?;
+            fs::rename(&tmp_path, path)
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = rename_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn set_snapshot(settings: NetworkProxyUiState) {
@@ -827,5 +999,41 @@ mod tests {
             bypass: String::new(),
         };
         assert!(normalize_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn persisted_network_proxy_round_trips_and_uses_private_mode() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(load_persisted(home.path()).unwrap(), None);
+
+        let saved = save_persisted(
+            home.path(),
+            &NetworkProxyUiState {
+                mode: NetworkProxyMode::Custom,
+                proxy_url: Some("http://user:pw@127.0.0.1:7890".to_string()),
+                bypass: "localhost, 127.0.0.1".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            saved.proxy_url.as_deref(),
+            Some("http://user:pw@127.0.0.1:7890")
+        );
+        assert_eq!(saved.bypass, "localhost,127.0.0.1");
+
+        let loaded = load_persisted(home.path()).unwrap().unwrap();
+        assert_eq!(loaded, saved);
+        assert!(!format!("{:?}", to_wire(&loaded)).contains("pw@"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(persisted_path(home.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

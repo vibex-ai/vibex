@@ -277,9 +277,9 @@ pub fn render_compute_workers_page(
                     callout_banner(
                         icons::info(),
                         locale.tr(
-                            "Compute workers are managed by the runtime they are paired with. Switch to the local runtime to see them.",
-                            "计算节点由与其配对的运行时管理。请切换到本地运行时查看。",
-                            "運算節點由與其配對的執行階段管理。請切換到本機執行階段查看。",
+                            "Compute workers are not available on this runtime. Upgrade the remote instance or check device permissions.",
+                            "当前运行时未开放计算节点管理。请升级远程实例版本或检查设备权限。",
+                            "目前執行階段未開放運算節點管理。請升級遠端執行個體版本或檢查裝置權限。",
                         ),
                         theme.info,
                         None,

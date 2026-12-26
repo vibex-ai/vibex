@@ -1609,22 +1609,14 @@ impl BrowserSurface {
         self.dialog = None;
         self.prompt_input.clear();
         self.prompt_needs_sync = false;
-        // A human answering a dialog they can see is a local operation: there is
-        // no remote browser transport yet, so the local service is the only
-        // authority that can answer. The call still goes through the transport's
-        // runtime seam — the service drives CDP with Tokio deadlines.
-        let Some(local) = self.local_browser() else {
+        let Some(transport) = self.transport.clone() else {
             cx.notify();
             return;
         };
         cx.background_executor()
             .spawn(async move {
-                let _ = local
-                    .run(
-                        local
-                            .service()
-                            .handle_dialog(&tab_id, accept, prompt_text.as_deref()),
-                    )
+                let _ = transport
+                    .resolve_dialog(&tab_id, accept, prompt_text.as_deref())
                     .await;
             })
             .detach();
@@ -1766,16 +1758,14 @@ impl BrowserSurface {
         let Some(session_id) = self.session_id.clone() else {
             return;
         };
-        let Some(local) = self.local_browser() else {
+        let Some(transport) = self.transport.clone() else {
             cx.notify();
             return;
         };
         self.agent_paused = false;
         cx.background_executor()
             .spawn(async move {
-                local
-                    .run(local.service().resume_agent_operations(&session_id))
-                    .await;
+                let _ = transport.resume_agent_operations(&session_id).await;
             })
             .detach();
         cx.notify();

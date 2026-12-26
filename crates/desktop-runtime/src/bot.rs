@@ -1529,6 +1529,41 @@ impl BotHandle {
         Ok(outcome)
     }
 
+    pub fn list_bot_workspace_files(
+        &self,
+        bot_id: &BotId,
+        relative_dir: Option<&str>,
+    ) -> VibexResult<Vec<vibex_core::BotWorkspaceFileEntry>> {
+        self.service.list_bot_workspace_files(bot_id, relative_dir)
+    }
+
+    pub fn read_bot_workspace_file(
+        &self,
+        bot_id: &BotId,
+        relative_path: &str,
+        max_bytes: Option<usize>,
+    ) -> VibexResult<String> {
+        self.service
+            .read_bot_workspace_file(bot_id, relative_path, max_bytes)
+    }
+
+    pub fn read_bot_doc(
+        &self,
+        bot_id: &BotId,
+        doc: &vibex_core::BotDocKind,
+    ) -> VibexResult<vibex_core::BotDocReadResponse> {
+        self.service.read_bot_doc(bot_id, doc)
+    }
+
+    pub fn write_bot_doc(
+        &self,
+        bot_id: &BotId,
+        doc: &vibex_core::BotDocKind,
+        content: &str,
+    ) -> VibexResult<vibex_core::BotDocWriteResponse> {
+        self.service.write_bot_doc(bot_id, doc, content)
+    }
+
     pub(crate) fn delete_bot_routine_for_bot(
         &self,
         bot_id: &BotId,
@@ -2067,7 +2102,12 @@ impl BotHandle {
             | RemoteBotAction::PromotePeerCollaborationToRoom { .. }
             | RemoteBotAction::ListBotRoomSharedItems { .. }
             | RemoteBotAction::UpsertBotRoomSharedItem(..)
-            | RemoteBotAction::DeleteBotRoomSharedItem { .. }) => {
+            | RemoteBotAction::DeleteBotRoomSharedItem { .. }
+            | RemoteBotAction::ListBotWorkspaceFiles { .. }
+            | RemoteBotAction::ReadBotWorkspaceFile { .. }
+            | RemoteBotAction::ReadBotDoc { .. }
+            | RemoteBotAction::WriteBotDoc { .. }
+            | RemoteBotAction::RunBotRoutineNow { .. }) => {
                 Box::pin(self.execute_remote_action_part_4(action, sender_label)).await
             }
             RemoteBotAction::LiveCoPilotProbeCapabilities
@@ -2663,6 +2703,35 @@ impl BotHandle {
             RemoteBotAction::DeleteBotRoomSharedItem { room_id, item_id } => encode(
                 serde_json::to_value(self.delete_bot_room_shared_item(&room_id, &item_id)?),
             ),
+            RemoteBotAction::ListBotWorkspaceFiles {
+                bot_id,
+                relative_dir,
+            } => encode(serde_json::to_value(
+                self.list_bot_workspace_files(&bot_id, relative_dir.as_deref())?,
+            )),
+            RemoteBotAction::ReadBotWorkspaceFile {
+                bot_id,
+                relative_path,
+                max_bytes,
+            } => encode(serde_json::to_value(self.read_bot_workspace_file(
+                &bot_id,
+                &relative_path,
+                max_bytes,
+            )?)),
+            RemoteBotAction::ReadBotDoc { bot_id, target } => {
+                encode(serde_json::to_value(self.read_bot_doc(&bot_id, &target)?))
+            }
+            RemoteBotAction::WriteBotDoc {
+                bot_id,
+                target,
+                content,
+            } => encode(serde_json::to_value(
+                self.write_bot_doc(&bot_id, &target, &content)?,
+            )),
+            RemoteBotAction::RunBotRoutineNow { bot_id, task_id } => {
+                self.run_bot_routine_now(&bot_id, &task_id).await?;
+                encode(serde_json::to_value(true))
+            }
             _ => unreachable!("execute_remote_action routed an unexpected variant"),
         }
     }
@@ -2690,6 +2759,195 @@ impl vibex_remote::RemoteBotService for BotHandle {
         self.steer_bot_message(request, &sender_label, "remote_chat")
             .await
     }
+}
+
+static BOT_PRIVATE_FILE_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn validate_bot_doc_slug(raw: &str) -> VibexResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 120
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.starts_with('.')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(VibexError::validation(
+            "bot_doc_slug_invalid",
+            "bot topic document slug is invalid",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_confined_bot_path(
+    canonical_root: &std::path::Path,
+    relative: &str,
+) -> VibexResult<PathBuf> {
+    let trimmed = relative.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(canonical_root.to_path_buf());
+    }
+    let rel_path = std::path::Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return Err(VibexError::validation(
+            "bot_workspace_path_invalid",
+            "bot workspace path must be relative",
+        ));
+    }
+    let mut current = canonical_root.to_path_buf();
+    for component in rel_path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                let part_str = part.to_string_lossy();
+                if part_str == ".git" {
+                    return Err(VibexError::validation(
+                        "bot_workspace_path_forbidden",
+                        "accessing .git inside bot workspace is not allowed",
+                    ));
+                }
+                current.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&current)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(VibexError::validation(
+                        "bot_workspace_symlink_rejected",
+                        "symbolic links inside bot workspace are not allowed",
+                    ));
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(VibexError::validation(
+                    "bot_workspace_path_traversal",
+                    "bot workspace path escapes the bot home directory",
+                ));
+            }
+        }
+    }
+    if current.exists() {
+        let canonical = std::fs::canonicalize(&current).map_err(|err| {
+            VibexError::storage(
+                "bot_workspace_path_resolve_failed",
+                "failed to resolve path",
+            )
+            .with_diagnostic("error", err.to_string())
+        })?;
+        if !canonical.starts_with(canonical_root) {
+            return Err(VibexError::validation(
+                "bot_workspace_path_traversal",
+                "bot workspace path escapes the bot home directory",
+            ));
+        }
+        return Ok(canonical);
+    }
+    Ok(current)
+}
+
+fn write_private_file_atomic(path: &std::path::Path, bytes: &[u8]) -> VibexResult<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
+    let file_name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            VibexError::validation("bot_doc_path_invalid", "target file path has no file name")
+        })?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            VibexError::storage("bot_doc_dir_failed", "failed to create parent directory")
+                .with_diagnostic("error", err.to_string())
+        })?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(VibexError::validation(
+            "bot_doc_symlink_rejected",
+            "refusing to overwrite a symbolic link",
+        ));
+    }
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = BOT_PRIVATE_FILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(VibexError::storage(
+                    "bot_doc_write_failed",
+                    "failed to open temporary file for write",
+                )
+                .with_diagnostic("error", error.to_string()));
+            }
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(VibexError::storage(
+            "bot_doc_write_failed",
+            "failed to allocate unique temporary file",
+        ));
+    };
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(
+            VibexError::storage("bot_doc_write_failed", "failed to write file")
+                .with_diagnostic("error", err.to_string()),
+        );
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(path);
+            if let Err(err2) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(
+                    VibexError::storage("bot_doc_write_failed", "failed to publish file")
+                        .with_diagnostic("error", err2.to_string()),
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(
+                VibexError::storage("bot_doc_write_failed", "failed to publish file")
+                    .with_diagnostic("error", err.to_string()),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -3543,8 +3801,46 @@ impl BotService {
 
     fn upsert_peer_instance(
         &self,
-        request: vibex_core::UpsertPeerInstanceRequest,
+        mut request: vibex_core::UpsertPeerInstanceRequest,
     ) -> VibexResult<vibex_core::PeerInstanceRecord> {
+        // When a remote client sends headless peer connection secrets inside
+        // `endpoint_json`, extract the full credential into a 0o600 file under
+        // `<vibex_home>/peers/<credential_ref>.json` and scrub secrets from
+        // the SQLite `endpoint_json` column before saving.
+        let cred_ref = request.credential_ref.trim().to_string();
+        if !cred_ref.is_empty()
+            && !cred_ref.contains('/')
+            && !cred_ref.contains('\\')
+            && !cred_ref.contains("..")
+            && request
+                .endpoint_json
+                .get("auth")
+                .and_then(|v| v.get("authToken"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|tok| !tok.trim().is_empty())
+        {
+            let peers_dir = self.home_fs.vibex_home().join("peers");
+            std::fs::create_dir_all(&peers_dir).map_err(|err| {
+                VibexError::storage(
+                    "peer_credential_dir_failed",
+                    "failed to create peers directory",
+                )
+                .with_diagnostic("error", err.to_string())
+            })?;
+            let cred_path = peers_dir.join(format!("{cred_ref}.json"));
+            let encoded = serde_json::to_vec_pretty(&request.endpoint_json).map_err(|err| {
+                VibexError::storage(
+                    "peer_credential_encode_failed",
+                    "failed to encode peer credential",
+                )
+                .with_diagnostic("error", err.to_string())
+            })?;
+            write_private_file_atomic(&cred_path, &encoded)?;
+            if let Some(obj) = request.endpoint_json.as_object_mut() {
+                obj.remove("auth");
+                obj.remove("identityPrivateKey");
+            }
+        }
         let conn = self.open()?;
         let record = vibex_db::PeerInstanceRepository::upsert(&conn, &request)?;
         if let Some(pool) = self.peer_pool() {
@@ -3663,6 +3959,22 @@ impl BotService {
                     && vibex_db::PeerInstanceRepository::remove(&conn, &norm_id)?);
             (existing, canceled_out, canceled_in, revoked_ids, removed)
         };
+
+        if let Some(peer) = existing_peer.as_ref() {
+            let cred_ref = peer.credential_ref.trim();
+            if !cred_ref.is_empty()
+                && !cred_ref.contains('/')
+                && !cred_ref.contains('\\')
+                && !cred_ref.contains("..")
+            {
+                let _ = std::fs::remove_file(
+                    self.home_fs
+                        .vibex_home()
+                        .join("peers")
+                        .join(format!("{cred_ref}.json")),
+                );
+            }
+        }
 
         let mut affected_bots: HashSet<BotId> = HashSet::new();
         for del in &canceled_outbound {
@@ -8386,6 +8698,262 @@ impl BotService {
         }
         self.emit(BotEvent::BotUpdated { bot: bot.clone() });
         Ok(bot)
+    }
+
+    fn list_bot_workspace_files(
+        &self,
+        bot_id: &BotId,
+        relative_dir: Option<&str>,
+    ) -> VibexResult<Vec<vibex_core::BotWorkspaceFileEntry>> {
+        let bot = self.get_bot(bot_id)?;
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        let root = paths.home_dir;
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let canonical_root = std::fs::canonicalize(&root).map_err(|err| {
+            VibexError::storage("bot_home_resolve_failed", "failed to resolve bot workspace")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        let target_dir = resolve_confined_bot_path(&canonical_root, relative_dir.unwrap_or(""))?;
+        let meta = std::fs::symlink_metadata(&target_dir).map_err(|err| {
+            VibexError::validation(
+                "bot_workspace_dir_missing",
+                "bot workspace directory not found",
+            )
+            .with_diagnostic("error", err.to_string())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(VibexError::validation(
+                "bot_workspace_not_directory",
+                "target path is not a workspace directory",
+            ));
+        }
+        let read_dir = std::fs::read_dir(&target_dir).map_err(|err| {
+            VibexError::storage("bot_workspace_read_failed", "failed to read bot workspace")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        let mut entries = Vec::new();
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == ".git" || name.starts_with('.') {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if entry_meta.file_type().is_symlink() {
+                continue;
+            }
+            let is_dir = entry_meta.is_dir();
+            let size_bytes = if is_dir { 0 } else { entry_meta.len() };
+            let relative_path = entry_path
+                .strip_prefix(&canonical_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            entries.push(vibex_core::BotWorkspaceFileEntry {
+                name,
+                path: entry_path.to_string_lossy().to_string(),
+                relative_path,
+                is_dir,
+                size_bytes,
+            });
+            if entries.len() >= 512 {
+                break;
+            }
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
+
+    fn read_bot_workspace_file(
+        &self,
+        bot_id: &BotId,
+        relative_path: &str,
+        max_bytes: Option<usize>,
+    ) -> VibexResult<String> {
+        const DEFAULT_MAX_BYTES: usize = 512 * 1024;
+        const HARD_MAX_BYTES: usize = 1024 * 1024;
+        let limit = max_bytes.unwrap_or(DEFAULT_MAX_BYTES).min(HARD_MAX_BYTES);
+        let bot = self.get_bot(bot_id)?;
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        let canonical_root = std::fs::canonicalize(&paths.home_dir).map_err(|err| {
+            VibexError::storage("bot_home_resolve_failed", "failed to resolve bot workspace")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        let trimmed = relative_path.trim();
+        let rel = if let Some(stripped) = std::path::Path::new(trimmed)
+            .strip_prefix(&paths.home_dir)
+            .ok()
+            .or_else(|| {
+                std::path::Path::new(trimmed)
+                    .strip_prefix(&canonical_root)
+                    .ok()
+            }) {
+            stripped.to_string_lossy().to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let target = resolve_confined_bot_path(&canonical_root, &rel)?;
+        let meta = std::fs::symlink_metadata(&target).map_err(|err| {
+            VibexError::validation("bot_workspace_file_missing", "bot workspace file not found")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(VibexError::validation(
+                "bot_workspace_file_invalid",
+                "target path is not a regular workspace file",
+            ));
+        }
+        crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(&target, limit).map_err(
+            |err| {
+                VibexError::storage(
+                    "bot_workspace_file_read_failed",
+                    "failed to read workspace file",
+                )
+                .with_diagnostic("error", err.to_string())
+            },
+        )
+    }
+
+    fn read_bot_doc(
+        &self,
+        bot_id: &BotId,
+        doc: &vibex_core::BotDocKind,
+    ) -> VibexResult<vibex_core::BotDocReadResponse> {
+        const MAX_DOC_BYTES: usize = 512 * 1024;
+        let bot = self.get_bot(bot_id)?;
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        match doc {
+            vibex_core::BotDocKind::Soul => {
+                if paths.soul_path.is_file() {
+                    let content = crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+                        &paths.soul_path,
+                        MAX_DOC_BYTES,
+                    )
+                    .unwrap_or_else(|_| bot.soul.clone());
+                    Ok(vibex_core::BotDocReadResponse {
+                        content,
+                        exists: true,
+                    })
+                } else {
+                    Ok(vibex_core::BotDocReadResponse {
+                        content: bot.soul,
+                        exists: true,
+                    })
+                }
+            }
+            vibex_core::BotDocKind::GlobalMemory => {
+                if !paths.memory_md_path.exists() {
+                    return Ok(vibex_core::BotDocReadResponse {
+                        content: String::new(),
+                        exists: false,
+                    });
+                }
+                let content = crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+                    &paths.memory_md_path,
+                    MAX_DOC_BYTES,
+                )
+                .map_err(|err| {
+                    VibexError::storage("bot_doc_read_failed", "failed to read MEMORY.md")
+                        .with_diagnostic("error", err.to_string())
+                })?;
+                Ok(vibex_core::BotDocReadResponse {
+                    content,
+                    exists: true,
+                })
+            }
+            vibex_core::BotDocKind::Topic { slug } => {
+                let safe_slug = validate_bot_doc_slug(slug)?;
+                let candidates = [
+                    paths.memory_topics_dir.join(format!("{safe_slug}.md")),
+                    paths.memory_dir.join(format!("{safe_slug}.md")),
+                ];
+                for candidate in candidates {
+                    if candidate.exists() {
+                        let content =
+                            crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+                                &candidate,
+                                MAX_DOC_BYTES,
+                            )
+                            .map_err(|err| {
+                                VibexError::storage(
+                                    "bot_doc_read_failed",
+                                    "failed to read bot topic document",
+                                )
+                                .with_diagnostic("error", err.to_string())
+                            })?;
+                        return Ok(vibex_core::BotDocReadResponse {
+                            content,
+                            exists: true,
+                        });
+                    }
+                }
+                Ok(vibex_core::BotDocReadResponse {
+                    content: String::new(),
+                    exists: false,
+                })
+            }
+        }
+    }
+
+    fn write_bot_doc(
+        &self,
+        bot_id: &BotId,
+        doc: &vibex_core::BotDocKind,
+        raw_content: &str,
+    ) -> VibexResult<vibex_core::BotDocWriteResponse> {
+        let mut bot = self.get_bot(bot_id)?;
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        let redacted = vibex_bot::redaction::redact_secrets(raw_content);
+        let normalized = redacted.sanitized.replace('\r', "");
+        let redacted_count = redacted.redaction_count;
+        match doc {
+            vibex_core::BotDocKind::Soul => {
+                let sha = self.home_fs.sync_soul_mirror(&paths, &normalized)?;
+                bot.soul = normalized.clone();
+                bot.soul_sha256 = sha;
+                bot.updated_at_ms = unix_timestamp_ms();
+                let conn = self.open()?;
+                BotRepository::update(&conn, &bot)?;
+                self.emit(BotEvent::BotUpdated { bot });
+            }
+            vibex_core::BotDocKind::GlobalMemory => {
+                write_private_file_atomic(&paths.memory_md_path, normalized.as_bytes())?;
+                self.emit(BotEvent::MemoryChanged {
+                    bot_id: bot.id,
+                    journal_id: None,
+                });
+            }
+            vibex_core::BotDocKind::Topic { slug } => {
+                let safe_slug = validate_bot_doc_slug(slug)?;
+                let legacy_path = paths.memory_dir.join(format!("{safe_slug}.md"));
+                let target_path = if legacy_path.exists()
+                    && !paths
+                        .memory_topics_dir
+                        .join(format!("{safe_slug}.md"))
+                        .exists()
+                {
+                    legacy_path
+                } else {
+                    paths.memory_topics_dir.join(format!("{safe_slug}.md"))
+                };
+                write_private_file_atomic(&target_path, normalized.as_bytes())?;
+                self.emit(BotEvent::MemoryChanged {
+                    bot_id: bot.id,
+                    journal_id: None,
+                });
+            }
+        }
+        Ok(vibex_core::BotDocWriteResponse {
+            content: normalized,
+            redacted_count,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -35258,5 +35826,106 @@ mod tests {
             assert_eq!(off_fifo_err.code, "bot_offers_read_failed");
             std::fs::remove_file(&offers_path).expect("remove off fifo");
         }
+    }
+
+    #[tokio::test]
+    async fn bot_workspace_and_doc_rpcs_enforce_confinement_redaction_and_soul_sync() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let created = bots
+            .create_bot(CreateBotRequest {
+                name: "Docs & Files Bot".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: Some("Initial soul".to_string()),
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+
+        let bot_home = home.path().join("bots").join(&created.slug).join("home");
+        std::fs::create_dir_all(bot_home.join("notes")).expect("create notes dir");
+        std::fs::write(bot_home.join("notes/plan.md"), "# Plan\nShip parity\n")
+            .expect("write plan.md");
+
+        let root_entries = bots
+            .list_bot_workspace_files(&created.id, None)
+            .expect("list root files");
+        assert!(root_entries.iter().any(|e| e.name == "notes" && e.is_dir));
+
+        let notes_entries = bots
+            .list_bot_workspace_files(&created.id, Some("notes"))
+            .expect("list notes subdir");
+        assert!(
+            notes_entries
+                .iter()
+                .any(|e| e.relative_path == "notes/plan.md" && !e.is_dir)
+        );
+
+        let file_content = bots
+            .read_bot_workspace_file(&created.id, "notes/plan.md", None)
+            .expect("read plan.md");
+        assert!(file_content.contains("Ship parity"));
+
+        // Path traversal must be rejected.
+        let escape_err = bots
+            .read_bot_workspace_file(&created.id, "../outside.txt", None)
+            .expect_err("path traversal must fail");
+        assert_eq!(escape_err.code, "bot_workspace_path_traversal");
+
+        #[cfg(unix)]
+        {
+            let outside = home.path().join("outside-secret.txt");
+            std::fs::write(&outside, "secret-outside").expect("write outside");
+            std::os::unix::fs::symlink(&outside, bot_home.join("notes/escape.txt"))
+                .expect("create symlink");
+            let sym_err = bots
+                .read_bot_workspace_file(&created.id, "notes/escape.txt", None)
+                .expect_err("symlink escape must fail");
+            assert_eq!(sym_err.code, "bot_workspace_symlink_rejected");
+        }
+
+        // Write MEMORY.md with a secret-like token and verify redaction + readback.
+        let write_mem = bots
+            .write_bot_doc(
+                &created.id,
+                &vibex_core::BotDocKind::GlobalMemory,
+                "Remember key sk-1234567890abcdefghijklmnop1234567890",
+            )
+            .expect("write memory doc");
+        assert!(write_mem.redacted_count >= 1);
+        let read_mem = bots
+            .read_bot_doc(&created.id, &vibex_core::BotDocKind::GlobalMemory)
+            .expect("read memory doc");
+        assert!(read_mem.exists);
+        assert!(
+            !read_mem
+                .content
+                .contains("sk-1234567890abcdefghijklmnop1234567890")
+        );
+
+        // Write Soul doc and verify DB mirror syncs.
+        bots.write_bot_doc(
+            &created.id,
+            &vibex_core::BotDocKind::Soul,
+            "Updated calm engineering soul",
+        )
+        .expect("write soul doc");
+        let reloaded = bots.get_bot(&created.id).expect("reload bot");
+        assert_eq!(reloaded.soul, "Updated calm engineering soul");
+
+        let _ = runtime.shutdown().await;
     }
 }

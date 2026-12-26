@@ -53,7 +53,7 @@ use vibex_phone::{PhoneControlState, PhoneHandoffDirection};
 use super::super::VibexWorkbench;
 use super::BotSpaceTarget;
 use crate::browser_surface::{BrowserSurface, BrowserSurfaceEvent};
-use crate::browser_transport::LocalBrowserTransport;
+use crate::browser_transport::{BrowserTransport, RemoteBrowserTransport};
 use crate::computer_surface::{ComputerSurface, ComputerSurfaceEvent};
 use crate::locale;
 use crate::motion::hover_listener;
@@ -209,9 +209,14 @@ pub(in super::super) struct BotStageManager {
     pub floating_phone_window: Option<gpui::AnyWindowHandle>,
     pub floating_phone_device_id: Option<String>,
     pub floating_phone_open_task: Option<Task<()>>,
+    /// Remote phone projections cached by the remote polling bridge when not
+    /// attached to an in-process runtime.
+    pub remote_phone_devices: Vec<vibex_core::PhoneDeviceInfo>,
+    pub remote_phone_leases: Vec<vibex_core::PhoneActiveLeaseSnapshot>,
 
-    // Live runtime event bridge handles (idempotent per attached local runtime).
+    // Live runtime event bridge handles (idempotent per attached authority).
     pub attached_runtime_ptr: Option<usize>,
+    pub attached_authority_generation: Option<u64>,
     pub browser_event_task: Option<Task<()>>,
     pub computer_event_task: Option<Task<()>>,
     pub phone_lease_task: Option<Task<()>>,
@@ -247,7 +252,10 @@ impl Default for BotStageManager {
             floating_phone_window: None,
             floating_phone_device_id: None,
             floating_phone_open_task: None,
+            remote_phone_devices: Vec::new(),
+            remote_phone_leases: Vec::new(),
             attached_runtime_ptr: None,
+            attached_authority_generation: None,
             browser_event_task: None,
             computer_event_task: None,
             phone_lease_task: None,
@@ -289,7 +297,10 @@ impl BotStageManager {
         self.docked_phone_sub = None;
         self.floating_phone_device_id = None;
         self.floating_phone_open_task = None;
+        self.remote_phone_devices.clear();
+        self.remote_phone_leases.clear();
         self.attached_runtime_ptr = None;
+        self.attached_authority_generation = None;
         self.browser_event_task = None;
         self.computer_event_task = None;
         self.phone_lease_task = None;
@@ -530,14 +541,68 @@ impl VibexWorkbench {
         Some((bot_id.clone(), sid))
     }
 
+    fn bot_stage_browser_available(&self) -> bool {
+        self.local_authority().is_some()
+            || self.backend.as_ref().is_some_and(|facade| {
+                facade
+                    .capabilities()
+                    .browser
+                    .supports(vibex_backend::BackendOperation::BrowserFrameSubscribe)
+            })
+    }
+
+    fn bot_stage_computer_available(&self) -> bool {
+        (self.computer_runtime.is_some() && self.computer_tokio.is_some())
+            || self.backend.as_ref().is_some_and(|facade| {
+                facade
+                    .capabilities()
+                    .computer
+                    .supports(vibex_backend::BackendOperation::ComputerStream)
+            })
+    }
+
+    fn bot_stage_phone_available(&self) -> bool {
+        self.local_authority().is_some()
+            || self.backend.as_ref().is_some_and(|facade| {
+                facade
+                    .capabilities()
+                    .phone
+                    .supports(vibex_backend::BackendOperation::PhoneStream)
+            })
+    }
+
+    fn bot_phone_active_lease_for_session(
+        &self,
+        agent_session_id: &str,
+    ) -> Option<vibex_core::PhoneActiveLeaseSnapshot> {
+        if let Some(runtime) = self.local_authority() {
+            return runtime.phone().active_lease_for_session(agent_session_id);
+        }
+        self.bot_shell
+            .stage_manager
+            .remote_phone_leases
+            .iter()
+            .find(|lease| lease.agent_session_id == agent_session_id)
+            .cloned()
+    }
+
+    fn bot_phone_device_summaries(&self) -> Vec<vibex_core::PhoneDeviceInfo> {
+        if let Some(runtime) = self.local_authority() {
+            return runtime.phone().device_summaries();
+        }
+        self.bot_shell.stage_manager.remote_phone_devices.clone()
+    }
+
     /// Idempotently attaches Browser, Computer, and Phone live event bridges
-    /// for Bot mode whenever a local runtime is attached.
+    /// for Bot mode on both local (in-process broadcast) and remote (Remote v2
+    /// polling) authorities.
     pub(in super::super) fn ensure_bot_device_event_bridges(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(runtime) = self.local_authority() else {
+            self.ensure_remote_bot_device_event_bridges(window, cx);
             return;
         };
         let ptr = Arc::as_ptr(&runtime) as usize;
@@ -547,6 +612,8 @@ impl VibexWorkbench {
             return;
         }
         self.bot_shell.stage_manager.attached_runtime_ptr = Some(ptr);
+        self.bot_shell.stage_manager.attached_authority_generation =
+            Some(self.authority_generation);
 
         let tokio = gpui_tokio::Tokio::handle(cx);
 
@@ -691,12 +758,197 @@ impl VibexWorkbench {
         }
     }
 
+    fn ensure_remote_bot_device_event_bridges(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(facade) = self.backend.clone() else {
+            return;
+        };
+        let generation = self.authority_generation;
+        if self.bot_shell.stage_manager.attached_authority_generation == Some(generation)
+            && (self.bot_shell.stage_manager.browser_event_task.is_some()
+                || self.bot_shell.stage_manager.computer_event_task.is_some()
+                || self.bot_shell.stage_manager.phone_lease_task.is_some())
+        {
+            return;
+        }
+        self.bot_shell.stage_manager.attached_runtime_ptr = None;
+        self.bot_shell.stage_manager.attached_authority_generation = Some(generation);
+        let caps = facade.capabilities();
+        let tokio = gpui_tokio::Tokio::handle(cx);
+
+        if caps
+            .browser
+            .supports(vibex_backend::BackendOperation::BrowserSessionList)
+        {
+            let browser = facade.browser().clone();
+            let tokio_b = tokio.clone();
+            self.bot_shell.stage_manager.browser_event_task =
+                Some(cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        let browser_call = browser.clone();
+                        let active = tokio_b
+                            .spawn(async move {
+                                browser_call.active_browser_agent_control_sessions().await
+                            })
+                            .await;
+                        if let Ok(Ok(active_sids)) = active {
+                            let active_set: HashSet<VibexSessionId> =
+                                active_sids.into_iter().collect();
+                            let keep = this
+                                .update_in(cx, |wb, window, cx| {
+                                    if wb.authority_generation != generation {
+                                        return false;
+                                    }
+                                    for sid in &active_set {
+                                        if wb.bot_shell.session_to_bot.contains_key(sid) {
+                                            wb.refresh_bot_browser_session_for_agent(
+                                                sid.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    for (sid, state) in
+                                        wb.bot_shell.stage_manager.browser_sessions.iter_mut()
+                                    {
+                                        state.agent_driving = active_set.contains(sid);
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                break;
+                            }
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(3))
+                            .await;
+                    }
+                }));
+        }
+
+        if caps
+            .computer
+            .supports(vibex_backend::BackendOperation::ComputerRead)
+        {
+            let computer = facade.computer().clone();
+            let tokio_c = tokio.clone();
+            self.bot_shell.stage_manager.computer_event_task =
+                Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        let computer_call = computer.clone();
+                        let active = tokio_c
+                            .spawn(async move {
+                                computer_call.active_computer_agent_control_sessions().await
+                            })
+                            .await;
+                        if let Ok(Ok(active_ids)) = active {
+                            let keep = this
+                                .update(cx, |wb, cx| {
+                                    if wb.authority_generation != generation {
+                                        return false;
+                                    }
+                                    let next: HashSet<VibexSessionId> = active_ids
+                                        .into_iter()
+                                        .filter(|sid| wb.bot_shell.session_to_bot.contains_key(sid))
+                                        .collect();
+                                    if wb.bot_shell.stage_manager.computer_active_sessions != next {
+                                        wb.bot_shell.stage_manager.computer_active_sessions = next;
+                                        cx.notify();
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                break;
+                            }
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(3))
+                            .await;
+                    }
+                }));
+        }
+
+        if caps
+            .phone
+            .supports(vibex_backend::BackendOperation::PhoneRead)
+        {
+            let phone = facade.phone().clone();
+            let tokio_p = tokio.clone();
+            self.bot_shell.stage_manager.phone_lease_task =
+                Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        let phone_call = phone.clone();
+                        let snapshot = tokio_p
+                            .spawn(async move {
+                                let devices =
+                                    phone_call.list_phone_devices().await.unwrap_or_default();
+                                let leases = phone_call
+                                    .list_phone_active_leases()
+                                    .await
+                                    .unwrap_or_default();
+                                (devices, leases)
+                            })
+                            .await;
+                        if let Ok((devices, leases)) = snapshot {
+                            let keep = this
+                                .update(cx, |wb, cx| {
+                                    if wb.authority_generation != generation {
+                                        return false;
+                                    }
+                                    let changed = wb.bot_shell.stage_manager.remote_phone_devices
+                                        != devices
+                                        || wb.bot_shell.stage_manager.remote_phone_leases != leases;
+                                    if changed {
+                                        wb.bot_shell.stage_manager.remote_phone_devices = devices;
+                                        wb.bot_shell.stage_manager.remote_phone_leases = leases;
+                                        wb.maybe_surface_bot_phone_handoff(cx);
+                                        cx.notify();
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                break;
+                            }
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(3))
+                            .await;
+                    }
+                }));
+        }
+    }
+
     fn resolve_bot_device_browser_transport(
         &mut self,
         cx: &App,
-    ) -> Option<Arc<LocalBrowserTransport>> {
-        self.local_authority()?;
-        self.resolve_bot_canvas_browser_transport(cx)
+    ) -> Option<Arc<dyn BrowserTransport>> {
+        if self.local_authority().is_some() {
+            return self
+                .resolve_bot_canvas_browser_transport(cx)
+                .map(|transport| transport as Arc<dyn BrowserTransport>);
+        }
+        let facade = self.backend.as_ref()?;
+        if !facade
+            .capabilities()
+            .browser
+            .supports(vibex_backend::BackendOperation::BrowserFrameSubscribe)
+        {
+            return None;
+        }
+        if !gpui_tokio::Tokio::initialized(cx) {
+            return None;
+        }
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        Some(Arc::new(
+            RemoteBrowserTransport::new(facade.browser().clone(), tokio)
+                .with_live_panel_supported(true),
+        ))
     }
 
     fn handle_bot_browser_service_event(
@@ -1072,10 +1324,10 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(facade) = self.backend.clone() else {
             return;
         };
-        let service = runtime.browser().service().clone();
+        let local_runtime = self.local_authority();
         let existing_bsid = self
             .bot_shell
             .stage_manager
@@ -1085,16 +1337,37 @@ impl VibexWorkbench {
 
         let query_sid = agent_session_id.clone();
         let snap_task = gpui_tokio::Tokio::spawn(cx, async move {
+            if let Some(runtime) = local_runtime {
+                let service = runtime.browser().service().clone();
+                let bsid = match existing_bsid {
+                    Some(id) => Some(id),
+                    None => {
+                        service
+                            .session_for_key(&BrowserSessionKey::Agent(query_sid))
+                            .await
+                    }
+                };
+                let bsid = bsid?;
+                return service.session_snapshot(&bsid).await.ok();
+            }
+            let browser = facade.browser().clone();
             let bsid = match existing_bsid {
                 Some(id) => Some(id),
-                None => {
-                    service
-                        .session_for_key(&BrowserSessionKey::Agent(query_sid))
-                        .await
-                }
+                None => browser
+                    .list_browser_sessions()
+                    .await
+                    .ok()?
+                    .into_iter()
+                    .find(|session| {
+                        session
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.agent_session_id.as_ref() == Some(&query_sid))
+                    })
+                    .map(|session| session.session_id),
             };
             let bsid = bsid?;
-            service.session_snapshot(&bsid).await.ok()
+            browser.browser_session_snapshot(bsid).await.ok()
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1522,11 +1795,7 @@ impl VibexWorkbench {
         let Some((bot_id, Some(agent_sid))) = self.current_direct_bot_and_session() else {
             return;
         };
-        let Some(runtime) = self.local_authority() else {
-            return;
-        };
-        let phone = runtime.phone();
-        let Some(lease) = phone.active_lease_for_session(agent_sid.as_str()) else {
+        let Some(lease) = self.bot_phone_active_lease_for_session(agent_sid.as_str()) else {
             return;
         };
         if lease.control_state == PhoneControlState::UserTakeover
@@ -1634,57 +1903,51 @@ impl VibexWorkbench {
             }
 
             // 3. Phone Control lease.
-            if let Some(runtime) = self.local_authority() {
-                let phone = runtime.phone();
-                if let Some(lease) = phone.active_lease_for_session(sid.as_str()) {
-                    let display = lease
-                        .foreground_app_label
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|app| format!("{} · {app}", lease.device_name))
-                        .unwrap_or_else(|| lease.device_name.clone());
-                    let (attention, reason, can_hand_back) = match lease.control_state {
-                        PhoneControlState::UserTakeover => (
-                            BotDeviceAttentionState::NeedsHuman,
-                            Some(
-                                locale::text("Handed off to you", "等待你操作", "等待你操作")
-                                    .to_string(),
-                            ),
-                            true,
+            if let Some(lease) = self.bot_phone_active_lease_for_session(sid.as_str()) {
+                let display = lease
+                    .foreground_app_label
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|app| format!("{} · {app}", lease.device_name))
+                    .unwrap_or_else(|| lease.device_name.clone());
+                let (attention, reason, can_hand_back) = match lease.control_state {
+                    PhoneControlState::UserTakeover => (
+                        BotDeviceAttentionState::NeedsHuman,
+                        Some(
+                            locale::text("Handed off to you", "等待你操作", "等待你操作")
+                                .to_string(),
                         ),
-                        PhoneControlState::UserStopped => (
-                            BotDeviceAttentionState::Paused,
-                            Some(locale::text("Stopped", "已急停", "已急停").to_string()),
-                            false,
-                        ),
-                        _ => (BotDeviceAttentionState::Active, None, false),
-                    };
-                    controls.push(BotLiveDeviceControl {
-                        modality: BotStageModality::Phone,
-                        target_id: lease.device_id,
-                        title: display,
-                        attention_reason: reason,
-                        attention,
-                        can_hand_back,
-                        stage_open: stage_open && active_modality == Some(BotStageModality::Phone),
-                    });
-                }
+                        true,
+                    ),
+                    PhoneControlState::UserStopped => (
+                        BotDeviceAttentionState::Paused,
+                        Some(locale::text("Stopped", "已急停", "已急停").to_string()),
+                        false,
+                    ),
+                    _ => (BotDeviceAttentionState::Active, None, false),
+                };
+                controls.push(BotLiveDeviceControl {
+                    modality: BotStageModality::Phone,
+                    target_id: lease.device_id,
+                    title: display,
+                    attention_reason: reason,
+                    attention,
+                    can_hand_back,
+                    stage_open: stage_open && active_modality == Some(BotStageModality::Phone),
+                });
             }
         }
 
         // Capabilities for proactive launch (`+` menu & Inspector `This computer`).
         let mut connected_phones = Vec::new();
-        let has_local = self.local_authority().is_some();
-        if let Some(runtime) = self.local_authority() {
-            for info in runtime.phone().device_summaries() {
-                if info.online {
-                    connected_phones.push((info.device_id, info.display_name));
-                }
+        for info in self.bot_phone_device_summaries() {
+            if info.online {
+                connected_phones.push((info.device_id, info.display_name));
             }
         }
         let caps = BotDeviceStageCapabilities {
-            browser_available: has_local,
-            computer_available: self.computer_runtime.is_some() && self.computer_tokio.is_some(),
+            browser_available: self.bot_stage_browser_available(),
+            computer_available: self.bot_stage_computer_available(),
             connected_phones,
             auto_open_stage_on_control: self.bot_shell.stage_manager.auto_open_on_control,
         };
@@ -1709,13 +1972,14 @@ impl VibexWorkbench {
                 }
             }
             BotStageModality::Browser => {
-                if self.active_bot_direct_session_id().is_none() || self.local_authority().is_none()
+                if self.active_bot_direct_session_id().is_none()
+                    || !self.bot_stage_browser_available()
                 {
                     return;
                 }
             }
             BotStageModality::Computer => {
-                if self.computer_runtime.is_none() || self.computer_tokio.is_none() {
+                if !self.bot_stage_computer_available() {
                     return;
                 }
             }
@@ -1724,10 +1988,7 @@ impl VibexWorkbench {
                     .as_ref()
                     .cloned()
                     .or_else(|| self.resolve_bot_phone_device_id());
-                if resolved_device.is_none()
-                    || self.local_authority().is_none()
-                    || self.computer_tokio.is_none()
-                {
+                if resolved_device.is_none() || !self.bot_stage_phone_available() {
                     return;
                 }
             }
@@ -1858,7 +2119,12 @@ impl VibexWorkbench {
         // Proactive launch: ensure the Bot session's BrowserSession and open a
         // clean user-owned tab inside `Bot Live Stage` so the user can sign in
         // or navigate before handing off to the Bot.
-        let Some(runtime) = self.local_authority() else {
+        let Some(facade) = self.backend.clone().filter(|facade| {
+            facade
+                .capabilities()
+                .browser
+                .supports(vibex_backend::BackendOperation::BrowserFrameSubscribe)
+        }) else {
             cx.notify();
             return;
         };
@@ -1881,28 +2147,40 @@ impl VibexWorkbench {
             cx.notify();
             return;
         }
-        let service = runtime.browser().service().clone();
+        let browser = facade.browser().clone();
         let entity = cx.weak_entity();
         let spawn_sid = agent_sid.clone();
         let browser_launch = gpui_tokio::Tokio::spawn(cx, async move {
-            let bsid = service
-                .ensure_session(BrowserSessionKey::Agent(spawn_sid), workspace_id)
+            let bsid = browser
+                .ensure_browser_session(vibex_backend::MutationRequest::new(
+                    vibex_backend::BrowserSessionOpenRequest {
+                        workspace_id,
+                        agent_session_id: Some(spawn_sid),
+                    },
+                ))
                 .await
-                .map_err(|err| format!("failed to start browser session: {err}"))?;
-            let existing = service.session_snapshot(&bsid).await.ok();
+                .map_err(|err| format!("failed to start browser session: {}", err.message))?;
+            let existing = browser.browser_session_snapshot(bsid.clone()).await.ok();
             let has_non_canvas_tab = existing
                 .as_ref()
                 .is_some_and(|snap| !snap.session.tabs.is_empty());
             if !has_non_canvas_tab {
-                service
-                    .create_tab(&bsid, None, BrowserTabOwner::User)
+                browser
+                    .create_browser_tab(vibex_backend::MutationRequest::new(
+                        vibex_backend::BrowserTabOpenRequest {
+                            session_id: bsid.clone(),
+                            url: None,
+                        },
+                    ))
                     .await
-                    .map_err(|err| format!("failed to create initial browser tab: {err}"))?;
+                    .map_err(|err| {
+                        format!("failed to create initial browser tab: {}", err.message)
+                    })?;
             }
-            service
-                .session_snapshot(&bsid)
+            browser
+                .browser_session_snapshot(bsid)
                 .await
-                .map_err(|err| format!("failed to snapshot browser session: {err}"))
+                .map_err(|err| format!("failed to snapshot browser session: {}", err.message))
         });
 
         cx.spawn(async move |_, cx| {
@@ -1989,17 +2267,22 @@ impl VibexWorkbench {
         let direct = self
             .current_direct_bot_and_session()
             .and_then(|(bot_id, sid)| sid.map(|sid| (bot_id, sid)));
-        let runtime = self.local_authority();
+        let facade = self.backend.clone().filter(|facade| {
+            facade
+                .capabilities()
+                .browser
+                .supports(vibex_backend::BackendOperation::BrowserFrameSubscribe)
+        });
         let handle = self.window_handle;
         if !should_open_bot_web_link_in_stage(
             self.ui_state.browser.link_open_mode,
             direct.is_some(),
-            runtime.is_some(),
+            facade.is_some(),
             handle.is_some(),
         ) {
             return false;
         }
-        let (Some((bot_id, agent_sid)), Some(runtime), Some(handle)) = (direct, runtime, handle)
+        let (Some((bot_id, agent_sid)), Some(facade), Some(handle)) = (direct, facade, handle)
         else {
             return false;
         };
@@ -2034,24 +2317,36 @@ impl VibexWorkbench {
             .iter()
             .find(|b| b.id == bot_id)
             .map(|b| b.home_workspace_id.clone());
-        let service = runtime.browser().service().clone();
+        let browser = facade.browser().clone();
         let entity = cx.weak_entity();
         let spawn_sid = agent_sid.clone();
         let target_url = url.clone();
         let open_task = gpui_tokio::Tokio::spawn(cx, async move {
-            let bsid = service
-                .ensure_session(BrowserSessionKey::Agent(spawn_sid), workspace_id)
+            let bsid = browser
+                .ensure_browser_session(vibex_backend::MutationRequest::new(
+                    vibex_backend::BrowserSessionOpenRequest {
+                        workspace_id,
+                        agent_session_id: Some(spawn_sid),
+                    },
+                ))
                 .await
-                .map_err(|err| format!("failed to start browser session: {err}"))?;
-            let tab_id = service
-                .create_tab(&bsid, Some(target_url.as_str()), BrowserTabOwner::User)
+                .map_err(|err| format!("failed to start browser session: {}", err.message))?;
+            let tab = browser
+                .create_browser_tab(vibex_backend::MutationRequest::new(
+                    vibex_backend::BrowserTabOpenRequest {
+                        session_id: bsid.clone(),
+                        url: Some(target_url),
+                    },
+                ))
                 .await
-                .map_err(|err| format!("failed to open web link in browser tab: {err}"))?;
-            let snapshot = service
-                .session_snapshot(&bsid)
+                .map_err(|err| {
+                    format!("failed to open web link in browser tab: {}", err.message)
+                })?;
+            let snapshot = browser
+                .browser_session_snapshot(bsid)
                 .await
-                .map_err(|err| format!("failed to snapshot browser session: {err}"))?;
-            Ok::<_, String>((tab_id, snapshot))
+                .map_err(|err| format!("failed to snapshot browser session: {}", err.message))?;
+            Ok::<_, String>((tab.tab_id, snapshot))
         });
 
         cx.spawn(async move |_, cx| {
@@ -2130,20 +2425,25 @@ impl VibexWorkbench {
             }
             return;
         };
-        let Some(runtime) = self.local_authority() else {
+        let Some(facade) = self.backend.clone() else {
             return;
         };
         let Some(handle) = self.window_handle else {
             return;
         };
-        let service = runtime.browser().service().clone();
+        let browser = facade.browser().clone();
         let entity = cx.weak_entity();
         let create_task = gpui_tokio::Tokio::spawn(cx, async move {
-            let tab = service
-                .create_tab(&bsid, None, BrowserTabOwner::User)
+            let tab = browser
+                .create_browser_tab(vibex_backend::MutationRequest::new(
+                    vibex_backend::BrowserTabOpenRequest {
+                        session_id: bsid.clone(),
+                        url: None,
+                    },
+                ))
                 .await?;
-            let snapshot = service.session_snapshot(&bsid).await?;
-            Ok::<_, vibex_core::VibexError>((tab, snapshot))
+            let snapshot = browser.browser_session_snapshot(bsid).await?;
+            Ok::<_, vibex_backend::BackendError>((tab.tab_id, snapshot))
         });
         cx.spawn(async move |_, cx| {
             if let Ok(Ok((tab, snapshot))) = create_task.await {
@@ -2175,13 +2475,15 @@ impl VibexWorkbench {
         let Ok(tab_id) = BrowserTabId::parse(tab_id_str) else {
             return;
         };
-        let Some(runtime) = self.local_authority() else {
+        let Some(facade) = self.backend.clone() else {
             return;
         };
-        let service = runtime.browser().service().clone();
+        let browser = facade.browser().clone();
         let tokio = gpui_tokio::Tokio::handle(cx);
         tokio.spawn(async move {
-            let _ = service.close_tab(&tab_id).await;
+            let _ = browser
+                .close_browser_tab(vibex_backend::MutationRequest::new(tab_id))
+                .await;
         });
     }
 
@@ -2208,29 +2510,31 @@ impl VibexWorkbench {
                 else {
                     return;
                 };
-                let Some(runtime) = self.local_authority() else {
+                let Some(facade) = self.backend.clone() else {
                     return;
                 };
-                let service = runtime.browser().service().clone();
+                let browser = facade.browser().clone();
                 let tokio = gpui_tokio::Tokio::handle(cx);
                 tokio.spawn(async move {
-                    service.resume_agent_operations(&bsid).await;
+                    let _ = browser
+                        .resume_browser_agent_operations(vibex_backend::MutationRequest::new(bsid))
+                        .await;
                 });
                 cx.notify();
             }
             BotStageModality::Phone => {
-                let Some(runtime) = self.local_authority() else {
+                let Some(facade) = self.backend.clone() else {
                     return;
                 };
-                let phone = runtime.phone();
+                let phone = facade.phone().clone();
                 let tokio = gpui_tokio::Tokio::handle(cx);
                 tokio.spawn(async move {
                     let _ = phone
-                        .handoff_device(
-                            &target_id,
+                        .phone_handoff_device(vibex_backend::MutationRequest::new((
+                            target_id,
                             PhoneHandoffDirection::FromUser,
-                            "Returned to Bot from Bot Live Stage",
-                        )
+                            "Returned to Bot from Bot Live Stage".to_string(),
+                        )))
                         .await;
                 });
                 cx.notify();
@@ -2247,10 +2551,10 @@ impl VibexWorkbench {
         let Some(agent_sid) = self.active_bot_direct_session_id() else {
             return;
         };
-        let Some(runtime) = self.local_authority() else {
+        let Some(facade) = self.backend.clone() else {
             return;
         };
-        let service = runtime.computer().service().clone();
+        let computer = facade.computer().clone();
         let existing_csid = self
             .bot_shell
             .stage_manager
@@ -2261,27 +2565,42 @@ impl VibexWorkbench {
         tokio.spawn(async move {
             let csid = match existing_csid {
                 Some(id) => Some(id),
-                None => service.session_for_agent(&agent_sid).await,
+                None => computer
+                    .computer_session_for_agent(agent_sid)
+                    .await
+                    .ok()
+                    .flatten(),
             };
             let Some(csid) = csid else {
                 return;
             };
             if paused {
-                let _ = service.pause(&csid, "Paused from Bot Live Stage").await;
+                let _ = computer
+                    .pause_computer(vibex_backend::MutationRequest::new((
+                        csid,
+                        "Paused from Bot Live Stage".to_string(),
+                    )))
+                    .await;
             } else {
-                let _ = service.resume(&csid).await;
+                let _ = computer
+                    .resume_computer(vibex_backend::MutationRequest::new(csid))
+                    .await;
             }
         });
     }
 
     pub(in super::super) fn emergency_stop_bot_computer_from_ui(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(facade) = self.backend.clone() else {
             return;
         };
-        let service = runtime.computer().service().clone();
+        let computer = facade.computer().clone();
         let tokio = gpui_tokio::Tokio::handle(cx);
         tokio.spawn(async move {
-            let _ = service.stop("Emergency stop from Bot Live Stage").await;
+            let _ = computer
+                .stop_computer(vibex_backend::MutationRequest::new(
+                    "Emergency stop from Bot Live Stage".to_string(),
+                ))
+                .await;
         });
     }
 
@@ -2299,13 +2618,15 @@ impl VibexWorkbench {
         {
             self.drop_bot_docked_phone(true);
         }
-        let Some(runtime) = self.local_authority() else {
+        let Some(facade) = self.backend.clone() else {
             return;
         };
-        let phone = runtime.phone();
+        let phone = facade.phone().clone();
         let tokio = gpui_tokio::Tokio::handle(cx);
         tokio.spawn(async move {
-            let _ = phone.release_device(&device_id, false).await;
+            let _ = phone
+                .phone_release_device(vibex_backend::MutationRequest::new((device_id, false)))
+                .await;
         });
         cx.notify();
     }
@@ -2315,9 +2636,7 @@ impl VibexWorkbench {
         agent_session_id: Option<VibexSessionId>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(runtime), Some(tokio)) =
-            (self.computer_runtime.clone(), self.computer_tokio.clone())
-        else {
+        let Some((computer, tokio)) = self.computer_backend_for_panel(cx) else {
             cx.notify();
             return;
         };
@@ -2338,7 +2657,7 @@ impl VibexWorkbench {
             let backend = self.backend.clone();
             let surface = cx.new(|cx| {
                 let mut s = ComputerSurface::new_in(
-                    runtime,
+                    computer,
                     tokio,
                     ComputerPanelMode::Window,
                     agent_session_id.clone(),
@@ -2389,9 +2708,7 @@ impl VibexWorkbench {
         agent_session_id: Option<VibexSessionId>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(runtime), Some(tokio)) =
-            (self.computer_runtime.clone(), self.computer_tokio.clone())
-        else {
+        let Some((computer, tokio)) = self.computer_backend_for_panel(cx) else {
             return;
         };
 
@@ -2455,7 +2772,7 @@ impl VibexWorkbench {
             theme::apply_appearance(&appearance, backdrop, Some(window), cx);
             let surface = cx.new(|cx| {
                 ComputerSurface::new_in(
-                    runtime,
+                    computer,
                     tokio,
                     mode,
                     agent_session_id.clone(),
@@ -2519,27 +2836,30 @@ impl VibexWorkbench {
     }
 
     fn resolve_bot_phone_device_id(&self) -> Option<String> {
-        let runtime = self.local_authority()?;
-        let phone = runtime.phone();
         if let Some(sid) = self.active_bot_direct_session_id()
-            && let Some(lease) = phone.active_lease_for_session(sid.as_str())
+            && let Some(lease) = self.bot_phone_active_lease_for_session(sid.as_str())
         {
             return Some(lease.device_id);
         }
-        phone
-            .device_summaries()
+        self.bot_phone_device_summaries()
             .into_iter()
             .find(|d| d.online)
             .map(|d| d.device_id)
     }
 
     fn stop_bot_phone_stream_background(&self, device_id: String) {
-        if let Some(runtime) = self.local_authority()
+        if let Some(backend) = self.backend.clone()
+            && backend
+                .capabilities()
+                .phone
+                .supports(vibex_backend::BackendOperation::PhoneControl)
             && let Some(tokio) = self.computer_tokio.clone()
         {
-            let phone = runtime.phone();
+            let phone = backend.phone().clone();
             tokio.spawn(async move {
-                let _ = phone.stream_stop(&device_id).await;
+                let _ = phone
+                    .phone_stream_stop(vibex_backend::MutationRequest::new(device_id))
+                    .await;
             });
         }
     }
@@ -2559,11 +2879,19 @@ impl VibexWorkbench {
         agent_session_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(runtime), Some(tokio)) = (self.local_authority(), self.computer_tokio.clone())
-        else {
+        let Some(backend) = self.backend.clone().filter(|facade| {
+            facade
+                .capabilities()
+                .phone
+                .supports(vibex_backend::BackendOperation::PhoneStream)
+        }) else {
             cx.notify();
             return;
         };
+        let tokio = self
+            .computer_tokio
+            .clone()
+            .unwrap_or_else(|| gpui_tokio::Tokio::handle(cx));
 
         // Close any Bot-owned floating phone window while keeping stream alive
         // if handing over the exact same device.
@@ -2594,10 +2922,21 @@ impl VibexWorkbench {
                 .is_some_and(|(existing, _)| existing != &device_id);
             self.drop_bot_docked_phone(stop_old);
 
-            let phone = runtime.phone();
+            let phone = backend.phone().clone();
             let preview_max_width = self.ui_state.phone.live_preview_max_width;
             let relay_allowed = self.ui_state.phone.live_preview_route.allows_relay();
-            runtime.set_relay_live_preview(relay_allowed);
+            if let Some(runtime) = self.local_authority() {
+                runtime.set_relay_live_preview(relay_allowed);
+            } else {
+                let phone_for_pref = phone.clone();
+                tokio.spawn(async move {
+                    let _ = phone_for_pref
+                        .set_phone_relay_live_preview(vibex_backend::MutationRequest::new(
+                            relay_allowed,
+                        ))
+                        .await;
+                });
+            }
 
             let device_for_panel = device_id.clone();
             let sid_for_panel = agent_session_id.clone();
@@ -2661,10 +3000,18 @@ impl VibexWorkbench {
         agent_session_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(runtime), Some(tokio)) = (self.local_authority(), self.computer_tokio.clone())
-        else {
+        let Some(backend) = self.backend.clone().filter(|facade| {
+            facade
+                .capabilities()
+                .phone
+                .supports(vibex_backend::BackendOperation::PhoneStream)
+        }) else {
             return;
         };
+        let tokio = self
+            .computer_tokio
+            .clone()
+            .unwrap_or_else(|| gpui_tokio::Tokio::handle(cx));
 
         // Hand over stream smoothly without stopping it when popping out.
         self.drop_bot_docked_phone(false);
@@ -2676,10 +3023,21 @@ impl VibexWorkbench {
             let _ = prev.update(cx, |_, window, _| window.remove_window());
         }
 
-        let phone = runtime.phone();
+        let phone = backend.phone().clone();
         let preview_max_width = self.ui_state.phone.live_preview_max_width;
         let relay_allowed = self.ui_state.phone.live_preview_route.allows_relay();
-        runtime.set_relay_live_preview(relay_allowed);
+        if let Some(runtime) = self.local_authority() {
+            runtime.set_relay_live_preview(relay_allowed);
+        } else {
+            let phone_for_pref = phone.clone();
+            tokio.spawn(async move {
+                let _ = phone_for_pref
+                    .set_phone_relay_live_preview(vibex_backend::MutationRequest::new(
+                        relay_allowed,
+                    ))
+                    .await;
+            });
+        }
 
         let options = if mode.is_floating() {
             WindowOptions {
@@ -2863,8 +3221,8 @@ impl VibexWorkbench {
             available_modalities.push(BotStageModality::Computer);
         }
         if active_sid.as_ref().is_some_and(|sid| {
-            self.local_authority()
-                .is_some_and(|rt| rt.phone().active_lease_for_session(sid.as_str()).is_some())
+            self.bot_phone_active_lease_for_session(sid.as_str())
+                .is_some()
         }) || self.bot_shell.stage_manager.docked_phone.is_some()
         {
             available_modalities.push(BotStageModality::Phone);
@@ -2931,8 +3289,7 @@ impl VibexWorkbench {
                 BotStageModality::Phone => active_sid
                     .as_ref()
                     .and_then(|sid| {
-                        self.local_authority()
-                            .and_then(|rt| rt.phone().active_lease_for_session(sid.as_str()))
+                        self.bot_phone_active_lease_for_session(sid.as_str())
                             .map(|l| l.device_name)
                     })
                     .unwrap_or_else(|| locale::text("Phone", "手机画面", "手機畫面").to_string()),
@@ -3451,8 +3808,7 @@ impl VibexWorkbench {
                 )
             }
             BotStageModality::Phone => {
-                let runtime = self.local_authority()?;
-                let lease = runtime.phone().active_lease_for_session(sid.as_str())?;
+                let lease = self.bot_phone_active_lease_for_session(sid.as_str())?;
                 if lease.control_state != PhoneControlState::UserTakeover {
                     return None;
                 }

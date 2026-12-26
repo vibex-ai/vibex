@@ -938,6 +938,14 @@ impl RemoteGateway {
         )
     }
 
+    pub fn publish_device_invalidation(&self) -> VibexResult<()> {
+        self.inner.domain_events.publish(
+            "device",
+            self.inner.session_epoch.load(Ordering::Acquire),
+            None,
+        )
+    }
+
     /// Broadcasts an authoritative plugin change notification over the
     /// `provider` domain channel so every paired Desktop, Mobile, and TUI
     /// client immediately syncs plugin slots, permission revocations, themes,
@@ -2135,11 +2143,10 @@ impl RemoteGateway {
                     RemoteAttachmentKind::Terminal
                     | RemoteAttachmentKind::FileTransfer
                     | RemoteAttachmentKind::Git => RemoteActionClass::ReadProject,
-                    // Watching the embedded browser is a project-scoped read.
-                    // The frame transport itself is not implemented yet, so an
-                    // attach is answered with an explicit resync requirement
-                    // rather than a silent no-op.
-                    RemoteAttachmentKind::Browser => RemoteActionClass::ReadProject,
+                    RemoteAttachmentKind::Browser | RemoteAttachmentKind::Computer => {
+                        RemoteActionClass::ReadProject
+                    }
+                    RemoteAttachmentKind::Phone => RemoteActionClass::ReadDeviceManagement,
                     RemoteAttachmentKind::Provider => RemoteActionClass::ReadProviderSettings,
                     RemoteAttachmentKind::Unknown => {
                         return Ok(vec![RemoteJsonMessageV2::Control(
@@ -2199,12 +2206,81 @@ impl RemoteGateway {
                             accepted.snapshot_required = true;
                         }
                     }
-                    // Remote browser frames are a later phase: the attach is
-                    // accepted so the client can see the domain, and the
-                    // client is told a full resync is required instead of
-                    // waiting forever for frames that will not arrive.
                     RemoteAttachmentKind::Browser => {
-                        accepted.snapshot_required = true;
+                        if let Some(outbound) = session_outbound
+                            && let Some(source) = state.dispatcher.browser_source().cloned()
+                            && let Ok(tab_id) =
+                                vibex_core::BrowserTabId::parse(request.resource_id.clone())
+                        {
+                            let quality =
+                                parse_browser_capture_quality(request.scope_id.as_deref());
+                            match source.subscribe_frames(tab_id, quality).await {
+                                Ok(rx) => {
+                                    accepted.snapshot_required = false;
+                                    let task = spawn_relay_browser_frame_stream(
+                                        rx,
+                                        request.resource_id,
+                                        context.session_epoch,
+                                        attachment_tasks.bulk_or(outbound),
+                                    );
+                                    attachment_tasks.insert(request.attachment_id.clone(), task)?;
+                                }
+                                Err(_) => {
+                                    accepted.snapshot_required = true;
+                                }
+                            }
+                        } else {
+                            accepted.snapshot_required = true;
+                        }
+                    }
+                    RemoteAttachmentKind::Phone => {
+                        if let Some(outbound) = session_outbound
+                            && let Some(source) = state.dispatcher.phone_source().cloned()
+                            && !request.resource_id.trim().is_empty()
+                        {
+                            match source.subscribe_frames(request.resource_id.clone()).await {
+                                Ok(rx) => {
+                                    accepted.snapshot_required = false;
+                                    let task = spawn_relay_phone_frame_stream(
+                                        rx,
+                                        request.resource_id,
+                                        context.session_epoch,
+                                        attachment_tasks.bulk_or(outbound),
+                                    );
+                                    attachment_tasks.insert(request.attachment_id.clone(), task)?;
+                                }
+                                Err(_) => {
+                                    accepted.snapshot_required = true;
+                                }
+                            }
+                        } else {
+                            accepted.snapshot_required = true;
+                        }
+                    }
+                    RemoteAttachmentKind::Computer => {
+                        if let Some(outbound) = session_outbound
+                            && let Some(source) = state.dispatcher.computer_source().cloned()
+                        {
+                            let session_id =
+                                parse_computer_attachment_session(&request.resource_id);
+                            match source.subscribe_frames(session_id).await {
+                                Ok(rx) => {
+                                    accepted.snapshot_required = false;
+                                    let task = spawn_relay_computer_frame_stream(
+                                        rx,
+                                        request.resource_id,
+                                        context.session_epoch,
+                                        attachment_tasks.bulk_or(outbound),
+                                    );
+                                    attachment_tasks.insert(request.attachment_id.clone(), task)?;
+                                }
+                                Err(_) => {
+                                    accepted.snapshot_required = true;
+                                }
+                            }
+                        } else {
+                            accepted.snapshot_required = true;
+                        }
                     }
                     RemoteAttachmentKind::AgentTimeline
                     | RemoteAttachmentKind::Git
@@ -5800,7 +5876,10 @@ async fn handle_control(
                 RemoteAttachmentKind::Terminal
                 | RemoteAttachmentKind::FileTransfer
                 | RemoteAttachmentKind::Git => Some(RemoteActionClass::ReadProject),
-                RemoteAttachmentKind::Browser => Some(RemoteActionClass::ReadProject),
+                RemoteAttachmentKind::Browser | RemoteAttachmentKind::Computer => {
+                    Some(RemoteActionClass::ReadProject)
+                }
+                RemoteAttachmentKind::Phone => Some(RemoteActionClass::ReadDeviceManagement),
                 RemoteAttachmentKind::Provider => Some(RemoteActionClass::ReadProviderSettings),
                 RemoteAttachmentKind::Unknown => None,
             };
@@ -5910,6 +5989,72 @@ async fn handle_control(
                     outbound.clone(),
                 );
                 attachment_tasks.insert(request.attachment_id.clone(), task);
+            } else if request.kind == RemoteAttachmentKind::Browser {
+                if let Some(source) = state.dispatcher.browser_source().cloned()
+                    && let Ok(tab_id) = vibex_core::BrowserTabId::parse(request.resource_id.clone())
+                {
+                    let quality = parse_browser_capture_quality(request.scope_id.as_deref());
+                    match source.subscribe_frames(tab_id, quality).await {
+                        Ok(rx) => {
+                            accepted.snapshot_required = false;
+                            let task = spawn_browser_frame_stream(
+                                rx,
+                                request.resource_id.clone(),
+                                state.session_epoch,
+                                outbound.clone(),
+                            );
+                            attachment_tasks.insert(request.attachment_id.clone(), task);
+                        }
+                        Err(_) => {
+                            accepted.snapshot_required = true;
+                        }
+                    }
+                } else {
+                    accepted.snapshot_required = true;
+                }
+            } else if request.kind == RemoteAttachmentKind::Phone {
+                if let Some(source) = state.dispatcher.phone_source().cloned()
+                    && !request.resource_id.trim().is_empty()
+                {
+                    match source.subscribe_frames(request.resource_id.clone()).await {
+                        Ok(rx) => {
+                            accepted.snapshot_required = false;
+                            let task = spawn_phone_frame_stream(
+                                rx,
+                                request.resource_id.clone(),
+                                state.session_epoch,
+                                outbound.clone(),
+                            );
+                            attachment_tasks.insert(request.attachment_id.clone(), task);
+                        }
+                        Err(_) => {
+                            accepted.snapshot_required = true;
+                        }
+                    }
+                } else {
+                    accepted.snapshot_required = true;
+                }
+            } else if request.kind == RemoteAttachmentKind::Computer {
+                if let Some(source) = state.dispatcher.computer_source().cloned() {
+                    let session_id = parse_computer_attachment_session(&request.resource_id);
+                    match source.subscribe_frames(session_id).await {
+                        Ok(rx) => {
+                            accepted.snapshot_required = false;
+                            let task = spawn_computer_frame_stream(
+                                rx,
+                                request.resource_id.clone(),
+                                state.session_epoch,
+                                outbound.clone(),
+                            );
+                            attachment_tasks.insert(request.attachment_id.clone(), task);
+                        }
+                        Err(_) => {
+                            accepted.snapshot_required = true;
+                        }
+                    }
+                } else {
+                    accepted.snapshot_required = true;
+                }
             }
             let _ = send_json(
                 outbound,
@@ -7051,6 +7196,390 @@ fn spawn_relay_terminal_stream(
     })
 }
 
+fn parse_browser_capture_quality(scope_id: Option<&str>) -> vibex_core::BrowserCaptureQuality {
+    match scope_id.map(str::trim) {
+        Some("high") => vibex_core::BrowserCaptureQuality::High,
+        _ => vibex_core::BrowserCaptureQuality::Standard,
+    }
+}
+
+fn parse_computer_attachment_session(resource_id: &str) -> Option<vibex_core::ComputerSessionId> {
+    let trimmed = resource_id.trim();
+    if trimmed.is_empty() || trimmed == "active" {
+        None
+    } else {
+        vibex_core::ComputerSessionId::parse(trimmed.to_string()).ok()
+    }
+}
+
+fn spawn_browser_frame_stream(
+    mut rx: mpsc::Receiver<(vibex_core::BrowserFrame, u64)>,
+    stream_id: String,
+    generation: u64,
+    outbound: mpsc::Sender<OutboundFrame>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_sequence = 0u64;
+        while let Some((frame, dropped)) = rx.recv().await {
+            let sequence = frame.sequence;
+            last_sequence = sequence;
+            let Ok(payload) = vibex_core::encode_browser_frame_wire(&frame, dropped) else {
+                continue;
+            };
+            let wire = RemoteBinaryFrame {
+                header: RemoteBinaryFrameHeader {
+                    protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                    kind: RemoteBinaryFrameKind::BrowserFrame,
+                    stream_id: stream_id.clone(),
+                    request_id: None,
+                    generation,
+                    sequence,
+                    offset: 0,
+                    total_size: None,
+                    snapshot: false,
+                    end_of_stream: false,
+                    checksum_sha256: None,
+                    payload_length: 0,
+                },
+                payload,
+            };
+            let Ok(encoded) = wire.encode() else {
+                continue;
+            };
+            if outbound.send(OutboundFrame::Binary(encoded)).await.is_err() {
+                return;
+            }
+        }
+        let eof = RemoteBinaryFrame {
+            header: RemoteBinaryFrameHeader {
+                protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                kind: RemoteBinaryFrameKind::BrowserFrame,
+                stream_id,
+                request_id: None,
+                generation,
+                sequence: last_sequence.saturating_add(1),
+                offset: 0,
+                total_size: None,
+                snapshot: false,
+                end_of_stream: true,
+                checksum_sha256: None,
+                payload_length: 0,
+            },
+            payload: Vec::new(),
+        };
+        if let Ok(encoded) = eof.encode() {
+            let _ = outbound.send(OutboundFrame::Binary(encoded)).await;
+        }
+    })
+}
+
+fn spawn_relay_browser_frame_stream(
+    mut rx: mpsc::Receiver<(vibex_core::BrowserFrame, u64)>,
+    stream_id: String,
+    generation: u64,
+    outbound: mpsc::Sender<RelayRemoteOutbound>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_sequence = 0u64;
+        while let Some((frame, dropped)) = rx.recv().await {
+            let sequence = frame.sequence;
+            last_sequence = sequence;
+            let Ok(payload) = vibex_core::encode_browser_frame_wire(&frame, dropped) else {
+                continue;
+            };
+            let wire = RemoteBinaryFrame {
+                header: RemoteBinaryFrameHeader {
+                    protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                    kind: RemoteBinaryFrameKind::BrowserFrame,
+                    stream_id: stream_id.clone(),
+                    request_id: None,
+                    generation,
+                    sequence,
+                    offset: 0,
+                    total_size: None,
+                    snapshot: false,
+                    end_of_stream: false,
+                    checksum_sha256: None,
+                    payload_length: 0,
+                },
+                payload,
+            };
+            let Ok(encoded) = wire.encode() else {
+                continue;
+            };
+            if outbound
+                .send(RelayRemoteOutbound::Binary(encoded))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        let eof = RemoteBinaryFrame {
+            header: RemoteBinaryFrameHeader {
+                protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                kind: RemoteBinaryFrameKind::BrowserFrame,
+                stream_id,
+                request_id: None,
+                generation,
+                sequence: last_sequence.saturating_add(1),
+                offset: 0,
+                total_size: None,
+                snapshot: false,
+                end_of_stream: true,
+                checksum_sha256: None,
+                payload_length: 0,
+            },
+            payload: Vec::new(),
+        };
+        if let Ok(encoded) = eof.encode() {
+            let _ = outbound.send(RelayRemoteOutbound::Binary(encoded)).await;
+        }
+    })
+}
+
+fn spawn_phone_frame_stream(
+    mut rx: mpsc::Receiver<vibex_core::PhoneLiveFrame>,
+    stream_id: String,
+    generation: u64,
+    outbound: mpsc::Sender<OutboundFrame>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_sequence = 0u64;
+        while let Some(frame) = rx.recv().await {
+            last_sequence = frame.sequence;
+            let wire = RemoteBinaryFrame {
+                header: RemoteBinaryFrameHeader {
+                    protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                    kind: RemoteBinaryFrameKind::PhoneScreenFrame,
+                    stream_id: stream_id.clone(),
+                    request_id: None,
+                    generation,
+                    sequence: frame.sequence,
+                    offset: 0,
+                    total_size: None,
+                    snapshot: false,
+                    end_of_stream: false,
+                    checksum_sha256: None,
+                    payload_length: 0,
+                },
+                payload: frame.bytes,
+            };
+            let Ok(encoded) = wire.encode() else {
+                continue;
+            };
+            if outbound.send(OutboundFrame::Binary(encoded)).await.is_err() {
+                return;
+            }
+        }
+        let eof = RemoteBinaryFrame {
+            header: RemoteBinaryFrameHeader {
+                protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                kind: RemoteBinaryFrameKind::PhoneScreenFrame,
+                stream_id,
+                request_id: None,
+                generation,
+                sequence: last_sequence.saturating_add(1),
+                offset: 0,
+                total_size: None,
+                snapshot: false,
+                end_of_stream: true,
+                checksum_sha256: None,
+                payload_length: 0,
+            },
+            payload: Vec::new(),
+        };
+        if let Ok(encoded) = eof.encode() {
+            let _ = outbound.send(OutboundFrame::Binary(encoded)).await;
+        }
+    })
+}
+
+fn spawn_relay_phone_frame_stream(
+    mut rx: mpsc::Receiver<vibex_core::PhoneLiveFrame>,
+    stream_id: String,
+    generation: u64,
+    outbound: mpsc::Sender<RelayRemoteOutbound>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_sequence = 0u64;
+        while let Some(frame) = rx.recv().await {
+            last_sequence = frame.sequence;
+            let wire = RemoteBinaryFrame {
+                header: RemoteBinaryFrameHeader {
+                    protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                    kind: RemoteBinaryFrameKind::PhoneScreenFrame,
+                    stream_id: stream_id.clone(),
+                    request_id: None,
+                    generation,
+                    sequence: frame.sequence,
+                    offset: 0,
+                    total_size: None,
+                    snapshot: false,
+                    end_of_stream: false,
+                    checksum_sha256: None,
+                    payload_length: 0,
+                },
+                payload: frame.bytes,
+            };
+            let Ok(encoded) = wire.encode() else {
+                continue;
+            };
+            if outbound
+                .send(RelayRemoteOutbound::Binary(encoded))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        let eof = RemoteBinaryFrame {
+            header: RemoteBinaryFrameHeader {
+                protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                kind: RemoteBinaryFrameKind::PhoneScreenFrame,
+                stream_id,
+                request_id: None,
+                generation,
+                sequence: last_sequence.saturating_add(1),
+                offset: 0,
+                total_size: None,
+                snapshot: false,
+                end_of_stream: true,
+                checksum_sha256: None,
+                payload_length: 0,
+            },
+            payload: Vec::new(),
+        };
+        if let Ok(encoded) = eof.encode() {
+            let _ = outbound.send(RelayRemoteOutbound::Binary(encoded)).await;
+        }
+    })
+}
+
+fn spawn_computer_frame_stream(
+    mut rx: mpsc::Receiver<vibex_core::ComputerFrame>,
+    stream_id: String,
+    generation: u64,
+    outbound: mpsc::Sender<OutboundFrame>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_sequence = 0u64;
+        while let Some(frame) = rx.recv().await {
+            last_sequence = frame.sequence;
+            let Ok(payload) = vibex_core::encode_computer_frame_wire(&frame) else {
+                continue;
+            };
+            let wire = RemoteBinaryFrame {
+                header: RemoteBinaryFrameHeader {
+                    protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                    kind: RemoteBinaryFrameKind::ComputerFrame,
+                    stream_id: stream_id.clone(),
+                    request_id: None,
+                    generation,
+                    sequence: frame.sequence,
+                    offset: 0,
+                    total_size: None,
+                    snapshot: false,
+                    end_of_stream: false,
+                    checksum_sha256: None,
+                    payload_length: 0,
+                },
+                payload,
+            };
+            let Ok(encoded) = wire.encode() else {
+                continue;
+            };
+            if outbound.send(OutboundFrame::Binary(encoded)).await.is_err() {
+                return;
+            }
+        }
+        let eof = RemoteBinaryFrame {
+            header: RemoteBinaryFrameHeader {
+                protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                kind: RemoteBinaryFrameKind::ComputerFrame,
+                stream_id,
+                request_id: None,
+                generation,
+                sequence: last_sequence.saturating_add(1),
+                offset: 0,
+                total_size: None,
+                snapshot: false,
+                end_of_stream: true,
+                checksum_sha256: None,
+                payload_length: 0,
+            },
+            payload: Vec::new(),
+        };
+        if let Ok(encoded) = eof.encode() {
+            let _ = outbound.send(OutboundFrame::Binary(encoded)).await;
+        }
+    })
+}
+
+fn spawn_relay_computer_frame_stream(
+    mut rx: mpsc::Receiver<vibex_core::ComputerFrame>,
+    stream_id: String,
+    generation: u64,
+    outbound: mpsc::Sender<RelayRemoteOutbound>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_sequence = 0u64;
+        while let Some(frame) = rx.recv().await {
+            last_sequence = frame.sequence;
+            let Ok(payload) = vibex_core::encode_computer_frame_wire(&frame) else {
+                continue;
+            };
+            let wire = RemoteBinaryFrame {
+                header: RemoteBinaryFrameHeader {
+                    protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                    kind: RemoteBinaryFrameKind::ComputerFrame,
+                    stream_id: stream_id.clone(),
+                    request_id: None,
+                    generation,
+                    sequence: frame.sequence,
+                    offset: 0,
+                    total_size: None,
+                    snapshot: false,
+                    end_of_stream: false,
+                    checksum_sha256: None,
+                    payload_length: 0,
+                },
+                payload,
+            };
+            let Ok(encoded) = wire.encode() else {
+                continue;
+            };
+            if outbound
+                .send(RelayRemoteOutbound::Binary(encoded))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        let eof = RemoteBinaryFrame {
+            header: RemoteBinaryFrameHeader {
+                protocol_version: RemoteProtocolVersion { major: 2, minor: 0 },
+                kind: RemoteBinaryFrameKind::ComputerFrame,
+                stream_id,
+                request_id: None,
+                generation,
+                sequence: last_sequence.saturating_add(1),
+                offset: 0,
+                total_size: None,
+                snapshot: false,
+                end_of_stream: true,
+                checksum_sha256: None,
+                payload_length: 0,
+            },
+            payload: Vec::new(),
+        };
+        if let Ok(encoded) = eof.encode() {
+            let _ = outbound.send(RelayRemoteOutbound::Binary(encoded)).await;
+        }
+    })
+}
+
 async fn handle_active_binary(
     state: &GatewayState,
     ticket: &WsTicketRecord,
@@ -7247,6 +7776,7 @@ async fn handle_active_binary(
         | RemoteBinaryFrameKind::TerminalSnapshot
         | RemoteBinaryFrameKind::FileDownloadChunk
         | RemoteBinaryFrameKind::FileSnapshot
+        | RemoteBinaryFrameKind::ComputerFrame
         | RemoteBinaryFrameKind::Unknown => Err(VibexError::validation(
             "remote_binary_direction_invalid",
             "client sent a server-only or unknown binary frame kind",
@@ -7640,6 +8170,46 @@ async fn process_device_management_rpc(
             request.auth.clone(),
             RemoteActionClass::MutateDeviceManagement,
         ),
+        RemoteDeviceRequest::GetRemoteConnectivitySnapshot(request) => (
+            request.auth.clone(),
+            RemoteActionClass::ReadDeviceManagement,
+        ),
+        RemoteDeviceRequest::EnableRemoteConnectivityMethod(request) => (
+            request.auth.clone(),
+            RemoteActionClass::MutateDeviceManagement,
+        ),
+        RemoteDeviceRequest::DisableRemoteConnectivityMethod(request) => (
+            request.auth.clone(),
+            RemoteActionClass::MutateDeviceManagement,
+        ),
+        RemoteDeviceRequest::RepairRemoteConnectivityMethod(request) => (
+            request.auth.clone(),
+            RemoteActionClass::MutateDeviceManagement,
+        ),
+        RemoteDeviceRequest::DisableAllRemoteConnectivity(request) => (
+            request.auth.clone(),
+            RemoteActionClass::MutateDeviceManagement,
+        ),
+        RemoteDeviceRequest::SetLocalClientsEnabled(request) => (
+            request.auth.clone(),
+            RemoteActionClass::MutateDeviceManagement,
+        ),
+        RemoteDeviceRequest::ProbeRelayInfo(request) => (
+            request.auth.clone(),
+            RemoteActionClass::ReadDeviceManagement,
+        ),
+        RemoteDeviceRequest::RecordClaimedPairingEntry(request) => (
+            request.auth.clone(),
+            RemoteActionClass::MutateDeviceManagement,
+        ),
+        RemoteDeviceRequest::PhoneRpc(request) => (
+            request.auth.clone(),
+            if request.action.is_read_only() {
+                RemoteActionClass::ReadDeviceManagement
+            } else {
+                RemoteActionClass::MutateDeviceManagement
+            },
+        ),
     };
     let auth = authorize_device_management(
         &connection,
@@ -7730,7 +8300,11 @@ async fn process_device_management_rpc(
                     detail
                 })
                 .collect();
-            serde_json::to_value(RemoteDeviceListResponse { devices })
+            let connected_device_ids = state.registry.connected_device_ids();
+            serde_json::to_value(RemoteDeviceListResponse {
+                devices,
+                connected_device_ids,
+            })
         }
         RemoteDeviceRequest::PairingPublications(request) => {
             let _ = request;
@@ -7874,6 +8448,134 @@ async fn process_device_management_rpc(
                 ),
             )?;
             serde_json::to_value(vibex_core::RemoteRuntimeRenameResponse { display_name })
+        }
+        RemoteDeviceRequest::GetRemoteConnectivitySnapshot(request) => {
+            let _ = request;
+            let snapshot = pairing_route_source(state)?
+                .remote_connectivity_snapshot()
+                .await?;
+            serde_json::to_value(vibex_core::RemoteDeviceConnectivitySnapshotResponse { snapshot })
+        }
+        RemoteDeviceRequest::EnableRemoteConnectivityMethod(request) => {
+            let snapshot = pairing_route_source(state)?
+                .enable_remote_connectivity_method(request.request)
+                .await?;
+            let _ = state.domain_events.publish_with_payload(
+                "device",
+                state.session_epoch,
+                correlation_id.clone(),
+                None,
+            );
+            serde_json::to_value(vibex_core::RemoteDeviceConnectivitySnapshotResponse { snapshot })
+        }
+        RemoteDeviceRequest::DisableRemoteConnectivityMethod(request) => {
+            let snapshot = pairing_route_source(state)?
+                .disable_remote_connectivity_method(request.method)
+                .await?;
+            let _ = state.domain_events.publish_with_payload(
+                "device",
+                state.session_epoch,
+                correlation_id.clone(),
+                None,
+            );
+            serde_json::to_value(vibex_core::RemoteDeviceConnectivitySnapshotResponse { snapshot })
+        }
+        RemoteDeviceRequest::RepairRemoteConnectivityMethod(request) => {
+            let snapshot = pairing_route_source(state)?
+                .repair_remote_connectivity_method(request.method)
+                .await?;
+            let _ = state.domain_events.publish_with_payload(
+                "device",
+                state.session_epoch,
+                correlation_id.clone(),
+                None,
+            );
+            serde_json::to_value(vibex_core::RemoteDeviceConnectivitySnapshotResponse { snapshot })
+        }
+        RemoteDeviceRequest::DisableAllRemoteConnectivity(request) => {
+            let _ = request;
+            let snapshot = pairing_route_source(state)?
+                .disable_all_remote_connectivity()
+                .await?;
+            let _ = state.domain_events.publish_with_payload(
+                "device",
+                state.session_epoch,
+                correlation_id.clone(),
+                None,
+            );
+            serde_json::to_value(vibex_core::RemoteDeviceConnectivitySnapshotResponse { snapshot })
+        }
+        RemoteDeviceRequest::SetLocalClientsEnabled(request) => {
+            let snapshot = pairing_route_source(state)?
+                .set_local_clients_enabled(request.enabled)
+                .await?;
+            let _ = state.domain_events.publish_with_payload(
+                "device",
+                state.session_epoch,
+                correlation_id.clone(),
+                None,
+            );
+            serde_json::to_value(vibex_core::RemoteDeviceConnectivitySnapshotResponse { snapshot })
+        }
+        RemoteDeviceRequest::ProbeRelayInfo(request) => {
+            let info = pairing_route_source(state)?
+                .probe_relay_info(request.origin)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteDeviceProbeRelayInfoResponse { info })
+        }
+        RemoteDeviceRequest::RecordClaimedPairingEntry(request) => {
+            let snapshot = pairing_route_source(state)?
+                .record_claimed_pairing_entry(request.request)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteDeviceConnectivitySnapshotResponse { snapshot })
+        }
+        RemoteDeviceRequest::PhoneRpc(request) => {
+            let is_read = request.action.is_read_only();
+            let action_name = request.action.action_name();
+            let invalidates_device = matches!(
+                request.action,
+                vibex_core::RemotePhoneAction::SetDeviceAllowed { .. }
+                    | vibex_core::RemotePhoneAction::HandoffDevice { .. }
+                    | vibex_core::RemotePhoneAction::ReleaseDevice { .. }
+                    | vibex_core::RemotePhoneAction::StopDeviceControl { .. }
+            );
+            let source = state.dispatcher.phone_source().ok_or_else(|| {
+                VibexError::capability(
+                    "phone_control_unavailable",
+                    "phone control is not available on this service",
+                )
+            })?;
+            let result = source.execute(request.action).await;
+            if !is_read {
+                let _ = RemoteTrustService::insert_audit(
+                    &connection,
+                    Some(auth.device_id.clone()),
+                    if result.is_ok() {
+                        vibex_core::RemoteAuditAction::MutationAllowed
+                    } else {
+                        vibex_core::RemoteAuditAction::MutationDenied
+                    },
+                    vibex_core::RemoteAuditTargetKind::Device,
+                    Some(auth.device_id.as_str().to_string()),
+                    if result.is_ok() {
+                        vibex_core::RemoteAuditOutcome::Allowed
+                    } else {
+                        vibex_core::RemoteAuditOutcome::Failed
+                    },
+                    format!("Remote phone action: {action_name}"),
+                    Some(request_id.clone()),
+                    None,
+                );
+                if invalidates_device && result.is_ok() {
+                    let _ = state.domain_events.publish_with_payload(
+                        "device",
+                        state.session_epoch,
+                        correlation_id.clone(),
+                        None,
+                    );
+                }
+            }
+            Ok(result?)
         }
     }
     .map_err(|_| {
@@ -8206,6 +8908,7 @@ fn mutation_requires_idempotency(kind: &str) -> bool {
             | "attach_runtime"
             | "detach_runtime"
             | "file_write"
+            | "file_write_bytes"
             | "file_delete"
             | "file_rename"
             | "delete_project"
@@ -8215,9 +8918,12 @@ fn mutation_requires_idempotency(kind: &str) -> bool {
             | "git_stage"
             | "git_unstage"
             | "git_revert"
+            | "git_apply_patch"
             | "git_commit"
             | "git_branch_create"
             | "git_branch_checkout"
+            | "git_branch_delete"
+            | "git_branch_rename"
             | "git_remote_action"
             | "terminal_create"
             | "terminal_write"
@@ -9153,8 +9859,12 @@ fn pairing_features(
 fn gateway_features(state: &GatewayState) -> Vec<String> {
     let mut features = [
         "agent",
+        "agent_tools",
+        "local_history",
         "workspace_file",
+        "file_write_bytes",
         "git",
+        "git_patch_branch",
         "git_stash",
         "git_worktree_read",
         "terminal",
@@ -9211,6 +9921,9 @@ fn gateway_features(state: &GatewayState) -> Vec<String> {
         .into_iter()
         .map(str::to_string),
     );
+    if state.dispatcher.has_pairing_route_source() {
+        features.push("device_connectivity".to_string());
+    }
     if state.dispatcher.has_scheduled_task_source() {
         features.push("scheduled_tasks".to_string());
     }
@@ -9222,9 +9935,28 @@ fn gateway_features(state: &GatewayState) -> Vec<String> {
     }
     if state.dispatcher.has_management_snapshot_source() {
         features.push("management_snapshot".to_string());
+        features.push("helper_ai".to_string());
+        features.push("im_channels".to_string());
+        features.push("compute_workers".to_string());
+        features.push("model_routes".to_string());
+        features.push("storage".to_string());
+        features.push("network_proxy".to_string());
+        features.push("agent_updates".to_string());
     }
     if state.dispatcher.has_recovery_source() {
         features.push("recovery".to_string());
+    }
+    if state.dispatcher.has_browser_source() {
+        features.push("browser".to_string());
+        features.push("browser_frames".to_string());
+    }
+    if state.dispatcher.has_phone_source() {
+        features.push("phone_control".to_string());
+        features.push("phone_frames".to_string());
+    }
+    if state.dispatcher.has_computer_source() {
+        features.push("computer_use".to_string());
+        features.push("computer_frames".to_string());
     }
     features
 }

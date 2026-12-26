@@ -280,6 +280,9 @@ Per [UI Architecture Boundary](../../architecture/ui-boundary.md), platform supp
   - Does **not** project or render the Live Control Bar, Browser stage, Computer preview, or Phone control stage.
 - **TUI (`apps/tui`)**:
   - Explicitly out of scope for `Bot Live Stage`; no TUI stage, device bar, or canvas UI is added.
+- **Remote Desktop Authorities (`apps/desktop` driving a remote `DesktopRuntime`)**:
+  - `Bot Live Stage` achieves full local-to-remote parity for Embedded Browser, Computer Use, Phone Control, and Agent Canvas by consuming `BrowserBackend`, `ComputerBackend`, and `PhoneBackend` over Remote v2 (`BrowserRpc`/`ComputerRpc`/`PhoneRpc` + `BrowserFrame`/`ComputerFrame`/`PhoneScreenFrame` binary streams) gated by `BackendCapabilitySnapshot` (`browser_frames`, `computer_frames`, `phone_frames`).
+  - While local authorities retain zero-latency in-process broadcast event bridges, remote authorities drive `BotStageManager` through a lightweight 3-second polling bridge keyed to `authority_generation` and stop streaming immediately on stage collapse, modality switch, or disconnect.
 
 ---
 

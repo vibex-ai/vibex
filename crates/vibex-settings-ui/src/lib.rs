@@ -215,6 +215,7 @@ pub fn SettingsRoot() -> impl IntoElement {
     let active_section_sig = signal(effective_section_for(&initial));
     let last_snap_section = signal(effective_section_for(&initial));
     let can_undo_sig = signal(initial.can_undo);
+    let remote_authority_label_sig = signal(initial.remote_authority_label.clone());
     let ui_font_sig = signal(
         initial
             .ui_appearance
@@ -432,6 +433,9 @@ pub fn SettingsRoot() -> impl IntoElement {
             if snap.can_undo != can_undo_sig.get_untracked() {
                 can_undo_sig.set(snap.can_undo);
             }
+            if snap.remote_authority_label != remote_authority_label_sig.get_untracked() {
+                remote_authority_label_sig.set(snap.remote_authority_label.clone());
+            }
             let next_font = snap
                 .ui_appearance
                 .ui_font_family
@@ -543,13 +547,49 @@ pub fn SettingsRoot() -> impl IntoElement {
         let b_header = b_shell.clone();
         let header_right = dynamic(move || {
             let can_undo = can_undo_sig.get();
+            let remote_label = remote_authority_label_sig.get();
+            let b_local = b_header.clone();
             let b_undo = b_header.clone();
             let b_close = b_header.clone();
             let mut row = view()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .flex_shrink_0();
+            if let Some(host) = remote_label {
+                let scope_label = match loc {
+                    SettingsLocale::ZhCn => format!("远端：{host}"),
+                    SettingsLocale::ZhTw => format!("遠端：{host}"),
+                    _ => format!("Remote: {host}"),
+                };
+                row = row.child(
+                    view()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(999.0))
+                        .bg(theme.tinted_surface(theme.info))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(scope_label)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.info)
+                                .max_w(px(180.0))
+                                .truncate(),
+                        )
+                        .child(crate::controls::secondary_btn(
+                            loc.tr("Switch to Local", "切回本机", "切回本機"),
+                            None,
+                            false,
+                            false,
+                            20.0,
+                            theme,
+                            move || b_local.send(SettingsCommand::SwitchToLocalRuntime),
+                        )),
+                );
+            }
             if can_undo {
                 row = row.child(icon_btn(
                     icons::rotate_ccw(),

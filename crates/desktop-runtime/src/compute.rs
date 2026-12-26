@@ -40,12 +40,12 @@ use vibex_core::{
     COMPUTE_JOB_MAX_IDEMPOTENCY_KEY_CHARS, COMPUTE_JOB_READ_MAX_BYTES, ComputeExecJobRequest,
     ComputeExecListJobsResponse, ComputeExecMethod, ComputeExecReadResponse,
     ComputeExecStatusResponse, ComputeExecSubmitRequest, ComputeExecUploadChunkRequest,
-    ComputeJobSpec, ComputeJobView, ComputeSnapshotPart, ComputeWipeReceipt, DeviceId,
-    ErrorCategory, PermissionActionDetail, PermissionRequest, PermissionRequestStatus,
-    PermissionResponseKind, PermissionRiskCategory, REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1,
-    RemoteAuditAction, RemoteAuditOutcome, RemoteAuditRecord, RemoteAuditTargetKind,
-    RemoteDeviceRole, RemoteDeviceRpcRequestV2, RemoteDeviceStatus, RequestId, VibexError,
-    VibexResult, VibexSessionId, VibexUseRef, VibexUseResourceKind, compute_codes, hex_sha256,
+    ComputeJobSpec, ComputeJobView, ComputeSnapshotPart, DeviceId, ErrorCategory,
+    PermissionActionDetail, PermissionRequest, PermissionRequestStatus, PermissionResponseKind,
+    PermissionRiskCategory, REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1, RemoteAuditAction,
+    RemoteAuditOutcome, RemoteAuditRecord, RemoteAuditTargetKind, RemoteDeviceRole,
+    RemoteDeviceRpcRequestV2, RemoteDeviceStatus, RequestId, VibexError, VibexResult,
+    VibexSessionId, VibexUseRef, VibexUseResourceKind, compute_codes, hex_sha256,
     unix_timestamp_ms, vibex_use_codes,
 };
 use vibex_db::{
@@ -102,52 +102,7 @@ struct PersistedComputeWorkers {
     enabled_device_ids: Vec<String>,
 }
 
-/// One paired compute worker, for the status view and tool routing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComputeWorkerSummary {
-    pub device_id: String,
-    pub display_name: String,
-    pub active: bool,
-    pub connected: bool,
-    /// The connection advertises `compute_exec.jobs.v1`.
-    pub runs_jobs: bool,
-    /// A human allowed agents to use this worker.
-    pub enabled: bool,
-    pub status: Option<ComputeExecStatusResponse>,
-}
-
-impl ComputeWorkerSummary {
-    pub fn usable(&self) -> bool {
-        self.active && self.connected && self.runs_jobs && self.enabled
-    }
-}
-
-/// One job, for the status view.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComputeJobSummary {
-    pub job_id: String,
-    pub session_id: String,
-    pub device_id: String,
-    pub worker_name: String,
-    pub command: String,
-    pub state: String,
-    pub exit_code: Option<i64>,
-    pub error_code: Option<String>,
-    pub created_at_ms: i64,
-    pub finished_at_ms: Option<i64>,
-    pub output_bytes: u64,
-    pub receipt: Option<ComputeWipeReceipt>,
-    /// The worker is unreachable; the job waits for it.
-    pub disconnected: bool,
-}
-
-impl ComputeJobSummary {
-    pub fn is_terminal(&self) -> bool {
-        job_states::is_terminal(&self.state)
-    }
-}
+pub use vibex_core::{ComputeJobSummary, ComputeWorkerSummary};
 
 /// Mirror of a job's output, by worker offset.
 ///

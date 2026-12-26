@@ -78,6 +78,15 @@ impl RemoteAgentComposerDraftSource for ComposerDraftsBridge {
     async fn composer_draft(&self, session_id: &VibexSessionId) -> VibexResult<Option<String>> {
         Ok(self.get(session_id.as_str()))
     }
+
+    async fn set_composer_draft(
+        &self,
+        session_id: &VibexSessionId,
+        draft: Option<String>,
+    ) -> VibexResult<()> {
+        self.set(session_id.as_str(), draft);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

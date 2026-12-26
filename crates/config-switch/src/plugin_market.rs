@@ -20,19 +20,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 use vibex_core::{
-    InstalledPlugin, MarketIcon, PLUGIN_ADVISORIES_SCHEMA_VERSION, PLUGIN_CATALOG_MAX_AGE_MS,
-    PLUGIN_CATALOG_SCHEMA_VERSION, PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_MAX_ICON_BYTES,
-    PLUGIN_MAX_THEME_ARCHIVE_BYTES, PluginActionKind, PluginActionStatus, PluginAdvisory,
-    PluginAutoUpdatePolicy, PluginCategory, PluginId, PluginInstallInspectRequest,
-    PluginInstallPlan, PluginInstallRequest, PluginLifecycleState, PluginLocalAttachRequest,
-    PluginManifest, PluginMarketDetail, PluginMarketDetailRequest, PluginMarketEntry,
-    PluginMarketSearchRequest, PluginMarketSearchResponse, PluginMarketSortOrder,
-    PluginMarketVersionInfo, PluginResolvedScreenshot, PluginSourceKind,
-    PluginSwitchVersionRequest, PluginThemePreviewPayload, PluginThemePreviewRequest,
-    PluginThemeSwatch, PluginTrustTier, PluginUpdateCandidate, PluginUpdateCheckResponse,
-    PluginUpdateRequest, PluginVersionRecord, VibexError, VibexResult, compute_plugin_update_delta,
-    extract_plugin_theme_swatch, is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
-    is_valid_plugin_public_https_url, unix_timestamp_ms,
+    InstalledPlugin, MarketIcon, PLUGIN_ADVISORIES_SCHEMA_VERSION, PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES,
+    PLUGIN_CATALOG_MAX_AGE_MS, PLUGIN_CATALOG_SCHEMA_VERSION, PLUGIN_MAX_ARCHIVE_BYTES,
+    PLUGIN_MAX_ICON_BYTES, PLUGIN_MAX_THEME_ARCHIVE_BYTES, PluginActionKind, PluginActionStatus,
+    PluginAdvisory, PluginAutoUpdatePolicy, PluginCategory, PluginId,
+    PluginInstallArchiveBytesRequest, PluginInstallInspectRequest, PluginInstallPlan,
+    PluginInstallRequest, PluginLifecycleState, PluginLocalAttachRequest, PluginManifest,
+    PluginMarketDetail, PluginMarketDetailRequest, PluginMarketEntry, PluginMarketSearchRequest,
+    PluginMarketSearchResponse, PluginMarketSortOrder, PluginMarketVersionInfo,
+    PluginResolvedScreenshot, PluginSourceKind, PluginSwitchVersionRequest,
+    PluginThemePreviewPayload, PluginThemePreviewRequest, PluginThemeSwatch, PluginTrustTier,
+    PluginUpdateCandidate, PluginUpdateCheckResponse, PluginUpdateRequest, PluginVersionRecord,
+    VibexError, VibexResult, compute_plugin_update_delta, extract_plugin_theme_swatch,
+    is_safe_plugin_relative_path, is_safe_plugin_svg_bytes, is_valid_plugin_public_https_url,
+    unix_timestamp_ms,
 };
 use vibex_db::PluginRepository;
 
@@ -1679,6 +1680,76 @@ impl PluginConfigService {
             item.entry.trust_tier,
             item.entry.repository_url.clone(),
             true,
+            &req.approved_permissions,
+            idempotency_key,
+        )
+    }
+
+    /// Installs a plugin from raw `.vbxpkg` / `.vbx` / `.zip` / `.tar.gz`
+    /// archive bytes uploaded by a local or remote client.
+    pub fn install_plugin_archive_bytes(
+        &self,
+        req: PluginInstallArchiveBytesRequest,
+        idempotency_key: Option<&str>,
+    ) -> VibexResult<InstalledPlugin> {
+        let trimmed_b64 = req.archive_base64.trim();
+        if trimmed_b64.is_empty() {
+            return Err(VibexError::validation(
+                "plugin_archive_empty",
+                "plugin archive payload is empty",
+            ));
+        }
+        // Reject oversized base64 payloads before allocating decoded bytes.
+        let max_b64_len = PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(16);
+        if trimmed_b64.len() > max_b64_len {
+            return Err(VibexError::validation(
+                "plugin_archive_too_large",
+                format!(
+                    "plugin archive exceeds the maximum upload size of {} bytes",
+                    PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES
+                ),
+            ));
+        }
+        let archive_bytes = BASE64_STANDARD.decode(trimmed_b64).map_err(|_| {
+            VibexError::validation(
+                "plugin_archive_invalid_base64",
+                "plugin archive payload is not valid base64",
+            )
+        })?;
+        if archive_bytes.is_empty() {
+            return Err(VibexError::validation(
+                "plugin_archive_empty",
+                "plugin archive payload is empty",
+            ));
+        }
+        if archive_bytes.len() > PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES {
+            return Err(VibexError::validation(
+                "plugin_archive_too_large",
+                format!(
+                    "plugin archive exceeds the maximum upload size of {} bytes",
+                    PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES
+                ),
+            ));
+        }
+        let sanitized_name = req
+            .file_name
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("uploaded.vbxpkg");
+        self.install_from_verified_archive(
+            &archive_bytes,
+            None,
+            None,
+            None,
+            PluginSourceKind::LocalDirectory,
+            PluginTrustTier::LocalDev,
+            Some(format!("upload://{sanitized_name}")),
+            false,
             &req.approved_permissions,
             idempotency_key,
         )

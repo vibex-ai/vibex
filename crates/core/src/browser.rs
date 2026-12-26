@@ -1005,6 +1005,524 @@ pub fn is_cross_origin(current: &str, candidate: &str) -> bool {
     }
 }
 
+/// Decoded favicon bytes and MIME type fetched for a browser tab.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserFavicon {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+}
+
+impl fmt::Debug for BrowserFavicon {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BrowserFavicon")
+            .field("mime", &self.mime)
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// One option of a page `<select>`, as the panel's fallback menu shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSelectOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// A `<select>` the panel offers to drive itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSelectMenu {
+    pub index: u32,
+    pub value: String,
+    pub options: Vec<BrowserSelectOption>,
+}
+
+/// Payload for opening or ensuring a browser session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSessionOpenRequest {
+    pub workspace_id: Option<WorkspaceId>,
+    pub agent_session_id: Option<VibexSessionId>,
+}
+
+/// Payload for creating a new tab inside a browser session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserTabOpenRequest {
+    pub session_id: BrowserSessionId,
+    pub url: Option<String>,
+}
+
+/// Payload for selecting an active tab inside a browser session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserTabSelection {
+    pub session_id: BrowserSessionId,
+    pub tab_id: BrowserTabId,
+}
+
+/// Payload for setting a browser tab's CSS viewport geometry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserViewportRequest {
+    pub tab_id: BrowserTabId,
+    pub width: u32,
+    pub height: u32,
+    pub device_scale_factor: f64,
+}
+
+/// Panel input in viewport CSS pixels (redacted in `Debug` output).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrowserInputPayload {
+    MouseMove {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        buttons: i32,
+    },
+    MouseDown {
+        x: f64,
+        y: f64,
+        button: String,
+        #[serde(alias = "clickCount")]
+        click_count: i32,
+        modifiers: i32,
+    },
+    MouseUp {
+        x: f64,
+        y: f64,
+        button: String,
+        #[serde(alias = "clickCount")]
+        click_count: i32,
+        modifiers: i32,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        #[serde(alias = "deltaX")]
+        delta_x: f64,
+        #[serde(alias = "deltaY")]
+        delta_y: f64,
+    },
+    Key {
+        #[serde(alias = "eventType")]
+        event_type: String,
+        key: String,
+        code: String,
+        text: Option<String>,
+        modifiers: i32,
+        #[serde(alias = "windowsKeyCode")]
+        windows_key_code: i32,
+    },
+    InsertText {
+        text: String,
+    },
+}
+
+impl fmt::Debug for BrowserInputPayload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MouseMove { x, y, buttons } => formatter
+                .debug_struct("BrowserInputPayload::MouseMove")
+                .field("x", x)
+                .field("y", y)
+                .field("buttons", buttons)
+                .finish(),
+            Self::MouseDown {
+                x,
+                y,
+                button,
+                click_count,
+                modifiers,
+            } => formatter
+                .debug_struct("BrowserInputPayload::MouseDown")
+                .field("x", x)
+                .field("y", y)
+                .field("button", button)
+                .field("click_count", click_count)
+                .field("modifiers", modifiers)
+                .finish(),
+            Self::MouseUp {
+                x,
+                y,
+                button,
+                click_count,
+                modifiers,
+            } => formatter
+                .debug_struct("BrowserInputPayload::MouseUp")
+                .field("x", x)
+                .field("y", y)
+                .field("button", button)
+                .field("click_count", click_count)
+                .field("modifiers", modifiers)
+                .finish(),
+            Self::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => formatter
+                .debug_struct("BrowserInputPayload::Wheel")
+                .field("x", x)
+                .field("y", y)
+                .field("delta_x", delta_x)
+                .field("delta_y", delta_y)
+                .finish(),
+            Self::Key {
+                event_type,
+                key,
+                code,
+                text,
+                modifiers,
+                windows_key_code,
+            } => formatter
+                .debug_struct("BrowserInputPayload::Key")
+                .field("event_type", event_type)
+                .field("key", key)
+                .field("code", code)
+                .field("text_len", &text.as_ref().map(|text| text.chars().count()))
+                .field("modifiers", modifiers)
+                .field("windows_key_code", windows_key_code)
+                .finish(),
+            Self::InsertText { text } => formatter
+                .debug_struct("BrowserInputPayload::InsertText")
+                .field("text_len", &text.chars().count())
+                .finish(),
+        }
+    }
+}
+
+/// Payload for sending a panel input event to a browser tab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserInputRequest {
+    pub tab_id: BrowserTabId,
+    pub input: BrowserInputPayload,
+}
+
+/// Payload for resolving a blocking JavaScript dialog (`alert`/`confirm`/`prompt`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserDialogResolution {
+    pub tab_id: BrowserTabId,
+    pub accept: bool,
+    pub prompt_text: Option<String>,
+}
+
+impl fmt::Debug for BrowserDialogResolution {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BrowserDialogResolution")
+            .field("tab_id", &self.tab_id)
+            .field("accept", &self.accept)
+            .field(
+                "prompt_text_len",
+                &self.prompt_text.as_ref().map(|t| t.chars().count()),
+            )
+            .finish()
+    }
+}
+
+/// Wire metadata packed ahead of raw JPEG/PNG bytes inside a
+/// `RemoteBinaryFrameKind::BrowserFrame` binary frame payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserFrameWireHeader {
+    pub tab_id: BrowserTabId,
+    pub sequence: u64,
+    pub format: BrowserFrameFormat,
+    pub metadata: BrowserFrameMetadata,
+    #[serde(default)]
+    pub dropped_frames: u64,
+}
+
+/// Encodes a [`BrowserFrame`] into a compact binary payload:
+/// `[4-byte BE header_len][JSON BrowserFrameWireHeader][raw image bytes]`.
+pub fn encode_browser_frame_wire(
+    frame: &BrowserFrame,
+    dropped_frames: u64,
+) -> Result<Vec<u8>, crate::VibexError> {
+    let header = BrowserFrameWireHeader {
+        tab_id: frame.tab_id.clone(),
+        sequence: frame.sequence,
+        format: frame.format,
+        metadata: frame.metadata,
+        dropped_frames,
+    };
+    let header_bytes = serde_json::to_vec(&header).map_err(|_| {
+        crate::VibexError::validation(
+            "browser_frame_header_invalid",
+            "failed to serialize browser frame wire header",
+        )
+    })?;
+    let header_len = u32::try_from(header_bytes.len()).map_err(|_| {
+        crate::VibexError::validation(
+            "browser_frame_header_too_large",
+            "browser frame wire header exceeded u32 limit",
+        )
+    })?;
+    let mut out = Vec::with_capacity(4 + header_bytes.len() + frame.bytes.len());
+    out.extend_from_slice(&header_len.to_be_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&frame.bytes);
+    Ok(out)
+}
+
+/// Decodes a binary payload produced by [`encode_browser_frame_wire`].
+pub fn decode_browser_frame_wire(payload: &[u8]) -> Result<(BrowserFrame, u64), crate::VibexError> {
+    if payload.len() < 4 {
+        return Err(crate::VibexError::validation(
+            "browser_frame_payload_truncated",
+            "browser frame binary payload is truncated",
+        ));
+    }
+    let header_len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    if header_len == 0 || header_len > 64 * 1024 || payload.len() < 4 + header_len {
+        return Err(crate::VibexError::validation(
+            "browser_frame_header_invalid",
+            "browser frame wire header length is invalid",
+        ));
+    }
+    let header: BrowserFrameWireHeader = serde_json::from_slice(&payload[4..4 + header_len])
+        .map_err(|_| {
+            crate::VibexError::validation(
+                "browser_frame_header_invalid",
+                "browser frame wire header is invalid JSON",
+            )
+        })?;
+    let bytes = payload[4 + header_len..].to_vec();
+    Ok((
+        BrowserFrame {
+            tab_id: header.tab_id,
+            sequence: header.sequence,
+            format: header.format,
+            bytes,
+            metadata: header.metadata,
+        },
+        header.dropped_frames,
+    ))
+}
+
+/// Typed Remote v2 embedded-browser RPC actions routed over
+/// `RemoteWorkbenchRequest::BrowserRpc`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RemoteBrowserAction {
+    Availability,
+    ListSessions,
+    SessionSnapshot {
+        session_id: BrowserSessionId,
+    },
+    Ledger {
+        session_id: BrowserSessionId,
+    },
+    ActiveAgentControlSessions,
+    EnsureSession {
+        request: BrowserSessionOpenRequest,
+    },
+    CreateTab {
+        request: BrowserTabOpenRequest,
+    },
+    CloseTab {
+        tab_id: BrowserTabId,
+    },
+    SelectTab {
+        request: BrowserTabSelection,
+    },
+    Navigate {
+        tab_id: BrowserTabId,
+        url: String,
+    },
+    Reload {
+        tab_id: BrowserTabId,
+        ignore_cache: bool,
+    },
+    GoBack {
+        tab_id: BrowserTabId,
+    },
+    GoForward {
+        tab_id: BrowserTabId,
+    },
+    SetViewport {
+        request: BrowserViewportRequest,
+    },
+    SendInput {
+        request: BrowserInputRequest,
+    },
+    ResolveDialog {
+        request: BrowserDialogResolution,
+    },
+    StopScreencast {
+        tab_id: BrowserTabId,
+    },
+    Favicon {
+        tab_id: BrowserTabId,
+    },
+    SelectionText {
+        tab_id: BrowserTabId,
+    },
+    SelectMenuAt {
+        tab_id: BrowserTabId,
+        x: f64,
+        y: f64,
+    },
+    ChooseSelectOption {
+        tab_id: BrowserTabId,
+        index: u32,
+        value: String,
+    },
+    ElementSourceAt {
+        tab_id: BrowserTabId,
+        x: f64,
+        y: f64,
+    },
+    HighlightSource {
+        tab_id: BrowserTabId,
+        path: String,
+        line: u32,
+    },
+    FindInPage {
+        tab_id: BrowserTabId,
+        query: String,
+        forward: bool,
+    },
+    ClearFindInPage {
+        tab_id: BrowserTabId,
+    },
+    CursorAt {
+        tab_id: BrowserTabId,
+        x: f64,
+        y: f64,
+    },
+    SetDownloadsEnabled {
+        enabled: bool,
+    },
+    BrowserProfileSources,
+    ImportBrowserLoginState {
+        request: BrowserLoginImportRequest,
+    },
+    ClearBrowserData,
+    ResumeAgentOperations {
+        session_id: BrowserSessionId,
+    },
+}
+
+impl RemoteBrowserAction {
+    /// Conservative read-only classification (also BREACH-safe: actions that
+    /// return page text/selection/form options or mutate state are `false`).
+    pub const fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Availability
+                | Self::ListSessions
+                | Self::SessionSnapshot { .. }
+                | Self::Ledger { .. }
+                | Self::ActiveAgentControlSessions
+                | Self::Favicon { .. }
+                | Self::ElementSourceAt { .. }
+                | Self::CursorAt { .. }
+                | Self::BrowserProfileSources
+        )
+    }
+
+    pub const fn action_name(&self) -> &'static str {
+        match self {
+            Self::Availability => "availability",
+            Self::ListSessions => "list_sessions",
+            Self::SessionSnapshot { .. } => "session_snapshot",
+            Self::Ledger { .. } => "ledger",
+            Self::ActiveAgentControlSessions => "active_agent_control_sessions",
+            Self::EnsureSession { .. } => "ensure_session",
+            Self::CreateTab { .. } => "create_tab",
+            Self::CloseTab { .. } => "close_tab",
+            Self::SelectTab { .. } => "select_tab",
+            Self::Navigate { .. } => "navigate",
+            Self::Reload { .. } => "reload",
+            Self::GoBack { .. } => "go_back",
+            Self::GoForward { .. } => "go_forward",
+            Self::SetViewport { .. } => "set_viewport",
+            Self::SendInput { .. } => "send_input",
+            Self::ResolveDialog { .. } => "resolve_dialog",
+            Self::StopScreencast { .. } => "stop_screencast",
+            Self::Favicon { .. } => "favicon",
+            Self::SelectionText { .. } => "selection_text",
+            Self::SelectMenuAt { .. } => "select_menu_at",
+            Self::ChooseSelectOption { .. } => "choose_select_option",
+            Self::ElementSourceAt { .. } => "element_source_at",
+            Self::HighlightSource { .. } => "highlight_source",
+            Self::FindInPage { .. } => "find_in_page",
+            Self::ClearFindInPage { .. } => "clear_find_in_page",
+            Self::CursorAt { .. } => "cursor_at",
+            Self::SetDownloadsEnabled { .. } => "set_downloads_enabled",
+            Self::BrowserProfileSources => "browser_profile_sources",
+            Self::ImportBrowserLoginState { .. } => "import_browser_login_state",
+            Self::ClearBrowserData => "clear_browser_data",
+            Self::ResumeAgentOperations { .. } => "resume_agent_operations",
+        }
+    }
+}
+
+impl fmt::Debug for RemoteBrowserAction {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Navigate { tab_id, url } => formatter
+                .debug_struct("RemoteBrowserAction::Navigate")
+                .field("tab_id", tab_id)
+                .field("url_host", &url_host_redacted(url))
+                .finish(),
+            Self::SendInput { request } => formatter
+                .debug_struct("RemoteBrowserAction::SendInput")
+                .field("request", request)
+                .finish(),
+            Self::ResolveDialog { request } => formatter
+                .debug_struct("RemoteBrowserAction::ResolveDialog")
+                .field("request", request)
+                .finish(),
+            Self::ChooseSelectOption { tab_id, index, .. } => formatter
+                .debug_struct("RemoteBrowserAction::ChooseSelectOption")
+                .field("tab_id", tab_id)
+                .field("index", index)
+                .field("value", &"<redacted>")
+                .finish(),
+            Self::FindInPage {
+                tab_id,
+                query,
+                forward,
+            } => formatter
+                .debug_struct("RemoteBrowserAction::FindInPage")
+                .field("tab_id", tab_id)
+                .field("query_len", &query.chars().count())
+                .field("forward", forward)
+                .finish(),
+            other => formatter
+                .debug_struct("RemoteBrowserAction")
+                .field("action", &other.action_name())
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBrowserRpcRequest {
+    pub auth: crate::remote::RemoteAuthProof,
+    pub action: RemoteBrowserAction,
+}
+
+impl fmt::Debug for RemoteBrowserRpcRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteBrowserRpcRequest")
+            .field("auth", &self.auth)
+            .field("action", &self.action)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,5 +1772,86 @@ mod tests {
             normalize_mcp_tool_arguments(Some(&serde_json::json!([1, 2]))),
             serde_json::json!([1, 2])
         );
+    }
+
+    #[test]
+    fn browser_frame_wire_round_trips_and_rejects_corrupt_headers() {
+        let frame = BrowserFrame {
+            tab_id: BrowserTabId::new(),
+            sequence: 42,
+            format: BrowserFrameFormat::Jpeg,
+            bytes: vec![0xFF, 0xD8, 0xAA, 0xBB],
+            metadata: BrowserFrameMetadata {
+                device_width: 1280.0,
+                device_height: 720.0,
+                page_scale_factor: 1.0,
+                ..BrowserFrameMetadata::default()
+            },
+        };
+        let encoded = encode_browser_frame_wire(&frame, 7).expect("encode frame");
+        let (decoded, dropped) = decode_browser_frame_wire(&encoded).expect("decode frame");
+        assert_eq!(decoded, frame);
+        assert_eq!(dropped, 7);
+        assert!(decode_browser_frame_wire(&[]).is_err());
+        assert!(decode_browser_frame_wire(&[0, 0, 0, 0]).is_err());
+        assert!(decode_browser_frame_wire(&[0, 0, 0, 99, b'{']).is_err());
+    }
+
+    #[test]
+    fn remote_browser_actions_preserve_breach_safety_and_redaction() {
+        let tab_id = BrowserTabId::new();
+        assert!(RemoteBrowserAction::Availability.is_read_only());
+        assert!(RemoteBrowserAction::ListSessions.is_read_only());
+        assert!(
+            !RemoteBrowserAction::SelectionText {
+                tab_id: tab_id.clone()
+            }
+            .is_read_only()
+        );
+        assert!(
+            !RemoteBrowserAction::SelectMenuAt {
+                tab_id: tab_id.clone(),
+                x: 10.0,
+                y: 20.0,
+            }
+            .is_read_only()
+        );
+        let find = RemoteBrowserAction::FindInPage {
+            tab_id: tab_id.clone(),
+            query: "super-secret-search".to_string(),
+            forward: true,
+        };
+        assert!(!find.is_read_only());
+        assert!(!format!("{find:?}").contains("super-secret-search"));
+
+        let nav = RemoteBrowserAction::Navigate {
+            tab_id: tab_id.clone(),
+            url: "https://example.com/path?token=leaked123".to_string(),
+        };
+        assert!(!nav.is_read_only());
+        let nav_dbg = format!("{nav:?}");
+        assert!(nav_dbg.contains("example.com"));
+        assert!(!nav_dbg.contains("leaked123"));
+
+        let input = RemoteBrowserAction::SendInput {
+            request: BrowserInputRequest {
+                tab_id: tab_id.clone(),
+                input: BrowserInputPayload::InsertText {
+                    text: "my-password-42".to_string(),
+                },
+            },
+        };
+        assert!(!input.is_read_only());
+        assert!(!format!("{input:?}").contains("my-password-42"));
+
+        let dialog = RemoteBrowserAction::ResolveDialog {
+            request: BrowserDialogResolution {
+                tab_id,
+                accept: true,
+                prompt_text: Some("secret-prompt-answer".to_string()),
+            },
+        };
+        assert!(!dialog.is_read_only());
+        assert!(!format!("{dialog:?}").contains("secret-prompt-answer"));
     }
 }

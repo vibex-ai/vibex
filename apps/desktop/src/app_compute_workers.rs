@@ -13,10 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{Context, Task};
-use vibex_core::{RemotePairingCodeLink, unix_timestamp_ms};
-use vibex_desktop_runtime::{
-    ComputeJobSummary, ComputeWorkerSummary, DesktopRuntime, RemoteConnectivityMethod,
-    RemoteMethodState,
+use vibex_backend::{
+    BackendFacade, BackendOperation, ComputeJobCancelRequest, ComputeWorkerEnabledRequest,
+    MutationRequest,
+};
+use vibex_core::{
+    ComputeJobSummary, ComputeWorkerSummary, RemotePairingCodeLink, unix_timestamp_ms,
 };
 use vibex_settings_ui::bridge::{
     ComputeJobRow, ComputeReceiptRow, ComputeWorkerPairingRow, ComputeWorkerRow,
@@ -29,8 +31,6 @@ use crate::locale;
 const COMPUTE_JOBS_SHOWN: usize = 30;
 const COMPUTE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const COMPUTE_PAIRING_TTL_MS: u32 = 10 * 60 * 1000;
-/// How long the Cancel button waits for the worker's receipt.
-const COMPUTE_UI_CANCEL_WAIT: Duration = Duration::from_secs(65);
 const PAIRING_BUSY_ID: &str = "pairing";
 /// Job changes the runtime announces are folded into one read per interval.
 const COMPUTE_WATCH_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -98,6 +98,10 @@ impl ComputeWorkersHost {
     fn has_open_jobs(&self) -> bool {
         self.jobs.iter().any(|job| !job.is_terminal())
     }
+
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 pub(super) fn worker_row(worker: &ComputeWorkerSummary) -> ComputeWorkerRow {
@@ -153,28 +157,44 @@ pub(super) fn worker_pair_command(origin: Option<&str>, code: &str) -> Option<St
 }
 
 impl FoundationSettings {
-    /// The local runtime, or `None` after marking the page unavailable: an
-    /// action against a remote runtime's workers cannot be carried out here.
-    fn compute_local_runtime(&mut self, cx: &mut Context<Self>) -> Option<Arc<DesktopRuntime>> {
-        let runtime = self
+    /// Active backend facade (local or remote) when it supports compute-worker
+    /// management, or `None` after marking the page unavailable.
+    fn compute_backend(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(
+        BackendFacade,
+        Option<Arc<vibex_desktop_runtime::DesktopRuntime>>,
+    )> {
+        let state = self
             .workbench
             .read_with(cx, |workbench, _| {
-                workbench
-                    .remote_client
-                    .is_none()
-                    .then(|| workbench.runtime.clone())
-                    .flatten()
+                let backend = workbench.backend_facade();
+                let local_runtime = workbench.local_authority();
+                (backend, local_runtime)
             })
-            .ok()
-            .flatten();
-        if runtime.is_none() {
+            .ok();
+        let Some((Some(backend), local_runtime)) = state else {
             self.compute_workers.available = Some(false);
             self.compute_workers.toggle_tasks.clear();
             self.compute_workers.cancel_tasks.clear();
             self.compute_workers.pairing_task = None;
             cx.notify();
+            return None;
+        };
+        if !backend
+            .capabilities()
+            .management
+            .supports(BackendOperation::ManagementComputeWorkers)
+        {
+            self.compute_workers.available = Some(false);
+            self.compute_workers.toggle_tasks.clear();
+            self.compute_workers.cancel_tasks.clear();
+            self.compute_workers.pairing_task = None;
+            cx.notify();
+            return None;
         }
-        runtime
+        Some((backend, local_runtime))
     }
 
     /// Reads workers (asking each connected one for its status) and jobs.
@@ -182,14 +202,17 @@ impl FoundationSettings {
         if self.compute_workers.read_task.is_some() {
             return;
         }
-        let Some(runtime) = self.compute_local_runtime(cx) else {
+        let Some((backend, local_runtime)) = self.compute_backend(cx) else {
             return;
         };
-        let compute = runtime.compute();
-        self.watch_compute_jobs(&compute, cx);
+        if let Some(runtime) = local_runtime {
+            let compute = runtime.compute();
+            self.watch_compute_jobs(&compute, cx);
+        }
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let workers = compute.refresh_worker_statuses().await;
-            let jobs = compute.list_jobs(COMPUTE_JOBS_SHOWN).await;
+            let management = backend.management();
+            let workers = management.list_compute_workers(true).await;
+            let jobs = management.list_compute_jobs(COMPUTE_JOBS_SHOWN).await;
             (workers, jobs)
         });
         self.compute_workers.read_task = Some(cx.spawn(async move |entity, cx| {
@@ -197,13 +220,21 @@ impl FoundationSettings {
             let _ = entity.update(cx, |this, cx| {
                 let host = &mut this.compute_workers;
                 host.read_task = None;
-                host.available = Some(true);
                 match outcome {
                     Ok((Ok(workers), Ok(jobs))) => {
+                        host.available = Some(true);
                         host.workers = workers;
                         host.jobs = jobs;
+                        host.error = None;
+                    }
+                    Ok((Err(err), _)) | Ok((_, Err(err)))
+                        if err.kind == vibex_backend::BackendErrorKind::Unsupported =>
+                    {
+                        host.available = Some(false);
+                        host.error = None;
                     }
                     _ => {
+                        host.available = Some(true);
                         host.error = Some(
                             locale::text(
                                 "Compute workers could not be read.",
@@ -226,15 +257,15 @@ impl FoundationSettings {
         if self.compute_workers.jobs_task.is_some() || self.compute_workers.read_task.is_some() {
             return;
         }
-        let Some(runtime) = self.compute_local_runtime(cx) else {
+        let Some((backend, _)) = self.compute_backend(cx) else {
             return;
         };
-        let compute = runtime.compute();
-        let runner =
-            gpui_tokio::Tokio::spawn(
-                cx,
-                async move { compute.list_jobs(COMPUTE_JOBS_SHOWN).await },
-            );
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .management()
+                .list_compute_jobs(COMPUTE_JOBS_SHOWN)
+                .await
+        });
         self.compute_workers.jobs_task = Some(cx.spawn(async move |entity, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
@@ -319,18 +350,21 @@ impl FoundationSettings {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.compute_local_runtime(cx) else {
+        let Some((backend, _)) = self.compute_backend(cx) else {
             return;
         };
         if self.compute_workers.toggle_tasks.contains_key(&device_id) {
             return;
         }
-        let compute = runtime.compute();
         self.compute_workers.error = None;
         let key = device_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            // A file write and an audit row: kept off the async threads.
-            tokio::task::spawn_blocking(move || compute.set_worker_enabled(&device_id, enabled))
+            backend
+                .management()
+                .set_compute_worker_enabled(MutationRequest::new(ComputeWorkerEnabledRequest {
+                    device_id,
+                    enabled,
+                }))
                 .await
         });
         let task = cx.spawn({
@@ -339,7 +373,7 @@ impl FoundationSettings {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
                     this.compute_workers.toggle_tasks.remove(&key);
-                    if !matches!(outcome, Ok(Ok(Ok(())))) {
+                    if !matches!(outcome, Ok(Ok(()))) {
                         this.compute_workers.error = Some(
                             locale::text(
                                 "The compute worker could not be updated.",
@@ -359,22 +393,21 @@ impl FoundationSettings {
     }
 
     pub(super) fn cancel_compute_job(&mut self, job_id: String, cx: &mut Context<Self>) {
-        let Some(runtime) = self.compute_local_runtime(cx) else {
+        let Some((backend, _)) = self.compute_backend(cx) else {
             return;
         };
         if self.compute_workers.cancel_tasks.contains_key(&job_id) {
             return;
         }
-        let compute = runtime.compute();
         self.compute_workers.error = None;
         let key = job_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            compute
-                .cancel(
-                    &job_id,
-                    "cancelled from the desktop",
-                    COMPUTE_UI_CANCEL_WAIT,
-                )
+            backend
+                .management()
+                .cancel_compute_job(MutationRequest::new(ComputeJobCancelRequest {
+                    job_id,
+                    reason: "cancelled from the desktop".to_string(),
+                }))
                 .await
         });
         let task = cx.spawn({
@@ -423,39 +456,24 @@ impl FoundationSettings {
     /// Mints a compute-worker pairing code (the Phase 1 dedicated action) and
     /// the command to run on the worker.
     pub(super) fn create_compute_worker_pairing(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.compute_local_runtime(cx) else {
+        let Some((backend, _)) = self.compute_backend(cx) else {
             return;
         };
         if self.compute_workers.pairing_task.is_some() {
             return;
         }
-        let remote = runtime.remote();
-        let connectivity = runtime.remote_connectivity();
         self.compute_workers.error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let minted = tokio::task::spawn_blocking(move || {
-                remote.create_compute_worker_pairing_code(Some(COMPUTE_PAIRING_TTL_MS))
-            })
-            .await
-            .map_err(|_| {
-                vibex_core::VibexError::storage(
-                    "compute_pairing_interrupted",
-                    "minting the pairing code was interrupted",
-                )
-            })??;
-            let expires_at_ms = minted.pairing.expires_at_ms;
-            let code = minted.pairing_code;
-            let snapshot = connectivity.snapshot().await;
-            let origin = [
-                RemoteConnectivityMethod::TailscaleServe,
-                RemoteConnectivityMethod::Direct,
-            ]
-            .into_iter()
-            .filter_map(|method| snapshot.method(method))
-            .find(|method| method.state == RemoteMethodState::Online)
-            .and_then(|method| method.origin.clone());
-            let command = worker_pair_command(origin.as_deref(), &code);
-            Ok::<_, vibex_core::VibexError>((
+            let minted = backend
+                .management()
+                .create_compute_worker_pairing_code(MutationRequest::new(Some(
+                    COMPUTE_PAIRING_TTL_MS,
+                )))
+                .await?;
+            let expires_at_ms = minted.pairing.pairing.expires_at_ms;
+            let code = minted.pairing.pairing_code;
+            let command = worker_pair_command(minted.pair_command_origin.as_deref(), &code);
+            Ok::<_, vibex_backend::BackendError>((
                 ComputeWorkerPairingRow { code, command },
                 expires_at_ms,
             ))

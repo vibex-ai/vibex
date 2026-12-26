@@ -442,12 +442,62 @@ pub trait AgentBackend: BackendBound {
         })
     }
 
+    /// Updates the authority's timeline presentation preferences.
+    fn set_timeline_display_settings(
+        &self,
+        _request: MutationRequest<AgentTimelineDisplaySettings>,
+    ) -> BackendFuture<'_, AgentTimelineDisplaySettings> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "agent_timeline_display_settings_unavailable",
+                "Updating Agent timeline display settings is unavailable on this backend",
+            ))
+        })
+    }
+
     /// Reads the unsent desktop composer draft currently held for `session_id`.
     fn get_composer_draft(&self, _session_id: VibexSessionId) -> BackendFuture<'_, Option<String>> {
         Box::pin(async {
             Err(crate::BackendError::unsupported(
                 "agent_composer_draft_unavailable",
                 "Agent composer drafts are unavailable on this backend",
+            ))
+        })
+    }
+
+    /// Updates or clears the unsent composer draft held for `session_id`.
+    fn set_composer_draft(
+        &self,
+        _session_id: VibexSessionId,
+        _draft: Option<String>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "agent_composer_draft_unavailable",
+                "Updating Agent composer drafts is unavailable on this backend",
+            ))
+        })
+    }
+
+    /// Scans Agent CLI history files present on the authority host.
+    fn scan_local_history(&self) -> BackendFuture<'_, vibex_core::LocalHistoryScanResult> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "local_history_unavailable",
+                "Local history import is unavailable on this backend",
+            ))
+        })
+    }
+
+    /// Imports selected Agent CLI history sessions into the authority host.
+    fn import_local_history(
+        &self,
+        _request: MutationRequest<Vec<vibex_core::LocalHistorySelection>>,
+    ) -> BackendFuture<'_, vibex_core::LocalHistoryImportResult> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "local_history_unavailable",
+                "Local history import is unavailable on this backend",
             ))
         })
     }

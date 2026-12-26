@@ -697,6 +697,77 @@ pub struct ComputeExecListJobsResponse {
     pub jobs: Vec<ComputeJobView>,
 }
 
+/// One paired compute worker, shared between local runtimes and remote clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeWorkerSummary {
+    pub device_id: String,
+    pub display_name: String,
+    pub active: bool,
+    pub connected: bool,
+    /// The connection advertises `compute_exec.jobs.v1`.
+    pub runs_jobs: bool,
+    /// A human allowed agents to use this worker.
+    pub enabled: bool,
+    pub status: Option<ComputeExecStatusResponse>,
+}
+
+impl ComputeWorkerSummary {
+    pub fn usable(&self) -> bool {
+        self.active && self.connected && self.runs_jobs && self.enabled
+    }
+}
+
+/// One compute job, shared between local runtimes and remote clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeJobSummary {
+    pub job_id: String,
+    pub session_id: String,
+    pub device_id: String,
+    pub worker_name: String,
+    pub command: String,
+    pub state: String,
+    pub exit_code: Option<i64>,
+    pub error_code: Option<String>,
+    pub created_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub output_bytes: u64,
+    pub receipt: Option<ComputeWipeReceipt>,
+    /// The worker is unreachable; the job waits for it.
+    pub disconnected: bool,
+}
+
+impl ComputeJobSummary {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "succeeded" | "failed" | "cancelled" | "timed_out" | "lost" | "denied" | "error"
+        )
+    }
+}
+
+/// Worker pairing code minted by a runtime along with its published HTTPS origin
+/// (when Tailscale Serve or Direct is online) so remote clients can render the
+/// one-line `vibex-server worker pair` command without a separate local probe.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeWorkerPairingCodeResponse {
+    pub pairing: crate::RemoteCreatePairingCodeResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_command_origin: Option<String>,
+}
+
+impl fmt::Debug for ComputeWorkerPairingCodeResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ComputeWorkerPairingCodeResponse")
+            .field("pairing", &self.pairing)
+            .field("pair_command_origin", &self.pair_command_origin)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

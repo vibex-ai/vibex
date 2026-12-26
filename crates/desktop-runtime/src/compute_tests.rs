@@ -8,8 +8,8 @@ use std::sync::Mutex as StdMutex;
 use tokio::net::TcpListener;
 use vibex_core::{
     AgentId, AgentSessionSafety, AgentSessionState, ComputeJobState, ComputeWipeReason,
-    ComputeWorkerCapacity, ComputeWorkerLimits, ComputeWorkerQueue, PermissionResolution,
-    REMOTE_CAPABILITY_COMPUTE_EXEC_V1, RemoteAuthProof, RemoteClientType,
+    ComputeWipeReceipt, ComputeWorkerCapacity, ComputeWorkerLimits, ComputeWorkerQueue,
+    PermissionResolution, REMOTE_CAPABILITY_COMPUTE_EXEC_V1, RemoteAuthProof, RemoteClientType,
     RemoteDeviceRpcResponseV2, WorkspaceMode,
 };
 use vibex_db::{SessionRepository, WorkspaceRepository};

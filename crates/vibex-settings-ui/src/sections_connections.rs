@@ -3209,6 +3209,7 @@ pub fn render_channels_section(
     wide_split_sig: Memo<bool>,
 ) -> AnyElement {
     let has_backend_sig = computed(move || snap_sig.get().im_channels.has_backend);
+    let unavailable_sig = computed(move || snap_sig.get().im_channels.unavailable);
     let has_channels_sig = computed(move || !snap_sig.get().im_channels.channels.is_empty());
     let b_root = bridge.clone();
 
@@ -3230,6 +3231,50 @@ pub fn render_channels_section(
                                 "連線 Vibex 執行階段後即可設定訊息管道。",
                             ),
                             theme.primary,
+                            None,
+                            theme,
+                        ),
+                        is_highlighted(loc.tr("IM channels", "IM 渠道", "IM 頻道"), signals),
+                        theme,
+                    )],
+                    theme,
+                ))
+                .into_element();
+        }
+
+        if unavailable_sig.get() {
+            return view()
+                .w_full()
+                .max_w(px(820.0))
+                .p(px(24.0))
+                .flex_col()
+                .gap(px(16.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(loc.tr("IM Channels", "消息渠道", "訊息管道"))
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
+                        )
+                        .child(status_badge("Beta", theme.primary)),
+                )
+                .child(settings_card(
+                    None,
+                    None,
+                    None,
+                    vec![card_block(
+                        callout_banner(
+                            icons::info(),
+                            loc.tr(
+                                "IM channel management is not supported by this runtime version. Update the remote runtime or switch to Local.",
+                                "当前远程运行时版本暂不支持通过客户端管理 IM 渠道。请升级远程运行时或切换回本机。",
+                                "目前遠端執行階段版本暫不支援透過用戶端管理 IM 頻道。請升級遠端執行階段或切換回本機。",
+                            ),
+                            theme.info,
                             None,
                             theme,
                         ),

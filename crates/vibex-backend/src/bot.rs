@@ -677,4 +677,75 @@ pub trait BotBackend: BackendBound {
             ))
         })
     }
+
+    // -------------------------------------------------------------------------
+    // Bot workspace files, memory docs, and immediate routine execution
+    // -------------------------------------------------------------------------
+
+    fn list_bot_workspace_files(
+        &self,
+        _bot_id: BotId,
+        _relative_dir: Option<String>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotWorkspaceFileEntry>> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_workspace_files_unavailable",
+                "Bot workspace files are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn read_bot_workspace_file(
+        &self,
+        _bot_id: BotId,
+        _relative_path: String,
+        _max_bytes: Option<usize>,
+    ) -> BackendFuture<'_, String> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_workspace_files_unavailable",
+                "Bot workspace files are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn read_bot_doc(
+        &self,
+        _bot_id: BotId,
+        _doc: vibex_core::BotDocKind,
+    ) -> BackendFuture<'_, vibex_core::BotDocReadResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_doc_unavailable",
+                "Bot memory documents are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn write_bot_doc(
+        &self,
+        _bot_id: BotId,
+        _doc: vibex_core::BotDocKind,
+        _content: String,
+    ) -> BackendFuture<'_, vibex_core::BotDocWriteResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_doc_unavailable",
+                "Bot memory documents are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn run_bot_routine_now(
+        &self,
+        _bot_id: BotId,
+        _task_id: ScheduledTaskId,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_routine_run_now_unavailable",
+                "Running Bot routines immediately is unavailable on this backend",
+            ))
+        })
+    }
 }

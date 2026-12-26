@@ -33,6 +33,8 @@ pub enum BackendOperation {
     AgentAuthManage,
     AgentSidebarOrganizationRead,
     AgentSidebarOrganizationMutate,
+    AgentToolPreferences,
+    AgentLocalHistory,
     WorkspaceList,
     WorkspaceOpen,
     /// The backend can resolve a root for a session that has no project, which
@@ -49,6 +51,7 @@ pub enum BackendOperation {
     FileSearch,
     FileRead,
     FileWrite,
+    FileWriteBytes,
     FileMove,
     FileDelete,
     FileCreateDirectory,
@@ -61,6 +64,8 @@ pub enum BackendOperation {
     GitHistory,
     GitCommitDetail,
     GitBranchList,
+    GitBranchMutate,
+    GitApplyPatch,
     GitRevert,
     GitRemoteAction,
     GitStashRead,
@@ -88,6 +93,12 @@ pub enum BackendOperation {
     BrowserInput,
     BrowserViewport,
     BrowserDialogResolve,
+    PhoneRead,
+    PhoneControl,
+    PhoneStream,
+    ComputerRead,
+    ComputerControl,
+    ComputerStream,
     ManagementAgents,
     ManagementProfiles,
     ManagementProfileSelect,
@@ -116,6 +127,13 @@ pub enum BackendOperation {
     ManagementRuntimeProbeMutate,
     ManagementHealth,
     ManagementRelay,
+    ManagementHelperAi,
+    ManagementImChannels,
+    ManagementComputeWorkers,
+    ManagementModelRoutes,
+    ManagementStorage,
+    ManagementNetworkProxy,
+    ManagementAgentUpdates,
     DevicePairing,
     /// The runtime can advertise itself on the local network and hold the
     /// pairing requests a device on that network sends. A runtime without it
@@ -137,6 +155,9 @@ pub enum BackendOperation {
     /// nothing to pair with, so a runtime that can pair nothing is exactly the
     /// one that has to answer it.
     DevicePairingPublications,
+    /// Full remote access & connectivity control (Tailscale Serve, Direct,
+    /// Relay publication, local clients listener, and relay quota probe).
+    DeviceConnectivity,
     DeviceRevoke,
     /// Names a paired device, or the runtime itself.
     ///
@@ -229,6 +250,10 @@ pub struct BackendCapabilitySnapshot {
     pub terminal: DomainCapabilities,
     #[serde(default)]
     pub browser: DomainCapabilities,
+    #[serde(default)]
+    pub phone: DomainCapabilities,
+    #[serde(default)]
+    pub computer: DomainCapabilities,
     pub management: DomainCapabilities,
     pub device: DomainCapabilities,
 }
@@ -249,6 +274,8 @@ impl BackendCapabilitySnapshot {
             domain.availability = CapabilityAvailability::Offline;
         }
         snapshot.browser = DomainCapabilities::unavailable();
+        snapshot.phone = DomainCapabilities::unavailable();
+        snapshot.computer = DomainCapabilities::unavailable();
         snapshot
     }
 
@@ -280,6 +307,8 @@ impl BackendCapabilitySnapshot {
                 AgentSwitchRuntime,
                 AgentAuthRead,
                 AgentAuthManage,
+                AgentToolPreferences,
+                AgentLocalHistory,
             ]),
             workspace: DomainCapabilities::available([
                 WorkspaceList,
@@ -292,6 +321,7 @@ impl BackendCapabilitySnapshot {
                 FileSearch,
                 FileRead,
                 FileWrite,
+                FileWriteBytes,
                 FileMove,
                 FileDelete,
                 FileCreateDirectory,
@@ -306,6 +336,8 @@ impl BackendCapabilitySnapshot {
                 GitHistory,
                 GitCommitDetail,
                 GitBranchList,
+                GitBranchMutate,
+                GitApplyPatch,
                 GitRevert,
                 GitRemoteAction,
                 GitStashRead,
@@ -336,6 +368,12 @@ impl BackendCapabilitySnapshot {
                 BrowserViewport,
                 BrowserDialogResolve,
             ]),
+            phone: DomainCapabilities::available([PhoneRead, PhoneControl, PhoneStream]),
+            computer: DomainCapabilities::available([
+                ComputerRead,
+                ComputerControl,
+                ComputerStream,
+            ]),
             management: DomainCapabilities::available([
                 ManagementAgents,
                 ManagementProfiles,
@@ -365,6 +403,13 @@ impl BackendCapabilitySnapshot {
                 ManagementRuntimeProbeMutate,
                 ManagementHealth,
                 ManagementRelay,
+                ManagementHelperAi,
+                ManagementImChannels,
+                ManagementComputeWorkers,
+                ManagementModelRoutes,
+                ManagementStorage,
+                ManagementNetworkProxy,
+                ManagementAgentUpdates,
             ]),
             device: DomainCapabilities::available([
                 DevicePairing,
@@ -372,6 +417,7 @@ impl BackendCapabilitySnapshot {
                 DeviceZeroConfigLanPairing,
                 DeviceList,
                 DevicePairingPublications,
+                DeviceConnectivity,
                 DeviceRevoke,
                 DeviceRename,
                 DeviceRestore,

@@ -5,7 +5,6 @@
 //! the runtime re-reads selected files and persists the authoritative timeline.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use gpui::{
     Anchor, AnyElement, App, ClickEvent, Context, Entity, IntoElement, ScrollHandle, SharedString,
@@ -24,13 +23,13 @@ use gpui_component::{
     scroll::ScrollbarAxis,
     v_flex,
 };
+use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
     LocalHistoryImportResult, LocalHistoryImportStatus, LocalHistoryScanFolder,
     LocalHistoryScanResult, LocalHistoryScanSession, LocalHistorySelection, LocalHistorySource,
     unix_timestamp_ms,
 };
 use vibex_desktop_model::LocaleMode;
-use vibex_desktop_runtime::DesktopRuntime;
 
 use crate::app::VibexWorkbench;
 use crate::assets::agent_brand_icon;
@@ -417,7 +416,7 @@ fn text(locale: ResolvedLocale) -> ImportText {
 }
 
 pub struct LocalHistoryImportDialog {
-    runtime: Option<Arc<DesktopRuntime>>,
+    backend: Option<BackendFacade>,
     workbench: WeakEntity<VibexWorkbench>,
     weak_self: WeakEntity<Self>,
     locale_mode: LocaleMode,
@@ -445,7 +444,7 @@ pub struct LocalHistoryImportDialog {
 
 impl LocalHistoryImportDialog {
     pub fn new(
-        runtime: Option<Arc<DesktopRuntime>>,
+        backend: Option<BackendFacade>,
         workbench: WeakEntity<VibexWorkbench>,
         focus_workspace: Option<String>,
         initial_search: Option<String>,
@@ -464,7 +463,7 @@ impl LocalHistoryImportDialog {
             input
         });
         let mut dialog = Self {
-            runtime,
+            backend,
             workbench,
             weak_self: cx.weak_entity(),
             locale_mode,
@@ -500,7 +499,7 @@ impl LocalHistoryImportDialog {
         if self.phase == ImportPhase::Importing {
             return;
         }
-        let Some(runtime) = self.runtime.clone() else {
+        let Some(backend) = self.backend.clone() else {
             self.phase = ImportPhase::Error;
             self.scan_error = Some("Agent runtime is not ready".to_string());
             cx.notify();
@@ -515,9 +514,11 @@ impl LocalHistoryImportDialog {
         self.collapsed.clear();
         self.source_filter = None;
         let focus_workspace = self.focus_workspace.clone();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            runtime.agent().manager().scan_local_history().await
-        });
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.agent().scan_local_history().await },
+            );
         self.scan_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
@@ -728,7 +729,7 @@ impl LocalHistoryImportDialog {
         if self.phase != ImportPhase::Ready || self.selected.is_empty() {
             return;
         }
-        let Some(runtime) = self.runtime.clone() else {
+        let Some(backend) = self.backend.clone() else {
             self.import_error = Some("Agent runtime is not ready".to_string());
             cx.notify();
             return;
@@ -738,10 +739,9 @@ impl LocalHistoryImportDialog {
         let selections = self.selected.iter().cloned().collect::<Vec<_>>();
         let workbench = self.workbench.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            runtime
+            backend
                 .agent()
-                .manager()
-                .import_local_history(selections)
+                .import_local_history(MutationRequest::new(selections))
                 .await
         });
         self.import_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {

@@ -9,9 +9,15 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use vibex_core::{
-    BrowserActionRecord, BrowserAvailability, BrowserFrame, BrowserSession, BrowserSessionId,
-    BrowserSessionSnapshot, BrowserTab, BrowserTabId, ErrorCategory, RedactedDiagnostic,
-    VibexSessionId, WorkspaceId,
+    BrowserActionRecord, BrowserAvailability, BrowserCaptureQuality, BrowserDataClearReport,
+    BrowserElementSource, BrowserFavicon, BrowserFrame, BrowserLoginImportReport,
+    BrowserLoginImportRequest, BrowserProfileSource, BrowserSelectMenu, BrowserSession,
+    BrowserSessionId, BrowserSessionSnapshot, BrowserTab, BrowserTabId, ErrorCategory,
+    RedactedDiagnostic, SourceElementMatch, VibexSessionId,
+};
+pub use vibex_core::{
+    BrowserDialogResolution, BrowserInputPayload, BrowserInputRequest, BrowserSessionOpenRequest,
+    BrowserTabOpenRequest, BrowserTabSelection, BrowserViewportRequest,
 };
 
 use crate::{
@@ -186,189 +192,217 @@ pub trait BrowserBackend: BackendBound {
     /// Stops the screencast for a tab without closing it. Idempotent: a tab that
     /// is already not casting is not an error.
     fn stop_browser_screencast(&self, tab_id: BrowserTabId) -> BackendFuture<'_, ()>;
-}
 
-/// Payload for [`BrowserBackend::ensure_browser_session`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserSessionOpenRequest {
-    pub workspace_id: Option<WorkspaceId>,
-    pub agent_session_id: Option<VibexSessionId>,
-}
-
-/// Payload for [`BrowserBackend::create_browser_tab`]. `url` defaults to a blank
-/// page when `None`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserTabOpenRequest {
-    pub session_id: BrowserSessionId,
-    pub url: Option<String>,
-}
-
-/// Payload for [`BrowserBackend::select_browser_tab`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserTabSelection {
-    pub session_id: BrowserSessionId,
-    pub tab_id: BrowserTabId,
-}
-
-/// Payload for [`BrowserBackend::set_browser_viewport`]. Sizes are CSS pixels.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserViewportRequest {
-    pub tab_id: BrowserTabId,
-    pub width: u32,
-    pub height: u32,
-    pub device_scale_factor: f64,
-}
-
-/// Payload for [`BrowserBackend::send_browser_input`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserInputRequest {
-    pub tab_id: BrowserTabId,
-    pub input: BrowserInputPayload,
-}
-
-/// Panel input in viewport CSS pixels.
-///
-/// Mirrors `vibex_browser::BrowserInput` minus `Resize`, which has its own
-/// method because it drives `Emulation.setDeviceMetricsOverride` rather than
-/// delivering an input event.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BrowserInputPayload {
-    MouseMove {
-        x: f64,
-        y: f64,
-        /// Bitmask of the buttons held during the move; Chrome needs it to see
-        /// a drag rather than a series of hovers.
-        #[serde(default)]
-        buttons: i32,
-    },
-    MouseDown {
-        x: f64,
-        y: f64,
-        button: String,
-        #[serde(alias = "clickCount")]
-        click_count: i32,
-        modifiers: i32,
-    },
-    MouseUp {
-        x: f64,
-        y: f64,
-        button: String,
-        #[serde(alias = "clickCount")]
-        click_count: i32,
-        modifiers: i32,
-    },
-    Wheel {
-        x: f64,
-        y: f64,
-        #[serde(alias = "deltaX")]
-        delta_x: f64,
-        #[serde(alias = "deltaY")]
-        delta_y: f64,
-    },
-    /// A raw key event. `event_type` is `keyDown`, `keyUp` or `rawKeyDown`.
-    Key {
-        #[serde(alias = "eventType")]
-        event_type: String,
-        key: String,
-        code: String,
-        text: Option<String>,
-        modifiers: i32,
-        #[serde(alias = "windowsKeyCode")]
-        windows_key_code: i32,
-    },
-    /// Committed IME or paste text.
-    InsertText { text: String },
-}
-
-impl fmt::Debug for BrowserInputPayload {
-    /// Never prints typed text: input is as sensitive as terminal input, so
-    /// `insert_text` and the `key` text field report their length instead.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MouseMove { x, y, buttons } => formatter
-                .debug_struct("BrowserInputPayload::MouseMove")
-                .field("x", x)
-                .field("y", y)
-                .field("buttons", buttons)
-                .finish(),
-            Self::MouseDown {
-                x,
-                y,
-                button,
-                click_count,
-                modifiers,
-            } => formatter
-                .debug_struct("BrowserInputPayload::MouseDown")
-                .field("x", x)
-                .field("y", y)
-                .field("button", button)
-                .field("click_count", click_count)
-                .field("modifiers", modifiers)
-                .finish(),
-            Self::MouseUp {
-                x,
-                y,
-                button,
-                click_count,
-                modifiers,
-            } => formatter
-                .debug_struct("BrowserInputPayload::MouseUp")
-                .field("x", x)
-                .field("y", y)
-                .field("button", button)
-                .field("click_count", click_count)
-                .field("modifiers", modifiers)
-                .finish(),
-            Self::Wheel {
-                x,
-                y,
-                delta_x,
-                delta_y,
-            } => formatter
-                .debug_struct("BrowserInputPayload::Wheel")
-                .field("x", x)
-                .field("y", y)
-                .field("delta_x", delta_x)
-                .field("delta_y", delta_y)
-                .finish(),
-            Self::Key {
-                event_type,
-                key,
-                code,
-                text,
-                modifiers,
-                windows_key_code,
-            } => formatter
-                .debug_struct("BrowserInputPayload::Key")
-                .field("event_type", event_type)
-                .field("key", key)
-                .field("code", code)
-                .field("text_len", &text.as_ref().map(|text| text.chars().count()))
-                .field("modifiers", modifiers)
-                .field("windows_key_code", windows_key_code)
-                .finish(),
-            Self::InsertText { text } => formatter
-                .debug_struct("BrowserInputPayload::InsertText")
-                .field("text_len", &text.chars().count())
-                .finish(),
-        }
+    fn subscribe_browser_frames_with_quality(
+        &self,
+        tab_id: BrowserTabId,
+        next_sequence: u64,
+        _quality: BrowserCaptureQuality,
+    ) -> BackendResult<Box<dyn BrowserFrameSubscription>> {
+        self.subscribe_browser_frames(tab_id, next_sequence)
     }
-}
 
-/// Payload for [`BrowserBackend::resolve_browser_dialog`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserDialogResolution {
-    pub tab_id: BrowserTabId,
-    pub accept: bool,
-    /// Answer for a `prompt` dialog. Ignored for `alert`/`confirm`.
-    pub prompt_text: Option<String>,
+    fn navigate_browser_tab(
+        &self,
+        _request: MutationRequest<(BrowserTabId, String)>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser navigation is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn reload_browser_tab(
+        &self,
+        _request: MutationRequest<(BrowserTabId, bool)>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser reload is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn go_back_browser_tab(
+        &self,
+        _request: MutationRequest<BrowserTabId>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser history navigation is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn go_forward_browser_tab(
+        &self,
+        _request: MutationRequest<BrowserTabId>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser history navigation is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn browser_tab_favicon(
+        &self,
+        _tab_id: BrowserTabId,
+    ) -> BackendFuture<'_, Option<BrowserFavicon>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn browser_selection_text(&self, _tab_id: BrowserTabId) -> BackendFuture<'_, String> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser selection read is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn browser_select_menu_at(
+        &self,
+        _tab_id: BrowserTabId,
+        _x: f64,
+        _y: f64,
+    ) -> BackendFuture<'_, Option<BrowserSelectMenu>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn choose_browser_select_option(
+        &self,
+        _request: MutationRequest<(BrowserTabId, u32, String)>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser select option is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn browser_element_source_at(
+        &self,
+        _tab_id: BrowserTabId,
+        _x: f64,
+        _y: f64,
+    ) -> BackendFuture<'_, BrowserElementSource> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser element source inspection is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn highlight_browser_source(
+        &self,
+        _request: MutationRequest<(BrowserTabId, String, u32)>,
+    ) -> BackendFuture<'_, SourceElementMatch> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser source highlight is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn find_in_browser_page(
+        &self,
+        _tab_id: BrowserTabId,
+        _query: String,
+        _forward: bool,
+    ) -> BackendFuture<'_, (u32, u32)> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser find-in-page is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn clear_find_in_browser_page(
+        &self,
+        _request: MutationRequest<BrowserTabId>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn browser_cursor_at(
+        &self,
+        _tab_id: BrowserTabId,
+        _x: f64,
+        _y: f64,
+    ) -> BackendFuture<'_, String> {
+        Box::pin(async { Ok("auto".to_string()) })
+    }
+
+    fn set_browser_downloads_enabled(
+        &self,
+        _request: MutationRequest<bool>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser downloads policy is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn browser_profile_sources(&self) -> BackendFuture<'_, Vec<BrowserProfileSource>> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser profile discovery is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn import_browser_login_state(
+        &self,
+        _request: MutationRequest<BrowserLoginImportRequest>,
+    ) -> BackendFuture<'_, BrowserLoginImportReport> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser login import is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn clear_browser_data(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, BrowserDataClearReport> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Browser data cleanup is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn active_browser_agent_control_sessions(&self) -> BackendFuture<'_, Vec<VibexSessionId>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn resume_browser_agent_operations(
+        &self,
+        _request: MutationRequest<BrowserSessionId>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "Resuming browser agent operations is unavailable on this backend",
+            ))
+        })
+    }
 }
 
 impl From<vibex_browser::BrowserError> for BackendError {

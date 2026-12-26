@@ -353,10 +353,15 @@ impl VibexWorkbench {
                 let needs_scan = self.bot_shell.nsh_workspace_bot_id.as_ref() != Some(&bot_id)
                     || self.bot_shell.nsh_workspace_dir.is_empty();
                 if needs_scan {
-                    self.bot_shell.nsh_workspace_bot_id = Some(bot_id);
+                    self.bot_shell.nsh_workspace_bot_id = Some(bot_id.clone());
                     self.bot_shell.nsh_workspace_dir = home_dir.clone();
-                    self.bot_shell.nsh_workspace_files = list_nsh_workspace_dir(&home_dir);
                     self.bot_shell.nsh_file_preview = None;
+                    if self.local_authority().is_some() {
+                        self.bot_shell.nsh_workspace_files = list_nsh_workspace_dir(&home_dir);
+                    } else {
+                        self.bot_shell.nsh_workspace_files.clear();
+                        self.load_nsh_workspace_files_remote(bot_id, None, home_dir, cx);
+                    }
                 }
             }
         }
@@ -5231,6 +5236,7 @@ impl VibexWorkbench {
             .as_ref()
             .filter(|m| m.bot_id == bot_id);
 
+        let is_remote = self.local_authority().is_none();
         let (title, content, max_lines, max_bytes) = match &target {
             BotDocTarget::GlobalMemory => (
                 "MEMORY.md".to_string(),
@@ -5246,10 +5252,13 @@ impl VibexWorkbench {
             ),
             BotDocTarget::Topic { slug } => {
                 let title = title_override.unwrap_or_else(|| format!("{slug}.md"));
-                let content = mem
-                    .and_then(|m| resolve_bot_doc_path(&m.home_dir, &target))
-                    .and_then(|p| read_bot_topic_doc_bounded(&p))
-                    .unwrap_or_default();
+                let content = if is_remote {
+                    String::new()
+                } else {
+                    mem.and_then(|m| resolve_bot_doc_path(&m.home_dir, &target))
+                        .and_then(|p| read_bot_topic_doc_bounded(&p))
+                        .unwrap_or_default()
+                };
                 (title, content, 200, 16 * 1024)
             }
             BotDocTarget::NewTopic => (String::new(), String::new(), 200, 16 * 1024),
@@ -5268,9 +5277,13 @@ impl VibexWorkbench {
             BotDocTarget::NewTopic => None,
         };
 
+        let remote_topic_slug = match (&target, is_remote) {
+            (BotDocTarget::Topic { slug }, true) => Some(slug.clone()),
+            _ => None,
+        };
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_subview = Some(BotNshSubView::MemoryDoc(BotDocEditorSnapshot {
-            bot_id,
+            bot_id: bot_id.clone(),
             bot_name,
             target,
             title,
@@ -5282,6 +5295,34 @@ impl VibexWorkbench {
             error: None,
         }));
         cx.notify();
+
+        if let Some(slug) = remote_topic_slug
+            && let Some(backend) = self.backend.clone()
+        {
+            let expected_bot_id = bot_id.clone();
+            let expected_slug = slug.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend
+                    .bot()
+                    .read_bot_doc(bot_id, vibex_core::BotDocKind::Topic { slug })
+                    .await
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(resp)) = runner.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(BotNshSubView::MemoryDoc(doc)) =
+                            this.bot_shell.nsh_subview.as_mut()
+                            && doc.bot_id == expected_bot_id
+                            && matches!(&doc.target, BotDocTarget::Topic { slug } if slug == &expected_slug)
+                        {
+                            doc.content = resp.content;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn save_nsh_doc_editor(
@@ -5364,6 +5405,74 @@ impl VibexWorkbench {
                 }));
             }
             BotDocTarget::GlobalMemory | BotDocTarget::Topic { .. } => {
+                if self.local_authority().is_none() {
+                    let Some(backend) = self.backend.clone() else {
+                        self.set_nsh_doc_error(
+                            text(
+                                "Runtime backend is not ready.",
+                                "运行时后端尚未就绪。",
+                                "執行階段後端尚未就緒。",
+                            )
+                            .to_string(),
+                            cx,
+                        );
+                        return;
+                    };
+                    let doc_kind = match &target {
+                        BotDocTarget::GlobalMemory => vibex_core::BotDocKind::GlobalMemory,
+                        BotDocTarget::Topic { slug } => {
+                            vibex_core::BotDocKind::Topic { slug: slug.clone() }
+                        }
+                        _ => return,
+                    };
+                    if let Some(BotNshSubView::MemoryDoc(doc)) = self.bot_shell.nsh_subview.as_mut()
+                    {
+                        doc.saving = true;
+                        doc.error = None;
+                    }
+                    cx.notify();
+                    let bid = bot_id.clone();
+                    let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                        backend.bot().write_bot_doc(bot_id, doc_kind, content).await
+                    });
+                    self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+                        let result = runner.await;
+                        let _ = this.update(cx, |this, cx| match result {
+                            Ok(Ok(written)) => {
+                                if let Some(BotNshSubView::MemoryDoc(doc)) =
+                                    this.bot_shell.nsh_subview.as_mut()
+                                {
+                                    doc.saving = false;
+                                    doc.content = written.content;
+                                    doc.error = None;
+                                }
+                                this.bot_shell.copy_notice = Some(if written.redacted_count > 0 {
+                                    text_filled(
+                                        "Saved ({count} secret(s) scrubbed).",
+                                        "已保存（已脱敏 {count} 处密钥）。",
+                                        "已儲存（已脫敏 {count} 處金鑰）。",
+                                        &[("count", written.redacted_count.to_string())],
+                                    )
+                                } else {
+                                    text("Saved.", "已保存。", "已儲存。").to_string()
+                                });
+                                this.refresh_bot_detail(bid.clone(), cx);
+                                if !this.bot_shell.nsh_workspace_dir.is_empty() {
+                                    let dir = this.bot_shell.nsh_workspace_dir.clone();
+                                    this.browse_nsh_workspace_dir(bid, dir, cx);
+                                }
+                                cx.notify();
+                            }
+                            Ok(Err(err)) => {
+                                this.set_nsh_doc_error(err.message, cx);
+                            }
+                            Err(err) => {
+                                this.set_nsh_doc_error(err.to_string(), cx);
+                            }
+                        });
+                    }));
+                    return;
+                }
                 let Some(home_dir) = self
                     .bot_shell
                     .selected_memory
@@ -5639,14 +5748,13 @@ impl VibexWorkbench {
             .incoming_lan_requests
             .clear();
         self.bot_shell.colleague_lan_window_task = None;
-        if let Some(runtime) = self.local_authority() {
+        if let Some(backend) = self.backend.clone() {
             gpui_tokio::Tokio::spawn(cx, async move {
-                let controller = runtime.remote_connectivity();
-                if let Ok(Some(win)) = controller.active_lan_pairing_window()
+                if let Ok(Some(win)) = backend.device().lan_pairing_window().await
                     && win.discovery.permission_level
                         == vibex_core::RemoteDevicePermissionLevel::PeerBotOnly
                 {
-                    let _ = controller.cancel_active_lan_pairing().await;
+                    let _ = backend.device().cancel_lan_pairing().await;
                 }
             })
             .detach();
@@ -5655,55 +5763,64 @@ impl VibexWorkbench {
     }
 
     fn start_peer_lan_window_poller_from_nsh(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(backend) = self.backend.clone() else {
             return;
         };
-        let rt_start = runtime.clone();
+        let start_backend = backend.clone();
         let start_task = gpui_tokio::Tokio::spawn(cx, async move {
-            let controller = rt_start.remote_connectivity();
-            if controller
-                .active_lan_pairing_window()
+            let req = vibex_core::RemoteStartLanPairingRequest {
+                permission_level: vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
+                ttl_ms: Some(10 * 60 * 1000),
+            };
+            if start_backend
+                .device()
+                .lan_pairing_window()
+                .await
                 .ok()
                 .flatten()
                 .is_none()
-                && controller
-                    .start_zero_config_lan_pairing(
-                        vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
-                        10 * 60 * 1000,
-                    )
+                && start_backend
+                    .device()
+                    .start_zero_config_lan_pairing(vibex_backend::MutationRequest::new(req))
                     .await
                     .is_err()
             {
-                let _ = controller
-                    .start_lan_pairing_window(
-                        vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
-                        10 * 60 * 1000,
-                    )
+                let _ = start_backend
+                    .device()
+                    .start_lan_pairing(vibex_backend::MutationRequest::new(req))
                     .await;
             }
         });
+        let tokio = gpui_tokio::Tokio::handle(cx);
         self.bot_shell.colleague_lan_window_task = Some(cx.spawn(async move |this, cx| {
             let _ = start_task.await;
             loop {
-                let requests: Vec<vibex_bot_ui::bridge::BotIncomingLanLinkRequest> = runtime
-                    .remote_connectivity()
-                    .active_lan_pairing_window()
-                    .ok()
-                    .flatten()
-                    .map(|win| {
-                        win.pending_requests
-                            .into_iter()
-                            .filter(|r| {
-                                r.state == vibex_core::RemoteLanPairingRequestState::Pending
+                let poll_backend = backend.clone();
+                let requests: Vec<vibex_bot_ui::bridge::BotIncomingLanLinkRequest> = tokio
+                    .spawn(async move {
+                        poll_backend
+                            .device()
+                            .lan_pairing_window()
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|win| {
+                                win.pending_requests
+                                    .into_iter()
+                                    .filter(|r| {
+                                        r.state == vibex_core::RemoteLanPairingRequestState::Pending
+                                    })
+                                    .map(|r| vibex_bot_ui::bridge::BotIncomingLanLinkRequest {
+                                        request_id: r.request_id.into_string(),
+                                        display_name: r.display_name,
+                                        verification_code: r.verification_code,
+                                        expires_at_ms: r.expires_at_ms,
+                                    })
+                                    .collect()
                             })
-                            .map(|r| vibex_bot_ui::bridge::BotIncomingLanLinkRequest {
-                                request_id: r.request_id.into_string(),
-                                display_name: r.display_name,
-                                verification_code: r.verification_code,
-                                expires_at_ms: r.expires_at_ms,
-                            })
-                            .collect()
+                            .unwrap_or_default()
                     })
+                    .await
                     .unwrap_or_default();
                 let keep_polling = this
                     .update(cx, |this, cx| {
@@ -5733,35 +5850,52 @@ impl VibexWorkbench {
         approve: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(backend) = self.backend.clone() else {
             return;
         };
         let Ok(req_id) = vibex_core::RequestId::parse(request_id.clone()) else {
             return;
         };
-        match runtime
-            .remote_connectivity()
-            .decide_active_lan_pairing(&req_id, approve)
-        {
-            Ok(win) => {
-                self.bot_shell.colleague_link_dialog.incoming_lan_requests = win
-                    .pending_requests
-                    .into_iter()
-                    .filter(|r| r.state == vibex_core::RemoteLanPairingRequestState::Pending)
-                    .map(|r| vibex_bot_ui::bridge::BotIncomingLanLinkRequest {
-                        request_id: r.request_id.into_string(),
-                        display_name: r.display_name,
-                        verification_code: r.verification_code,
-                        expires_at_ms: r.expires_at_ms,
-                    })
-                    .collect();
-                self.bot_shell.colleague_link_dialog.connect_error = None;
-            }
-            Err(err) => {
-                self.bot_shell.colleague_link_dialog.connect_error = Some(err.message);
-            }
-        }
-        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .device()
+                .decide_lan_pairing(vibex_backend::MutationRequest::new(
+                    vibex_core::RemoteLanPairingDecision {
+                        request_id: req_id,
+                        approve,
+                    },
+                ))
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(win)) => {
+                        this.bot_shell.colleague_link_dialog.incoming_lan_requests = win
+                            .pending_requests
+                            .into_iter()
+                            .filter(|r| {
+                                r.state == vibex_core::RemoteLanPairingRequestState::Pending
+                            })
+                            .map(|r| vibex_bot_ui::bridge::BotIncomingLanLinkRequest {
+                                request_id: r.request_id.into_string(),
+                                display_name: r.display_name,
+                                verification_code: r.verification_code,
+                                expires_at_ms: r.expires_at_ms,
+                            })
+                            .collect();
+                        this.bot_shell.colleague_link_dialog.connect_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.colleague_link_dialog.connect_error = Some(err.message);
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5795,6 +5929,7 @@ impl VibexWorkbench {
 
         let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
         let peer_name_for_task = display_name.clone();
+        let is_remote_authority = self.local_authority().is_none();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let credential = crate::remote_client::connect_desktop_lan_peer(
                 direct_origin,
@@ -5813,10 +5948,7 @@ impl VibexWorkbench {
                 .clone()
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| instance_id.clone());
-            let endpoint_json = serde_json::json!({
-                "serverUrl": credential.record.server_url,
-                "deviceId": credential.record.auth.device_id.as_str(),
-            });
+            let endpoint_json = build_peer_endpoint_json(&credential, is_remote_authority);
             let _ = backend
                 .bot()
                 .upsert_peer_instance(vibex_core::UpsertPeerInstanceRequest {
@@ -5896,13 +6028,19 @@ impl VibexWorkbench {
     fn refresh_lan_nearby_colleagues_from_nsh(&mut self, cx: &mut Context<Self>) {
         self.bot_shell.colleague_link_dialog.lan_scanning = true;
         cx.notify();
-        let exclude_server_id = self.local_authority().and_then(|rt| {
-            rt.remote()
-                .gateway()
-                .identity()
-                .ok()
-                .map(|id| id.server_id().to_string())
-        });
+        let exclude_server_id = self
+            .remote_client
+            .as_ref()
+            .map(|client| client.credential.expected_server_id.clone())
+            .or_else(|| {
+                self.local_authority().and_then(|rt| {
+                    rt.remote()
+                        .gateway()
+                        .identity()
+                        .ok()
+                        .map(|id| id.server_id().to_string())
+                })
+            });
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             tokio::task::spawn_blocking(move || {
                 vibex_desktop_runtime::discover_lan_colleagues(
@@ -5935,12 +6073,12 @@ impl VibexWorkbench {
     }
 
     fn generate_colleague_invite_from_nsh(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(backend) = self.backend.clone() else {
             self.bot_shell.colleague_link_dialog.invite_error = Some(
                 text(
-                    "Switch to Local runtime to generate a Bot Link invite code.",
-                    "请先切换到本机运行时再生成 Bot 互联邀请码。",
-                    "請先切換到本機執行階段再產生 Bot 互聯邀請碼。",
+                    "Runtime backend is not ready yet.",
+                    "当前运行时尚未就绪，请稍后重试。",
+                    "目前執行階段尚未就緒，請稍後重試。",
                 )
                 .to_string(),
             );
@@ -5951,11 +6089,17 @@ impl VibexWorkbench {
         self.bot_shell.colleague_link_dialog.invite_error = None;
         cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let controller = runtime.remote_connectivity();
-            let response = controller.create_pairing_offer(
-                vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
-                10 * 60 * 1000,
-            )?;
+            let response = backend
+                .device()
+                .create_pairing_offer_v2(vibex_backend::MutationRequest::new(
+                    vibex_core::RemoteCreatePairingOfferRequest {
+                        permission_level: vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
+                        ttl_ms: Some(10 * 60 * 1000),
+                        direct_candidates: Vec::new(),
+                        relay_candidate: None,
+                    },
+                ))
+                .await?;
             let transport_segment = response
                 .offer
                 .summary
@@ -5988,7 +6132,7 @@ impl VibexWorkbench {
                     .collect::<Vec<Vec<bool>>>()
             })
             .unwrap_or_default();
-            Ok::<_, vibex_core::VibexError>((
+            Ok::<_, vibex_backend::BackendError>((
                 invite_link,
                 qr_rows,
                 response.offer.summary.expires_at_ms,
@@ -6048,6 +6192,7 @@ impl VibexWorkbench {
             return;
         };
         let allow_insecure = cfg!(debug_assertions);
+        let is_remote_authority = self.local_authority().is_none();
         self.bot_shell.colleague_link_dialog.connect_busy = true;
         self.bot_shell.colleague_link_dialog.connect_error = None;
         cx.notify();
@@ -6065,10 +6210,7 @@ impl VibexWorkbench {
             } else {
                 vibex_core::PeerTransportKind::Direct
             };
-            let endpoint_json = serde_json::json!({
-                "serverUrl": credential.record.server_url,
-                "deviceId": credential.record.auth.device_id.as_str(),
-            });
+            let endpoint_json = build_peer_endpoint_json(&credential, is_remote_authority);
             let _ = backend
                 .bot()
                 .upsert_peer_instance(vibex_core::UpsertPeerInstanceRequest {
@@ -6472,6 +6614,47 @@ impl VibexWorkbench {
         self.select_scoped_session(runtime_id, session_id, cx);
     }
 
+    fn load_nsh_workspace_files_remote(
+        &mut self,
+        bot_id: BotId,
+        relative_dir: Option<String>,
+        display_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let expected_bot_id = bot_id.clone();
+        let expected_dir = display_dir.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .list_bot_workspace_files(bot_id, relative_dir)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(entries)) = runner.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.bot_shell.nsh_workspace_bot_id.as_ref() == Some(&expected_bot_id)
+                        && this.bot_shell.nsh_workspace_dir == expected_dir
+                    {
+                        this.bot_shell.nsh_workspace_files = entries
+                            .into_iter()
+                            .map(|e| BotWorkspaceFileItem {
+                                name: e.name,
+                                path: e.path,
+                                is_dir: e.is_dir,
+                                size_bytes: e.size_bytes,
+                            })
+                            .collect();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn browse_nsh_workspace_dir(&mut self, bot_id: BotId, path: String, cx: &mut Context<Self>) {
         let Some(home_dir) = self
             .bot_shell
@@ -6482,6 +6665,33 @@ impl VibexWorkbench {
         else {
             return;
         };
+        if self.local_authority().is_none() {
+            let trimmed = path.trim();
+            let home_trimmed = home_dir.trim_end_matches(['/', '\\']);
+            let relative = if trimmed.is_empty() || trimmed == home_trimmed || trimmed == home_dir {
+                None
+            } else if let Some(rest) = trimmed
+                .strip_prefix(home_trimmed)
+                .map(|r| r.trim_start_matches(['/', '\\']))
+                .filter(|r| !r.is_empty())
+            {
+                Some(rest.replace('\\', "/"))
+            } else if !trimmed.starts_with('/') && !trimmed.contains(':') {
+                Some(trimmed.replace('\\', "/"))
+            } else {
+                None
+            };
+            let display_dir = match &relative {
+                Some(rel) => format!("{home_trimmed}/{rel}"),
+                None => home_dir,
+            };
+            self.bot_shell.nsh_workspace_bot_id = Some(bot_id.clone());
+            self.bot_shell.nsh_workspace_dir = display_dir.clone();
+            self.bot_shell.nsh_file_preview = None;
+            self.load_nsh_workspace_files_remote(bot_id, relative, display_dir, cx);
+            cx.notify();
+            return;
+        }
         let target_dir = if path.trim().is_empty() {
             PathBuf::from(&home_dir)
         } else {
@@ -6508,6 +6718,68 @@ impl VibexWorkbench {
         else {
             return;
         };
+        if self.local_authority().is_none() {
+            let Some(backend) = self.backend.clone() else {
+                return;
+            };
+            let home_trimmed = home_dir.trim_end_matches(['/', '\\']);
+            let relative = path
+                .trim()
+                .strip_prefix(home_trimmed)
+                .map(|r| r.trim_start_matches(['/', '\\']).replace('\\', "/"))
+                .unwrap_or_else(|| path.trim().replace('\\', "/"));
+            let name = relative
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&relative)
+                .to_string();
+            let display_path = path.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend
+                    .bot()
+                    .read_bot_workspace_file(bot_id, relative, Some(MAX_PREVIEW_BYTES + 1))
+                    .await
+            });
+            cx.spawn(async move |this, cx| {
+                let outcome = runner.await;
+                let _ = this.update(cx, |this, cx| match outcome {
+                    Ok(Ok(mut content)) => {
+                        let truncated = content.len() > MAX_PREVIEW_BYTES;
+                        if truncated {
+                            let mut cut = MAX_PREVIEW_BYTES;
+                            while cut > 0 && !content.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            content.truncate(cut);
+                        }
+                        if matches!(
+                            this.bot_shell.nsh_subview,
+                            Some(BotNshSubView::MemoryDoc(_))
+                        ) {
+                            this.bot_shell.nsh_subview = None;
+                        }
+                        this.bot_shell.nsh_file_preview = Some(BotFilePreviewSnapshot {
+                            name,
+                            path: display_path,
+                            content,
+                            truncated,
+                        });
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let Some(resolved) = confine_path_to_home(&home_dir, &path) else {
             return;
         };
@@ -6833,6 +7105,42 @@ fn resolve_bot_local_path(raw: &str, search_roots: &[PathBuf]) -> Option<PathBuf
         .first()
         .map(|root| root.join(&candidate))
         .or(Some(candidate))
+}
+
+fn build_peer_endpoint_json(
+    credential: &crate::remote_client::DesktopRemoteCredential,
+    include_headless_credentials: bool,
+) -> serde_json::Value {
+    if !include_headless_credentials {
+        return serde_json::json!({
+            "serverUrl": credential.record.server_url,
+            "deviceId": credential.record.auth.device_id.as_str(),
+        });
+    }
+    let relay = credential.relay.as_ref().map(|r| {
+        serde_json::json!({
+            "url": r.url,
+            "roomId": r.room_id,
+            "localPeerId": r.local_peer_id,
+            "pcPeerId": r.pc_peer_id,
+            "pcPublicKey": r.pc_public_key,
+        })
+    });
+    serde_json::json!({
+        "serverUrl": credential.record.server_url,
+        "deviceId": credential.record.auth.device_id.as_str(),
+        "url": credential.record.server_url,
+        "auth": {
+            "deviceId": credential.record.auth.device_id.as_str(),
+            "authToken": credential.record.auth.auth_token,
+        },
+        "identityPrivateKey": credential.identity_private_key,
+        "expectedServerId": credential.expected_server_id,
+        "expectedServerIdentityPublicKey": credential.record.server_identity_public_key,
+        "pinnedTlsCertificateDer": credential.pinned_tls_certificate_der,
+        "allowInsecureLocalDev": credential.allow_insecure_local_dev,
+        "relay": relay,
+    })
 }
 
 fn list_nsh_workspace_dir(dir: &str) -> Vec<BotWorkspaceFileItem> {

@@ -82,62 +82,117 @@ pub fn render_active_modal_live(
 
     // 2. Local active_modal
     let modal = local_modal?;
+    let remote_host = snap_sig.get_untracked().remote_authority_label;
     Some(match modal {
-        ActiveSettingsModal::ConfirmClearSessionsAndAttachments => render_confirm_modal(
-            loc.tr(
-                "Clear sessions & attachments",
-                "清理会话与附件",
-                "清除工作階段與附件",
-            ),
-            loc.tr(
-                "This permanently deletes local session history and uploaded attachments on this device. This cannot be undone.",
-                "此操作将永久删除本机保存的会话历史与上传附件，且无法撤销。",
-                "此操作將永久刪除本機儲存的工作階段歷史與上傳附件，且無法復原。",
-            ),
-            loc.tr("Clear data", "确认清理", "確認清除"),
-            true,
-            loc,
-            signals,
-            theme,
-            {
-                let b = bridge.clone();
-                move || b.send(SettingsCommand::ClearSessionsAndAttachments)
-            },
-        ),
-        ActiveSettingsModal::ConfirmClearTerminalData => render_confirm_modal(
-            loc.tr("Clear terminal data", "清理终端数据", "清除終端機資料"),
-            loc.tr(
-                "Remove all persisted terminal scrollback logs and saved terminal buffers?",
-                "确定清除所有已持久化的终端回滚日志与终端缓存吗？",
-                "確定清除所有已持久化的終端機捲動日誌與終端機快取嗎？",
-            ),
-            loc.tr("Clear terminal data", "确认清理", "確認清除"),
-            true,
-            loc,
-            signals,
-            theme,
-            {
-                let b = bridge.clone();
-                move || b.send(SettingsCommand::ClearTerminalData)
-            },
-        ),
-        ActiveSettingsModal::ConfirmClearDiagnosticData => render_confirm_modal(
-            loc.tr("Clear diagnostic data", "清理诊断数据", "清除診斷資料"),
-            loc.tr(
-                "Delete crash dumps, diagnostic bundles, and rotated log files from this device?",
-                "确定删除本机上的崩溃转储、诊断包和历史日志文件吗？",
-                "確定刪除本機上的當機傾印、診斷套件與歷史日誌檔案嗎？",
-            ),
-            loc.tr("Clear diagnostics", "确认清理", "確認清除"),
-            true,
-            loc,
-            signals,
-            theme,
-            {
-                let b = bridge.clone();
-                move || b.send(SettingsCommand::ClearDiagnosticData)
-            },
-        ),
+        ActiveSettingsModal::ConfirmClearSessionsAndAttachments => {
+            let body = match remote_host.as_deref() {
+                Some(host) => match loc {
+                    SettingsLocale::ZhCn => format!(
+                        "此操作将永久删除远程实例「{host}」上保存的会话历史与上传附件，且无法撤销。"
+                    ),
+                    SettingsLocale::ZhTw => format!(
+                        "此操作將永久刪除遠端實例「{host}」上儲存的工作階段歷史與上傳附件，且無法復原。"
+                    ),
+                    _ => format!(
+                        "This permanently deletes session history and uploaded attachments on \"{host}\". This cannot be undone."
+                    ),
+                },
+                None => loc
+                    .tr(
+                        "This permanently deletes local session history and uploaded attachments on this device. This cannot be undone.",
+                        "此操作将永久删除本机保存的会话历史与上传附件，且无法撤销。",
+                        "此操作將永久刪除本機儲存的工作階段歷史與上傳附件，且無法復原。",
+                    )
+                    .to_string(),
+            };
+            render_confirm_modal(
+                loc.tr(
+                    "Clear sessions & attachments",
+                    "清理会话与附件",
+                    "清除工作階段與附件",
+                ),
+                body,
+                loc.tr("Clear data", "确认清理", "確認清除"),
+                true,
+                loc,
+                signals,
+                theme,
+                {
+                    let b = bridge.clone();
+                    move || b.send(SettingsCommand::ClearSessionsAndAttachments)
+                },
+            )
+        }
+        ActiveSettingsModal::ConfirmClearTerminalData => {
+            let body = match remote_host.as_deref() {
+                Some(host) => match loc {
+                    SettingsLocale::ZhCn => format!(
+                        "确定清除远程实例「{host}」上所有已持久化的终端回滚日志与终端缓存吗？"
+                    ),
+                    SettingsLocale::ZhTw => format!(
+                        "確定清除遠端實例「{host}」上所有已持久化的終端機捲動日誌與終端機快取嗎？"
+                    ),
+                    _ => format!(
+                        "Remove all persisted terminal scrollback logs and saved terminal buffers on \"{host}\"?"
+                    ),
+                },
+                None => loc
+                    .tr(
+                        "Remove all persisted terminal scrollback logs and saved terminal buffers?",
+                        "确定清除所有已持久化的终端回滚日志与终端缓存吗？",
+                        "確定清除所有已持久化的終端機捲動日誌與終端機快取嗎？",
+                    )
+                    .to_string(),
+            };
+            render_confirm_modal(
+                loc.tr("Clear terminal data", "清理终端数据", "清除終端機資料"),
+                body,
+                loc.tr("Clear terminal data", "确认清理", "確認清除"),
+                true,
+                loc,
+                signals,
+                theme,
+                {
+                    let b = bridge.clone();
+                    move || b.send(SettingsCommand::ClearTerminalData)
+                },
+            )
+        }
+        ActiveSettingsModal::ConfirmClearDiagnosticData => {
+            let body = match remote_host.as_deref() {
+                Some(host) => match loc {
+                    SettingsLocale::ZhCn => {
+                        format!("确定删除远程实例「{host}」上的崩溃转储、诊断包和历史日志文件吗？")
+                    }
+                    SettingsLocale::ZhTw => {
+                        format!("確定刪除遠端實例「{host}」上的當機傾印、診斷套件與歷史日誌檔案嗎？")
+                    }
+                    _ => format!(
+                        "Delete crash dumps, diagnostic bundles, and rotated log files on \"{host}\"?"
+                    ),
+                },
+                None => loc
+                    .tr(
+                        "Delete crash dumps, diagnostic bundles, and rotated log files from this device?",
+                        "确定删除本机上的崩溃转储、诊断包和历史日志文件吗？",
+                        "確定刪除本機上的當機傾印、診斷套件與歷史日誌檔案嗎？",
+                    )
+                    .to_string(),
+            };
+            render_confirm_modal(
+                loc.tr("Clear diagnostic data", "清理诊断数据", "清除診斷資料"),
+                body,
+                loc.tr("Clear diagnostics", "确认清理", "確認清除"),
+                true,
+                loc,
+                signals,
+                theme,
+                {
+                    let b = bridge.clone();
+                    move || b.send(SettingsCommand::ClearDiagnosticData)
+                },
+            )
+        }
         ActiveSettingsModal::ConfirmImportRcData => render_confirm_modal(
             loc.tr("Import RC data", "导入 RC 版本数据", "匯入 RC 版本資料"),
             loc.tr(

@@ -30,19 +30,18 @@ use vibex_core::{
     HookDeleteRequest, HookInstallPreview, HookInstallPreviewRequest, HookUpdateRequest,
     ImBindingId, ImBindingSummary, ImChannelDraft, ImChannelId, ImChannelSummary,
     ImChannelTestReport, ImPairingCodeInfo, ImPairingRequest, ImPrincipalId, ImPrincipalSummary,
-    ImSessionDefaults, ManagementSnapshotPayload, MarketIcon, McpMarketIcon,
-    McpMarketInstallRequest, McpMarketInstallResult, McpMarketSearchRequest,
-    McpMarketSearchResponse, McpServer, McpServerAgentMatrix, McpServerAgentMatrixListRequest,
-    McpServerCreateRequest, McpServerDeleteRequest, McpServerDiscoverRequest,
-    McpServerDiscoveryResponse, McpServerImportRequest, McpServerImportResult,
-    McpServerSetAgentMatrixRequest, McpServerUpdateRequest, McpServerValidateRequest,
-    McpServerValidationResult, ModelCapabilitySuggestionRequest,
-    ModelProviderCredentialSecretRequest, ModelProviderCredentialSecretResponse,
-    ModelProviderProfile, ModelProviderProfileCreateRequest, ModelProviderProfileUpdateRequest,
-    Prompt, PromptCreateRequest, PromptDeleteRequest, PromptUpdateRequest, PromptUsage,
-    PromptUsageRecordRequest, PromptValidateRequest, PromptValidationResult,
-    ProviderCapabilitySummary, ProviderCredentialSecretMutationRequest, ProviderHealthSummary,
-    ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
+    ManagementSnapshotPayload, MarketIcon, McpMarketIcon, McpMarketInstallRequest,
+    McpMarketInstallResult, McpMarketSearchRequest, McpMarketSearchResponse, McpServer,
+    McpServerAgentMatrix, McpServerAgentMatrixListRequest, McpServerCreateRequest,
+    McpServerDeleteRequest, McpServerDiscoverRequest, McpServerDiscoveryResponse,
+    McpServerImportRequest, McpServerImportResult, McpServerSetAgentMatrixRequest,
+    McpServerUpdateRequest, McpServerValidateRequest, McpServerValidationResult,
+    ModelCapabilitySuggestionRequest, ModelProviderCredentialSecretRequest,
+    ModelProviderCredentialSecretResponse, ModelProviderProfile, ModelProviderProfileCreateRequest,
+    ModelProviderProfileUpdateRequest, Prompt, PromptCreateRequest, PromptDeleteRequest,
+    PromptUpdateRequest, PromptUsage, PromptUsageRecordRequest, PromptValidateRequest,
+    PromptValidationResult, ProviderCapabilitySummary, ProviderCredentialSecretMutationRequest,
+    ProviderHealthSummary, ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
     ProviderNativeExportListRequest, ProviderNativeExportPreview,
     ProviderNativeExportPreviewRequest, ProviderNativeExportRecordSummary,
     ProviderNativeExportRollbackRequest, ProviderNativeExportRollbackResult,
@@ -51,43 +50,25 @@ use vibex_core::{
     ProviderProfileId, ProviderProfileSummary, ProviderRunCapabilityProbesRequest,
     ProviderRunCapabilityProbesResult, ProviderRunHealthProbesRequest,
     ProviderRunHealthProbesResult, ProviderUsageListRequest, ProviderUsageSummary, RcImportOutcome,
-    RcImportPayload, RelayPeerId, RelayRoomId, RemoteProviderManagementSnapshot,
-    ScheduledTaskAttentionListRequest, ScheduledTaskAttentionSummary,
-    ScheduledTaskAuditListRequest, ScheduledTaskAuditRecord, ScheduledTaskCreateRequest,
-    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
-    ScheduledTaskUpdateRequest, Skill, SkillAgentMatrix, SkillAgentMatrixListRequest,
-    SkillCreateRequest, SkillDeleteRequest, SkillDiscoverRequest, SkillDiscoveryResponse,
-    SkillImportRequest, SkillImportResult, SkillMarketDocument, SkillMarketDocumentRequest,
-    SkillMarketInstallRequest, SkillMarketInstallResult, SkillMarketSearchRequest,
-    SkillMarketSearchResponse, SkillMarketSummaryRequest, SkillMarketSummaryResponse,
-    SkillSetAgentMatrixRequest, SkillUpdateRequest, SkillValidateRequest, SkillValidationResult,
+    RcImportPayload, RemoteProviderManagementSnapshot, ScheduledTaskAttentionListRequest,
+    ScheduledTaskAttentionSummary, ScheduledTaskAuditListRequest, ScheduledTaskAuditRecord,
+    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun,
+    ScheduledTaskRunListRequest, ScheduledTaskUpdateRequest, Skill, SkillAgentMatrix,
+    SkillAgentMatrixListRequest, SkillCreateRequest, SkillDeleteRequest, SkillDiscoverRequest,
+    SkillDiscoveryResponse, SkillImportRequest, SkillImportResult, SkillMarketDocument,
+    SkillMarketDocumentRequest, SkillMarketInstallRequest, SkillMarketInstallResult,
+    SkillMarketSearchRequest, SkillMarketSearchResponse, SkillMarketSummaryRequest,
+    SkillMarketSummaryResponse, SkillSetAgentMatrixRequest, SkillUpdateRequest,
+    SkillValidateRequest, SkillValidationResult,
+};
+pub use vibex_core::{
+    ComputeJobSummary, ComputeWorkerPairingCodeResponse, ComputeWorkerSummary,
+    ImChannelAppSecretUpdateRequest, ImChannelDefaultSessionUpdate, ImChannelEnabledRequest,
+    ImChannelEventFilterUpdate, ImChannelLocaleUpdate, ImChannelSecretUpdateRequest,
+    RelayConnectionState, RelayStatusSummary,
 };
 
 use crate::{BackendBound, BackendError, BackendFuture, MutationRequest};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RelayConnectionState {
-    Disabled,
-    Disconnected,
-    Connecting,
-    Connected,
-    Retrying,
-    Degraded,
-    Error,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RelayStatusSummary {
-    pub state: RelayConnectionState,
-    pub room_id: RelayRoomId,
-    pub pc_peer_id: RelayPeerId,
-    pub pc_public_key: String,
-    pub reconnect_attempt: u32,
-    pub next_retry_at_ms: Option<i64>,
-    pub last_error: Option<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,64 +83,16 @@ pub struct ManagementProfileSelectionRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ImChannelEnabledRequest {
-    pub channel_id: ImChannelId,
+pub struct ComputeWorkerEnabledRequest {
+    pub device_id: String,
     pub enabled: bool,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImChannelSecretUpdateRequest {
-    pub channel_id: ImChannelId,
-    pub bot_token: String,
-}
-
-impl std::fmt::Debug for ImChannelSecretUpdateRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ImChannelSecretUpdateRequest")
-            .field("channel_id", &self.channel_id)
-            .field("bot_token", &"<redacted>")
-            .finish()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ImChannelDefaultSessionUpdate {
-    pub channel_id: ImChannelId,
-    pub default_session: Option<ImSessionDefaults>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImChannelEventFilterUpdate {
-    pub channel_id: ImChannelId,
-    pub event_filter: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImChannelLocaleUpdate {
-    pub channel_id: ImChannelId,
-    pub locale: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImChannelAppSecretUpdateRequest {
-    pub channel_id: ImChannelId,
-    pub app_secret: String,
-}
-
-impl std::fmt::Debug for ImChannelAppSecretUpdateRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ImChannelAppSecretUpdateRequest")
-            .field("channel_id", &self.channel_id)
-            .field("app_secret", &"<redacted>")
-            .finish()
-    }
+pub struct ComputeJobCancelRequest {
+    pub job_id: String,
+    pub reason: String,
 }
 
 pub trait ManagementBackend: BackendBound {
@@ -1276,6 +1209,231 @@ pub trait ManagementBackend: BackendBound {
             Err(BackendError::unsupported(
                 "operator_access_unavailable",
                 "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn list_compute_workers(
+        &self,
+        _refresh_statuses: bool,
+    ) -> BackendFuture<'_, Vec<ComputeWorkerSummary>> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "compute_workers_unavailable",
+                "Compute workers are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn list_compute_jobs(&self, _limit: usize) -> BackendFuture<'_, Vec<ComputeJobSummary>> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "compute_workers_unavailable",
+                "Compute workers are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn set_compute_worker_enabled(
+        &self,
+        _request: MutationRequest<ComputeWorkerEnabledRequest>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "compute_workers_unavailable",
+                "Compute workers are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn cancel_compute_job(
+        &self,
+        _request: MutationRequest<ComputeJobCancelRequest>,
+    ) -> BackendFuture<'_, ComputeJobSummary> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "compute_workers_unavailable",
+                "Compute workers are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn create_compute_worker_pairing_code(
+        &self,
+        _request: MutationRequest<Option<u32>>,
+    ) -> BackendFuture<'_, ComputeWorkerPairingCodeResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "compute_workers_unavailable",
+                "Compute workers are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn storage_usage(&self) -> BackendFuture<'_, vibex_core::StorageUsage> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "storage_unavailable",
+                "Runtime storage inspection is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn clear_storage(
+        &self,
+        _request: MutationRequest<vibex_core::StorageCleanupKind>,
+    ) -> BackendFuture<'_, vibex_core::StorageCleanupReport> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "storage_unavailable",
+                "Runtime storage cleanup is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn get_network_proxy(&self) -> BackendFuture<'_, vibex_core::RuntimeNetworkProxyConfig> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "network_proxy_unavailable",
+                "Runtime network proxy settings are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn set_network_proxy(
+        &self,
+        _request: MutationRequest<vibex_core::RuntimeNetworkProxyConfig>,
+    ) -> BackendFuture<'_, vibex_core::RuntimeNetworkProxyConfig> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "network_proxy_unavailable",
+                "Runtime network proxy settings are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn test_network_proxy(
+        &self,
+        _config: vibex_core::RuntimeNetworkProxyConfig,
+    ) -> BackendFuture<'_, vibex_core::RuntimeNetworkProxyTestResult> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "network_proxy_unavailable",
+                "Runtime network proxy probe is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn agent_update_snapshot(&self) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "agent_updates_unavailable",
+                "Managed Agent update status is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn agent_update_settings(&self) -> BackendFuture<'_, vibex_core::AgentUpdateSettings> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "agent_updates_unavailable",
+                "Managed Agent update settings are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn set_agent_update_settings(
+        &self,
+        _request: MutationRequest<vibex_core::AgentUpdateSettings>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSettings> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "agent_updates_unavailable",
+                "Managed Agent update settings are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn check_all_agent_updates(
+        &self,
+        _reason: vibex_core::AgentUpdateCheckReason,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "agent_updates_unavailable",
+                "Managed Agent update checks are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn update_all_agents(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "agent_updates_unavailable",
+                "Managed Agent updates are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn update_agent(
+        &self,
+        _request: MutationRequest<AgentId>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "agent_updates_unavailable",
+                "Managed Agent updates are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn rollback_agent(
+        &self,
+        _request: MutationRequest<AgentId>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "agent_updates_unavailable",
+                "Managed Agent rollback is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn skip_agent_version(
+        &self,
+        _request: MutationRequest<(AgentId, String)>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "agent_updates_unavailable",
+                "Managed Agent update actions are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn cancel_pending_agent_update(
+        &self,
+        _request: MutationRequest<AgentId>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "agent_updates_unavailable",
+                "Managed Agent update actions are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn dismiss_completed_agent_updates(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "agent_updates_unavailable",
+                "Managed Agent update actions are unavailable on this backend",
             ))
         })
     }

@@ -615,6 +615,8 @@ pub enum RemoteAttachmentKind {
     AgentTimeline,
     Terminal,
     Browser,
+    Phone,
+    Computer,
     FileTransfer,
     Git,
     Provider,
@@ -626,6 +628,8 @@ impl_unknown_safe_enum!(
     "agent_timeline" => RemoteAttachmentKind::AgentTimeline,
     "terminal" => RemoteAttachmentKind::Terminal,
     "browser" => RemoteAttachmentKind::Browser,
+    "phone" => RemoteAttachmentKind::Phone,
+    "computer" => RemoteAttachmentKind::Computer,
     "file_transfer" => RemoteAttachmentKind::FileTransfer,
     "git" => RemoteAttachmentKind::Git,
     "provider" => RemoteAttachmentKind::Provider,
@@ -1674,6 +1678,7 @@ pub enum RemoteBinaryFrameKind {
     FileDownloadChunk,
     FileSnapshot,
     PhoneScreenFrame,
+    ComputerFrame,
     Unknown,
 }
 
@@ -1688,6 +1693,7 @@ impl_unknown_safe_enum!(
     "file_download_chunk" => RemoteBinaryFrameKind::FileDownloadChunk,
     "file_snapshot" => RemoteBinaryFrameKind::FileSnapshot,
     "phone_screen_frame" => RemoteBinaryFrameKind::PhoneScreenFrame,
+    "computer_frame" => RemoteBinaryFrameKind::ComputerFrame,
     "unknown" => RemoteBinaryFrameKind::Unknown,
 );
 
@@ -2394,6 +2400,15 @@ pub enum RemoteDeviceOperationKind {
     BackupCreate,
     BackupInspect,
     BackupRestore,
+    GetRemoteConnectivitySnapshot,
+    EnableRemoteConnectivityMethod,
+    DisableRemoteConnectivityMethod,
+    RepairRemoteConnectivityMethod,
+    DisableAllRemoteConnectivity,
+    SetLocalClientsEnabled,
+    ProbeRelayInfo,
+    RecordClaimedPairingEntry,
+    PhoneRpc,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2594,6 +2609,8 @@ impl fmt::Debug for RemoteDeviceListRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDeviceListResponse {
     pub devices: Vec<RemoteDeviceDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connected_device_ids: Vec<DeviceId>,
 }
 
 impl fmt::Debug for RemoteDeviceListResponse {
@@ -2601,6 +2618,7 @@ impl fmt::Debug for RemoteDeviceListResponse {
         formatter
             .debug_struct("RemoteDeviceListResponse")
             .field("device_count", &self.devices.len())
+            .field("connected_device_count", &self.connected_device_ids.len())
             .finish()
     }
 }
@@ -2819,7 +2837,7 @@ pub struct RemoteDeviceRenamed {
     pub display_name: String,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RemoteDeviceRequest {
     CreatePairingOffer(RemoteDeviceCreatePairingOfferRequest),
@@ -2849,6 +2867,162 @@ pub enum RemoteDeviceRequest {
     BackupCreate(RemoteDeviceBackupCreateRequest),
     BackupInspect(RemoteDeviceBackupInspectRequest),
     BackupRestore(RemoteDeviceBackupRestoreRequest),
+    GetRemoteConnectivitySnapshot(RemoteDeviceConnectivitySnapshotRequest),
+    EnableRemoteConnectivityMethod(RemoteDeviceEnableConnectivityMethodRequest),
+    DisableRemoteConnectivityMethod(RemoteDeviceDisableConnectivityMethodRequest),
+    RepairRemoteConnectivityMethod(RemoteDeviceRepairConnectivityMethodRequest),
+    DisableAllRemoteConnectivity(RemoteDeviceDisableAllConnectivityRequest),
+    SetLocalClientsEnabled(RemoteDeviceSetLocalClientsEnabledRequest),
+    ProbeRelayInfo(RemoteDeviceProbeRelayInfoRequest),
+    RecordClaimedPairingEntry(RemoteDeviceRecordClaimedPairingEntryRequest),
+    PhoneRpc(crate::phone::RemotePhoneRpcRequest),
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceConnectivitySnapshotRequest {
+    pub auth: RemoteAuthProof,
+}
+
+impl fmt::Debug for RemoteDeviceConnectivitySnapshotRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteDeviceConnectivitySnapshotRequest")
+            .field("auth", &self.auth)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceConnectivitySnapshotResponse {
+    pub snapshot: crate::RemoteConnectivitySnapshot,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceEnableConnectivityMethodRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::RemoteConnectivityEnableRequest,
+}
+
+impl fmt::Debug for RemoteDeviceEnableConnectivityMethodRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteDeviceEnableConnectivityMethodRequest")
+            .field("auth", &self.auth)
+            .field("method", &self.request.method)
+            .field("has_origin", &self.request.origin.is_some())
+            .field("https_port", &self.request.https_port)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceDisableConnectivityMethodRequest {
+    pub auth: RemoteAuthProof,
+    pub method: crate::RemoteConnectivityMethod,
+}
+
+impl fmt::Debug for RemoteDeviceDisableConnectivityMethodRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteDeviceDisableConnectivityMethodRequest")
+            .field("auth", &self.auth)
+            .field("method", &self.method)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceRepairConnectivityMethodRequest {
+    pub auth: RemoteAuthProof,
+    pub method: crate::RemoteConnectivityMethod,
+}
+
+impl fmt::Debug for RemoteDeviceRepairConnectivityMethodRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteDeviceRepairConnectivityMethodRequest")
+            .field("auth", &self.auth)
+            .field("method", &self.method)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceDisableAllConnectivityRequest {
+    pub auth: RemoteAuthProof,
+}
+
+impl fmt::Debug for RemoteDeviceDisableAllConnectivityRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteDeviceDisableAllConnectivityRequest")
+            .field("auth", &self.auth)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceSetLocalClientsEnabledRequest {
+    pub auth: RemoteAuthProof,
+    pub enabled: bool,
+}
+
+impl fmt::Debug for RemoteDeviceSetLocalClientsEnabledRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteDeviceSetLocalClientsEnabledRequest")
+            .field("auth", &self.auth)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceProbeRelayInfoRequest {
+    pub auth: RemoteAuthProof,
+    pub origin: String,
+}
+
+impl fmt::Debug for RemoteDeviceProbeRelayInfoRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteDeviceProbeRelayInfoRequest")
+            .field("auth", &self.auth)
+            .field("has_origin", &!self.origin.is_empty())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceProbeRelayInfoResponse {
+    pub info: crate::RelayPublicationInfo,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceRecordClaimedPairingEntryRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::RemoteConnectivityClaimedEntryRequest,
+}
+
+impl fmt::Debug for RemoteDeviceRecordClaimedPairingEntryRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteDeviceRecordClaimedPairingEntryRequest")
+            .field("auth", &self.auth)
+            .field("offer_id", &self.request.offer_id)
+            .field("method", &self.request.method)
+            .finish()
+    }
 }
 
 /// Reads the trust-service audit trail for paired devices.
@@ -2937,7 +3111,9 @@ impl RemoteDeviceRequest {
             | Self::PairingPublications(_)
             | Self::PairingOfferStatus(_)
             | Self::ListAudit(_)
-            | Self::BackupInspect(_) => true,
+            | Self::BackupInspect(_)
+            | Self::GetRemoteConnectivitySnapshot(_) => true,
+            Self::PhoneRpc(request) => request.action.is_read_only(),
             Self::CreatePairingOffer(_)
             | Self::CancelPairingOffer(_)
             | Self::StartLanPairing(_)
@@ -2951,7 +3127,14 @@ impl RemoteDeviceRequest {
             | Self::RenameRuntime(_)
             | Self::ExportDiagnostics(_)
             | Self::BackupCreate(_)
-            | Self::BackupRestore(_) => false,
+            | Self::BackupRestore(_)
+            | Self::EnableRemoteConnectivityMethod(_)
+            | Self::DisableRemoteConnectivityMethod(_)
+            | Self::RepairRemoteConnectivityMethod(_)
+            | Self::DisableAllRemoteConnectivity(_)
+            | Self::SetLocalClientsEnabled(_)
+            | Self::ProbeRelayInfo(_)
+            | Self::RecordClaimedPairingEntry(_) => false,
         }
     }
 
@@ -2979,6 +3162,27 @@ impl RemoteDeviceRequest {
             Self::BackupCreate(_) => RemoteDeviceOperationKind::BackupCreate,
             Self::BackupInspect(_) => RemoteDeviceOperationKind::BackupInspect,
             Self::BackupRestore(_) => RemoteDeviceOperationKind::BackupRestore,
+            Self::GetRemoteConnectivitySnapshot(_) => {
+                RemoteDeviceOperationKind::GetRemoteConnectivitySnapshot
+            }
+            Self::EnableRemoteConnectivityMethod(_) => {
+                RemoteDeviceOperationKind::EnableRemoteConnectivityMethod
+            }
+            Self::DisableRemoteConnectivityMethod(_) => {
+                RemoteDeviceOperationKind::DisableRemoteConnectivityMethod
+            }
+            Self::RepairRemoteConnectivityMethod(_) => {
+                RemoteDeviceOperationKind::RepairRemoteConnectivityMethod
+            }
+            Self::DisableAllRemoteConnectivity(_) => {
+                RemoteDeviceOperationKind::DisableAllRemoteConnectivity
+            }
+            Self::SetLocalClientsEnabled(_) => RemoteDeviceOperationKind::SetLocalClientsEnabled,
+            Self::ProbeRelayInfo(_) => RemoteDeviceOperationKind::ProbeRelayInfo,
+            Self::RecordClaimedPairingEntry(_) => {
+                RemoteDeviceOperationKind::RecordClaimedPairingEntry
+            }
+            Self::PhoneRpc(_) => RemoteDeviceOperationKind::PhoneRpc,
         }
     }
 }
@@ -4870,5 +5074,77 @@ mod tests {
             .is_err(),
             "non-string elements must still be rejected as malformed"
         );
+    }
+
+    #[test]
+    fn remote_connectivity_requests_preserve_breach_safety_and_legacy_device_list_compat() {
+        let auth = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "conn-auth-secret-token".to_string(),
+        };
+
+        let read_req = RemoteDeviceRequest::GetRemoteConnectivitySnapshot(
+            RemoteDeviceConnectivitySnapshotRequest { auth: auth.clone() },
+        );
+        assert!(read_req.is_read_only());
+
+        let non_read_only = [
+            RemoteDeviceRequest::EnableRemoteConnectivityMethod(
+                RemoteDeviceEnableConnectivityMethodRequest {
+                    auth: auth.clone(),
+                    request: crate::RemoteConnectivityEnableRequest {
+                        method: crate::RemoteConnectivityMethod::Direct,
+                        origin: Some("https://secret-host.example".to_string()),
+                        https_port: None,
+                    },
+                },
+            ),
+            RemoteDeviceRequest::DisableRemoteConnectivityMethod(
+                RemoteDeviceDisableConnectivityMethodRequest {
+                    auth: auth.clone(),
+                    method: crate::RemoteConnectivityMethod::SelfHostedRelay,
+                },
+            ),
+            RemoteDeviceRequest::RepairRemoteConnectivityMethod(
+                RemoteDeviceRepairConnectivityMethodRequest {
+                    auth: auth.clone(),
+                    method: crate::RemoteConnectivityMethod::TailscaleServe,
+                },
+            ),
+            RemoteDeviceRequest::DisableAllRemoteConnectivity(
+                RemoteDeviceDisableAllConnectivityRequest { auth: auth.clone() },
+            ),
+            RemoteDeviceRequest::SetLocalClientsEnabled(
+                RemoteDeviceSetLocalClientsEnabledRequest {
+                    auth: auth.clone(),
+                    enabled: false,
+                },
+            ),
+            RemoteDeviceRequest::ProbeRelayInfo(RemoteDeviceProbeRelayInfoRequest {
+                auth: auth.clone(),
+                origin: "https://relay-probe.example".to_string(),
+            }),
+            RemoteDeviceRequest::RecordClaimedPairingEntry(
+                RemoteDeviceRecordClaimedPairingEntryRequest {
+                    auth,
+                    request: crate::RemoteConnectivityClaimedEntryRequest {
+                        offer_id: RequestId::new(),
+                        method: crate::RemoteConnectivityMethod::SelfHostedRelay,
+                    },
+                },
+            ),
+        ];
+        for req in non_read_only {
+            assert!(!req.is_read_only());
+            let debug_repr = format!("{req:?}");
+            assert!(!debug_repr.contains("conn-auth-secret-token"));
+            assert!(!debug_repr.contains("secret-host.example"));
+            assert!(!debug_repr.contains("relay-probe.example"));
+        }
+
+        let legacy: RemoteDeviceListResponse =
+            serde_json::from_value(serde_json::json!({ "devices": [] })).unwrap();
+        assert!(legacy.devices.is_empty());
+        assert!(legacy.connected_device_ids.is_empty());
     }
 }

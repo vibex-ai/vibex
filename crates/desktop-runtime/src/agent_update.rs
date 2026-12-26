@@ -25,6 +25,7 @@ use crate::AgentHandle;
 use crate::agent_install::{ManagedInstallTarget, agent_requires_node_24, version_is_newer};
 
 const AGENT_UPDATE_STATE_FILE: &str = "agent-update-state.json";
+const AGENT_UPDATE_SETTINGS_FILE: &str = "agent-update-settings.json";
 const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(45);
 const PENDING_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const PENDING_IDLE_SETTLE_WINDOW: Duration = Duration::from_secs(5);
@@ -67,6 +68,7 @@ struct MonitorRuntimeState {
 /// same version.
 pub struct AgentUpdateMonitor {
     state_path: PathBuf,
+    settings_path: PathBuf,
     agent: AgentHandle,
     inner: Mutex<MonitorRuntimeState>,
     check_lock: tokio::sync::Mutex<()>,
@@ -80,7 +82,9 @@ pub struct AgentUpdateMonitor {
 impl AgentUpdateMonitor {
     pub fn new(home_dir: PathBuf, agent: AgentHandle) -> Self {
         let state_path = home_dir.join(AGENT_UPDATE_STATE_FILE);
+        let settings_path = home_dir.join(AGENT_UPDATE_SETTINGS_FILE);
         let persisted = read_persisted_state(&state_path).unwrap_or_default();
+        let settings = read_persisted_settings(&settings_path).unwrap_or_default();
         let initial_snapshot = AgentUpdateSummarySnapshot {
             seq: 1,
             checking: false,
@@ -92,9 +96,10 @@ impl AgentUpdateMonitor {
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
         Self {
             state_path,
+            settings_path,
             agent,
             inner: Mutex::new(MonitorRuntimeState {
-                settings: AgentUpdateSettings::default(),
+                settings,
                 persisted,
                 pending_idle: BTreeMap::new(),
                 consecutive_failures: 0,
@@ -186,6 +191,13 @@ impl AgentUpdateMonitor {
         }
         if snapshot_changed {
             self.publish_snapshot(current);
+        }
+        if let Err(error) = write_persisted_json(&self.settings_path, &settings) {
+            tracing::warn!(
+                target: "vibex_desktop",
+                error = %error,
+                "failed to persist managed Agent update settings"
+            );
         }
         self.wakeup.notify_one();
     }
@@ -1487,6 +1499,13 @@ fn read_persisted_state(path: &Path) -> Option<PersistedAgentUpdateState> {
     serde_json::from_slice(&bytes).ok()
 }
 
+fn read_persisted_settings(path: &Path) -> Option<AgentUpdateSettings> {
+    let bytes =
+        crate::bounded_fs::read_regular_file_nofollow_bounded(path, MAX_AGENT_UPDATE_STATE_BYTES)
+            .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 static AGENT_UPDATE_STATE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn create_unique_private_state_temp(path: &Path) -> std::io::Result<(PathBuf, File)> {
@@ -1554,13 +1573,17 @@ fn rename_state_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 fn write_persisted_state(path: &Path, state: &PersistedAgentUpdateState) -> std::io::Result<()> {
+    write_persisted_json(path, state)
+}
+
+fn write_persisted_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         fs::create_dir_all(parent)?;
     }
-    let payload = serde_json::to_vec_pretty(state)
+    let payload = serde_json::to_vec_pretty(value)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     let (tmp_path, mut file) = create_unique_private_state_temp(path)?;
     let write_result = file.write_all(&payload).and_then(|()| file.sync_all());

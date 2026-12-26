@@ -1305,6 +1305,7 @@ pub(crate) struct ImChannelsController {
     test_results: HashMap<ImChannelId, (bool, String)>,
     loading: bool,
     loaded: bool,
+    unavailable: bool,
     creating: bool,
     busy_channel_id: Option<String>,
     error: Option<String>,
@@ -1317,6 +1318,7 @@ impl ImChannelsController {
     pub(crate) fn reset_loaded(&mut self) {
         self.loaded = false;
         self.loading = false;
+        self.unavailable = false;
         self.pairings.clear();
         self.test_results.clear();
         self.error = None;
@@ -1351,15 +1353,21 @@ impl ImChannelsController {
         {
             let ctrl = host.im_channels_mut();
             ctrl.loading = true;
+            ctrl.unavailable = false;
             ctrl.error = None;
         }
         cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let channels = backend
-                .management()
-                .list_im_channels()
-                .await
-                .map_err(backend_error)?;
+            let channels = match backend.management().list_im_channels().await {
+                Ok(channels) => channels,
+                Err(err)
+                    if err.kind == vibex_backend::BackendErrorKind::Unsupported
+                        || err.code == "im_channels_unavailable" =>
+                {
+                    return Err((true, backend_error(err)));
+                }
+                Err(err) => return Err((false, backend_error(err))),
+            };
             let sessions = backend
                 .agent()
                 .list_sessions(false)
@@ -1383,7 +1391,7 @@ impl ImChannelsController {
                     bindings.insert(ch.channel_id.clone(), list);
                 }
             }
-            Ok::<ImChannelsReloadPayload, String>(ImChannelsReloadPayload {
+            Ok::<ImChannelsReloadPayload, (bool, String)>(ImChannelsReloadPayload {
                 channels,
                 principals,
                 bindings,
@@ -1393,7 +1401,7 @@ impl ImChannelsController {
         host.im_channels_mut().task = Some(cx.spawn(async move |weak: WeakEntity<H>, cx| {
             let outcome = match runner.await {
                 Ok(res) => res,
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err((false, err.to_string())),
             };
             let _ = weak.update(cx, |host, cx| {
                 let ctrl = host.im_channels_mut();
@@ -1401,13 +1409,22 @@ impl ImChannelsController {
                 ctrl.loaded = true;
                 match outcome {
                     Ok(payload) => {
+                        ctrl.unavailable = false;
                         ctrl.channels = payload.channels;
                         ctrl.principals_by_channel = payload.principals;
                         ctrl.bindings_by_channel = payload.bindings;
                         ctrl.recent_sessions = payload.sessions;
                         ctrl.error = None;
                     }
-                    Err(err) => {
+                    Err((true, _)) => {
+                        ctrl.unavailable = true;
+                        ctrl.channels.clear();
+                        ctrl.principals_by_channel.clear();
+                        ctrl.bindings_by_channel.clear();
+                        ctrl.error = None;
+                    }
+                    Err((false, err)) => {
+                        ctrl.unavailable = false;
                         ctrl.error = Some(err.clone());
                         host.notify_hint(NotificationType::Error, err, None, cx);
                     }
@@ -2093,6 +2110,7 @@ impl ImChannelsController {
 
         ImChannelsSnapshot {
             has_backend,
+            unavailable: self.unavailable,
             loading: self.loading,
             creating: self.creating,
             busy_channel_id: self.busy_channel_id.clone(),

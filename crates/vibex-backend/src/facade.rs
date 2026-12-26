@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    AgentBackend, BackendCapabilitySnapshot, BotBackend, BrowserBackend, DeviceBackend,
-    DisconnectedBackend, FileBackend, ForgeBackend, GitBackend, ManagementBackend, PluginBackend,
-    SidebarBackend, TerminalBackend, WorkspaceBackend,
+    AgentBackend, BackendCapabilitySnapshot, BotBackend, BrowserBackend, ComputerBackend,
+    DeviceBackend, DisconnectedBackend, FileBackend, ForgeBackend, GitBackend, ManagementBackend,
+    PhoneBackend, PluginBackend, SidebarBackend, TerminalBackend, WorkspaceBackend,
 };
 
 #[derive(Clone)]
@@ -15,6 +15,8 @@ pub struct BackendFacade {
     git: Arc<dyn GitBackend>,
     terminal: Arc<dyn TerminalBackend>,
     browser: Arc<dyn BrowserBackend>,
+    phone: Arc<dyn PhoneBackend>,
+    computer: Arc<dyn ComputerBackend>,
     management: Arc<dyn ManagementBackend>,
     device: Arc<dyn DeviceBackend>,
     sidebar: Arc<dyn SidebarBackend>,
@@ -72,6 +74,8 @@ impl BackendFacade {
             git,
             terminal,
             browser,
+            phone: Arc::new(DisconnectedBackend),
+            computer: Arc::new(DisconnectedBackend),
             management,
             device,
             sidebar,
@@ -79,6 +83,16 @@ impl BackendFacade {
             forge: Arc::new(DisconnectedBackend),
             plugin: Arc::new(DisconnectedBackend),
         }
+    }
+
+    pub fn with_phone(mut self, phone: Arc<dyn PhoneBackend>) -> Self {
+        self.phone = phone;
+        self
+    }
+
+    pub fn with_computer(mut self, computer: Arc<dyn ComputerBackend>) -> Self {
+        self.computer = computer;
+        self
     }
 
     pub fn with_bot(mut self, bot: Arc<dyn BotBackend>) -> Self {
@@ -132,6 +146,14 @@ impl BackendFacade {
 
     pub fn browser(&self) -> &Arc<dyn BrowserBackend> {
         &self.browser
+    }
+
+    pub fn phone(&self) -> &Arc<dyn PhoneBackend> {
+        &self.phone
+    }
+
+    pub fn computer(&self) -> &Arc<dyn ComputerBackend> {
+        &self.computer
     }
 
     pub fn management(&self) -> &Arc<dyn ManagementBackend> {

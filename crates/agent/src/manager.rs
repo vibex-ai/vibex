@@ -758,6 +758,84 @@ fn mark_schema_verified(db_path: &Path) {
     }
 }
 
+const AGENT_TOOL_PREFERENCES_FILE: &str = "agent-tool-preferences.json";
+const MAX_AGENT_TOOL_PREFERENCES_BYTES: u64 = 256 * 1024;
+static AGENT_TOOL_PREFS_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn agent_tool_preferences_path(db_path: &Path) -> Option<PathBuf> {
+    if db_path.as_os_str() == ":memory:" {
+        return None;
+    }
+    let parent = db_path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    Some(parent.join(AGENT_TOOL_PREFERENCES_FILE))
+}
+
+fn load_agent_tool_preferences(db_path: &Path) -> vibex_core::AgentToolPreferences {
+    let Some(path) = agent_tool_preferences_path(db_path) else {
+        return vibex_core::AgentToolPreferences::default();
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return vibex_core::AgentToolPreferences::default();
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_AGENT_TOOL_PREFERENCES_BYTES {
+        return vibex_core::AgentToolPreferences::default();
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<vibex_core::AgentToolPreferences>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_agent_tool_preferences(db_path: &Path, preferences: &vibex_core::AgentToolPreferences) {
+    let Some(path) = agent_tool_preferences_path(db_path) else {
+        return;
+    };
+    let Ok(encoded) = serde_json::to_vec_pretty(preferences) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = AGENT_TOOL_PREFS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{AGENT_TOOL_PREFERENCES_FILE}.tmp.{pid}.{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                let ok = file.write_all(&encoded).and_then(|()| file.sync_all());
+                drop(file);
+                if ok.is_ok() {
+                    if std::fs::rename(&tmp, &path).is_err() {
+                        #[cfg(windows)]
+                        {
+                            let _ = std::fs::remove_file(&path);
+                            if std::fs::rename(&tmp, &path).is_err() {
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                return;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
+    }
+}
+
 impl AgentManager {
     pub fn new(db_path: impl Into<PathBuf>) -> VibexResult<Self> {
         Self::new_with_observability(db_path, Arc::new(RuntimeObservability::new()))
@@ -778,6 +856,7 @@ impl AgentManager {
         let (session_removals, _) = broadcast::channel(256);
         let (session_interrupts, _) = broadcast::channel(256);
         let (notification_events, _) = broadcast::channel(256);
+        let persisted_tool_preferences = load_agent_tool_preferences(&db_path);
         let manager = Self {
             db_path,
             observability,
@@ -799,7 +878,7 @@ impl AgentManager {
             computer_mcp_tool: StdMutex::new(None),
             phone_mcp_tool: StdMutex::new(None),
             timeline_compaction_sweep: StdMutex::new(TimelineCompactionSweep::default()),
-            agent_tool_preferences: StdMutex::new(vibex_core::AgentToolPreferences::default()),
+            agent_tool_preferences: StdMutex::new(persisted_tool_preferences),
             message_reactions_enabled: AtomicBool::new(true),
             auto_session_title_enabled: AtomicBool::new(true),
             predicted_input_enabled: AtomicBool::new(true),
@@ -1276,8 +1355,16 @@ impl AgentManager {
         tool: vibex_core::AgentBuiltinTool,
         enabled: bool,
     ) {
-        if let Ok(mut preferences) = self.agent_tool_preferences.lock() {
-            preferences.set_enabled(agent_id, tool, enabled);
+        let updated = {
+            if let Ok(mut preferences) = self.agent_tool_preferences.lock() {
+                preferences.set_enabled(agent_id, tool, enabled);
+                Some(preferences.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(preferences) = updated {
+            save_agent_tool_preferences(&self.db_path, &preferences);
         }
     }
 
@@ -1296,8 +1383,9 @@ impl AgentManager {
     /// from an empty map that only fills in as the reader touches rows.
     pub fn replace_agent_tool_preferences(&self, preferences: vibex_core::AgentToolPreferences) {
         if let Ok(mut slot) = self.agent_tool_preferences.lock() {
-            *slot = preferences;
+            *slot = preferences.clone();
         }
+        save_agent_tool_preferences(&self.db_path, &preferences);
     }
 
     /// The per-Agent tool answers, for a client that has to render them.
@@ -22352,5 +22440,32 @@ mod tests {
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn agent_tool_preferences_persist_across_manager_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-agent-tool-prefs-{}",
+            vibex_core::RequestId::new().as_str()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vibex.db");
+
+        {
+            let manager = AgentManager::new(&db_path).unwrap();
+            manager.set_agent_tool_enabled("codex", vibex_core::AgentBuiltinTool::Browser, false);
+            let updated = manager.agent_tool_preferences();
+            assert!(!updated.enabled("codex", vibex_core::AgentBuiltinTool::Browser));
+            assert!(dir.join("agent-tool-preferences.json").exists());
+        }
+
+        {
+            let reopened = AgentManager::new(&db_path).unwrap();
+            let loaded = reopened.agent_tool_preferences();
+            assert!(!loaded.enabled("codex", vibex_core::AgentBuiltinTool::Browser));
+            assert!(loaded.enabled("codex", vibex_core::AgentBuiltinTool::Computer));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

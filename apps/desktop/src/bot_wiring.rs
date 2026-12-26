@@ -5774,49 +5774,13 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let local_runtime = self
-            .remote_client
-            .is_none()
-            .then(|| self.runtime.clone())
-            .flatten();
         let bid = bot_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            if let Some(runtime) = local_runtime {
-                runtime
-                    .bots()
-                    .run_bot_routine_now(&bot_id, &task_id)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.message)
-            } else {
-                // Remote fallback: mark task due immediately for the remote scheduler tick.
-                let now_ms = vibex_core::unix_timestamp_ms();
-                backend
-                    .management()
-                    .update_scheduled_task(vibex_backend::MutationRequest::new(
-                        vibex_core::ScheduledTaskUpdateRequest {
-                            id: task_id,
-                            title: None,
-                            prompt: None,
-                            project_id: None,
-                            clear_project_id: false,
-                            workspace_id: None,
-                            clear_workspace_id: false,
-                            workspace_root: None,
-                            workspace_mode: None,
-                            provider_kind: None,
-                            provider_profile_id: None,
-                            clear_provider_profile_id: false,
-                            schedule: None,
-                            safety: None,
-                            next_run_at_ms: Some(now_ms),
-                            clear_next_run_at_ms: false,
-                        },
-                    ))
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.message)
-            }
+            backend
+                .bot()
+                .run_bot_routine_now(bot_id, task_id)
+                .await
+                .map_err(|e| e.message)
         });
         self.bot_shell.routine_task = Some(cx.spawn(async move |this, cx| {
             let result = runner.await;

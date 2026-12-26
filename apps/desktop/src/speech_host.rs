@@ -39,6 +39,7 @@ const COMPOSER_SPEECH_ICON: &str = "icons/vibex/audio-lines.svg";
 /// Workbench-owned reactive mirror of [`vibex_speech::SpeechService`].
 #[derive(Default)]
 pub(super) struct DesktopSpeechState {
+    pub(super) service: Option<Arc<vibex_speech::SpeechService>>,
     pub(super) snapshot: SpeechStatusSnapshot,
     pub(super) level: f32,
     pub(super) elapsed_ms: u64,
@@ -48,6 +49,36 @@ pub(super) struct DesktopSpeechState {
 }
 
 impl VibexWorkbench {
+    /// Returns whether this desktop client can run local microphone dictation
+    /// (independent of whether the active authority is local or remote).
+    pub(super) fn has_local_speech_service(&self) -> bool {
+        self.speech_state.service.is_some() || self.runtime.is_some() || self.config.is_some()
+    }
+
+    /// Lazily resolves the desktop client's local [`vibex_speech::SpeechService`]
+    /// and ensures its event pump is running. Microphone capture and local
+    /// offline transcription always belong to the machine in front of the user,
+    /// so this works identically while driving a remote runtime.
+    pub(super) fn ensure_local_speech_service(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<vibex_speech::SpeechService>> {
+        if let Some(service) = self.speech_state.service.clone() {
+            if self.speech_state.event_task.is_none() {
+                self.start_speech_event_pump_for_service(Arc::clone(&service), cx);
+            }
+            return Some(service);
+        }
+        let service = if let Some(runtime) = self.runtime.as_ref() {
+            runtime.speech()
+        } else {
+            let config = self.config.as_ref()?;
+            vibex_speech::SpeechService::new(&config.home_dir)
+        };
+        self.start_speech_event_pump_for_service(Arc::clone(&service), cx);
+        Some(service)
+    }
+
     /// Subscribes the desktop UI to the local runtime's global [`SpeechService`]
     /// and fetches the initial offline model & microphone status snapshot.
     pub(super) fn start_speech_event_pump(
@@ -55,7 +86,15 @@ impl VibexWorkbench {
         runtime: Arc<DesktopRuntime>,
         cx: &mut Context<Self>,
     ) {
-        let speech = runtime.speech();
+        self.start_speech_event_pump_for_service(runtime.speech(), cx);
+    }
+
+    fn start_speech_event_pump_for_service(
+        &mut self,
+        speech: Arc<vibex_speech::SpeechService>,
+        cx: &mut Context<Self>,
+    ) {
+        self.speech_state.service = Some(Arc::clone(&speech));
         let mut rx = speech.subscribe_events();
         let speech_init = Arc::clone(&speech);
         let tokio = gpui_tokio::Tokio::handle(cx);
@@ -291,7 +330,7 @@ impl VibexWorkbench {
         if self.ui_state.speech.stt_source != SpeechSttSource::Builtin {
             return;
         }
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             return;
         };
         let model_id = if self.ui_state.speech.builtin_model_id.trim().is_empty() {
@@ -299,7 +338,6 @@ impl VibexWorkbench {
         } else {
             self.ui_state.speech.builtin_model_id.clone()
         };
-        let speech = runtime.speech();
         if speech.is_builtin_model_ready(&model_id) {
             return;
         }
@@ -359,12 +397,12 @@ impl VibexWorkbench {
             SpeechDictationPhase::Idle => {}
         }
 
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             self.push_speech_notice(
                 locale::text(
-                    "Local runtime is unavailable for microphone dictation.",
-                    "本地运行时未就绪，暂时无法启动语音听写。",
-                    "本機執行階段未就緒，暫時無法啟動語音聽寫。",
+                    "Local microphone dictation service is not ready yet.",
+                    "本机语音听写服务尚未就绪，暂时无法启动语音输入。",
+                    "本機語音聽寫服務尚未就緒，暫時無法啟動語音輸入。",
                 ),
                 true,
                 cx,
@@ -384,16 +422,15 @@ impl VibexWorkbench {
             self.queue_ui_state();
         }
 
-        let source = match runtime.resolve_speech_transcription_source(&self.ui_state.speech) {
+        let source = match self.resolve_client_speech_transcription_source() {
             Ok(Some(src)) => src,
             Ok(None) => return,
             Err(err) => {
-                self.push_speech_notice(err.message, true, cx);
+                self.push_speech_notice(err, true, cx);
                 return;
             }
         };
 
-        let speech = runtime.speech();
         let tokio = gpui_tokio::Tokio::handle(cx);
         let join = tokio.spawn(async move { speech.start_dictation(target, source).await });
 
@@ -424,11 +461,67 @@ impl VibexWorkbench {
         }));
     }
 
+    fn resolve_client_speech_transcription_source(
+        &self,
+    ) -> Result<Option<vibex_speech::SpeechTranscriptionSource>, String> {
+        let state = &self.ui_state.speech;
+        if !state.enabled {
+            return Ok(None);
+        }
+        match state.stt_source {
+            SpeechSttSource::Off => Ok(None),
+            SpeechSttSource::Builtin => {
+                Ok(Some(vibex_speech::SpeechTranscriptionSource::Builtin {
+                    model_id: state.builtin_model_id.clone(),
+                    acceleration: state.acceleration,
+                    idle_unload_secs: state.idle_unload_secs,
+                    language: state.language.clone(),
+                }))
+            }
+            SpeechSttSource::LocalLoopback => {
+                Ok(Some(vibex_speech::SpeechTranscriptionSource::HttpEndpoint(
+                    vibex_realtime::ComposedSttEndpoint {
+                        base_url: state.local_base_url.clone(),
+                        model: "whisper-1".to_string(),
+                        language: state.language.clone(),
+                        bearer_token: None,
+                        local_loopback_only: true,
+                        timeout: std::time::Duration::from_secs(30),
+                    },
+                )))
+            }
+            SpeechSttSource::Provider => {
+                if let Some(runtime) = self.local_authority().or_else(|| self.runtime.clone()) {
+                    runtime
+                        .resolve_speech_transcription_source(state)
+                        .map_err(|err| {
+                            if self.remote_client.is_some() {
+                                locale::text(
+                                    "Provider STT uses providers stored on this machine. Switch Speech to Built-in offline or Local Whisper while connected to a remote runtime.",
+                                    "服务商语音识别仅支持本机已保存的服务商配置。连接远程实例时，请切换为「内置离线模型」或「本机 Whisper」。",
+                                    "服務商語音辨識僅支援本機已儲存的服務商設定。連線遠端執行階段時，請切換為「內建離線模型」或「本機 Whisper」。",
+                                )
+                                .to_string()
+                            } else {
+                                err.message
+                            }
+                        })
+                } else {
+                    Err(locale::text(
+                        "Provider STT requires a local runtime provider profile. Switch Speech to Built-in offline or Local Whisper.",
+                        "服务商语音识别依赖本机服务商配置，请切换为「内置离线模型」或「本机 Whisper」。",
+                        "服務商語音辨識依賴本機服務商設定，請切換為「內建離線模型」或「本機 Whisper」。",
+                    )
+                    .to_string())
+                }
+            }
+        }
+    }
+
     pub(super) fn stop_speech_dictation(&mut self, auto_send: bool, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             return;
         };
-        let speech = runtime.speech();
         let tokio = gpui_tokio::Tokio::handle(cx);
         tokio.spawn(async move {
             let _ = speech.stop_dictation(auto_send).await;
@@ -436,10 +529,9 @@ impl VibexWorkbench {
     }
 
     pub(super) fn cancel_speech_dictation(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             return;
         };
-        let speech = runtime.speech();
         let tokio = gpui_tokio::Tokio::handle(cx);
         tokio.spawn(async move {
             speech.cancel_dictation().await;
@@ -454,10 +546,9 @@ impl VibexWorkbench {
         {
             return;
         }
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             return;
         };
-        let speech = runtime.speech();
         let model_id = self.ui_state.speech.builtin_model_id.clone();
         let accel = self.ui_state.speech.acceleration;
         let idle = self.ui_state.speech.idle_unload_secs;
@@ -474,10 +565,9 @@ impl VibexWorkbench {
     // -----------------------------------------------------------------------
 
     pub(super) fn download_speech_model(&mut self, model_id: String, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             return;
         };
-        let speech = runtime.speech();
         let tokio = gpui_tokio::Tokio::handle(cx);
         tokio.spawn(async move {
             let _ = speech.start_model_download(model_id).await;
@@ -485,10 +575,9 @@ impl VibexWorkbench {
     }
 
     pub(super) fn cancel_speech_download(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             return;
         };
-        let speech = runtime.speech();
         let tokio = gpui_tokio::Tokio::handle(cx);
         tokio.spawn(async move {
             let _ = speech.cancel_download().await;
@@ -496,10 +585,9 @@ impl VibexWorkbench {
     }
 
     pub(super) fn link_speech_local_model(&mut self, model_id: String, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             return;
         };
-        let speech = runtime.speech();
         let tokio = gpui_tokio::Tokio::handle(cx);
         self.speech_state.action_task = Some(cx.spawn(async move |this, cx| {
             let picked = rfd::AsyncFileDialog::new()
@@ -539,10 +627,9 @@ impl VibexWorkbench {
     }
 
     pub(super) fn delete_speech_model(&mut self, model_id: String, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             return;
         };
-        let speech = runtime.speech();
         let tokio = gpui_tokio::Tokio::handle(cx);
         tokio.spawn(async move {
             let _ = speech.delete_model(&model_id).await;
@@ -550,10 +637,9 @@ impl VibexWorkbench {
     }
 
     pub(super) fn unload_speech_worker(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             return;
         };
-        let speech = runtime.speech();
         let tokio = gpui_tokio::Tokio::handle(cx);
         tokio.spawn(async move {
             let _ = speech.unload_worker().await;
@@ -561,10 +647,9 @@ impl VibexWorkbench {
     }
 
     pub(super) fn refresh_speech_status(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(speech) = self.ensure_local_speech_service(cx) else {
             return;
         };
-        let speech = runtime.speech();
         let tokio = gpui_tokio::Tokio::handle(cx);
         let join = tokio.spawn(async move { speech.status_snapshot().await });
         cx.spawn(async move |this, cx| {
@@ -786,7 +871,7 @@ impl VibexWorkbench {
             COMPOSER_ROW_INSTRUMENT_REST_INK,
             cx,
         );
-        let ready = enabled && self.local_authority().is_some();
+        let ready = enabled && self.has_local_speech_service();
 
         let prewarm_id = SharedString::from(format!("{hover_key}:prewarm"));
         div()

@@ -81,6 +81,7 @@ enum QuickLocation {
 /// only ones an Agent can run in, and they are listed over Remote v2 within
 /// the browse roots the runtime was configured with.
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum DirectoryBrowseTarget {
     Local,
     Authority(BackendFacade),

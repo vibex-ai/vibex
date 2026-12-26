@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine as _;
 use vibex_core::{
-    FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
-    FileTreeEntry, FileTreeRequest, FileWriteRequest, GitApplyPatchMode, GitApplyPatchRequest,
+    FILE_WRITE_BYTES_MAX_CHUNK_BYTES, FileMutationRequest, FileReadRequest, FileReadResponse,
+    FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteBytesRequest,
+    FileWriteBytesResponse, FileWriteRequest, GitApplyPatchMode, GitApplyPatchRequest,
     GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest, GitBranchCreateRequest,
     GitBranchDeleteRequest, GitBranchListResponse, GitBranchRenameRequest, GitCommitDetail,
     GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
@@ -294,6 +296,43 @@ impl FileHandle {
     pub fn write(&self, request: &FileWriteRequest) -> VibexResult<FileReadResponse> {
         let response = self.service(&request.workspace_id)?.write_file(request)?;
         if request.create_if_missing {
+            self.mention_cache
+                .invalidate_if_path_missing(&request.workspace_id, &response.path);
+        }
+        Ok(response)
+    }
+
+    pub fn write_bytes(
+        &self,
+        request: &FileWriteBytesRequest,
+    ) -> VibexResult<FileWriteBytesResponse> {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(request.bytes_base64.trim())
+            .map_err(|error| {
+                VibexError::validation(
+                    "file_write_bytes_invalid_base64",
+                    "binary file payload is not valid base64",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
+        if decoded.len() > FILE_WRITE_BYTES_MAX_CHUNK_BYTES {
+            return Err(VibexError::capability(
+                "file_write_bytes_chunk_too_large",
+                "binary file write chunk exceeds maximum chunk size",
+            )
+            .with_diagnostic("chunkBytes", decoded.len().to_string())
+            .with_diagnostic("limitBytes", FILE_WRITE_BYTES_MAX_CHUNK_BYTES.to_string()));
+        }
+        let response = self.service(&request.workspace_id)?.write_bytes(
+            &request.workspace_id,
+            &request.path,
+            &decoded,
+            request.offset,
+            request.truncate,
+            request.create_if_missing,
+            request.overwrite,
+        )?;
+        if request.create_if_missing && request.offset == 0 {
             self.mention_cache
                 .invalidate_if_path_missing(&request.workspace_id, &response.path);
         }

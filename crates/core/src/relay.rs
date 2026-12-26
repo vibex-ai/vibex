@@ -52,6 +52,30 @@ pub enum RelayPeerRole {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayConnectionState {
+    Disabled,
+    Disconnected,
+    Connecting,
+    Connected,
+    Retrying,
+    Degraded,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayStatusSummary {
+    pub state: RelayConnectionState,
+    pub room_id: RelayRoomId,
+    pub pc_peer_id: RelayPeerId,
+    pub pc_public_key: String,
+    pub reconnect_attempt: u32,
+    pub next_retry_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RelayTransportMode {

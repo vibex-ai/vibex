@@ -1,9 +1,12 @@
 # Remote LAN Pairing and Publication Controller
 
 This specification covers nearby LAN discovery pairing, zero-configuration
-pinned-TLS LAN bootstrap, and the GPUI Desktop `RemoteConnectivityController`
-that manages `remote-access.json`, Tailscale Serve, Direct, Relay, and local
-network publication.
+pinned-TLS LAN bootstrap, and the `RemoteConnectivityController` (managed both
+locally and remotely via `DeviceBackend` over Remote v2 when `device_connectivity`
+is advertised, with headless-safe route merging and anti-self-lockout
+confirmation before disabling the active connection's transport) that manages
+`remote-access.json`, Tailscale Serve, Direct, Relay, and local network
+publication.
 
 Related references:
 

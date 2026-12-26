@@ -126,20 +126,21 @@ use vibex_core::{
     RemoteFileDeleteResponse, RemoteFileMutationRequest, RemoteFileReadRequest,
     RemoteFileReadResponse, RemoteFileRenameResponse, RemoteFileSearchRequest,
     RemoteFileSearchResponse, RemoteFileTreeRequest, RemoteFileTreeResponse,
-    RemoteFileWriteRequest, RemoteFileWriteResponse, RemoteGitBranchCheckoutRequest,
-    RemoteGitBranchCreateRequest, RemoteGitBranchListRequest, RemoteGitBranchListResponse,
-    RemoteGitCommitDetailRequest, RemoteGitCommitDetailResponse, RemoteGitCommitRequest,
-    RemoteGitCommitResponse, RemoteGitDiffRequest, RemoteGitDiffResponse, RemoteGitHistoryRequest,
-    RemoteGitHistoryResponse, RemoteGitMergeRequest, RemoteGitMergeResponse,
-    RemoteGitRebaseRequest, RemoteGitRebaseResponse, RemoteGitRemoteActionRequest,
-    RemoteGitRemoteActionResponse, RemoteGitStageRequest, RemoteGitStashDetailRequest,
-    RemoteGitStashDetailResponse, RemoteGitStashRequest, RemoteGitStashResponse,
-    RemoteGitStatusMutationResponse, RemoteGitStatusRequest, RemoteGitStatusResponse,
-    RemoteGitWorktreeEligibilityRequest, RemoteGitWorktreeEligibilityResponse,
-    RemoteGitWorktreeRenameBranchRequest, RemoteGitWorktreeSnapshotRequest,
-    RemoteGitWorktreeSnapshotResponse, RemoteOperationKind, RemotePairingOfferSummary,
-    RemoteProviderHealthSummaryListRequest, RemoteProviderHealthSummaryListResponse,
-    RemoteProviderManagementSnapshot, RemoteProviderRequest, RemoteProviderRunHealthProbesRequest,
+    RemoteFileWriteRequest, RemoteFileWriteResponse, RemoteGitBlameRequest, RemoteGitBlameResponse,
+    RemoteGitBranchCheckoutRequest, RemoteGitBranchCreateRequest, RemoteGitBranchListRequest,
+    RemoteGitBranchListResponse, RemoteGitCommitDetailRequest, RemoteGitCommitDetailResponse,
+    RemoteGitCommitRequest, RemoteGitCommitResponse, RemoteGitDiffRequest, RemoteGitDiffResponse,
+    RemoteGitHistoryRequest, RemoteGitHistoryResponse, RemoteGitMergeRequest,
+    RemoteGitMergeResponse, RemoteGitRebaseRequest, RemoteGitRebaseResponse,
+    RemoteGitRemoteActionRequest, RemoteGitRemoteActionResponse, RemoteGitStageRequest,
+    RemoteGitStashDetailRequest, RemoteGitStashDetailResponse, RemoteGitStashRequest,
+    RemoteGitStashResponse, RemoteGitStatusMutationResponse, RemoteGitStatusRequest,
+    RemoteGitStatusResponse, RemoteGitWorktreeEligibilityRequest,
+    RemoteGitWorktreeEligibilityResponse, RemoteGitWorktreeRenameBranchRequest,
+    RemoteGitWorktreeSnapshotRequest, RemoteGitWorktreeSnapshotResponse, RemoteOperationKind,
+    RemotePairingOfferSummary, RemoteProviderHealthSummaryListRequest,
+    RemoteProviderHealthSummaryListResponse, RemoteProviderManagementSnapshot,
+    RemoteProviderRequest, RemoteProviderRunHealthProbesRequest,
     RemoteProviderRunHealthProbesResponse, RemoteRenameDeviceRequest, RemoteRevokeDeviceRequest,
     RemoteTerminalCreateRequest, RemoteTerminalCreateResponse, RemoteTerminalKillRequest,
     RemoteTerminalKillResponse, RemoteTerminalListRequest, RemoteTerminalListResponse,
@@ -1172,6 +1173,8 @@ impl WebRemoteBackend {
         .with_bot(self.clone())
         .with_forge(self.clone())
         .with_plugin(self.clone())
+        .with_phone(self.clone())
+        .with_computer(self.clone())
     }
 }
 
@@ -1983,6 +1986,33 @@ impl AgentBackend for WebRemoteBackend {
         })
     }
 
+    fn set_timeline_display_settings(
+        &self,
+        request: MutationRequest<AgentTimelineDisplaySettings>,
+    ) -> BackendFuture<'_, AgentTimelineDisplaySettings> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteAgentRequest::SetTimelineDisplaySettings(
+                vibex_core::RemoteAgentSetTimelineDisplaySettingsRequest {
+                    auth: this.auth(),
+                    settings: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentTimelineDisplaySettingsResponse>(value)?.settings)
+        })
+    }
+
     fn get_composer_draft(&self, session_id: VibexSessionId) -> BackendFuture<'_, Option<String>> {
         let this = self.clone();
         Box::pin(async move {
@@ -2000,6 +2030,126 @@ impl AgentBackend for WebRemoteBackend {
                 )
                 .await?;
             Ok(decode::<RemoteAgentComposerDraftResponse>(value)?.draft)
+        })
+    }
+
+    fn set_composer_draft(
+        &self,
+        session_id: VibexSessionId,
+        draft: Option<String>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::SetComposerDraft(
+                vibex_core::RemoteAgentSetComposerDraftRequest {
+                    auth: this.auth(),
+                    session_id,
+                    draft,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let _ = decode::<RemoteAgentComposerDraftResponse>(value)?;
+            Ok(())
+        })
+    }
+
+    fn agent_tool_preferences(&self) -> BackendFuture<'_, vibex_core::AgentToolPreferences> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::GetAgentToolPreferences(
+                vibex_core::RemoteAgentToolPreferencesRequest { auth: this.auth() },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentToolPreferencesResponse>(value)?.preferences)
+        })
+    }
+
+    fn set_agent_tool_enabled(
+        &self,
+        request: MutationRequest<vibex_core::AgentToolPreferenceUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::AgentToolPreferences> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteAgentRequest::SetAgentToolEnabled(
+                vibex_core::RemoteAgentToolPreferenceUpdateRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentToolPreferencesResponse>(value)?.preferences)
+        })
+    }
+
+    fn scan_local_history(&self) -> BackendFuture<'_, vibex_core::LocalHistoryScanResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::ScanLocalHistory(
+                vibex_core::RemoteAgentScanLocalHistoryRequest { auth: this.auth() },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentScanLocalHistoryResponse>(value)?.result)
+        })
+    }
+
+    fn import_local_history(
+        &self,
+        request: MutationRequest<Vec<vibex_core::LocalHistorySelection>>,
+    ) -> BackendFuture<'_, vibex_core::LocalHistoryImportResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteAgentRequest::ImportLocalHistory(
+                vibex_core::RemoteAgentImportLocalHistoryRequest {
+                    auth: this.auth(),
+                    selections: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentImportLocalHistoryResponse>(value)?.result)
         })
     }
 
@@ -3979,6 +4129,32 @@ impl FileBackend for WebRemoteBackend {
         })
     }
 
+    fn write_file_bytes(
+        &self,
+        request: MutationRequest<vibex_core::FileWriteBytesRequest>,
+    ) -> BackendFuture<'_, vibex_core::FileWriteBytesResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteWorkbenchRequest::FileWriteBytes(vibex_core::RemoteFileWriteBytesRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteFileWriteBytesResponse>(value)?.result)
+        })
+    }
+
     fn create_directory(
         &self,
         request: MutationRequest<FileMutationRequest>,
@@ -4455,6 +4631,37 @@ impl GitBackend for WebRemoteBackend {
         Box::pin(async move { WebRemoteBackend::git_commit_detail(&this, request).await })
     }
 
+    fn git_blame(
+        &self,
+        request: vibex_core::GitBlameRequest,
+    ) -> BackendFuture<'_, vibex_core::GitBlameResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            let workspace_id = request.workspace_id.clone();
+            let payload = RemoteWorkbenchRequest::GitBlame(RemoteGitBlameRequest {
+                auth: this.auth(),
+                request,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Git,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let blame = decode::<RemoteGitBlameResponse>(value)?.blame;
+            if blame.workspace_id != workspace_id {
+                return Err(BackendError::failed(
+                    "remote_git_workspace_mismatch",
+                    "remote Git response workspace does not match the request",
+                ));
+            }
+            Ok(blame)
+        })
+    }
+
     fn git_branch_list(
         &self,
         workspace_id: WorkspaceId,
@@ -4497,6 +4704,111 @@ impl GitBackend for WebRemoteBackend {
             let key = Self::mutation_key(&request);
             let payload =
                 RemoteWorkbenchRequest::GitBranchCheckout(RemoteGitBranchCheckoutRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Git,
+                    payload,
+                    Some(request_id),
+                    Some((&key, None, None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            let status = decode::<RemoteGitStatusMutationResponse>(value)?.status;
+            if status.workspace_id != workspace_id {
+                return Err(BackendError::failed(
+                    "remote_git_workspace_mismatch",
+                    "remote Git response workspace does not match the request",
+                ));
+            }
+            Ok(status)
+        })
+    }
+
+    fn git_apply_patch(
+        &self,
+        request: MutationRequest<vibex_core::GitApplyPatchRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let workspace_id = request.payload.workspace_id.clone();
+            let request_id = request.request_id.clone();
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteWorkbenchRequest::GitApplyPatch(vibex_core::RemoteGitApplyPatchRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Git,
+                    payload,
+                    Some(request_id),
+                    Some((&key, None, None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            let status = decode::<RemoteGitStatusMutationResponse>(value)?.status;
+            if status.workspace_id != workspace_id {
+                return Err(BackendError::failed(
+                    "remote_git_workspace_mismatch",
+                    "remote Git response workspace does not match the request",
+                ));
+            }
+            Ok(status)
+        })
+    }
+
+    fn git_branch_delete(
+        &self,
+        request: MutationRequest<vibex_core::GitBranchDeleteRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let workspace_id = request.payload.workspace_id.clone();
+            let request_id = request.request_id.clone();
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteWorkbenchRequest::GitBranchDelete(vibex_core::RemoteGitBranchDeleteRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Git,
+                    payload,
+                    Some(request_id),
+                    Some((&key, None, None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            let status = decode::<RemoteGitStatusMutationResponse>(value)?.status;
+            if status.workspace_id != workspace_id {
+                return Err(BackendError::failed(
+                    "remote_git_workspace_mismatch",
+                    "remote Git response workspace does not match the request",
+                ));
+            }
+            Ok(status)
+        })
+    }
+
+    fn git_branch_rename(
+        &self,
+        request: MutationRequest<vibex_core::GitBranchRenameRequest>,
+    ) -> BackendFuture<'_, GitStatusSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let workspace_id = request.payload.workspace_id.clone();
+            let request_id = request.request_id.clone();
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteWorkbenchRequest::GitBranchRename(vibex_core::RemoteGitBranchRenameRequest {
                     auth: this.auth(),
                     request: request.payload,
                 });
@@ -5011,95 +5323,734 @@ impl TerminalFrameSubscription for RemoteTerminalSubscription {
 /// call therefore reports `remote_browser_unavailable` with the reason, instead
 /// of pretending the operation ran or leaving the panel to wait for frames that
 /// will never arrive. Agent-side browser tools are unaffected: they run inside
-/// the runtime the client is paired with.
+/// Remote v2 embedded-browser RPC + binary screencast transport.
+impl WebRemoteBackend {
+    async fn browser_rpc<T: DeserializeOwned>(
+        &self,
+        action: vibex_core::RemoteBrowserAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<T> {
+        let payload = RemoteWorkbenchRequest::BrowserRpc(vibex_core::RemoteBrowserRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let value = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        decode(value)
+    }
+
+    async fn browser_rpc_unit(
+        &self,
+        action: vibex_core::RemoteBrowserAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<()> {
+        let payload = RemoteWorkbenchRequest::BrowserRpc(vibex_core::RemoteBrowserRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let _ = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn phone_rpc<T: DeserializeOwned>(
+        &self,
+        action: vibex_core::RemotePhoneAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<T> {
+        let payload = RemoteDeviceRequest::PhoneRpc(vibex_core::RemotePhoneRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let value = self
+            .rpc(
+                RemoteOperationKind::DeviceManagement,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        decode(value)
+    }
+
+    async fn phone_rpc_unit(
+        &self,
+        action: vibex_core::RemotePhoneAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<()> {
+        let payload = RemoteDeviceRequest::PhoneRpc(vibex_core::RemotePhoneRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let _ = self
+            .rpc(
+                RemoteOperationKind::DeviceManagement,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn computer_rpc<T: DeserializeOwned>(
+        &self,
+        action: vibex_core::RemoteComputerAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<T> {
+        let payload = RemoteWorkbenchRequest::ComputerRpc(vibex_core::RemoteComputerRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let value = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        decode(value)
+    }
+
+    async fn computer_rpc_unit(
+        &self,
+        action: vibex_core::RemoteComputerAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<()> {
+        let payload = RemoteWorkbenchRequest::ComputerRpc(vibex_core::RemoteComputerRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let _ = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+struct RemoteBrowserFrameSubscription {
+    backend: Arc<WebRemoteBackend>,
+    tab_id: BrowserTabId,
+    quality: vibex_core::BrowserCaptureQuality,
+    next_sequence: u64,
+    attachment_id: String,
+    attached: bool,
+    ended: bool,
+}
+
+impl Drop for RemoteBrowserFrameSubscription {
+    fn drop(&mut self) {
+        if self.attached {
+            let transport = self.backend.transport.clone();
+            let attachment_id = self.attachment_id.clone();
+            #[cfg(not(target_family = "wasm"))]
+            crate::transport::spawn_background(async move {
+                let _ = transport.detach(attachment_id).await;
+            });
+        }
+    }
+}
+
+impl BrowserFrameSubscription for RemoteBrowserFrameSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<BrowserFrameBatch>> {
+        let backend = self.backend.clone();
+        Box::pin(async move {
+            if self.ended {
+                return Ok(None);
+            }
+            if !self.attached {
+                let scope_id = match self.quality {
+                    vibex_core::BrowserCaptureQuality::High => "high",
+                    vibex_core::BrowserCaptureQuality::Standard => "standard",
+                };
+                let accepted = backend
+                    .transport
+                    .attach(vibex_core::RemoteAttachRequestV2 {
+                        attachment_id: self.attachment_id.clone(),
+                        kind: vibex_core::RemoteAttachmentKind::Browser,
+                        resource_id: self.tab_id.as_str().to_string(),
+                        scope_id: Some(scope_id.to_string()),
+                        generation: backend.transport.state().session_epoch.unwrap_or(0),
+                        after_sequence: self.next_sequence,
+                    })
+                    .await?;
+                self.attached = true;
+                if accepted.snapshot_required {
+                    self.ended = true;
+                    return Ok(None);
+                }
+            }
+            let stream_id = self.tab_id.as_str().to_string();
+            loop {
+                match backend
+                    .transport
+                    .next_binary_event_for(Some(stream_id.clone()))
+                    .await?
+                {
+                    Some(RemoteTransportEvent::Binary(frame))
+                        if frame.header.kind == vibex_core::RemoteBinaryFrameKind::BrowserFrame
+                            && frame.header.stream_id == stream_id =>
+                    {
+                        if frame.header.end_of_stream && frame.payload.is_empty() {
+                            self.ended = true;
+                            return Ok(None);
+                        }
+                        let (decoded, dropped_frames) =
+                            vibex_core::decode_browser_frame_wire(&frame.payload)?;
+                        let reset_required = decoded.sequence
+                            > self.next_sequence.saturating_add(1)
+                            && self.next_sequence != 0;
+                        self.next_sequence = decoded.sequence;
+                        if frame.header.end_of_stream {
+                            self.ended = true;
+                        }
+                        return Ok(Some(BrowserFrameBatch {
+                            tab_id: self.tab_id.clone(),
+                            frame: Some(decoded),
+                            next_sequence: self.next_sequence,
+                            dropped_frames,
+                            reset_required,
+                        }));
+                    }
+                    Some(RemoteTransportEvent::Closed) | None => {
+                        self.ended = true;
+                        return Ok(None);
+                    }
+                    Some(_) => {}
+                }
+            }
+        })
+    }
+}
+
 impl BrowserBackend for WebRemoteBackend {
     fn browser_availability(&self) -> BackendFuture<'_, BrowserAvailability> {
-        Box::pin(async {
-            Ok(BrowserAvailability::unavailable(
-                BrowserUnavailableReason::RemoteRuntimeUnsupported,
-                Some(
-                    "The paired runtime is remote; the live browser view over Remote v2 is not \
-                     implemented yet. Agent browser tools still work."
-                        .to_string(),
-                ),
-            ))
+        let this = self.clone();
+        Box::pin(async move {
+            if !this
+                .capabilities
+                .lock()
+                .map(|c| c.browser.supports(BackendOperation::BrowserAvailability))
+                .unwrap_or(false)
+            {
+                return Ok(BrowserAvailability::unavailable(
+                    BrowserUnavailableReason::RemoteRuntimeUnsupported,
+                    Some(
+                        "The paired remote runtime does not advertise Remote v2 browser streaming."
+                            .to_string(),
+                    ),
+                ));
+            }
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::Availability,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
         })
     }
 
     fn list_browser_sessions(&self) -> BackendFuture<'_, Vec<BrowserSession>> {
-        Box::pin(async { Ok(Vec::new()) })
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::ListSessions,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
     }
 
     fn browser_session_snapshot(
         &self,
-        _session_id: BrowserSessionId,
+        session_id: BrowserSessionId,
     ) -> BackendFuture<'_, BrowserSessionSnapshot> {
-        Box::pin(async { Err(remote_browser_unavailable()) })
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::SessionSnapshot { session_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
     }
 
     fn browser_ledger(
         &self,
-        _session_id: BrowserSessionId,
+        session_id: BrowserSessionId,
     ) -> BackendFuture<'_, Vec<BrowserActionRecord>> {
-        Box::pin(async { Ok(Vec::new()) })
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::Ledger { session_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
     }
 
     fn ensure_browser_session(
         &self,
-        _request: MutationRequest<BrowserSessionOpenRequest>,
+        request: MutationRequest<BrowserSessionOpenRequest>,
     ) -> BackendFuture<'_, BrowserSessionId> {
-        Box::pin(async { Err(remote_browser_unavailable()) })
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::EnsureSession {
+                    request: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
     }
 
     fn create_browser_tab(
         &self,
-        _request: MutationRequest<BrowserTabOpenRequest>,
+        request: MutationRequest<BrowserTabOpenRequest>,
     ) -> BackendFuture<'_, BrowserTab> {
-        Box::pin(async { Err(remote_browser_unavailable()) })
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::CreateTab {
+                    request: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
     }
 
-    fn close_browser_tab(&self, _request: MutationRequest<BrowserTabId>) -> BackendFuture<'_, ()> {
-        Box::pin(async { Err(remote_browser_unavailable()) })
+    fn close_browser_tab(&self, request: MutationRequest<BrowserTabId>) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::CloseTab {
+                    tab_id: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
     }
 
     fn select_browser_tab(
         &self,
-        _request: MutationRequest<BrowserTabSelection>,
+        request: MutationRequest<BrowserTabSelection>,
     ) -> BackendFuture<'_, ()> {
-        Box::pin(async { Err(remote_browser_unavailable()) })
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::SelectTab {
+                    request: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
     }
 
     fn subscribe_browser_frames(
         &self,
-        _tab_id: BrowserTabId,
-        _next_sequence: u64,
+        tab_id: BrowserTabId,
+        next_sequence: u64,
     ) -> BackendResult<Box<dyn BrowserFrameSubscription>> {
-        Ok(Box::new(UnavailableBrowserSubscription))
+        self.subscribe_browser_frames_with_quality(
+            tab_id,
+            next_sequence,
+            vibex_core::BrowserCaptureQuality::Standard,
+        )
+    }
+
+    fn subscribe_browser_frames_with_quality(
+        &self,
+        tab_id: BrowserTabId,
+        next_sequence: u64,
+        quality: vibex_core::BrowserCaptureQuality,
+    ) -> BackendResult<Box<dyn BrowserFrameSubscription>> {
+        let supported = self
+            .capabilities
+            .lock()
+            .map(|c| c.browser.supports(BackendOperation::BrowserFrameSubscribe))
+            .unwrap_or(false);
+        if !supported {
+            return Ok(Box::new(UnavailableBrowserSubscription));
+        }
+        Ok(Box::new(RemoteBrowserFrameSubscription {
+            backend: Arc::new(self.clone()),
+            tab_id,
+            quality,
+            next_sequence,
+            attachment_id: format!("browser-{}", vibex_core::RequestId::new().as_str()),
+            attached: false,
+            ended: false,
+        }))
     }
 
     fn set_browser_viewport(
         &self,
-        _request: MutationRequest<BrowserViewportRequest>,
+        request: MutationRequest<BrowserViewportRequest>,
     ) -> BackendFuture<'_, ()> {
-        Box::pin(async { Err(remote_browser_unavailable()) })
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::SetViewport {
+                    request: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
     }
 
     fn send_browser_input(
         &self,
-        _request: MutationRequest<BrowserInputRequest>,
+        request: MutationRequest<BrowserInputRequest>,
     ) -> BackendFuture<'_, ()> {
-        Box::pin(async { Err(remote_browser_unavailable()) })
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::SendInput {
+                    request: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
     }
 
     fn resolve_browser_dialog(
         &self,
-        _request: MutationRequest<BrowserDialogResolution>,
+        request: MutationRequest<BrowserDialogResolution>,
     ) -> BackendFuture<'_, ()> {
-        Box::pin(async { Err(remote_browser_unavailable()) })
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::ResolveDialog {
+                    request: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
     }
 
-    fn stop_browser_screencast(&self, _tab_id: BrowserTabId) -> BackendFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+    fn stop_browser_screencast(&self, tab_id: BrowserTabId) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::StopScreencast { tab_id },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn navigate_browser_tab(
+        &self,
+        request: MutationRequest<(BrowserTabId, String)>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (tab_id, url) = request.payload;
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::Navigate { tab_id, url },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn reload_browser_tab(
+        &self,
+        request: MutationRequest<(BrowserTabId, bool)>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (tab_id, ignore_cache) = request.payload;
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::Reload {
+                    tab_id,
+                    ignore_cache,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn go_back_browser_tab(&self, request: MutationRequest<BrowserTabId>) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::GoBack {
+                    tab_id: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn go_forward_browser_tab(
+        &self,
+        request: MutationRequest<BrowserTabId>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::GoForward {
+                    tab_id: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn browser_tab_favicon(
+        &self,
+        tab_id: BrowserTabId,
+    ) -> BackendFuture<'_, Option<vibex_core::BrowserFavicon>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::Favicon { tab_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn browser_selection_text(&self, tab_id: BrowserTabId) -> BackendFuture<'_, String> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::SelectionText { tab_id },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn browser_select_menu_at(
+        &self,
+        tab_id: BrowserTabId,
+        x: f64,
+        y: f64,
+    ) -> BackendFuture<'_, Option<vibex_core::BrowserSelectMenu>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::SelectMenuAt { tab_id, x, y },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn choose_browser_select_option(
+        &self,
+        request: MutationRequest<(BrowserTabId, u32, String)>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (tab_id, index, value) = request.payload;
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::ChooseSelectOption {
+                    tab_id,
+                    index,
+                    value,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn browser_element_source_at(
+        &self,
+        tab_id: BrowserTabId,
+        x: f64,
+        y: f64,
+    ) -> BackendFuture<'_, vibex_core::BrowserElementSource> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::ElementSourceAt { tab_id, x, y },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn highlight_browser_source(
+        &self,
+        request: MutationRequest<(BrowserTabId, String, u32)>,
+    ) -> BackendFuture<'_, vibex_core::SourceElementMatch> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (tab_id, path, line) = request.payload;
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::HighlightSource { tab_id, path, line },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn find_in_browser_page(
+        &self,
+        tab_id: BrowserTabId,
+        query: String,
+        forward: bool,
+    ) -> BackendFuture<'_, (u32, u32)> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::FindInPage {
+                    tab_id,
+                    query,
+                    forward,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn clear_find_in_browser_page(
+        &self,
+        request: MutationRequest<BrowserTabId>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::ClearFindInPage {
+                    tab_id: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn browser_cursor_at(&self, tab_id: BrowserTabId, x: f64, y: f64) -> BackendFuture<'_, String> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::CursorAt { tab_id, x, y },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn set_browser_downloads_enabled(
+        &self,
+        request: MutationRequest<bool>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::SetDownloadsEnabled {
+                    enabled: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn browser_profile_sources(&self) -> BackendFuture<'_, Vec<vibex_core::BrowserProfileSource>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::BrowserProfileSources,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn import_browser_login_state(
+        &self,
+        request: MutationRequest<vibex_core::BrowserLoginImportRequest>,
+    ) -> BackendFuture<'_, vibex_core::BrowserLoginImportReport> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::ImportBrowserLoginState {
+                    request: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn clear_browser_data(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::BrowserDataClearReport> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::ClearBrowserData,
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn active_browser_agent_control_sessions(&self) -> BackendFuture<'_, Vec<VibexSessionId>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc(
+                vibex_core::RemoteBrowserAction::ActiveAgentControlSessions,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn resume_browser_agent_operations(
+        &self,
+        request: MutationRequest<BrowserSessionId>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.browser_rpc_unit(
+                vibex_core::RemoteBrowserAction::ResumeAgentOperations {
+                    session_id: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
     }
 }
 
@@ -5108,21 +6059,723 @@ struct UnavailableBrowserSubscription;
 
 impl BrowserFrameSubscription for UnavailableBrowserSubscription {
     fn next(&mut self) -> BackendFuture<'_, Option<BrowserFrameBatch>> {
-        // Yielding `None` once is what lets the panel show the reason rather
-        // than spin waiting for a frame.
         Box::pin(async { Ok(None) })
     }
 }
 
-fn remote_browser_unavailable() -> BackendError {
-    BackendError::unsupported(
-        "remote_browser_unavailable",
-        "the remote browser transport is not implemented yet",
-    )
-    .with_recovery_hint(
-        "The live browser panel requires a local runtime. Agent browser tools run inside the \
-         paired runtime and are unaffected.",
-    )
+struct RemotePhoneFrameSubscription {
+    backend: Arc<WebRemoteBackend>,
+    device_id: String,
+    attachment_id: String,
+    attached: bool,
+    ended: bool,
+}
+
+impl Drop for RemotePhoneFrameSubscription {
+    fn drop(&mut self) {
+        if self.attached {
+            let transport = self.backend.transport.clone();
+            let attachment_id = self.attachment_id.clone();
+            #[cfg(not(target_family = "wasm"))]
+            crate::transport::spawn_background(async move {
+                let _ = transport.detach(attachment_id).await;
+            });
+        }
+    }
+}
+
+impl vibex_backend::PhoneFrameSubscription for RemotePhoneFrameSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::PhoneLiveFrame>> {
+        let backend = self.backend.clone();
+        Box::pin(async move {
+            if self.ended {
+                return Ok(None);
+            }
+            if !self.attached {
+                let accepted = backend
+                    .transport
+                    .attach(vibex_core::RemoteAttachRequestV2 {
+                        attachment_id: self.attachment_id.clone(),
+                        kind: vibex_core::RemoteAttachmentKind::Phone,
+                        resource_id: self.device_id.clone(),
+                        scope_id: None,
+                        generation: backend.transport.state().session_epoch.unwrap_or(0),
+                        after_sequence: 0,
+                    })
+                    .await?;
+                self.attached = true;
+                if accepted.snapshot_required {
+                    self.ended = true;
+                    return Ok(None);
+                }
+            }
+            let stream_id = self.device_id.clone();
+            loop {
+                match backend
+                    .transport
+                    .next_binary_event_for(Some(stream_id.clone()))
+                    .await?
+                {
+                    Some(RemoteTransportEvent::Binary(frame))
+                        if frame.header.kind
+                            == vibex_core::RemoteBinaryFrameKind::PhoneScreenFrame
+                            && frame.header.stream_id == stream_id =>
+                    {
+                        if frame.header.end_of_stream && frame.payload.is_empty() {
+                            self.ended = true;
+                            return Ok(None);
+                        }
+                        if frame.header.end_of_stream {
+                            self.ended = true;
+                        }
+                        return Ok(Some(vibex_core::PhoneLiveFrame {
+                            device_id: self.device_id.clone(),
+                            stream_id: frame.header.stream_id,
+                            sequence: frame.header.sequence,
+                            mime_type: "image/jpeg".to_string(),
+                            bytes: frame.payload,
+                            received_at_ms: vibex_core::unix_timestamp_ms(),
+                        }));
+                    }
+                    Some(RemoteTransportEvent::Closed) | None => {
+                        self.ended = true;
+                        return Ok(None);
+                    }
+                    Some(_) => {}
+                }
+            }
+        })
+    }
+}
+
+impl vibex_backend::PhoneBackend for WebRemoteBackend {
+    fn list_phone_devices(&self) -> BackendFuture<'_, Vec<vibex_core::PhoneDeviceInfo>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.phone_rpc(
+                vibex_core::RemotePhoneAction::ListDevices,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn set_phone_device_allowed(
+        &self,
+        request: MutationRequest<(String, bool)>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (device_id, allowed) = request.payload;
+            this.phone_rpc_unit(
+                vibex_core::RemotePhoneAction::SetDeviceAllowed { device_id, allowed },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn list_phone_active_leases(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::PhoneActiveLeaseSnapshot>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.phone_rpc(
+                vibex_core::RemotePhoneAction::ListActiveLeases,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn phone_device_status(
+        &self,
+        device_id: String,
+    ) -> BackendFuture<'_, vibex_core::PhoneStatusSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.phone_rpc(
+                vibex_core::RemotePhoneAction::DeviceStatus { device_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn phone_user_act(
+        &self,
+        request: MutationRequest<(String, vibex_core::PhoneActionKind, serde_json::Value)>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (device_id, action_kind, params) = request.payload;
+            this.phone_rpc_unit(
+                vibex_core::RemotePhoneAction::UserAct {
+                    device_id,
+                    action_kind,
+                    params,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn phone_handoff_device(
+        &self,
+        request: MutationRequest<(String, vibex_core::PhoneHandoffDirection, String)>,
+    ) -> BackendFuture<'_, vibex_core::PhoneHandoffResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (device_id, direction, reason) = request.payload;
+            this.phone_rpc(
+                vibex_core::RemotePhoneAction::HandoffDevice {
+                    device_id,
+                    direction,
+                    reason,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn phone_release_device(
+        &self,
+        request: MutationRequest<(String, bool)>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (device_id, close_display) = request.payload;
+            this.phone_rpc_unit(
+                vibex_core::RemotePhoneAction::ReleaseDevice {
+                    device_id,
+                    close_display,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn phone_stop_device_control(&self, request: MutationRequest<String>) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.phone_rpc_unit(
+                vibex_core::RemotePhoneAction::StopDeviceControl {
+                    device_id: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn phone_stream_start(
+        &self,
+        request: MutationRequest<(String, vibex_core::PhoneStreamStartRequest)>,
+    ) -> BackendFuture<'_, vibex_core::PhoneStreamResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (device_id, stream_req) = request.payload;
+            this.phone_rpc(
+                vibex_core::RemotePhoneAction::StreamStart {
+                    device_id,
+                    request: stream_req,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn phone_stream_stop(
+        &self,
+        request: MutationRequest<String>,
+    ) -> BackendFuture<'_, vibex_core::PhoneStreamResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.phone_rpc(
+                vibex_core::RemotePhoneAction::StreamStop {
+                    device_id: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn set_phone_relay_live_preview(
+        &self,
+        request: MutationRequest<bool>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.phone_rpc_unit(
+                vibex_core::RemotePhoneAction::SetRelayLivePreview {
+                    allowed: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn relay_server_allows_phone_live_preview(&self) -> BackendFuture<'_, bool> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.phone_rpc(
+                vibex_core::RemotePhoneAction::RelayServerAllowsLivePreview,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn subscribe_phone_frames(
+        &self,
+        device_id: String,
+    ) -> BackendResult<Box<dyn vibex_backend::PhoneFrameSubscription>> {
+        let supported = self
+            .capabilities
+            .lock()
+            .map(|c| c.phone.supports(BackendOperation::PhoneStream))
+            .unwrap_or(false);
+        if !supported {
+            return Err(BackendError::unsupported(
+                "phone_control_unavailable",
+                "Live phone frames are unavailable on this remote runtime",
+            ));
+        }
+        Ok(Box::new(RemotePhoneFrameSubscription {
+            backend: Arc::new(self.clone()),
+            device_id,
+            attachment_id: format!("phone-{}", vibex_core::RequestId::new().as_str()),
+            attached: false,
+            ended: false,
+        }))
+    }
+}
+
+struct RemoteComputerFrameSubscription {
+    backend: Arc<WebRemoteBackend>,
+    stream_id: String,
+    attachment_id: String,
+    attached: bool,
+    ended: bool,
+}
+
+impl Drop for RemoteComputerFrameSubscription {
+    fn drop(&mut self) {
+        if self.attached {
+            let transport = self.backend.transport.clone();
+            let attachment_id = self.attachment_id.clone();
+            #[cfg(not(target_family = "wasm"))]
+            crate::transport::spawn_background(async move {
+                let _ = transport.detach(attachment_id).await;
+            });
+        }
+    }
+}
+
+impl vibex_backend::ComputerFrameSubscription for RemoteComputerFrameSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::ComputerFrame>> {
+        let backend = self.backend.clone();
+        Box::pin(async move {
+            if self.ended {
+                return Ok(None);
+            }
+            if !self.attached {
+                let accepted = backend
+                    .transport
+                    .attach(vibex_core::RemoteAttachRequestV2 {
+                        attachment_id: self.attachment_id.clone(),
+                        kind: vibex_core::RemoteAttachmentKind::Computer,
+                        resource_id: self.stream_id.clone(),
+                        scope_id: None,
+                        generation: backend.transport.state().session_epoch.unwrap_or(0),
+                        after_sequence: 0,
+                    })
+                    .await?;
+                self.attached = true;
+                if accepted.snapshot_required {
+                    self.ended = true;
+                    return Ok(None);
+                }
+            }
+            let stream_id = self.stream_id.clone();
+            loop {
+                match backend
+                    .transport
+                    .next_binary_event_for(Some(stream_id.clone()))
+                    .await?
+                {
+                    Some(RemoteTransportEvent::Binary(frame))
+                        if frame.header.kind
+                            == vibex_core::RemoteBinaryFrameKind::ComputerFrame
+                            && frame.header.stream_id == stream_id =>
+                    {
+                        if frame.header.end_of_stream && frame.payload.is_empty() {
+                            self.ended = true;
+                            return Ok(None);
+                        }
+                        let decoded = vibex_core::decode_computer_frame_wire(&frame.payload)?;
+                        if frame.header.end_of_stream {
+                            self.ended = true;
+                        }
+                        return Ok(Some(decoded));
+                    }
+                    Some(RemoteTransportEvent::Closed) | None => {
+                        self.ended = true;
+                        return Ok(None);
+                    }
+                    Some(_) => {}
+                }
+            }
+        })
+    }
+}
+
+impl vibex_backend::ComputerBackend for WebRemoteBackend {
+    fn computer_availability(&self) -> BackendFuture<'_, vibex_core::ComputerAvailability> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::Availability,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn computer_driver_state(&self) -> BackendFuture<'_, vibex_core::ComputerDriverState> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::DriverState,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn detect_computer_driver(&self) -> BackendFuture<'_, vibex_core::ComputerDriverState> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::DetectDriver,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn check_computer_driver_update(&self) -> BackendFuture<'_, Option<String>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::CheckDriverUpdate,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn computer_driver_rollback_target(&self) -> BackendFuture<'_, Option<String>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::DriverRollbackTarget,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn install_computer_driver(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::ComputerDriverState> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::InstallDriver,
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn upgrade_computer_driver(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::ComputerDriverState> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::UpgradeDriver,
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn rollback_computer_driver(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::ComputerDriverState> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::RollbackDriver,
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn apply_computer_settings(
+        &self,
+        request: MutationRequest<vibex_core::ComputerRuntimeSettingsWire>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc_unit(
+                vibex_core::RemoteComputerAction::ApplySettings {
+                    settings: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn active_computer_session(&self) -> BackendFuture<'_, Option<vibex_core::ComputerSession>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::ActiveSession,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn computer_session_for_agent(
+        &self,
+        agent_session_id: VibexSessionId,
+    ) -> BackendFuture<'_, Option<vibex_core::ComputerSessionId>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::SessionForAgent { agent_session_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn latest_computer_agent_session(
+        &self,
+    ) -> BackendFuture<'_, Option<vibex_core::ComputerSessionId>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::LatestAgentSession,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn active_computer_agent_control_sessions(&self) -> BackendFuture<'_, Vec<VibexSessionId>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::ActiveAgentControlSessions,
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn computer_session_snapshot(
+        &self,
+        session_id: vibex_core::ComputerSessionId,
+    ) -> BackendFuture<'_, Option<vibex_core::ComputerSession>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::SessionSnapshot { session_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn computer_ledger(
+        &self,
+        session_id: vibex_core::ComputerSessionId,
+    ) -> BackendFuture<'_, Vec<vibex_core::ComputerActionRecord>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc(
+                vibex_core::RemoteComputerAction::Ledger { session_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn stop_computer(&self, request: MutationRequest<String>) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc_unit(
+                vibex_core::RemoteComputerAction::Stop {
+                    reason: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn pause_computer(
+        &self,
+        request: MutationRequest<(vibex_core::ComputerSessionId, String)>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (session_id, reason) = request.payload;
+            this.computer_rpc_unit(
+                vibex_core::RemoteComputerAction::Pause { session_id, reason },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn resume_computer(
+        &self,
+        request: MutationRequest<vibex_core::ComputerSessionId>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc_unit(
+                vibex_core::RemoteComputerAction::Resume {
+                    session_id: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn computer_heartbeat(&self) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc_unit(
+                vibex_core::RemoteComputerAction::Heartbeat,
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn computer_user_click(
+        &self,
+        request: MutationRequest<(f64, f64, String, u32)>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (x, y, button, click_count) = request.payload;
+            this.computer_rpc_unit(
+                vibex_core::RemoteComputerAction::UserClick {
+                    x,
+                    y,
+                    button,
+                    click_count,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn computer_user_scroll(
+        &self,
+        request: MutationRequest<(f64, f64, f64, f64)>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (x, y, delta_x, delta_y) = request.payload;
+            this.computer_rpc_unit(
+                vibex_core::RemoteComputerAction::UserScroll {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn computer_user_type_text(&self, request: MutationRequest<String>) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.computer_rpc_unit(
+                vibex_core::RemoteComputerAction::UserTypeText {
+                    text: request.payload,
+                },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn computer_user_press_key(
+        &self,
+        request: MutationRequest<(String, Vec<String>)>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (key, modifiers) = request.payload;
+            this.computer_rpc_unit(
+                vibex_core::RemoteComputerAction::UserPressKey { key, modifiers },
+                vibex_core::RemoteTimeoutClass::Interactive,
+            )
+            .await
+        })
+    }
+
+    fn subscribe_computer_frames(
+        &self,
+        session_id: Option<vibex_core::ComputerSessionId>,
+    ) -> BackendResult<Box<dyn vibex_backend::ComputerFrameSubscription>> {
+        let supported = self
+            .capabilities
+            .lock()
+            .map(|c| c.computer.supports(BackendOperation::ComputerStream))
+            .unwrap_or(false);
+        if !supported {
+            return Err(BackendError::unsupported(
+                "computer_use_unavailable",
+                "Live computer frames are unavailable on this remote runtime",
+            ));
+        }
+        let stream_id = session_id
+            .map(|id| id.as_str().to_string())
+            .unwrap_or_else(|| "active".to_string());
+        Ok(Box::new(RemoteComputerFrameSubscription {
+            backend: Arc::new(self.clone()),
+            stream_id,
+            attachment_id: format!("computer-{}", vibex_core::RequestId::new().as_str()),
+            attached: false,
+            ended: false,
+        }))
+    }
 }
 
 impl TerminalBackend for WebRemoteBackend {
@@ -5596,16 +7249,27 @@ impl ManagementBackend for WebRemoteBackend {
 
     fn agent_model_provider_profile_detail(
         &self,
-        _request: MutationRequest<vibex_core::AgentModelProviderProfileDetailRequest>,
+        request: MutationRequest<vibex_core::AgentModelProviderProfileDetailRequest>,
     ) -> BackendFuture<'_, ProviderProfile> {
-        // A profile's configuration is not part of the remote provider surface,
-        // so a paired client is refused rather than answered with a profile it
-        // would write back missing the fields it could not read.
+        let this = self.clone();
         Box::pin(async move {
-            Err(BackendError::failed(
-                "provider_profile_detail_unsupported",
-                "this runtime does not serve a provider profile's configuration",
-            ))
+            request.validate()?;
+            let payload = RemoteProviderRequest::GetAgentModelProviderProfileDetail(
+                vibex_core::RemoteAgentModelProviderProfileDetailRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentModelProviderProfileDetailResponse>(value)?.profile)
         })
     }
 
@@ -5885,22 +7549,66 @@ impl ManagementBackend for WebRemoteBackend {
 
     fn delete_model_provider_profile(
         &self,
-        _request: MutationRequest<vibex_core::ModelProviderProfileId>,
+        request: MutationRequest<vibex_core::ModelProviderProfileId>,
     ) -> BackendFuture<'_, ()> {
-        self.unsupported(
-            "model_provider_delete_remote_unsupported",
-            "this runtime does not accept Provider deletion over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::DeleteModelProviderProfile(
+                vibex_core::RemoteModelProviderProfileDeleteRequest {
+                    auth: this.auth(),
+                    profile_id: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let _ = decode::<vibex_core::RemoteModelProviderProfileDeleteResponse>(value)?;
+            Ok(())
+        })
     }
 
     fn model_gateway_inflight(&self) -> BackendFuture<'_, Vec<vibex_core::GatewayInflight>> {
-        // In-flight state is the authority's live memory; the remote protocol
-        // does not stream it yet. An empty list would read as "nothing is
-        // running", so this says what it is.
-        self.unsupported(
-            "model_gateway_inflight_remote_unsupported",
-            "this runtime does not serve live gateway state over the remote protocol yet",
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::ModelGatewayInflight(
+                vibex_core::RemoteModelGatewayInflightRequest { auth: self.auth() },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteModelGatewayInflightResponse>(value)
+                    .map(|response| response.inflight)
+            },
         )
+    }
+
+    fn helper_complete(
+        &self,
+        request: vibex_core::HelperCompletionRequest,
+    ) -> BackendFuture<'_, vibex_core::HelperCompletion> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::HelperComplete(vibex_core::RemoteHelperCompleteRequest {
+                    auth: this.auth(),
+                    request,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteHelperCompleteResponse>(value)?.completion)
+        })
     }
 
     fn clear_model_gateway_requests(&self) -> BackendFuture<'_, usize> {
@@ -6111,82 +7819,207 @@ impl ManagementBackend for WebRemoteBackend {
     }
 
     fn list_model_routes(&self) -> BackendFuture<'_, Vec<vibex_core::ModelRoute>> {
-        // The remote protocol carries Providers, not routes yet. Saying so is
-        // better than returning an empty list, which a client would read as
-        // "this runtime has no routes".
-        self.unsupported(
-            "model_routes_remote_unsupported",
-            "this runtime does not serve routes over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::ListModelRoutes(vibex_core::RemoteModelRouteListRequest {
+                    auth: this.auth(),
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteModelRouteListResponse>(value)?.routes)
+        })
     }
 
     fn list_all_agent_model_route_bindings(
         &self,
     ) -> BackendFuture<'_, Vec<vibex_core::AgentModelRouteBinding>> {
-        self.unsupported(
-            "model_routes_remote_unsupported",
-            "this runtime does not serve routes over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::ListAllAgentModelRouteBindings(
+                vibex_core::RemoteAgentModelRouteBindingListRequest { auth: this.auth() },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentModelRouteBindingListResponse>(value)?.bindings)
+        })
     }
 
     fn create_model_route(
         &self,
-        _request: MutationRequest<vibex_core::ModelRoute>,
+        request: MutationRequest<vibex_core::ModelRoute>,
     ) -> BackendFuture<'_, vibex_core::ModelRoute> {
-        self.unsupported(
-            "model_routes_remote_unsupported",
-            "this runtime does not serve routes over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::CreateModelRoute(
+                vibex_core::RemoteModelRouteCreateRequest {
+                    auth: this.auth(),
+                    route: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteModelRouteResponse>(value)?.route)
+        })
     }
 
     fn update_model_route(
         &self,
-        _request: MutationRequest<vibex_core::ModelRouteUpdateRequest>,
+        request: MutationRequest<vibex_core::ModelRouteUpdateRequest>,
     ) -> BackendFuture<'_, vibex_core::ModelRoute> {
-        self.unsupported(
-            "model_routes_remote_unsupported",
-            "this runtime does not serve routes over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::UpdateModelRoute(
+                vibex_core::RemoteModelRouteUpdateRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteModelRouteResponse>(value)?.route)
+        })
     }
 
     fn delete_model_route(
         &self,
-        _request: MutationRequest<vibex_core::ModelRouteDeleteRequest>,
+        request: MutationRequest<vibex_core::ModelRouteDeleteRequest>,
     ) -> BackendFuture<'_, bool> {
-        self.unsupported(
-            "model_routes_remote_unsupported",
-            "this runtime does not serve routes over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::DeleteModelRoute(
+                vibex_core::RemoteModelRouteDeleteRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteModelRouteDeleteResponse>(value)?.deleted)
+        })
     }
 
     fn bind_agent_model_route(
         &self,
-        _request: MutationRequest<vibex_core::AgentModelRouteBindRequest>,
+        request: MutationRequest<vibex_core::AgentModelRouteBindRequest>,
     ) -> BackendFuture<'_, vibex_core::AgentModelRouteBinding> {
-        self.unsupported(
-            "model_routes_remote_unsupported",
-            "this runtime does not serve routes over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::BindAgentModelRoute(
+                vibex_core::RemoteAgentModelRouteBindRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentModelRouteBindResponse>(value)?.binding)
+        })
     }
 
     fn unbind_agent_model_route(
         &self,
-        _request: MutationRequest<vibex_core::AgentModelRouteUnbindRequest>,
+        request: MutationRequest<vibex_core::AgentModelRouteUnbindRequest>,
     ) -> BackendFuture<'_, bool> {
-        self.unsupported(
-            "model_routes_remote_unsupported",
-            "this runtime does not serve routes over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::UnbindAgentModelRoute(
+                vibex_core::RemoteAgentModelRouteUnbindRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentModelRouteUnbindResponse>(value)?.removed)
+        })
     }
 
     fn set_agent_default_model_route(
         &self,
-        _request: MutationRequest<vibex_core::AgentModelRouteDefaultRequest>,
+        request: MutationRequest<vibex_core::AgentModelRouteDefaultRequest>,
     ) -> BackendFuture<'_, ()> {
-        self.unsupported(
-            "model_routes_remote_unsupported",
-            "this runtime does not serve routes over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::SetAgentDefaultModelRoute(
+                vibex_core::RemoteAgentModelRouteDefaultRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let _ = decode::<vibex_core::RemoteAgentModelRouteDefaultResponse>(value)?;
+            Ok(())
+        })
     }
 
     fn get_agent_model_source_default(
@@ -7002,17 +8835,41 @@ impl ManagementBackend for WebRemoteBackend {
     }
 
     fn model_catalog_status(&self) -> BackendFuture<'_, vibex_core::ModelCatalogStatus> {
-        self.unsupported(
-            "model_catalog_status_remote_unsupported",
-            "this runtime does not serve the models.dev catalogue status over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::ModelCatalogStatus(
+                vibex_core::RemoteModelCatalogStatusRequest { auth: this.auth() },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteModelCatalogStatusResponse>(value)?.status)
+        })
     }
 
     fn refresh_model_catalog(&self) -> BackendFuture<'_, vibex_core::ModelCatalogStatus> {
-        self.unsupported(
-            "model_catalog_refresh_remote_unsupported",
-            "this runtime does not refresh the models.dev catalogue over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::RefreshModelCatalog(
+                vibex_core::RemoteModelCatalogStatusRequest { auth: this.auth() },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteModelCatalogStatusResponse>(value)?.status)
+        })
     }
 
     fn test_model_provider_credential(
@@ -7042,22 +8899,52 @@ impl ManagementBackend for WebRemoteBackend {
 
     fn test_model_provider_proxy(
         &self,
-        _request: vibex_core::ModelProviderProxyTestRequest,
+        request: vibex_core::ModelProviderProxyTestRequest,
     ) -> BackendFuture<'_, vibex_core::ModelProviderTestResult> {
-        self.unsupported(
-            "model_provider_proxy_test_remote_unsupported",
-            "this runtime does not serve a per-Key proxy test over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::TestModelProviderProxy(
+                vibex_core::RemoteModelProviderProxyTestRequest {
+                    auth: this.auth(),
+                    request,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteModelProviderTestResponse>(value)?.result)
+        })
     }
 
     fn probe_model_provider_endpoints(
         &self,
-        _request: vibex_core::ModelProviderEndpointProbeRequest,
+        request: vibex_core::ModelProviderEndpointProbeRequest,
     ) -> BackendFuture<'_, vibex_core::ModelProviderEndpointProbeResponse> {
-        self.unsupported(
-            "model_provider_endpoint_probe_remote_unsupported",
-            "this runtime does not serve endpoint latency probes over the remote protocol yet",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::ProbeModelProviderEndpoints(
+                vibex_core::RemoteModelProviderEndpointProbeRequest {
+                    auth: this.auth(),
+                    request,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteModelProviderEndpointProbeResponse>(value)?.response)
+        })
     }
 
     fn fetch_model_provider_profile_models(
@@ -9060,10 +10947,911 @@ impl ManagementBackend for WebRemoteBackend {
     }
 
     fn relay_status(&self) -> BackendFuture<'_, RelayStatusSummary> {
-        self.unsupported(
-            "remote_relay_status_unavailable",
-            "Relay status belongs to the local desktop management runtime",
-        )
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::RelayStatus(vibex_core::RemoteRelayStatusRequest {
+                    auth: this.auth(),
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteRelayStatusResponse>(value)?.status)
+        })
+    }
+
+    fn list_im_channels(&self) -> BackendFuture<'_, Vec<vibex_core::ImChannelSummary>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::ListImChannels(vibex_core::RemoteImChannelListRequest {
+                    auth: this.auth(),
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteImChannelListResponse>(value)?.channels)
+        })
+    }
+
+    fn create_im_channel(
+        &self,
+        request: MutationRequest<vibex_core::ImChannelDraft>,
+    ) -> BackendFuture<'_, vibex_core::ImChannelSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteProviderRequest::CreateImChannel(vibex_core::RemoteImChannelCreateRequest {
+                    auth: this.auth(),
+                    draft: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteImChannelResponse>(value)?.channel)
+        })
+    }
+
+    fn set_im_channel_enabled(
+        &self,
+        request: MutationRequest<vibex_core::ImChannelEnabledRequest>,
+    ) -> BackendFuture<'_, vibex_core::ImChannelSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::SetImChannelEnabled(
+                vibex_core::RemoteImChannelEnabledRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteImChannelResponse>(value)?.channel)
+        })
+    }
+
+    fn set_im_channel_bot_token(
+        &self,
+        request: MutationRequest<vibex_core::ImChannelSecretUpdateRequest>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::SetImChannelBotToken(
+                vibex_core::RemoteImChannelBotTokenRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let _ = decode::<vibex_core::RemoteImChannelAckResponse>(value)?;
+            Ok(())
+        })
+    }
+
+    fn set_im_channel_app_secret(
+        &self,
+        request: MutationRequest<vibex_core::ImChannelAppSecretUpdateRequest>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::SetImChannelAppSecret(
+                vibex_core::RemoteImChannelAppSecretRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let _ = decode::<vibex_core::RemoteImChannelAckResponse>(value)?;
+            Ok(())
+        })
+    }
+
+    fn delete_im_channel(
+        &self,
+        request: MutationRequest<vibex_core::ImChannelId>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteProviderRequest::DeleteImChannel(vibex_core::RemoteImChannelIdRequest {
+                    auth: this.auth(),
+                    channel_id: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let _ = decode::<vibex_core::RemoteImChannelAckResponse>(value)?;
+            Ok(())
+        })
+    }
+
+    fn set_im_channel_default_session(
+        &self,
+        request: MutationRequest<vibex_core::ImChannelDefaultSessionUpdate>,
+    ) -> BackendFuture<'_, vibex_core::ImChannelSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::SetImChannelDefaultSession(
+                vibex_core::RemoteImChannelDefaultSessionRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteImChannelResponse>(value)?.channel)
+        })
+    }
+
+    fn set_im_channel_event_filter(
+        &self,
+        request: MutationRequest<vibex_core::ImChannelEventFilterUpdate>,
+    ) -> BackendFuture<'_, vibex_core::ImChannelSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::SetImChannelEventFilter(
+                vibex_core::RemoteImChannelEventFilterRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteImChannelResponse>(value)?.channel)
+        })
+    }
+
+    fn set_im_channel_locale(
+        &self,
+        request: MutationRequest<vibex_core::ImChannelLocaleUpdate>,
+    ) -> BackendFuture<'_, vibex_core::ImChannelSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::SetImChannelLocale(
+                vibex_core::RemoteImChannelLocaleRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteImChannelResponse>(value)?.channel)
+        })
+    }
+
+    fn test_im_channel(
+        &self,
+        channel_id: vibex_core::ImChannelId,
+    ) -> BackendFuture<'_, vibex_core::ImChannelTestReport> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::TestImChannel(vibex_core::RemoteImChannelIdRequest {
+                    auth: this.auth(),
+                    channel_id,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteImChannelTestResponse>(value)?.report)
+        })
+    }
+
+    fn create_im_pairing_code(
+        &self,
+        request: MutationRequest<vibex_core::ImPairingRequest>,
+    ) -> BackendFuture<'_, vibex_core::ImPairingCodeInfo> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::CreateImPairingCode(
+                vibex_core::RemoteImPairingCodeCreateRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteImPairingCodeResponse>(value)?.pairing)
+        })
+    }
+
+    fn list_im_principals(
+        &self,
+        channel_id: vibex_core::ImChannelId,
+    ) -> BackendFuture<'_, Vec<vibex_core::ImPrincipalSummary>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::ListImPrincipals(vibex_core::RemoteImChannelIdRequest {
+                    auth: this.auth(),
+                    channel_id,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteImPrincipalListResponse>(value)?.principals)
+        })
+    }
+
+    fn revoke_im_principal(
+        &self,
+        request: MutationRequest<vibex_core::ImPrincipalId>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::RevokeImPrincipal(
+                vibex_core::RemoteImPrincipalRevokeRequest {
+                    auth: this.auth(),
+                    principal_id: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let _ = decode::<vibex_core::RemoteImChannelAckResponse>(value)?;
+            Ok(())
+        })
+    }
+
+    fn list_im_bindings(
+        &self,
+        channel_id: vibex_core::ImChannelId,
+    ) -> BackendFuture<'_, Vec<vibex_core::ImBindingSummary>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::ListImBindings(vibex_core::RemoteImChannelIdRequest {
+                    auth: this.auth(),
+                    channel_id,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteImBindingListResponse>(value)?.bindings)
+        })
+    }
+
+    fn revoke_im_binding(
+        &self,
+        request: MutationRequest<vibex_core::ImBindingId>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteProviderRequest::RevokeImBinding(vibex_core::RemoteImBindingRevokeRequest {
+                    auth: this.auth(),
+                    binding_id: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let _ = decode::<vibex_core::RemoteImChannelAckResponse>(value)?;
+            Ok(())
+        })
+    }
+
+    fn list_compute_workers(
+        &self,
+        refresh_statuses: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::ComputeWorkerSummary>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::ListComputeWorkers(
+                vibex_core::RemoteComputeWorkersListRequest {
+                    auth: this.auth(),
+                    refresh_statuses,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteComputeWorkersListResponse>(value)?.workers)
+        })
+    }
+
+    fn list_compute_jobs(
+        &self,
+        limit: usize,
+    ) -> BackendFuture<'_, Vec<vibex_core::ComputeJobSummary>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::ListComputeJobs(vibex_core::RemoteComputeJobsListRequest {
+                    auth: this.auth(),
+                    limit,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteComputeJobsListResponse>(value)?.jobs)
+        })
+    }
+
+    fn set_compute_worker_enabled(
+        &self,
+        request: MutationRequest<vibex_backend::ComputeWorkerEnabledRequest>,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::SetComputeWorkerEnabled(
+                vibex_core::RemoteComputeWorkerSetEnabledRequest {
+                    auth: this.auth(),
+                    device_id: request.payload.device_id,
+                    enabled: request.payload.enabled,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let _ = decode::<vibex_core::RemoteImChannelAckResponse>(value)?;
+            Ok(())
+        })
+    }
+
+    fn cancel_compute_job(
+        &self,
+        request: MutationRequest<vibex_backend::ComputeJobCancelRequest>,
+    ) -> BackendFuture<'_, vibex_core::ComputeJobSummary> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::CancelComputeJob(
+                vibex_core::RemoteComputeJobCancelRequest {
+                    auth: this.auth(),
+                    job_id: request.payload.job_id,
+                    reason: request.payload.reason,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteComputeJobCancelResponse>(value)?.job)
+        })
+    }
+
+    fn create_compute_worker_pairing_code(
+        &self,
+        request: MutationRequest<Option<u32>>,
+    ) -> BackendFuture<'_, vibex_core::ComputeWorkerPairingCodeResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::CreateComputeWorkerPairingCode(
+                vibex_core::RemoteComputeWorkerPairingCodeRequest {
+                    auth: this.auth(),
+                    ttl_ms: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteComputeWorkerPairingCodeResponse>(value)?.result)
+        })
+    }
+
+    fn storage_usage(&self) -> BackendFuture<'_, vibex_core::StorageUsage> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::GetStorageUsage(vibex_core::RemoteStorageUsageRequest {
+                    auth: this.auth(),
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteStorageUsageResponse>(value)?.usage)
+        })
+    }
+
+    fn clear_storage(
+        &self,
+        request: MutationRequest<vibex_core::StorageCleanupKind>,
+    ) -> BackendFuture<'_, vibex_core::StorageCleanupReport> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteProviderRequest::ClearStorage(vibex_core::RemoteStorageClearRequest {
+                    auth: this.auth(),
+                    kind: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteStorageClearResponse>(value)?.report)
+        })
+    }
+
+    fn get_network_proxy(&self) -> BackendFuture<'_, vibex_core::RuntimeNetworkProxyConfig> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteProviderRequest::GetNetworkProxy(vibex_core::RemoteNetworkProxyGetRequest {
+                    auth: this.auth(),
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteNetworkProxyResponse>(value)?.config)
+        })
+    }
+
+    fn set_network_proxy(
+        &self,
+        request: MutationRequest<vibex_core::RuntimeNetworkProxyConfig>,
+    ) -> BackendFuture<'_, vibex_core::RuntimeNetworkProxyConfig> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteProviderRequest::SetNetworkProxy(vibex_core::RemoteNetworkProxySetRequest {
+                    auth: this.auth(),
+                    config: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteNetworkProxyResponse>(value)?.config)
+        })
+    }
+
+    fn test_network_proxy(
+        &self,
+        config: vibex_core::RuntimeNetworkProxyConfig,
+    ) -> BackendFuture<'_, vibex_core::RuntimeNetworkProxyTestResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::TestNetworkProxy(
+                vibex_core::RemoteNetworkProxyTestRequest {
+                    auth: this.auth(),
+                    config,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteNetworkProxyTestResponse>(value)?.result)
+        })
+    }
+
+    fn agent_update_snapshot(&self) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::GetAgentUpdateSnapshot(
+                vibex_core::RemoteAgentUpdateSnapshotRequest { auth: this.auth() },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentUpdateSnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn agent_update_settings(&self) -> BackendFuture<'_, vibex_core::AgentUpdateSettings> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::GetAgentUpdateSettings(
+                vibex_core::RemoteAgentUpdateSettingsGetRequest { auth: this.auth() },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentUpdateSettingsResponse>(value)?.settings)
+        })
+    }
+
+    fn set_agent_update_settings(
+        &self,
+        request: MutationRequest<vibex_core::AgentUpdateSettings>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSettings> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::SetAgentUpdateSettings(
+                vibex_core::RemoteAgentUpdateSettingsSetRequest {
+                    auth: this.auth(),
+                    settings: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentUpdateSettingsResponse>(value)?.settings)
+        })
+    }
+
+    fn check_all_agent_updates(
+        &self,
+        reason: vibex_core::AgentUpdateCheckReason,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteProviderRequest::CheckAllAgentUpdates(
+                vibex_core::RemoteAgentUpdateCheckAllRequest {
+                    auth: this.auth(),
+                    reason,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentUpdateSnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn update_all_agents(
+        &self,
+        request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteProviderRequest::UpdateAllAgents(vibex_core::RemoteAgentUpdateAllRequest {
+                    auth: this.auth(),
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentUpdateSnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn update_agent(
+        &self,
+        request: MutationRequest<vibex_core::AgentId>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteProviderRequest::UpdateAgent(vibex_core::RemoteAgentUpdateOneRequest {
+                    auth: this.auth(),
+                    agent_id: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentUpdateSnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn rollback_agent(
+        &self,
+        request: MutationRequest<vibex_core::AgentId>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteProviderRequest::RollbackAgent(vibex_core::RemoteAgentRollbackOneRequest {
+                    auth: this.auth(),
+                    agent_id: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentUpdateSnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn skip_agent_version(
+        &self,
+        request: MutationRequest<(vibex_core::AgentId, String)>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let (agent_id, version) = request.payload;
+            let payload = RemoteProviderRequest::SkipAgentVersion(
+                vibex_core::RemoteAgentSkipVersionRequest {
+                    auth: this.auth(),
+                    agent_id,
+                    version,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentUpdateSnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn cancel_pending_agent_update(
+        &self,
+        request: MutationRequest<vibex_core::AgentId>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::CancelPendingAgentUpdate(
+                vibex_core::RemoteAgentCancelPendingUpdateRequest {
+                    auth: this.auth(),
+                    agent_id: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentUpdateSnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn dismiss_completed_agent_updates(
+        &self,
+        request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteProviderRequest::DismissCompletedAgentUpdates(
+                vibex_core::RemoteAgentDismissCompletedUpdatesRequest { auth: this.auth() },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::ProviderSettings,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentUpdateSnapshotResponse>(value)?.snapshot)
+        })
     }
 }
 
@@ -9498,6 +12286,232 @@ impl DeviceBackend for WebRemoteBackend {
             Ok(decode::<vibex_core::RemoteDeviceAuditListResponse>(value)?.records)
         })
     }
+
+    fn list_devices_with_presence(
+        &self,
+    ) -> BackendFuture<'_, (Vec<RemoteDeviceDetail>, Vec<vibex_core::DeviceId>)> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteDeviceRequest::ListDevices(RemoteDeviceListRequest { auth: this.auth() });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::DeviceManagement,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let decoded: RemoteDeviceListResponse = decode(value)?;
+            Ok((decoded.devices, decoded.connected_device_ids))
+        })
+    }
+
+    fn remote_connectivity_snapshot(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteDeviceRequest::GetRemoteConnectivitySnapshot(
+                vibex_core::RemoteDeviceConnectivitySnapshotRequest { auth: this.auth() },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::DeviceManagement,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteDeviceConnectivitySnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn enable_remote_connectivity_method(
+        &self,
+        request: MutationRequest<vibex_core::RemoteConnectivityEnableRequest>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteDeviceRequest::EnableRemoteConnectivityMethod(
+                vibex_core::RemoteDeviceEnableConnectivityMethodRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::DeviceManagement,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteDeviceConnectivitySnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn disable_remote_connectivity_method(
+        &self,
+        request: MutationRequest<vibex_core::RemoteConnectivityMethod>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteDeviceRequest::DisableRemoteConnectivityMethod(
+                vibex_core::RemoteDeviceDisableConnectivityMethodRequest {
+                    auth: this.auth(),
+                    method: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::DeviceManagement,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteDeviceConnectivitySnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn repair_remote_connectivity_method(
+        &self,
+        request: MutationRequest<vibex_core::RemoteConnectivityMethod>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteDeviceRequest::RepairRemoteConnectivityMethod(
+                vibex_core::RemoteDeviceRepairConnectivityMethodRequest {
+                    auth: this.auth(),
+                    method: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::DeviceManagement,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteDeviceConnectivitySnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn disable_all_remote_connectivity(
+        &self,
+        request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteDeviceRequest::DisableAllRemoteConnectivity(
+                vibex_core::RemoteDeviceDisableAllConnectivityRequest { auth: this.auth() },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::DeviceManagement,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteDeviceConnectivitySnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn set_local_clients_enabled(
+        &self,
+        request: MutationRequest<bool>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteDeviceRequest::SetLocalClientsEnabled(
+                vibex_core::RemoteDeviceSetLocalClientsEnabledRequest {
+                    auth: this.auth(),
+                    enabled: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::DeviceManagement,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteDeviceConnectivitySnapshotResponse>(value)?.snapshot)
+        })
+    }
+
+    fn probe_relay_info(
+        &self,
+        origin: String,
+    ) -> BackendFuture<'_, vibex_core::RelayPublicationInfo> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteDeviceRequest::ProbeRelayInfo(
+                vibex_core::RemoteDeviceProbeRelayInfoRequest {
+                    auth: this.auth(),
+                    origin,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::DeviceManagement,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteDeviceProbeRelayInfoResponse>(value)?.info)
+        })
+    }
+
+    fn record_claimed_pairing_entry(
+        &self,
+        request: MutationRequest<vibex_core::RemoteConnectivityClaimedEntryRequest>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteDeviceRequest::RecordClaimedPairingEntry(
+                vibex_core::RemoteDeviceRecordClaimedPairingEntryRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::DeviceManagement,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteDeviceConnectivitySnapshotResponse>(value)?.snapshot)
+        })
+    }
 }
 
 fn decode<T: DeserializeOwned>(value: serde_json::Value) -> BackendResult<T> {
@@ -9596,14 +12610,26 @@ fn remote_capabilities_for_grant(
     let has_agent_account_auth = features.contains("agent_account_auth");
     let has_timeline_display_settings = features.contains("agent_timeline_display_settings");
     let has_composer_draft = features.contains("agent_composer_draft");
+    let has_agent_tools = features.contains("agent_tools");
+    let has_local_history = features.contains("local_history");
     let has_workbench = features.is_empty() || features.contains("workspace_file");
+    let has_file_write_bytes = features.contains("file_write_bytes");
     let has_git = features.is_empty() || features.contains("git");
+    let has_git_patch_branch = features.contains("git_patch_branch");
     let has_stash = features.contains("git_stash");
     let has_worktree_read = features.contains("git_worktree_read");
     let has_worktree_lifecycle = features.contains("git_worktree_lifecycle");
     let has_terminal = features.is_empty() || features.contains("terminal");
     let has_provider = features.is_empty() || features.contains("provider_settings");
     let has_provider_management = has_provider && features.contains("provider_management");
+    let has_management_snapshot = features.contains("management_snapshot");
+    let has_helper_ai = features.contains("helper_ai");
+    let has_im_channels = features.contains("im_channels");
+    let has_compute_workers = features.contains("compute_workers");
+    let has_model_routes = features.contains("model_routes");
+    let has_storage = features.contains("storage");
+    let has_network_proxy = features.contains("network_proxy");
+    let has_agent_updates = features.contains("agent_updates");
     let has_scheduled_tasks = features.contains("scheduled_tasks");
     let has_automation = features.contains("automation");
     let has_device = features.contains("device_management");
@@ -9615,10 +12641,17 @@ fn remote_capabilities_for_grant(
     // whose publication list has to be readable, or the client cannot say why
     // there is nothing to pair with.
     let has_pairing_publications = features.contains("device_pairing_publications");
+    let has_device_connectivity = features.contains("device_connectivity");
     // The trust store's newer verbs: a peer that predates them answers the RPC
     // with a protocol error, so the client asks before it offers the key.
     let has_restore_device = features.contains("device_restore");
     let has_delete_device = features.contains("device_delete");
+    let has_browser = features.contains("browser");
+    let has_browser_frames = has_browser && features.contains("browser_frames");
+    let has_phone_control = features.contains("phone_control");
+    let has_phone_frames = has_phone_control && features.contains("phone_frames");
+    let has_computer_use = features.contains("computer_use");
+    let has_computer_frames = has_computer_use && features.contains("computer_frames");
     let permits = |action: RemoteActionClass| {
         if assume_permitted {
             return true;
@@ -9635,9 +12668,62 @@ fn remote_capabilities_for_grant(
     BackendCapabilitySnapshot {
         schema_version: BACKEND_CAPABILITY_SCHEMA_VERSION.to_string(),
         revision: 1,
-        // Remote browser frames are a later phase, so the domain is reported
-        // unsupported and the panel degrades with an explicit message.
-        browser: DomainCapabilities::unavailable(),
+        browser: if has_browser {
+            available_filtered([
+                (BrowserAvailability, permits(RemoteActionClass::ReadProject)),
+                (BrowserSessionList, permits(RemoteActionClass::ReadProject)),
+                (
+                    BrowserSessionOpen,
+                    permits(RemoteActionClass::MutateTerminal),
+                ),
+                (
+                    BrowserSessionSnapshot,
+                    permits(RemoteActionClass::ReadProject),
+                ),
+                (BrowserTabCreate, permits(RemoteActionClass::MutateTerminal)),
+                (BrowserTabClose, permits(RemoteActionClass::MutateTerminal)),
+                (BrowserTabSelect, permits(RemoteActionClass::MutateTerminal)),
+                (
+                    BrowserFrameSubscribe,
+                    has_browser_frames && permits(RemoteActionClass::ReadProject),
+                ),
+                (BrowserInput, permits(RemoteActionClass::MutateTerminal)),
+                (BrowserViewport, permits(RemoteActionClass::MutateTerminal)),
+                (
+                    BrowserDialogResolve,
+                    permits(RemoteActionClass::MutateTerminal),
+                ),
+            ])
+        } else {
+            unavailable()
+        },
+        phone: if has_phone_control {
+            available_filtered([
+                (PhoneRead, permits(RemoteActionClass::ReadDeviceManagement)),
+                (
+                    PhoneControl,
+                    permits(RemoteActionClass::MutateDeviceManagement),
+                ),
+                (
+                    PhoneStream,
+                    has_phone_frames && permits(RemoteActionClass::ReadDeviceManagement),
+                ),
+            ])
+        } else {
+            unavailable()
+        },
+        computer: if has_computer_use {
+            available_filtered([
+                (ComputerRead, permits(RemoteActionClass::ReadProject)),
+                (ComputerControl, permits(RemoteActionClass::MutateTerminal)),
+                (
+                    ComputerStream,
+                    has_computer_frames && permits(RemoteActionClass::ReadProject),
+                ),
+            ])
+        } else {
+            unavailable()
+        },
         agent: if has_agent {
             available_filtered([
                 (
@@ -9740,6 +12826,14 @@ fn remote_capabilities_for_grant(
                     AgentSidebarOrganizationMutate,
                     permits(RemoteActionClass::MutateAgentSession),
                 ),
+                (
+                    AgentToolPreferences,
+                    has_agent_tools && permits(RemoteActionClass::MutateAgentSession),
+                ),
+                (
+                    AgentLocalHistory,
+                    has_local_history && permits(RemoteActionClass::MutateAgentSession),
+                ),
             ])
         } else {
             unavailable()
@@ -9787,6 +12881,10 @@ fn remote_capabilities_for_grant(
                 (
                     BackendOperation::FileWrite,
                     permits(RemoteActionClass::MutateFile),
+                ),
+                (
+                    BackendOperation::FileWriteBytes,
+                    has_file_write_bytes && permits(RemoteActionClass::MutateFile),
                 ),
                 (
                     BackendOperation::FileCreateDirectory,
@@ -9841,6 +12939,14 @@ fn remote_capabilities_for_grant(
                 (
                     BackendOperation::GitBranchList,
                     permits(RemoteActionClass::ReadProject),
+                ),
+                (
+                    BackendOperation::GitBranchMutate,
+                    has_git_patch_branch && permits(RemoteActionClass::MutateGit),
+                ),
+                (
+                    BackendOperation::GitApplyPatch,
+                    has_git_patch_branch && permits(RemoteActionClass::MutateGit),
                 ),
                 (
                     BackendOperation::GitRevert,
@@ -10022,6 +13128,38 @@ fn remote_capabilities_for_grant(
                     BackendOperation::ManagementHealth,
                     permits(RemoteActionClass::ReadProviderSettings),
                 ),
+                (
+                    BackendOperation::ManagementRelay,
+                    has_management_snapshot && permits(RemoteActionClass::ReadProviderSettings),
+                ),
+                (
+                    BackendOperation::ManagementHelperAi,
+                    has_helper_ai && permits(RemoteActionClass::MutateProviderSettings),
+                ),
+                (
+                    BackendOperation::ManagementImChannels,
+                    has_im_channels && permits(RemoteActionClass::ReadProviderSettings),
+                ),
+                (
+                    BackendOperation::ManagementComputeWorkers,
+                    has_compute_workers && permits(RemoteActionClass::ReadDeviceManagement),
+                ),
+                (
+                    BackendOperation::ManagementModelRoutes,
+                    has_model_routes && permits(RemoteActionClass::ReadProviderSettings),
+                ),
+                (
+                    BackendOperation::ManagementStorage,
+                    has_storage && permits(RemoteActionClass::ReadProviderSettings),
+                ),
+                (
+                    BackendOperation::ManagementNetworkProxy,
+                    has_network_proxy && permits(RemoteActionClass::MutateProviderSettings),
+                ),
+                (
+                    BackendOperation::ManagementAgentUpdates,
+                    has_agent_updates && permits(RemoteActionClass::ReadProviderSettings),
+                ),
             ])
         } else {
             unavailable()
@@ -10048,6 +13186,10 @@ fn remote_capabilities_for_grant(
                 (
                     BackendOperation::DevicePairingPublications,
                     has_pairing_publications && permits(RemoteActionClass::ReadDeviceManagement),
+                ),
+                (
+                    BackendOperation::DeviceConnectivity,
+                    has_device_connectivity && permits(RemoteActionClass::ReadDeviceManagement),
                 ),
                 (
                     BackendOperation::DeviceRevoke,
@@ -10230,6 +13372,13 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         Ok(Box::new(RemoteBotLiveEventSubscription {
             transport: Arc::clone(&self.transport),
         }))
+    }
+
+    fn steer_bot_message(
+        &self,
+        request: MutationRequest<vibex_core::SteerAgentMessageRequest>,
+    ) -> BackendFuture<'_, vibex_core::SteerAgentMessageResult> {
+        <Self as vibex_backend::AgentBackend>::steer_message(self, request)
     }
 
     fn list_bots(&self, include_archived: bool) -> BackendFuture<'_, Vec<vibex_core::BotRecord>> {
@@ -11099,6 +14248,67 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
 
     fn clear_bot_live_demo(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
         self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotClearDemo)
+    }
+
+    fn list_bot_workspace_files(
+        &self,
+        bot_id: vibex_core::BotId,
+        relative_dir: Option<String>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotWorkspaceFileEntry>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBotWorkspaceFiles {
+            bot_id,
+            relative_dir,
+        })
+    }
+
+    fn read_bot_workspace_file(
+        &self,
+        bot_id: vibex_core::BotId,
+        relative_path: String,
+        max_bytes: Option<usize>,
+    ) -> BackendFuture<'_, String> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ReadBotWorkspaceFile {
+            bot_id,
+            relative_path,
+            max_bytes,
+        })
+    }
+
+    fn read_bot_doc(
+        &self,
+        bot_id: vibex_core::BotId,
+        doc: vibex_core::BotDocKind,
+    ) -> BackendFuture<'_, vibex_core::BotDocReadResponse> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ReadBotDoc {
+            bot_id,
+            target: doc,
+        })
+    }
+
+    fn write_bot_doc(
+        &self,
+        bot_id: vibex_core::BotId,
+        doc: vibex_core::BotDocKind,
+        content: String,
+    ) -> BackendFuture<'_, vibex_core::BotDocWriteResponse> {
+        self.bot_rpc(vibex_core::RemoteBotAction::WriteBotDoc {
+            bot_id,
+            target: doc,
+            content,
+        })
+    }
+
+    fn run_bot_routine_now(
+        &self,
+        bot_id: vibex_core::BotId,
+        task_id: vibex_core::ScheduledTaskId,
+    ) -> BackendFuture<'_, ()> {
+        let fut =
+            self.bot_rpc::<bool>(vibex_core::RemoteBotAction::RunBotRoutineNow { bot_id, task_id });
+        Box::pin(async move {
+            let _ = fut.await?;
+            Ok(())
+        })
     }
 }
 
@@ -12035,6 +15245,66 @@ impl vibex_backend::PluginBackend for WebRemoteBackend {
         request: vibex_core::PluginUiBundleRequest,
     ) -> BackendFuture<'_, vibex_core::PluginUiBundleBytes> {
         self.plugin_rpc(vibex_core::RemotePluginAction::FetchUiBundle { request })
+    }
+
+    fn scaffold_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginScaffoldRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginScaffoldResult> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::ScaffoldPlugin {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn install_plugin_archive_bytes(
+        &self,
+        request: MutationRequest<vibex_core::PluginInstallArchiveBytesRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::InstallArchiveBytes {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn list_enabled_plugin_themes(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::PluginEnabledThemePayload>> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::ListEnabledThemes)
+    }
+
+    fn get_plugin_oauth_status(
+        &self,
+        plugin_id: vibex_core::PluginId,
+    ) -> BackendFuture<'_, vibex_core::PluginOAuthStatus> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::GetOAuthStatus { plugin_id })
+    }
+
+    fn prepare_plugin_oauth_connect(
+        &self,
+        plugin_id: vibex_core::PluginId,
+    ) -> BackendFuture<'_, vibex_core::PluginOAuthConnectParams> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::PrepareOAuthConnect { plugin_id })
+    }
+
+    fn exchange_plugin_oauth_code(
+        &self,
+        request: MutationRequest<vibex_core::PluginOAuthCodeExchangeRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginOAuthStatus> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::ExchangeOAuthCode {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn clear_plugin_oauth_tokens(
+        &self,
+        request: MutationRequest<vibex_core::PluginId>,
+    ) -> BackendFuture<'_, ()> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::ClearOAuthTokens {
+            plugin_id: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
     }
 }
 

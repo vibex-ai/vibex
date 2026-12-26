@@ -168,6 +168,8 @@ impl NativeBackend {
         .with_bot(self.clone())
         .with_forge(self.clone())
         .with_plugin(self.clone())
+        .with_phone(self.clone())
+        .with_computer(self.clone())
     }
 }
 
@@ -577,11 +579,67 @@ impl AgentBackend for NativeBackend {
         })
     }
 
+    fn set_timeline_display_settings(
+        &self,
+        request: MutationRequest<vibex_core::AgentTimelineDisplaySettings>,
+    ) -> BackendFuture<'_, vibex_core::AgentTimelineDisplaySettings> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime.set_timeline_display_settings(request.payload);
+            Ok(runtime.timeline_display_settings())
+        })
+    }
+
     fn get_composer_draft(&self, session_id: VibexSessionId) -> BackendFuture<'_, Option<String>> {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
             Ok(runtime.session_composer_draft(session_id.as_str()))
+        })
+    }
+
+    fn set_composer_draft(
+        &self,
+        session_id: VibexSessionId,
+        draft: Option<String>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.set_session_composer_draft(session_id.as_str(), draft);
+            Ok(())
+        })
+    }
+
+    fn scan_local_history(&self) -> BackendFuture<'_, vibex_core::LocalHistoryScanResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent()
+                .manager()
+                .scan_local_history()
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn import_local_history(
+        &self,
+        request: MutationRequest<Vec<vibex_core::LocalHistorySelection>>,
+    ) -> BackendFuture<'_, vibex_core::LocalHistoryImportResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent()
+                .manager()
+                .import_local_history(request.payload)
+                .await
+                .map_err(Into::into)
         })
     }
 
@@ -2164,6 +2222,21 @@ impl FileBackend for NativeBackend {
         })
     }
 
+    fn write_file_bytes(
+        &self,
+        request: MutationRequest<vibex_core::FileWriteBytesRequest>,
+    ) -> BackendFuture<'_, vibex_core::FileWriteBytesResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .files()
+                .write_bytes(&request.payload)
+                .map_err(Into::into)
+        })
+    }
+
     fn create_directory(
         &self,
         request: MutationRequest<FileMutationRequest>,
@@ -3006,6 +3079,7 @@ impl TerminalBackend for NativeBackend {
 pub struct NativeBrowserSubscription {
     runtime: Arc<DesktopRuntime>,
     tab_id: BrowserTabId,
+    quality: BrowserCaptureQuality,
     next_sequence: u64,
     /// Held only while frames are being taken. The frame pump is cancelled by
     /// dropping it, which is the same idiom the terminal subscription uses.
@@ -3025,13 +3099,8 @@ impl BrowserFrameSubscription for NativeBrowserSubscription {
         Box::pin(async move {
             if self.subscription.is_none() {
                 let service = self.runtime.browser().service().clone();
-                // The backend's frame subscription has no quality channel yet;
-                // the desktop's local panel does not come through here.
-                self.subscription = Some(
-                    service
-                        .subscribe_frames(&self.tab_id, BrowserCaptureQuality::Standard)
-                        .await?,
-                );
+                self.subscription =
+                    Some(service.subscribe_frames(&self.tab_id, self.quality).await?);
             }
             let Some(subscription) = self.subscription.as_mut() else {
                 return Ok(None);
@@ -3203,9 +3272,23 @@ impl BrowserBackend for NativeBackend {
         tab_id: BrowserTabId,
         next_sequence: u64,
     ) -> BackendResult<Box<dyn BrowserFrameSubscription>> {
+        self.subscribe_browser_frames_with_quality(
+            tab_id,
+            next_sequence,
+            BrowserCaptureQuality::Standard,
+        )
+    }
+
+    fn subscribe_browser_frames_with_quality(
+        &self,
+        tab_id: BrowserTabId,
+        next_sequence: u64,
+        quality: BrowserCaptureQuality,
+    ) -> BackendResult<Box<dyn BrowserFrameSubscription>> {
         Ok(Box::new(NativeBrowserSubscription {
             runtime: self.runtime.clone(),
             tab_id,
+            quality,
             next_sequence,
             subscription: None,
             dropped_frames: 0,
@@ -3280,6 +3363,894 @@ impl BrowserBackend for NativeBackend {
             runtime.browser().service().stop_screencast(&tab_id).await;
             Ok(())
         })
+    }
+
+    fn navigate_browser_tab(
+        &self,
+        request: MutationRequest<(BrowserTabId, String)>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (tab_id, url) = request.payload;
+            runtime
+                .browser()
+                .service()
+                .navigate(&tab_id, &url)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn reload_browser_tab(
+        &self,
+        request: MutationRequest<(BrowserTabId, bool)>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (tab_id, ignore_cache) = request.payload;
+            runtime
+                .browser()
+                .service()
+                .reload(&tab_id, ignore_cache)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn go_back_browser_tab(&self, request: MutationRequest<BrowserTabId>) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .go_back(&request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn go_forward_browser_tab(
+        &self,
+        request: MutationRequest<BrowserTabId>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .go_forward(&request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn browser_tab_favicon(
+        &self,
+        tab_id: BrowserTabId,
+    ) -> BackendFuture<'_, Option<vibex_core::BrowserFavicon>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .favicon(&tab_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn browser_selection_text(&self, tab_id: BrowserTabId) -> BackendFuture<'_, String> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .selection_text(&tab_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn browser_select_menu_at(
+        &self,
+        tab_id: BrowserTabId,
+        x: f64,
+        y: f64,
+    ) -> BackendFuture<'_, Option<vibex_core::BrowserSelectMenu>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .select_menu_at(&tab_id, x, y)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn choose_browser_select_option(
+        &self,
+        request: MutationRequest<(BrowserTabId, u32, String)>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (tab_id, index, value) = request.payload;
+            runtime
+                .browser()
+                .service()
+                .choose_select_option(&tab_id, index, &value)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn browser_element_source_at(
+        &self,
+        tab_id: BrowserTabId,
+        x: f64,
+        y: f64,
+    ) -> BackendFuture<'_, vibex_core::BrowserElementSource> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .element_source_at(&tab_id, x, y)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn highlight_browser_source(
+        &self,
+        request: MutationRequest<(BrowserTabId, String, u32)>,
+    ) -> BackendFuture<'_, vibex_core::SourceElementMatch> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (tab_id, path, line) = request.payload;
+            runtime
+                .browser()
+                .service()
+                .highlight_source(&tab_id, &path, line)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn find_in_browser_page(
+        &self,
+        tab_id: BrowserTabId,
+        query: String,
+        forward: bool,
+    ) -> BackendFuture<'_, (u32, u32)> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .find_in_page(&tab_id, &query, forward)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn clear_find_in_browser_page(
+        &self,
+        request: MutationRequest<BrowserTabId>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .clear_find_in_page(&request.payload)
+                .await;
+            Ok(())
+        })
+    }
+
+    fn browser_cursor_at(&self, tab_id: BrowserTabId, x: f64, y: f64) -> BackendFuture<'_, String> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .cursor_at(&tab_id, x, y)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_browser_downloads_enabled(
+        &self,
+        request: MutationRequest<bool>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .set_downloads_enabled(request.payload)
+                .await;
+            Ok(())
+        })
+    }
+
+    fn browser_profile_sources(&self) -> BackendFuture<'_, Vec<vibex_core::BrowserProfileSource>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .browser_profile_sources()
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn import_browser_login_state(
+        &self,
+        request: MutationRequest<vibex_core::BrowserLoginImportRequest>,
+    ) -> BackendFuture<'_, vibex_core::BrowserLoginImportReport> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .import_browser_login_state(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn clear_browser_data(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::BrowserDataClearReport> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .clear_browser_data()
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn active_browser_agent_control_sessions(&self) -> BackendFuture<'_, Vec<VibexSessionId>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .browser()
+                .service()
+                .active_agent_control_sessions()
+                .await)
+        })
+    }
+
+    fn resume_browser_agent_operations(
+        &self,
+        request: MutationRequest<BrowserSessionId>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .browser()
+                .service()
+                .resume_agent_operations(&request.payload)
+                .await;
+            Ok(())
+        })
+    }
+}
+
+struct NativePhoneFrameSubscription {
+    device_id: String,
+    receiver: tokio::sync::broadcast::Receiver<vibex_desktop_runtime::InboundPhoneFrame>,
+}
+
+impl crate::PhoneFrameSubscription for NativePhoneFrameSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::PhoneLiveFrame>> {
+        Box::pin(async move {
+            loop {
+                match self.receiver.recv().await {
+                    Ok(frame) if frame.device_id.as_str() == self.device_id => {
+                        return Ok(Some(vibex_core::PhoneLiveFrame {
+                            device_id: self.device_id.clone(),
+                            stream_id: frame.stream_id,
+                            sequence: frame.sequence,
+                            mime_type: "image/jpeg".to_string(),
+                            bytes: frame.jpeg,
+                            received_at_ms: frame.received_at_ms,
+                        }));
+                    }
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(None),
+                }
+            }
+        })
+    }
+}
+
+impl crate::PhoneBackend for NativeBackend {
+    fn list_phone_devices(&self) -> BackendFuture<'_, Vec<vibex_core::PhoneDeviceInfo>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.phone().device_summaries())
+        })
+    }
+
+    fn set_phone_device_allowed(
+        &self,
+        request: MutationRequest<(String, bool)>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (device_id, allowed) = request.payload;
+            runtime
+                .phone()
+                .set_device_allowed(&device_id, allowed)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_phone_active_leases(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::PhoneActiveLeaseSnapshot>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.phone().active_leases())
+        })
+    }
+
+    fn phone_device_status(
+        &self,
+        device_id: String,
+    ) -> BackendFuture<'_, vibex_core::PhoneStatusSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .phone()
+                .device_status(&device_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn phone_user_act(
+        &self,
+        request: MutationRequest<(String, vibex_core::PhoneActionKind, serde_json::Value)>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (device_id, action_kind, params) = request.payload;
+            let _ = runtime
+                .phone()
+                .user_act(&device_id, action_kind, params)
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn phone_handoff_device(
+        &self,
+        request: MutationRequest<(String, vibex_core::PhoneHandoffDirection, String)>,
+    ) -> BackendFuture<'_, vibex_core::PhoneHandoffResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (device_id, direction, reason) = request.payload;
+            runtime
+                .phone()
+                .handoff_device(&device_id, direction, &reason)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn phone_release_device(
+        &self,
+        request: MutationRequest<(String, bool)>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (device_id, close_display) = request.payload;
+            runtime
+                .phone()
+                .release_device(&device_id, close_display)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn phone_stop_device_control(&self, request: MutationRequest<String>) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .phone()
+                .stop_device_control(&request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn phone_stream_start(
+        &self,
+        request: MutationRequest<(String, vibex_core::PhoneStreamStartRequest)>,
+    ) -> BackendFuture<'_, vibex_core::PhoneStreamResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (device_id, stream_req) = request.payload;
+            runtime
+                .phone()
+                .stream_start(&device_id, stream_req)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn phone_stream_stop(
+        &self,
+        request: MutationRequest<String>,
+    ) -> BackendFuture<'_, vibex_core::PhoneStreamResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .phone()
+                .stream_stop(&request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_phone_relay_live_preview(
+        &self,
+        request: MutationRequest<bool>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.set_relay_live_preview(request.payload);
+            Ok(())
+        })
+    }
+
+    fn relay_server_allows_phone_live_preview(&self) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.relay_server_allows_live_preview())
+        })
+    }
+
+    fn subscribe_phone_frames(
+        &self,
+        device_id: String,
+    ) -> BackendResult<Box<dyn crate::PhoneFrameSubscription>> {
+        self.runtime.ensure_accepting_actions()?;
+        Ok(Box::new(NativePhoneFrameSubscription {
+            device_id,
+            receiver: self.runtime.phone().subscribe_frames(),
+        }))
+    }
+}
+
+fn map_native_computer_driver_state(
+    state: vibex_desktop_runtime::DriverState,
+) -> vibex_core::ComputerDriverState {
+    match state {
+        vibex_desktop_runtime::DriverState::Unknown => vibex_core::ComputerDriverState::Unknown,
+        vibex_desktop_runtime::DriverState::Installed {
+            path,
+            version,
+            responsive,
+        } => vibex_core::ComputerDriverState::Installed {
+            path: path.to_string_lossy().to_string(),
+            version,
+            responsive,
+        },
+        vibex_desktop_runtime::DriverState::Missing => vibex_core::ComputerDriverState::Missing,
+        vibex_desktop_runtime::DriverState::Installing => {
+            vibex_core::ComputerDriverState::Installing
+        }
+        vibex_desktop_runtime::DriverState::InstallFailed { detail } => {
+            vibex_core::ComputerDriverState::InstallFailed { detail }
+        }
+    }
+}
+
+struct NativeComputerFrameSubscription {
+    runtime: Arc<DesktopRuntime>,
+    session_id: Option<vibex_core::ComputerSessionId>,
+    receiver: Option<tokio::sync::watch::Receiver<Option<vibex_core::ComputerFrame>>>,
+    initial_sent: bool,
+}
+
+impl crate::ComputerFrameSubscription for NativeComputerFrameSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::ComputerFrame>> {
+        Box::pin(async move {
+            if self.receiver.is_none() {
+                let rx = match self.session_id.as_ref() {
+                    Some(id) => self.runtime.computer().subscribe_session_frames(id).await,
+                    None => {
+                        let Some((_, rx)) = self
+                            .runtime
+                            .computer()
+                            .subscribe_frames(None, vibex_core::ComputerToolTier::Visual)
+                            .await
+                        else {
+                            return Ok(None);
+                        };
+                        rx
+                    }
+                };
+                self.receiver = Some(rx);
+            }
+            let Some(rx) = self.receiver.as_mut() else {
+                return Ok(None);
+            };
+            if !self.initial_sent {
+                self.initial_sent = true;
+                let initial = rx.borrow_and_update().clone();
+                if let Some(frame) = initial {
+                    return Ok(Some(frame));
+                }
+            }
+            loop {
+                if rx.changed().await.is_err() {
+                    self.receiver = None;
+                    return Ok(None);
+                }
+                let next_frame = rx.borrow_and_update().clone();
+                if let Some(frame) = next_frame {
+                    return Ok(Some(frame));
+                }
+            }
+        })
+    }
+}
+
+impl crate::ComputerBackend for NativeBackend {
+    fn computer_availability(&self) -> BackendFuture<'_, vibex_core::ComputerAvailability> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.computer().availability().await)
+        })
+    }
+
+    fn computer_driver_state(&self) -> BackendFuture<'_, vibex_core::ComputerDriverState> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(map_native_computer_driver_state(
+                runtime.computer().driver_state().await,
+            ))
+        })
+    }
+
+    fn detect_computer_driver(&self) -> BackendFuture<'_, vibex_core::ComputerDriverState> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(map_native_computer_driver_state(
+                runtime.computer().detect_driver().await,
+            ))
+        })
+    }
+
+    fn check_computer_driver_update(&self) -> BackendFuture<'_, Option<String>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .computer()
+                .check_driver_update(true)
+                .await
+                .and_then(|info| info.latest_version))
+        })
+    }
+
+    fn computer_driver_rollback_target(&self) -> BackendFuture<'_, Option<String>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.computer().driver_rollback_target().await)
+        })
+    }
+
+    fn install_computer_driver(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::ComputerDriverState> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(map_native_computer_driver_state(
+                runtime.computer().install_driver().await,
+            ))
+        })
+    }
+
+    fn upgrade_computer_driver(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::ComputerDriverState> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(map_native_computer_driver_state(
+                runtime.computer().upgrade_driver().await,
+            ))
+        })
+    }
+
+    fn rollback_computer_driver(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::ComputerDriverState> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(map_native_computer_driver_state(
+                runtime.computer().rollback_driver().await,
+            ))
+        })
+    }
+
+    fn apply_computer_settings(
+        &self,
+        request: MutationRequest<vibex_core::ComputerRuntimeSettingsWire>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let s = request.payload;
+            let converted = vibex_desktop_runtime::ComputerRuntimeSettings {
+                enabled: s.enabled,
+                approval_policy: s.approval_policy,
+                allow_self_target: s.allow_self_target,
+                call_timeout_ms: s.call_timeout_ms,
+                wayland_opt_in: s.wayland_opt_in,
+                virtual_desktop: s.virtual_desktop,
+            };
+            runtime
+                .computer()
+                .apply_settings(converted, s.enabled)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn active_computer_session(&self) -> BackendFuture<'_, Option<vibex_core::ComputerSession>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let session_id = runtime
+                .computer()
+                .service()
+                .ensure_session(
+                    vibex_desktop_runtime::ComputerSessionKey::Panel,
+                    None,
+                    vibex_core::ComputerToolTier::Visual,
+                )
+                .await
+                .ok();
+            match session_id {
+                Some(id) => Ok(runtime.computer().service().session(&id).await),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn computer_session_for_agent(
+        &self,
+        agent_session_id: VibexSessionId,
+    ) -> BackendFuture<'_, Option<vibex_core::ComputerSessionId>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .computer()
+                .session_for_agent(&agent_session_id)
+                .await)
+        })
+    }
+
+    fn latest_computer_agent_session(
+        &self,
+    ) -> BackendFuture<'_, Option<vibex_core::ComputerSessionId>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.computer().latest_agent_session().await)
+        })
+    }
+
+    fn active_computer_agent_control_sessions(&self) -> BackendFuture<'_, Vec<VibexSessionId>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime
+                .computer()
+                .service()
+                .active_agent_control_sessions()
+                .await)
+        })
+    }
+
+    fn computer_session_snapshot(
+        &self,
+        session_id: vibex_core::ComputerSessionId,
+    ) -> BackendFuture<'_, Option<vibex_core::ComputerSession>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.computer().service().session(&session_id).await)
+        })
+    }
+
+    fn computer_ledger(
+        &self,
+        session_id: vibex_core::ComputerSessionId,
+    ) -> BackendFuture<'_, Vec<vibex_core::ComputerActionRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.computer().service().ledger(&session_id).await)
+        })
+    }
+
+    fn stop_computer(&self, request: MutationRequest<String>) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .computer()
+                .stop(&request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn pause_computer(
+        &self,
+        request: MutationRequest<(vibex_core::ComputerSessionId, String)>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (session_id, reason) = request.payload;
+            runtime
+                .computer()
+                .pause(&session_id, &reason)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn resume_computer(
+        &self,
+        request: MutationRequest<vibex_core::ComputerSessionId>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .computer()
+                .resume(&request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn computer_heartbeat(&self) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.computer().note_heartbeat();
+            Ok(())
+        })
+    }
+
+    fn computer_user_click(
+        &self,
+        request: MutationRequest<(f64, f64, String, u32)>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (x, y, button, click_count) = request.payload;
+            runtime
+                .computer()
+                .user_click(None, x, y, &button, click_count)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn computer_user_scroll(
+        &self,
+        request: MutationRequest<(f64, f64, f64, f64)>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (x, y, delta_x, delta_y) = request.payload;
+            runtime
+                .computer()
+                .user_scroll(None, x, y, delta_x, delta_y)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn computer_user_type_text(&self, request: MutationRequest<String>) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .computer()
+                .user_type_text(None, request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn computer_user_press_key(
+        &self,
+        request: MutationRequest<(String, Vec<String>)>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let (key, modifiers) = request.payload;
+            runtime
+                .computer()
+                .user_press_key(None, key, modifiers)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn subscribe_computer_frames(
+        &self,
+        session_id: Option<vibex_core::ComputerSessionId>,
+    ) -> BackendResult<Box<dyn crate::ComputerFrameSubscription>> {
+        self.runtime.ensure_accepting_actions()?;
+        Ok(Box::new(NativeComputerFrameSubscription {
+            runtime: self.runtime.clone(),
+            session_id,
+            receiver: None,
+            initial_sent: false,
+        }))
     }
 }
 
@@ -6352,6 +7323,346 @@ impl ManagementBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn list_compute_workers(
+        &self,
+        refresh_statuses: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::ComputeWorkerSummary>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let compute = runtime.compute();
+            if refresh_statuses {
+                compute.refresh_worker_statuses().await.map_err(Into::into)
+            } else {
+                tokio::task::spawn_blocking(move || compute.list_workers())
+                    .await
+                    .map_err(|_| {
+                        BackendError::failed(
+                            "compute_workers_task_failed",
+                            "listing compute workers was interrupted",
+                        )
+                    })?
+                    .map_err(Into::into)
+            }
+        })
+    }
+
+    fn list_compute_jobs(
+        &self,
+        limit: usize,
+    ) -> BackendFuture<'_, Vec<vibex_core::ComputeJobSummary>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .compute()
+                .list_jobs(limit.clamp(1, 200))
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_compute_worker_enabled(
+        &self,
+        request: MutationRequest<crate::ComputeWorkerEnabledRequest>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let compute = runtime.compute();
+            let device_id = request.payload.device_id;
+            let enabled = request.payload.enabled;
+            tokio::task::spawn_blocking(move || compute.set_worker_enabled(&device_id, enabled))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "compute_worker_toggle_interrupted",
+                        "updating the compute worker was interrupted",
+                    )
+                })?
+                .map_err(Into::into)
+        })
+    }
+
+    fn cancel_compute_job(
+        &self,
+        request: MutationRequest<crate::ComputeJobCancelRequest>,
+    ) -> BackendFuture<'_, vibex_core::ComputeJobSummary> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .compute()
+                .cancel(
+                    &request.payload.job_id,
+                    &request.payload.reason,
+                    Duration::from_secs(65),
+                )
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn create_compute_worker_pairing_code(
+        &self,
+        request: MutationRequest<Option<u32>>,
+    ) -> BackendFuture<'_, vibex_core::ComputeWorkerPairingCodeResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let remote = runtime.remote();
+            let ttl_ms = request.payload;
+            let pairing = tokio::task::spawn_blocking(move || {
+                remote.create_compute_worker_pairing_code(ttl_ms)
+            })
+            .await
+            .map_err(|_| {
+                BackendError::failed(
+                    "compute_pairing_interrupted",
+                    "minting the compute worker pairing code was interrupted",
+                )
+            })??;
+            let snapshot = runtime.remote_connectivity().snapshot().await;
+            let pair_command_origin = [
+                vibex_desktop_runtime::RemoteConnectivityMethod::TailscaleServe,
+                vibex_desktop_runtime::RemoteConnectivityMethod::Direct,
+            ]
+            .into_iter()
+            .filter_map(|method| snapshot.method(method))
+            .find(|method| method.state == vibex_desktop_runtime::RemoteMethodState::Online)
+            .and_then(|method| method.origin.clone());
+            Ok(vibex_core::ComputeWorkerPairingCodeResponse {
+                pairing,
+                pair_command_origin,
+            })
+        })
+    }
+
+    fn storage_usage(&self) -> BackendFuture<'_, vibex_core::StorageUsage> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let home_dir = runtime.config().home_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                vibex_desktop_runtime::storage::storage_usage(&home_dir)
+            })
+            .await
+            .map_err(|_| {
+                BackendError::failed(
+                    "desktop_storage_usage_interrupted",
+                    "runtime storage inspection was interrupted",
+                )
+            })?
+            .map_err(Into::into)
+        })
+    }
+
+    fn clear_storage(
+        &self,
+        request: MutationRequest<vibex_core::StorageCleanupKind>,
+    ) -> BackendFuture<'_, vibex_core::StorageCleanupReport> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .clear_storage(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn get_network_proxy(&self) -> BackendFuture<'_, vibex_core::RuntimeNetworkProxyConfig> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(vibex_desktop_runtime::network_proxy::to_wire(
+                &vibex_desktop_runtime::network_proxy::current_settings(),
+            ))
+        })
+    }
+
+    fn set_network_proxy(
+        &self,
+        request: MutationRequest<vibex_core::RuntimeNetworkProxyConfig>,
+    ) -> BackendFuture<'_, vibex_core::RuntimeNetworkProxyConfig> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let home_dir = runtime.config().home_dir.clone();
+            let settings = vibex_desktop_runtime::network_proxy::from_wire(&request.payload);
+            let applied = tokio::task::spawn_blocking(move || {
+                vibex_desktop_runtime::network_proxy::configure_persisted(&home_dir, &settings)
+            })
+            .await
+            .map_err(|_| {
+                BackendError::failed(
+                    "network_proxy_interrupted",
+                    "updating runtime network proxy was interrupted",
+                )
+            })?
+            .map_err(|message| {
+                BackendError::from(vibex_core::VibexError::validation(
+                    "network_proxy_invalid",
+                    message,
+                ))
+            })?;
+            Ok(vibex_desktop_runtime::network_proxy::to_wire(&applied))
+        })
+    }
+
+    fn test_network_proxy(
+        &self,
+        config: vibex_core::RuntimeNetworkProxyConfig,
+    ) -> BackendFuture<'_, vibex_core::RuntimeNetworkProxyTestResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let settings = vibex_desktop_runtime::network_proxy::from_wire(&config);
+            let elapsed = vibex_desktop_runtime::network_proxy::test_connection(&settings)
+                .await
+                .map_err(|message| BackendError::failed("network_proxy_test_failed", message))?;
+            let latency_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            Ok(vibex_core::RuntimeNetworkProxyTestResult { latency_ms })
+        })
+    }
+
+    fn agent_update_snapshot(&self) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.agent_updates().snapshot())
+        })
+    }
+
+    fn agent_update_settings(&self) -> BackendFuture<'_, vibex_core::AgentUpdateSettings> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.agent_updates().settings())
+        })
+    }
+
+    fn set_agent_update_settings(
+        &self,
+        request: MutationRequest<vibex_core::AgentUpdateSettings>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSettings> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let monitor = runtime.agent_updates();
+            monitor.set_settings(request.payload);
+            Ok(monitor.settings())
+        })
+    }
+
+    fn check_all_agent_updates(
+        &self,
+        reason: vibex_core::AgentUpdateCheckReason,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent_updates()
+                .check_all(reason)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn update_all_agents(
+        &self,
+        request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent_updates()
+                .update_all()
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn update_agent(
+        &self,
+        request: MutationRequest<vibex_core::AgentId>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent_updates()
+                .update_agent(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn rollback_agent(
+        &self,
+        request: MutationRequest<vibex_core::AgentId>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent_updates()
+                .rollback_agent(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn skip_agent_version(
+        &self,
+        request: MutationRequest<(vibex_core::AgentId, String)>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let (agent_id, version) = request.payload;
+            Ok(runtime.agent_updates().skip_version(&agent_id, version))
+        })
+    }
+
+    fn cancel_pending_agent_update(
+        &self,
+        request: MutationRequest<vibex_core::AgentId>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.agent_updates().cancel_pending(&request.payload))
+        })
+    }
+
+    fn dismiss_completed_agent_updates(
+        &self,
+        request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::AgentUpdateSummarySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let monitor = runtime.agent_updates();
+            monitor.dismiss_completed();
+            Ok(monitor.snapshot())
+        })
+    }
 }
 
 fn map_relay_state(state: RelayClientConnectionState) -> RelayConnectionState {
@@ -6642,6 +7953,160 @@ impl DeviceBackend for NativeBackend {
                 .management()
                 .remote()
                 .list_audit(request)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_devices_with_presence(
+        &self,
+    ) -> BackendFuture<'_, (Vec<RemoteDeviceDetail>, Vec<vibex_core::DeviceId>)> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let remote = runtime.management().remote();
+            let devices = remote.list_devices()?;
+            let connected = remote.connected_device_ids();
+            Ok((devices, connected))
+        })
+    }
+
+    fn remote_connectivity_snapshot(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.remote_connectivity().snapshot().await)
+        })
+    }
+
+    fn enable_remote_connectivity_method(
+        &self,
+        request: MutationRequest<vibex_core::RemoteConnectivityEnableRequest>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            let controller = runtime.remote_connectivity();
+            match request.payload.method {
+                vibex_core::RemoteConnectivityMethod::TailscaleServe => {
+                    controller
+                        .enable_tailscale(request.payload.https_port)
+                        .await
+                }
+                vibex_core::RemoteConnectivityMethod::Direct => {
+                    let origin = request.payload.origin.ok_or_else(|| {
+                        vibex_core::VibexError::validation(
+                            "remote_direct_origin_missing",
+                            "Direct HTTPS requires an origin URL",
+                        )
+                    })?;
+                    controller.enable_direct(origin).await
+                }
+                vibex_core::RemoteConnectivityMethod::SelfHostedRelay => {
+                    let origin = request
+                        .payload
+                        .origin
+                        .unwrap_or_else(|| vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string());
+                    controller.enable_relay(origin).await
+                }
+            }
+            .map_err(Into::into)
+        })
+    }
+
+    fn disable_remote_connectivity_method(
+        &self,
+        request: MutationRequest<vibex_core::RemoteConnectivityMethod>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .remote_connectivity()
+                .disable_method(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn repair_remote_connectivity_method(
+        &self,
+        request: MutationRequest<vibex_core::RemoteConnectivityMethod>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .remote_connectivity()
+                .repair_method(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn disable_all_remote_connectivity(
+        &self,
+        request: MutationRequest<()>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .remote_connectivity()
+                .disable_all()
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_local_clients_enabled(
+        &self,
+        request: MutationRequest<bool>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .remote_connectivity()
+                .set_local_clients_enabled(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn probe_relay_info(
+        &self,
+        origin: String,
+    ) -> BackendFuture<'_, vibex_core::RelayPublicationInfo> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .remote_connectivity()
+                .probe_relay_info(&origin)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn record_claimed_pairing_entry(
+        &self,
+        request: MutationRequest<vibex_core::RemoteConnectivityClaimedEntryRequest>,
+    ) -> BackendFuture<'_, vibex_core::RemoteConnectivitySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .remote_connectivity()
+                .record_claimed_pairing_entry(&request.payload.offer_id, request.payload.method)
+                .await
                 .map_err(Into::into)
         })
     }
@@ -7601,6 +9066,97 @@ impl crate::BotBackend for NativeBackend {
                 .bots()
                 .delete_bot_routine(&task_id)
                 .map_err(Into::into)
+        })
+    }
+
+    fn run_bot_routine_now(
+        &self,
+        bot_id: vibex_core::BotId,
+        task_id: vibex_core::ScheduledTaskId,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .run_bot_routine_now(&bot_id, &task_id)
+                .await
+                .map(|_| ())
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_bot_workspace_files(
+        &self,
+        bot_id: vibex_core::BotId,
+        relative_dir: Option<String>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotWorkspaceFileEntry>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_workspace_files_task_failed",
+                "the Bot workspace listing task did not complete",
+                move |bots| bots.list_bot_workspace_files(&bot_id, relative_dir.as_deref()),
+            )
+            .await
+        })
+    }
+
+    fn read_bot_workspace_file(
+        &self,
+        bot_id: vibex_core::BotId,
+        relative_path: String,
+        max_bytes: Option<usize>,
+    ) -> BackendFuture<'_, String> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_workspace_file_read_task_failed",
+                "the Bot workspace file read task did not complete",
+                move |bots| bots.read_bot_workspace_file(&bot_id, &relative_path, max_bytes),
+            )
+            .await
+        })
+    }
+
+    fn read_bot_doc(
+        &self,
+        bot_id: vibex_core::BotId,
+        doc: vibex_core::BotDocKind,
+    ) -> BackendFuture<'_, vibex_core::BotDocReadResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_doc_read_task_failed",
+                "the Bot document read task did not complete",
+                move |bots| bots.read_bot_doc(&bot_id, &doc),
+            )
+            .await
+        })
+    }
+
+    fn write_bot_doc(
+        &self,
+        bot_id: vibex_core::BotId,
+        doc: vibex_core::BotDocKind,
+        content: String,
+    ) -> BackendFuture<'_, vibex_core::BotDocWriteResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            spawn_blocking_bot_query(
+                runtime.bots(),
+                "bot_doc_write_task_failed",
+                "the Bot document write task did not complete",
+                move |bots| bots.write_bot_doc(&bot_id, &doc, &content),
+            )
+            .await
         })
     }
 
@@ -9550,6 +11106,148 @@ impl crate::PluginBackend for NativeBackend {
                 service.fetch_plugin_ui_bundle(request)
             })
             .await
+        })
+    }
+
+    fn scaffold_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginScaffoldRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginScaffoldResult> {
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
+                let scaffolded = service.scaffold_plugin(payload)?;
+                let approved_permissions: Vec<String> = scaffolded
+                    .manifest
+                    .capabilities
+                    .canonical_keys()
+                    .into_iter()
+                    .collect();
+                service.attach_local_plugin(vibex_core::PluginLocalAttachRequest {
+                    directory: scaffolded.directory.clone(),
+                    created_by_session_id: None,
+                    approved_permissions,
+                })?;
+                Ok(scaffolded)
+            })
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
+        })
+    }
+
+    fn install_plugin_archive_bytes(
+        &self,
+        request: MutationRequest<vibex_core::PluginInstallArchiveBytesRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let idempotency_key = request.idempotency_key;
+            let payload = request.payload;
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.install_plugin_archive_bytes(payload, idempotency_key.as_deref())
+            })
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+            );
+            Ok(result)
+        })
+    }
+
+    fn list_enabled_plugin_themes(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::PluginEnabledThemePayload>> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| {
+                service.list_enabled_plugin_theme_payloads()
+            })
+            .await
+        })
+    }
+
+    fn get_plugin_oauth_status(
+        &self,
+        plugin_id: vibex_core::PluginId,
+    ) -> BackendFuture<'_, vibex_core::PluginOAuthStatus> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.plugin_oauth_status(&plugin_id)
+            })
+            .await
+        })
+    }
+
+    fn prepare_plugin_oauth_connect(
+        &self,
+        plugin_id: vibex_core::PluginId,
+    ) -> BackendFuture<'_, vibex_core::PluginOAuthConnectParams> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.prepare_plugin_oauth_connect(&plugin_id)
+            })
+            .await
+        })
+    }
+
+    fn exchange_plugin_oauth_code(
+        &self,
+        request: MutationRequest<vibex_core::PluginOAuthCodeExchangeRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginOAuthStatus> {
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let plugin_id = request.payload.plugin_id.clone();
+            let payload = request.payload;
+            let result = run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.exchange_plugin_oauth_code(payload)
+            })
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::SettingsChanged { plugin_id },
+            );
+            Ok(result)
+        })
+    }
+
+    fn clear_plugin_oauth_tokens(
+        &self,
+        request: MutationRequest<vibex_core::PluginId>,
+    ) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let plugin_id = request.payload;
+            let plugin_id_for_event = plugin_id.clone();
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.clear_plugin_oauth_tokens(&plugin_id).map(|_| ())
+            })
+            .await?;
+            runtime.publish_remote_plugin_changed(
+                &vibex_core::RemotePluginChangedEvent::SettingsChanged {
+                    plugin_id: plugin_id_for_event,
+                },
+            );
+            Ok(())
         })
     }
 }

@@ -584,9 +584,9 @@ pub fn render_browser_page(
                 callout_banner(
                     icons::info(),
                     locale.tr(
-                        "Connected to a remote runtime. Local browser profile import only scans browsers on this machine.",
-                        "当前连接到远端运行时，本地浏览器登录态导入仅适用于本机浏览器。",
-                        "目前連線至遠端執行階段，本機瀏覽器登入狀態匯入僅適用於本機瀏覽器。",
+                        "This remote runtime does not support Remote v2 browser streaming or remote profile import. Upgrade the remote instance to enable it.",
+                        "当前远程运行时版本不支持 Remote v2 浏览器画面与配置导入。请升级远程实例以启用。",
+                        "目前遠端執行階段版本不支援 Remote v2 瀏覽器畫面與設定匯入。請升級遠端執行個體以啟用。",
                     ),
                     theme.info,
                     None,
@@ -1541,9 +1541,9 @@ fn render_paired_phones_card(
                 callout_banner(
                     icons::info(),
                     locale.tr(
-                        "Paired phones are managed by the local runtime. Switch to the local runtime to view them and change phone control access.",
-                        "已配对手机由本机运行时管理。请切换到本机运行时查看并调节手机控制开关。",
-                        "已配對手機由本機執行階段管理。請切換到本機執行階段檢視並調整手機控制開關。",
+                        "Paired phone control is not available on this runtime. Upgrade the remote instance or check device permissions.",
+                        "当前运行时未开放已配对手机控制。请升级远程实例版本或检查设备权限。",
+                        "目前執行階段未開放已配對手機控制。請升級遠端執行個體版本或檢查裝置權限。",
                     ),
                     theme.info,
                     None,

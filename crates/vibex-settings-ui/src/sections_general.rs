@@ -410,17 +410,29 @@ pub fn render_general_page(
         };
         let b_proxy_mode = b_proxy_row.clone();
         let proxy_title = locale.tr("Network proxy", "网络代理", "網路代理");
+        let proxy_desc = match snap.remote_authority_label.as_deref() {
+            Some(host) => match locale {
+                SettingsLocale::ZhCn => {
+                    format!("远程实例“{host}”与其 Agent 出站 HTTP 请求使用的网络代理。")
+                }
+                SettingsLocale::ZhTw => {
+                    format!("遠端實例「{host}」與其 Agent 出站 HTTP 請求使用的網路代理。")
+                }
+                _ => format!(
+                    "Outbound proxy used by remote runtime \"{host}\" and its Agent HTTP traffic."
+                ),
+            },
+            None => locale
+                .tr(
+                    "Outbound proxy used by the desktop runtime and Agent HTTP traffic.",
+                    "桌面运行时与 Agent 出站 HTTP 请求使用的网络代理。",
+                    "桌面執行階段與 Agent 出站 HTTP 請求使用的網路代理。",
+                )
+                .to_string(),
+        };
         setting_row(
             proxy_title,
-            Some(
-                locale
-                    .tr(
-                        "Outbound proxy used by the desktop runtime and Agent HTTP traffic.",
-                        "桌面运行时与 Agent 出站 HTTP 请求使用的网络代理。",
-                        "桌面執行階段與 Agent 出站 HTTP 請求使用的網路代理。",
-                    )
-                    .to_string(),
-            ),
+            Some(proxy_desc),
             segmented_control(
                 vec![
                     SegmentItem::text(locale.tr("System", "系统", "系統")),

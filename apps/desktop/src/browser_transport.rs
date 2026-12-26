@@ -3,13 +3,10 @@
 //! The panel paints encoded screencast frames and forwards input, but never
 //! owns the browser process or the CDP connection. In native mode those come
 //! from the in-process runtime; with a paired runtime the same contract is
-//! served through [`BrowserBackend`] over Remote v2.
-//!
-//! Remote browser frames are an explicit later phase. Rather than failing
-//! silently — or, worse, showing a blank panel that looks broken — the remote
-//! transport reports `remote_browser_unavailable` and the surface renders that
-//! reason. The architecture baseline requires degrading with an explicit
-//! message, not a silent failure.
+//! served through [`BrowserBackend`] over Remote v2 (RPC + binary screencast
+//! frame stream). When connected to an older remote runtime that does not
+//! advertise `browser_frames`, the transport degrades cleanly with an explicit
+//! reason instead of spinning.
 
 use std::{
     future::Future,
@@ -19,7 +16,12 @@ use std::{
 };
 
 use tokio::runtime::Handle;
-use vibex_backend::{BackendError, BrowserBackend, BrowserInputPayload};
+use vibex_backend::{
+    BackendError, BrowserBackend, BrowserDialogResolution,
+    BrowserFrameSubscription as BackendBrowserFrameSubscription, BrowserInputPayload,
+    BrowserInputRequest, BrowserSessionOpenRequest, BrowserTabOpenRequest, BrowserTabSelection,
+    BrowserViewportRequest, MutationRequest,
+};
 use vibex_browser::{
     BrowserFrameSubscription, BrowserInput, BrowserSelectMenu, BrowserService, BrowserServiceEvent,
     BrowserSessionKey,
@@ -28,8 +30,8 @@ use vibex_core::{
     BrowserActionRecord, BrowserAvailability, BrowserCaptureQuality, BrowserDataClearReport,
     BrowserElementSource, BrowserFrame, BrowserLoginImportReport, BrowserLoginImportRequest,
     BrowserProfileSource, BrowserSession, BrowserSessionId, BrowserSessionSnapshot, BrowserTab,
-    BrowserTabId, BrowserTabOwner, BrowserToolTier, BrowserUnavailableReason, SourceElementMatch,
-    VibexError, VibexSessionId, WorkspaceId,
+    BrowserTabId, BrowserTabOwner, BrowserToolTier, SourceElementMatch, VibexError, VibexSessionId,
+    WorkspaceId,
 };
 
 /// Failure reported by a [`BrowserTransport`] operation.
@@ -95,9 +97,9 @@ pub type BrowserTransportFuture<'a, T> =
 /// encode the next one.
 pub enum BrowserFrameStream {
     Local(LocalFrameStream),
-    /// The remote transport has no frame channel yet. Yielding `None` once is
-    /// the honest answer: it tells the panel there will never be a frame, so it
-    /// can show the reason instead of spinning.
+    Remote(RemoteFrameStream),
+    /// The paired runtime does not advertise live browser frames. Yielding
+    /// `None` once lets the panel render the reason instead of spinning.
     Unavailable,
 }
 
@@ -106,6 +108,12 @@ pub struct LocalFrameStream {
     /// Acks are sent from a Tokio task, so the stream carries the runtime too:
     /// the pump awaits frames on GPUI's executor. See [`runtime_context`].
     runtime: Handle,
+}
+
+pub struct RemoteFrameStream {
+    subscription: Box<dyn BackendBrowserFrameSubscription>,
+    runtime: Handle,
+    dropped_frames: u64,
 }
 
 impl BrowserFrameStream {
@@ -119,6 +127,24 @@ impl BrowserFrameStream {
                 } = stream;
                 runtime_context(runtime.clone(), subscription.next()).await
             }
+            Self::Remote(stream) => {
+                let RemoteFrameStream {
+                    subscription,
+                    runtime,
+                    dropped_frames,
+                } = stream;
+                loop {
+                    match runtime_context(runtime.clone(), subscription.next()).await {
+                        Ok(Some(batch)) => {
+                            *dropped_frames = batch.dropped_frames;
+                            if let Some(frame) = batch.frame {
+                                return Some(frame);
+                            }
+                        }
+                        Ok(None) | Err(_) => return None,
+                    }
+                }
+            }
             Self::Unavailable => None,
         }
     }
@@ -126,6 +152,7 @@ impl BrowserFrameStream {
     pub fn dropped_frames(&self) -> u64 {
         match self {
             Self::Local(stream) => stream.subscription.dropped_frames(),
+            Self::Remote(stream) => stream.dropped_frames,
             Self::Unavailable => 0,
         }
     }
@@ -329,6 +356,24 @@ pub trait BrowserTransport: Send + Sync + 'static {
 
     /// Stops the screencast. The target and the page state stay alive.
     fn stop_screencast(&self, tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()>;
+
+    /// Answers a blocking JavaScript dialog (`alert`/`confirm`/`prompt`).
+    fn resolve_dialog(
+        &self,
+        _tab_id: &BrowserTabId,
+        _accept: bool,
+        _prompt_text: Option<&str>,
+    ) -> BrowserTransportFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Resumes Agent operations on a browser session after human takeover.
+    fn resume_agent_operations(
+        &self,
+        _session_id: &BrowserSessionId,
+    ) -> BrowserTransportFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Polls `future` with `handle`'s Tokio runtime context installed.
@@ -762,25 +807,65 @@ impl BrowserTransport for LocalBrowserTransport {
             Ok(())
         }))
     }
+
+    fn resolve_dialog(
+        &self,
+        tab_id: &BrowserTabId,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> BrowserTransportFuture<'_, ()> {
+        let tab_id = tab_id.clone();
+        let prompt_text = prompt_text.map(str::to_string);
+        let service = self.service.clone();
+        Box::pin(self.run(async move {
+            service
+                .handle_dialog(&tab_id, accept, prompt_text.as_deref())
+                .await
+                .map_err(Into::into)
+        }))
+    }
+
+    fn resume_agent_operations(
+        &self,
+        session_id: &BrowserSessionId,
+    ) -> BrowserTransportFuture<'_, ()> {
+        let session_id = session_id.clone();
+        let service = self.service.clone();
+        Box::pin(self.run(async move {
+            service.resume_agent_operations(&session_id).await;
+            Ok(())
+        }))
+    }
 }
 
-/// Browser transport backed by a paired runtime.
+/// Browser transport backed by a paired authority over Remote v2.
 ///
-/// Every operation currently reports `remote_browser_unavailable`. That is a
-/// deliberate, explicit degradation: the frame and input hop over Remote v2 is a
-/// later phase, and a panel that says so is more useful than one that waits
-/// forever for frames.
+/// Streams live screencast frames via `RemoteAttachmentKind::Browser` and
+/// forwards all panel navigation, input, viewport, dialog, and profile
+/// operations over `RemoteWorkbenchRequest::BrowserRpc`. When connected to an
+/// older runtime that does not advertise `browser_frames`, `supports_live_panel`
+/// returns `false` and the panel degrades with an explicit message.
 #[derive(Clone)]
 pub struct RemoteBrowserTransport {
     backend: Arc<dyn BrowserBackend>,
     /// The runtime Remote v2 browser RPCs must be polled inside when called
     /// from GPUI's executor. See [`runtime_context`].
     runtime: Handle,
+    live_panel_supported: bool,
 }
 
 impl RemoteBrowserTransport {
     pub fn new(backend: Arc<dyn BrowserBackend>, runtime: Handle) -> Self {
-        Self { backend, runtime }
+        Self {
+            backend,
+            runtime,
+            live_panel_supported: true,
+        }
+    }
+
+    pub fn with_live_panel_supported(mut self, supported: bool) -> Self {
+        self.live_panel_supported = supported;
+        self
     }
 
     fn run<'a, T: 'a>(
@@ -788,15 +873,6 @@ impl RemoteBrowserTransport {
         future: impl Future<Output = T> + 'a,
     ) -> impl Future<Output = T> + 'a {
         runtime_context(self.runtime.clone(), future)
-    }
-
-    fn unavailable<T>() -> BrowserTransportResult<T> {
-        Err(BrowserTransportError::new(
-            "remote_browser_unavailable",
-            "The runtime this client is paired with serves browser frames over Remote v2, which \
-             is not implemented yet. Agent browser tools still work; only the live panel is \
-             unavailable here.",
-        ))
     }
 }
 
@@ -806,20 +882,12 @@ impl BrowserTransport for RemoteBrowserTransport {
     }
 
     fn supports_live_panel(&self) -> bool {
-        false
+        self.live_panel_supported
     }
 
     fn availability(&self) -> BrowserTransportFuture<'_, BrowserAvailability> {
-        Box::pin(async move {
-            Ok(BrowserAvailability::unavailable(
-                BrowserUnavailableReason::RemoteRuntimeUnsupported,
-                Some(
-                    "The runtime this client is paired with is remote, and the browser frame \
-                     transport over Remote v2 is not implemented yet."
-                        .to_string(),
-                ),
-            ))
-        })
+        let backend = self.backend.clone();
+        Box::pin(self.run(async move { backend.browser_availability().await.map_err(Into::into) }))
     }
 
     fn list_sessions(&self) -> BrowserTransportFuture<'_, Vec<BrowserSession>> {
@@ -852,194 +920,402 @@ impl BrowserTransport for RemoteBrowserTransport {
         )
     }
 
-    fn set_downloads_enabled(&self, _enabled: bool) -> BrowserTransportFuture<'_, ()> {
-        // The browser this would configure lives on the paired machine, and the
-        // policy has no wire representation yet. Failing is the honest answer:
-        // reporting success would flip a switch that does nothing.
-        Box::pin(async move { Self::unavailable() })
+    fn set_downloads_enabled(&self, enabled: bool) -> BrowserTransportFuture<'_, ()> {
+        let backend = self.backend.clone();
+        Box::pin(self.run(async move {
+            backend
+                .set_browser_downloads_enabled(MutationRequest::new(enabled))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn browser_profile_sources(&self) -> BrowserTransportFuture<'_, Vec<BrowserProfileSource>> {
-        // Reading this client's browser would import from the wrong machine:
-        // the isolated profile being written belongs to the paired runtime.
-        Box::pin(async move { Self::unavailable() })
+        let backend = self.backend.clone();
+        Box::pin(
+            self.run(async move { backend.browser_profile_sources().await.map_err(Into::into) }),
+        )
     }
 
     fn import_browser_login_state(
         &self,
-        _request: BrowserLoginImportRequest,
+        request: BrowserLoginImportRequest,
     ) -> BrowserTransportFuture<'_, BrowserLoginImportReport> {
-        Box::pin(async move { Self::unavailable() })
+        let backend = self.backend.clone();
+        Box::pin(self.run(async move {
+            backend
+                .import_browser_login_state(MutationRequest::new(request))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn clear_browser_data(&self) -> BrowserTransportFuture<'_, BrowserDataClearReport> {
-        Box::pin(async move { Self::unavailable() })
+        let backend = self.backend.clone();
+        Box::pin(self.run(async move {
+            backend
+                .clear_browser_data(MutationRequest::new(()))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn cursor_at(
         &self,
-        _tab_id: &BrowserTabId,
-        _x: f64,
-        _y: f64,
+        tab_id: &BrowserTabId,
+        x: f64,
+        y: f64,
     ) -> BrowserTransportFuture<'_, String> {
-        Box::pin(async { Ok("auto".to_string()) })
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .browser_cursor_at(tab_id, x, y)
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn find_in_page(
         &self,
-        _tab_id: &BrowserTabId,
-        _query: &str,
-        _forward: bool,
+        tab_id: &BrowserTabId,
+        query: &str,
+        forward: bool,
     ) -> BrowserTransportFuture<'_, (u32, u32)> {
-        Box::pin(async {
-            Err(BrowserTransportError::new(
-                "remote_browser_unavailable",
-                "The paired runtime is remote; searching the page needs the live panel transport, \
-                 which is not implemented yet.",
-            ))
-        })
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        let query = query.to_string();
+        Box::pin(self.run(async move {
+            backend
+                .find_in_browser_page(tab_id, query, forward)
+                .await
+                .map_err(Into::into)
+        }))
     }
 
-    fn clear_find_in_page(&self, _tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+    fn clear_find_in_page(&self, tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()> {
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .clear_find_in_browser_page(MutationRequest::new(tab_id))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn highlight_source(
         &self,
-        _tab_id: &BrowserTabId,
-        _path: &str,
-        _line: u32,
+        tab_id: &BrowserTabId,
+        path: &str,
+        line: u32,
     ) -> BrowserTransportFuture<'_, SourceElementMatch> {
-        Box::pin(async {
-            Err(BrowserTransportError::new(
-                "remote_browser_unavailable",
-                "The paired runtime is remote; revealing an element needs the live panel transport, \
-                 which is not implemented yet.",
-            ))
-        })
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        let path = path.to_string();
+        Box::pin(self.run(async move {
+            backend
+                .highlight_browser_source(MutationRequest::new((tab_id, path, line)))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn element_source_at(
         &self,
-        _tab_id: &BrowserTabId,
-        _x: f64,
-        _y: f64,
+        tab_id: &BrowserTabId,
+        x: f64,
+        y: f64,
     ) -> BrowserTransportFuture<'_, BrowserElementSource> {
-        // The frame transport is not implemented for a remote runtime, so the
-        // panel cannot know a viewport point to ask about either.
-        Box::pin(async {
-            Err(BrowserTransportError::new(
-                "remote_browser_unavailable",
-                "The paired runtime is remote; element-to-source mapping needs the live panel transport, which is not implemented yet.",
-            ))
-        })
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .browser_element_source_at(tab_id, x, y)
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn ensure_workspace_session(
         &self,
-        _workspace_id: &WorkspaceId,
+        workspace_id: &WorkspaceId,
     ) -> BrowserTransportFuture<'_, BrowserSessionId> {
-        Box::pin(async move { Self::unavailable() })
+        let backend = self.backend.clone();
+        let workspace_id = workspace_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .ensure_browser_session(MutationRequest::new(BrowserSessionOpenRequest {
+                    workspace_id: Some(workspace_id),
+                    agent_session_id: None,
+                }))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn create_tab(
         &self,
-        _session_id: &BrowserSessionId,
-        _url: Option<&str>,
+        session_id: &BrowserSessionId,
+        url: Option<&str>,
     ) -> BrowserTransportFuture<'_, BrowserTab> {
-        Box::pin(async move { Self::unavailable() })
+        let backend = self.backend.clone();
+        let session_id = session_id.clone();
+        let url = url.map(str::to_string);
+        Box::pin(self.run(async move {
+            backend
+                .create_browser_tab(MutationRequest::new(BrowserTabOpenRequest {
+                    session_id,
+                    url,
+                }))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
-    fn close_tab(&self, _tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async move { Self::unavailable() })
+    fn close_tab(&self, tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()> {
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .close_browser_tab(MutationRequest::new(tab_id))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn select_tab(
         &self,
-        _session_id: &BrowserSessionId,
-        _tab_id: &BrowserTabId,
+        session_id: &BrowserSessionId,
+        tab_id: &BrowserTabId,
     ) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async move { Self::unavailable() })
+        let backend = self.backend.clone();
+        let session_id = session_id.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .select_browser_tab(MutationRequest::new(BrowserTabSelection {
+                    session_id,
+                    tab_id,
+                }))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn set_viewport(
         &self,
-        _tab_id: &BrowserTabId,
-        _width: u32,
-        _height: u32,
-        _device_scale_factor: f64,
+        tab_id: &BrowserTabId,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
     ) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async move { Self::unavailable() })
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .set_browser_viewport(MutationRequest::new(BrowserViewportRequest {
+                    tab_id,
+                    width,
+                    height,
+                    device_scale_factor,
+                }))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn dispatch_input(
         &self,
-        _tab_id: &BrowserTabId,
-        _input: BrowserInput,
+        tab_id: &BrowserTabId,
+        input: BrowserInput,
     ) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async move { Self::unavailable() })
+        let Some(payload) = input_to_payload(&input) else {
+            return Box::pin(async { Ok(()) });
+        };
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .send_browser_input(MutationRequest::new(BrowserInputRequest {
+                    tab_id,
+                    input: payload,
+                }))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
-    fn navigate(&self, _tab_id: &BrowserTabId, _url: &str) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async move { Self::unavailable() })
+    fn navigate(&self, tab_id: &BrowserTabId, url: &str) -> BrowserTransportFuture<'_, ()> {
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        let url = url.to_string();
+        Box::pin(self.run(async move {
+            backend
+                .navigate_browser_tab(MutationRequest::new((tab_id, url)))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
-    fn reload(
-        &self,
-        _tab_id: &BrowserTabId,
-        _ignore_cache: bool,
-    ) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async move { Self::unavailable() })
+    fn reload(&self, tab_id: &BrowserTabId, ignore_cache: bool) -> BrowserTransportFuture<'_, ()> {
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .reload_browser_tab(MutationRequest::new((tab_id, ignore_cache)))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
-    fn go_back(&self, _tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async move { Self::unavailable() })
+    fn go_back(&self, tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()> {
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .go_back_browser_tab(MutationRequest::new(tab_id))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
-    fn go_forward(&self, _tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async move { Self::unavailable() })
+    fn go_forward(&self, tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()> {
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .go_forward_browser_tab(MutationRequest::new(tab_id))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn favicon(
         &self,
-        _tab_id: &BrowserTabId,
+        tab_id: &BrowserTabId,
     ) -> BrowserTransportFuture<'_, Option<vibex_browser::BrowserFavicon>> {
-        // No frame channel either; a missing icon is not worth an error banner.
-        Box::pin(async { Ok(None) })
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .browser_tab_favicon(tab_id)
+                .await
+                .map_err(Into::into)
+        }))
     }
 
-    fn selection_text(&self, _tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, String> {
-        Box::pin(async move { Self::unavailable() })
+    fn selection_text(&self, tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, String> {
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .browser_selection_text(tab_id)
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn select_menu_at(
         &self,
-        _tab_id: &BrowserTabId,
-        _x: f64,
-        _y: f64,
+        tab_id: &BrowserTabId,
+        x: f64,
+        y: f64,
     ) -> BrowserTransportFuture<'_, Option<BrowserSelectMenu>> {
-        Box::pin(async move { Self::unavailable() })
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .browser_select_menu_at(tab_id, x, y)
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn choose_select_option(
         &self,
-        _tab_id: &BrowserTabId,
-        _index: u32,
-        _value: &str,
+        tab_id: &BrowserTabId,
+        index: u32,
+        value: &str,
     ) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async move { Self::unavailable() })
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        let value = value.to_string();
+        Box::pin(self.run(async move {
+            backend
+                .choose_browser_select_option(MutationRequest::new((tab_id, index, value)))
+                .await
+                .map_err(Into::into)
+        }))
     }
 
     fn subscribe_frames(
         &self,
-        _tab_id: &BrowserTabId,
-        _quality: BrowserCaptureQuality,
+        tab_id: &BrowserTabId,
+        quality: BrowserCaptureQuality,
     ) -> BrowserTransportFuture<'_, BrowserFrameStream> {
-        Box::pin(async move { Ok(BrowserFrameStream::Unavailable) })
+        if !self.live_panel_supported {
+            return Box::pin(async move { Ok(BrowserFrameStream::Unavailable) });
+        }
+        let backend = self.backend.clone();
+        let runtime = self.runtime.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            let subscription = backend
+                .subscribe_browser_frames_with_quality(tab_id, 0, quality)
+                .map_err(BrowserTransportError::from)?;
+            Ok(BrowserFrameStream::Remote(RemoteFrameStream {
+                subscription,
+                runtime,
+                dropped_frames: 0,
+            }))
+        }))
     }
 
-    fn stop_screencast(&self, _tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()> {
-        Box::pin(async move { Ok(()) })
+    fn stop_screencast(&self, tab_id: &BrowserTabId) -> BrowserTransportFuture<'_, ()> {
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .stop_browser_screencast(tab_id)
+                .await
+                .map_err(Into::into)
+        }))
+    }
+
+    fn resolve_dialog(
+        &self,
+        tab_id: &BrowserTabId,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> BrowserTransportFuture<'_, ()> {
+        let backend = self.backend.clone();
+        let tab_id = tab_id.clone();
+        let prompt_text = prompt_text.map(str::to_string);
+        Box::pin(self.run(async move {
+            backend
+                .resolve_browser_dialog(MutationRequest::new(BrowserDialogResolution {
+                    tab_id,
+                    accept,
+                    prompt_text,
+                }))
+                .await
+                .map_err(Into::into)
+        }))
+    }
+
+    fn resume_agent_operations(
+        &self,
+        session_id: &BrowserSessionId,
+    ) -> BrowserTransportFuture<'_, ()> {
+        let backend = self.backend.clone();
+        let session_id = session_id.clone();
+        Box::pin(self.run(async move {
+            backend
+                .resume_browser_agent_operations(MutationRequest::new(session_id))
+                .await
+                .map_err(Into::into)
+        }))
     }
 }
 
@@ -1182,6 +1458,7 @@ pub fn tool_tier_for_session(_session: Option<&VibexSessionId>) -> BrowserToolTi
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+    use vibex_core::BrowserUnavailableReason;
 
     use super::*;
 

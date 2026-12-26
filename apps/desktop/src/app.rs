@@ -230,11 +230,11 @@ use vibex_desktop_model::{
     RepoHubDefaultTab, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
     SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
     SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT, SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT,
-    SUBAGENT_NESTING_LIMIT,
-    SessionContentWidthMode, SessionGroupSplitPosition, SessionGroupUiState, SessionUiState,
-    SidebarHierarchyMode, SidebarModeTabOrder, SidebarMutationOutcome, SidebarMutationRejection,
-    SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
-    SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
+    SUBAGENT_NESTING_LIMIT, SessionContentWidthMode, SessionGroupSplitPosition,
+    SessionGroupUiState, SessionUiState, SidebarHierarchyMode, SidebarModeTabOrder,
+    SidebarMutationOutcome, SidebarMutationRejection, SidebarOrganizationItem,
+    SidebarOrganizationScope, SidebarOrganizationState, SidebarOrganizationView,
+    SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
     SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope, SidebarScheduledSend,
     SidebarSessionSort, SidebarState, SidebarTopNavItem, SidebarTopNavMoveAction, SidebarUiState,
     SidebarWorkspaceProjection, StartupDestination, SubagentCardFacts, TerminalOpenMode,
@@ -7113,11 +7113,9 @@ impl Render for RightRailActivityDrag {
                         .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
                         .into_any_element()
                 }
-                Some(colored_icon) => crate::plugin_slots::render_colored_plugin_slot_icon(
-                    colored_icon,
-                    18.0,
-                    4.5,
-                ),
+                Some(colored_icon) => {
+                    crate::plugin_slots::render_colored_plugin_slot_icon(colored_icon, 18.0, 4.5)
+                }
                 None => Icon::default()
                     .path("icons/vibex/puzzle.svg")
                     .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
@@ -16257,6 +16255,7 @@ pub struct VibexWorkbench {
     phone_panel_open_task: Option<Task<()>>,
     /// Embedded phone live preview surface hosted inside the right rail.
     phone_panel_embedded: Option<Entity<crate::phone_surface::PhoneSurface>>,
+    remote_relay_server_allows_live_preview: Option<bool>,
     /// Device id currently streamed by `phone_panel_embedded`, so hiding or
     /// switching sessions can cleanly stop the stream even without a `Context`.
     phone_panel_embedded_device_id: Option<String>,
@@ -16367,6 +16366,10 @@ pub struct VibexWorkbench {
     agent_update_snapshot: AgentUpdateSummarySnapshot,
     agent_update_status_task: Option<Task<()>>,
     agent_update_action_task: Option<Task<()>>,
+    remote_agent_update_settings: Option<vibex_core::AgentUpdateSettings>,
+    remote_agent_update_sync_task: Option<Task<()>>,
+    remote_network_proxy: Option<NetworkProxyUiState>,
+    remote_network_proxy_task: Option<Task<()>>,
     plugin_advisory_task: Option<Task<()>>,
     agent_update_last_handled_notice_seq: u64,
     /// Timestamp when clicking outside the title-bar update panel just closed
@@ -19398,6 +19401,7 @@ impl VibexWorkbench {
             phone_panel_window: None,
             phone_panel_open_task: None,
             phone_panel_embedded: None,
+            remote_relay_server_allows_live_preview: None,
             phone_panel_embedded_device_id: None,
             phone_panel_active: false,
             bot_live_pill_window: None,
@@ -19450,6 +19454,10 @@ impl VibexWorkbench {
             agent_update_snapshot: AgentUpdateSummarySnapshot::default(),
             agent_update_status_task: None,
             agent_update_action_task: None,
+            remote_agent_update_settings: None,
+            remote_agent_update_sync_task: None,
+            remote_network_proxy: None,
+            remote_network_proxy_task: None,
             plugin_advisory_task: None,
             agent_update_last_handled_notice_seq: 0,
             update_panel_dismissed_by_mouse_down_out_at: None,
@@ -20557,15 +20565,34 @@ impl VibexWorkbench {
             .any(|id| id == sid)
     }
 
+    fn computer_backend_for_panel(
+        &self,
+        cx: &App,
+    ) -> Option<(
+        Arc<dyn vibex_backend::ComputerBackend>,
+        tokio::runtime::Handle,
+    )> {
+        let facade = self.backend.as_ref()?;
+        if !facade
+            .capabilities()
+            .computer
+            .supports(vibex_backend::BackendOperation::ComputerStream)
+        {
+            return None;
+        }
+        let tokio = self
+            .computer_tokio
+            .clone()
+            .unwrap_or_else(|| gpui_tokio::Tokio::handle(cx));
+        Some((facade.computer().clone(), tokio))
+    }
+
     fn dock_computer_panel(
         &mut self,
         agent_session_id: Option<VibexSessionId>,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.computer_runtime.clone() else {
-            return;
-        };
-        let Some(tokio) = self.computer_tokio.clone() else {
+        let Some((computer, tokio)) = self.computer_backend_for_panel(cx) else {
             return;
         };
         let target_session = agent_session_id.or_else(|| self.selected_session_id.clone());
@@ -20589,7 +20616,7 @@ impl VibexWorkbench {
             let backend = self.backend.clone();
             let surface = cx.new(|cx| {
                 let mut s = crate::computer_surface::ComputerSurface::new_in(
-                    runtime,
+                    computer,
                     tokio,
                     ComputerPanelMode::Window,
                     target_session.clone(),
@@ -20705,16 +20732,14 @@ impl VibexWorkbench {
         agent_session_id: Option<VibexSessionId>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(runtime), Some(tokio)) =
-            (self.computer_runtime.clone(), self.computer_tokio.clone())
-        else {
+        let Some((computer, tokio)) = self.computer_backend_for_panel(cx) else {
             if self.remote_client.is_some()
                 && let Some(handle) = self.window_handle
             {
                 let message = locale::text(
-                    "Computer use is unavailable while connected to a remote runtime.",
-                    "连接远程运行时时无法使用电脑操作面板。",
-                    "連接遠端執行階段時無法使用電腦操作面板。",
+                    "Computer use streaming is not advertised by this remote runtime.",
+                    "当前远程运行时未开启电脑操作实时画面能力。",
+                    "目前遠端執行階段未開啟電腦操作即時畫面能力。",
                 )
                 .to_string();
                 let _ = handle.update(cx, |_, window, cx| {
@@ -20817,7 +20842,7 @@ impl VibexWorkbench {
             theme::apply_appearance(&appearance, backdrop, Some(window), cx);
             let surface = cx.new(|cx| {
                 crate::computer_surface::ComputerSurface::new_in(
-                    runtime,
+                    computer,
                     tokio,
                     mode,
                     // A panel the reader opened watches its own session; one
@@ -20990,12 +21015,18 @@ impl VibexWorkbench {
     }
 
     fn stop_phone_stream_background(&self, device_id: String) {
-        if let Some(runtime) = self.local_authority()
+        if let Some(backend) = self.backend.clone()
+            && backend
+                .capabilities()
+                .phone
+                .supports(vibex_backend::BackendOperation::PhoneControl)
             && let Some(tokio) = self.computer_tokio.clone()
         {
-            let phone = runtime.phone();
+            let phone = backend.phone().clone();
             tokio.spawn(async move {
-                let _ = phone.stream_stop(&device_id).await;
+                let _ = phone
+                    .phone_stream_stop(vibex_backend::MutationRequest::new(device_id))
+                    .await;
             });
         }
     }
@@ -21028,10 +21059,18 @@ impl VibexWorkbench {
             }
             return;
         }
-        let (Some(runtime), Some(tokio)) = (self.local_authority(), self.computer_tokio.clone())
-        else {
+        let Some(backend) = self.backend.clone().filter(|facade| {
+            facade
+                .capabilities()
+                .phone
+                .supports(vibex_backend::BackendOperation::PhoneStream)
+        }) else {
             return;
         };
+        let tokio = self
+            .computer_tokio
+            .clone()
+            .unwrap_or_else(|| gpui_tokio::Tokio::handle(cx));
         self.record_phone_session_device(&device_id);
 
         // Drop any standalone floating/full phone window. Clear
@@ -21062,10 +21101,21 @@ impl VibexWorkbench {
                 .is_some_and(|existing| existing != device_id);
             self.drop_embedded_phone_panel(stop_old);
 
-            let phone = runtime.phone();
+            let phone = backend.phone().clone();
             let preview_max_width = self.ui_state.phone.live_preview_max_width;
             let relay_allowed = self.ui_state.phone.live_preview_route.allows_relay();
-            runtime.set_relay_live_preview(relay_allowed);
+            if let Some(runtime) = self.local_authority() {
+                runtime.set_relay_live_preview(relay_allowed);
+            } else {
+                let phone_for_pref = phone.clone();
+                tokio.spawn(async move {
+                    let _ = phone_for_pref
+                        .set_phone_relay_live_preview(vibex_backend::MutationRequest::new(
+                            relay_allowed,
+                        ))
+                        .await;
+                });
+            }
 
             let device_for_panel = device_id.clone();
             let surface = cx.new(|cx| {
@@ -21213,31 +21263,43 @@ impl VibexWorkbench {
                 let previous_handle = self.phone_panel_window.take();
                 let previous_device = self.phone_panel_device_id.take();
                 self.phone_panel_open_mode = None;
-                if !same_device
-                    && let Some(prev_id) = previous_device
-                    && let Some(runtime) = self.local_authority()
-                    && let Some(tokio) = self.computer_tokio.clone()
-                {
-                    let phone = runtime.phone();
-                    tokio.spawn(async move {
-                        let _ = phone.stream_stop(&prev_id).await;
-                    });
+                if !same_device && let Some(prev_id) = previous_device {
+                    self.stop_phone_stream_background(prev_id);
                 }
                 if let Some(prev_handle) = previous_handle {
                     let _ = prev_handle.update(cx, |_, window, _| window.remove_window());
                 }
             }
         }
-        let (Some(runtime), Some(tokio)) = (self.local_authority(), self.computer_tokio.clone())
-        else {
+        let Some(backend) = self.backend.clone().filter(|facade| {
+            facade
+                .capabilities()
+                .phone
+                .supports(vibex_backend::BackendOperation::PhoneStream)
+        }) else {
             return;
         };
-        let phone = runtime.phone();
+        let tokio = self
+            .computer_tokio
+            .clone()
+            .unwrap_or_else(|| gpui_tokio::Tokio::handle(cx));
+        let phone = backend.phone().clone();
         let preview_max_width = self.ui_state.phone.live_preview_max_width;
         let relay_allowed = self.ui_state.phone.live_preview_route.allows_relay();
         // The Relay switch is a runtime decision, so the panel's preference is
         // pushed into the gateway before any frame can cross it.
-        runtime.set_relay_live_preview(relay_allowed);
+        if let Some(runtime) = self.local_authority() {
+            runtime.set_relay_live_preview(relay_allowed);
+        } else {
+            let phone_for_pref = phone.clone();
+            tokio.spawn(async move {
+                let _ = phone_for_pref
+                    .set_phone_relay_live_preview(vibex_backend::MutationRequest::new(
+                        relay_allowed,
+                    ))
+                    .await;
+            });
+        }
         let options = if mode.is_floating() {
             gpui::WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
@@ -27345,10 +27407,209 @@ impl VibexWorkbench {
         let _ = self.push_hint_to_mounted_window(hint_notification(tone, message), true, cx);
     }
 
+    fn active_remote_authority_label(&self) -> Option<String> {
+        if self.local_authority().is_some() {
+            return None;
+        }
+        let client = self.remote_client.as_ref()?;
+        Some(
+            self.runtime_registry
+                .remote(&client.runtime_id)
+                .and_then(|entry| entry.display_name.clone())
+                .or_else(|| {
+                    client
+                        .backend
+                        .transport()
+                        .server_info()
+                        .map(|info| info.server_display_name)
+                })
+                .unwrap_or_else(|| client.runtime_id.clone()),
+        )
+    }
+
+    fn remote_supports_management_op(&self, op: vibex_backend::BackendOperation) -> bool {
+        self.local_authority().is_none()
+            && self
+                .backend
+                .as_ref()
+                .is_some_and(|backend| backend.capabilities().management.supports(op))
+    }
+
+    fn agent_updates_available(&self) -> bool {
+        self.local_authority().is_some()
+            || self.remote_supports_management_op(
+                vibex_backend::BackendOperation::ManagementAgentUpdates,
+            )
+    }
+
+    fn effective_agent_update_settings(&self) -> vibex_core::AgentUpdateSettings {
+        if self
+            .remote_supports_management_op(vibex_backend::BackendOperation::ManagementAgentUpdates)
+            && let Some(remote) = self.remote_agent_update_settings.as_ref()
+        {
+            return remote.clone();
+        }
+        self.ui_state.desktop_behavior.agent_updates.clone()
+    }
+
+    fn effective_network_proxy(&self) -> NetworkProxyUiState {
+        if self
+            .remote_supports_management_op(vibex_backend::BackendOperation::ManagementNetworkProxy)
+            && let Some(remote) = self.remote_network_proxy.as_ref()
+        {
+            return remote.clone();
+        }
+        self.ui_state.network_proxy.clone()
+    }
+
+    fn refresh_remote_agent_updates(&mut self, cx: &mut Context<Self>) {
+        if !self
+            .remote_supports_management_op(vibex_backend::BackendOperation::ManagementAgentUpdates)
+        {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let authority_generation = self.authority_generation;
+        let management = backend.management().clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let snapshot = management.agent_update_snapshot().await;
+            let settings = management.agent_update_settings().await;
+            (snapshot, settings)
+        });
+        self.remote_agent_update_sync_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.remote_agent_update_sync_task = None;
+                    if this.authority_generation != authority_generation {
+                        return;
+                    }
+                    if let Ok((snapshot_res, settings_res)) = outcome {
+                        if let Ok(settings) = settings_res {
+                            this.remote_agent_update_settings = Some(settings.clone());
+                            this.management_view.update(cx, |management, cx| {
+                                management.set_agent_update_settings(settings, cx);
+                            });
+                        }
+                        if let Ok(snapshot) = snapshot_res {
+                            this.apply_agent_update_snapshot(snapshot, cx);
+                        }
+                        this.settings_view.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    }
+                });
+            },
+        ));
+    }
+
+    fn refresh_remote_network_proxy(&mut self, cx: &mut Context<Self>) {
+        if !self
+            .remote_supports_management_op(vibex_backend::BackendOperation::ManagementNetworkProxy)
+        {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let authority_generation = self.authority_generation;
+        let management = backend.management().clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { management.get_network_proxy().await });
+        self.remote_network_proxy_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.remote_network_proxy_task = None;
+                    if this.authority_generation != authority_generation {
+                        return;
+                    }
+                    if let Ok(Ok(config)) = outcome {
+                        this.remote_network_proxy =
+                            Some(vibex_desktop_runtime::network_proxy::from_wire(&config));
+                        this.settings_view.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    }
+                });
+            },
+        ));
+    }
+
+    fn sync_remote_plugin_themes(&mut self, cx: &mut Context<Self>) {
+        if self.local_authority().is_some() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(local_home) = self.config.as_ref().map(|config| config.home_dir.clone()) else {
+            return;
+        };
+        let authority_generation = self.authority_generation;
+        let plugin = backend.plugin().clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { plugin.list_enabled_plugin_themes().await });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.authority_generation != authority_generation {
+                        return;
+                    }
+                    if let Ok(Ok(payloads)) = outcome {
+                        theme::reapply_remote_plugin_themes(&local_home, payloads, None, cx);
+                        this.reload_settings_theme_palette_cards(cx);
+                        this.sync_workbench_window_backdrop_from_handle(cx);
+                    }
+                });
+            },
+        )
+        .detach();
+    }
+
     fn sync_agent_update_settings(&mut self, cx: &mut Context<Self>) {
-        let settings = self.ui_state.desktop_behavior.agent_updates.clone();
-        if let Some(runtime) = self.runtime.as_ref() {
+        let settings = self.effective_agent_update_settings();
+        if let Some(runtime) = self.local_authority() {
             runtime.agent_updates().set_settings(settings.clone());
+        } else if self
+            .remote_supports_management_op(vibex_backend::BackendOperation::ManagementAgentUpdates)
+            && let Some(backend) = self.backend.clone()
+        {
+            let management = backend.management().clone();
+            let authority_generation = self.authority_generation;
+            let payload = settings.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                management
+                    .set_agent_update_settings(MutationRequest::new(payload))
+                    .await
+            });
+            self.remote_agent_update_sync_task = Some(cx.spawn(
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    let outcome = runner.await;
+                    let _ = entity.update(cx, |this, cx| {
+                        this.remote_agent_update_sync_task = None;
+                        if this.authority_generation != authority_generation {
+                            return;
+                        }
+                        match outcome {
+                            Ok(Ok(saved)) => {
+                                this.remote_agent_update_settings = Some(saved);
+                                this.refresh_remote_agent_updates(cx);
+                            }
+                            Ok(Err(error)) => {
+                                this.push_agent_update_toast(
+                                    NotificationType::Error,
+                                    format!("{}: {}", error.code, error.message),
+                                    cx,
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                },
+            ));
         }
         self.management_view.update(cx, |management, cx| {
             management.set_agent_update_settings(settings, cx);
@@ -27356,10 +27617,7 @@ impl VibexWorkbench {
     }
 
     fn agent_update_surfaces_enabled(&self) -> bool {
-        self.ui_state
-            .desktop_behavior
-            .agent_updates
-            .show_update_prompts
+        self.effective_agent_update_settings().show_update_prompts
     }
 
     fn agent_update_entry_visible(&self) -> bool {
@@ -27369,26 +27627,40 @@ impl VibexWorkbench {
     }
 
     fn request_agent_update_check(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
-            self.push_agent_update_toast(
-                NotificationType::Info,
-                locale::text(
-                    "Managed Agent update checks apply to this machine's local desktop runtime. Switch to Local to check.",
-                    "托管 Agent 更新检查仅适用于本机桌面运行时，请切换回本机后再检查。",
-                    "託管 Agent 更新檢查僅適用於本機桌面執行階段，請切換回本機後再檢查。",
-                )
-                .to_string(),
-                cx,
-            );
+        if let Some(runtime) = self.local_authority() {
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                runtime
+                    .agent_updates()
+                    .check_all(AgentUpdateCheckReason::ManualAll)
+                    .await
+            });
+            self.spawn_agent_update_action_task(runner, cx);
             return;
-        };
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            runtime
-                .agent_updates()
-                .check_all(AgentUpdateCheckReason::ManualAll)
-                .await
-        });
-        self.spawn_agent_update_action_task(runner, cx);
+        }
+        if self
+            .remote_supports_management_op(vibex_backend::BackendOperation::ManagementAgentUpdates)
+            && let Some(backend) = self.backend.clone()
+        {
+            let management = backend.management().clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                management
+                    .check_all_agent_updates(AgentUpdateCheckReason::ManualAll)
+                    .await
+                    .map_err(|err| vibex_core::VibexError::process(err.code, err.message))
+            });
+            self.spawn_agent_update_action_task(runner, cx);
+            return;
+        }
+        self.push_agent_update_toast(
+            NotificationType::Info,
+            locale::text(
+                "Managed Agent update checks are unavailable on this runtime.",
+                "当前运行时暂不支持托管 Agent 更新检查。",
+                "目前執行階段暫不支援託管 Agent 更新檢查。",
+            )
+            .to_string(),
+            cx,
+        );
     }
 
     fn refresh_update_panel_checks(&mut self, cx: &mut Context<Self>) {
@@ -27403,7 +27675,7 @@ impl VibexWorkbench {
         if can_check_app {
             self.request_update_check(cx);
         }
-        if self.local_authority().is_some() && !self.agent_update_snapshot.checking {
+        if self.agent_updates_available() && !self.agent_update_snapshot.checking {
             self.request_agent_update_check(cx);
         }
     }
@@ -27413,40 +27685,100 @@ impl VibexWorkbench {
         action: AgentUpdatePanelAction,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.local_authority() else {
+        if let Some(runtime) = self.local_authority() {
+            match action {
+                AgentUpdatePanelAction::SkipVersion { agent_id, version } => {
+                    self.ui_state
+                        .desktop_behavior
+                        .agent_updates
+                        .ignore_version(agent_id.as_str(), version.clone());
+                    self.queue_ui_state();
+                    runtime.agent_updates().skip_version(&agent_id, version);
+                    self.sync_agent_update_settings(cx);
+                    self.sync_update_panel(cx);
+                    cx.notify();
+                }
+                AgentUpdatePanelAction::CancelPending(agent_id) => {
+                    runtime.agent_updates().cancel_pending(&agent_id);
+                    cx.notify();
+                }
+                AgentUpdatePanelAction::UpdateAll => {
+                    let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                        runtime.agent_updates().update_all().await
+                    });
+                    self.spawn_agent_update_action_task(runner, cx);
+                }
+                AgentUpdatePanelAction::UpdateOne(agent_id) => {
+                    let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                        runtime.agent_updates().update_agent(agent_id).await
+                    });
+                    self.spawn_agent_update_action_task(runner, cx);
+                }
+                AgentUpdatePanelAction::Rollback(agent_id) => {
+                    let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                        runtime.agent_updates().rollback_agent(agent_id).await
+                    });
+                    self.spawn_agent_update_action_task(runner, cx);
+                }
+            }
+            return;
+        }
+        if !self
+            .remote_supports_management_op(vibex_backend::BackendOperation::ManagementAgentUpdates)
+        {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
             return;
         };
+        let management = backend.management().clone();
         match action {
             AgentUpdatePanelAction::SkipVersion { agent_id, version } => {
-                self.ui_state
-                    .desktop_behavior
-                    .agent_updates
-                    .ignore_version(agent_id.as_str(), version.clone());
-                self.queue_ui_state();
-                runtime.agent_updates().skip_version(&agent_id, version);
+                let mut next_settings = self.effective_agent_update_settings();
+                next_settings.ignore_version(agent_id.as_str(), version.clone());
+                self.remote_agent_update_settings = Some(next_settings);
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    management
+                        .skip_agent_version(MutationRequest::new((agent_id, version)))
+                        .await
+                        .map_err(|err| vibex_core::VibexError::process(err.code, err.message))
+                });
+                self.spawn_agent_update_action_task(runner, cx);
                 self.sync_agent_update_settings(cx);
-                self.sync_update_panel(cx);
-                cx.notify();
             }
             AgentUpdatePanelAction::CancelPending(agent_id) => {
-                runtime.agent_updates().cancel_pending(&agent_id);
-                cx.notify();
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    management
+                        .cancel_pending_agent_update(MutationRequest::new(agent_id))
+                        .await
+                        .map_err(|err| vibex_core::VibexError::process(err.code, err.message))
+                });
+                self.spawn_agent_update_action_task(runner, cx);
             }
             AgentUpdatePanelAction::UpdateAll => {
                 let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                    runtime.agent_updates().update_all().await
+                    management
+                        .update_all_agents(MutationRequest::new(()))
+                        .await
+                        .map_err(|err| vibex_core::VibexError::process(err.code, err.message))
                 });
                 self.spawn_agent_update_action_task(runner, cx);
             }
             AgentUpdatePanelAction::UpdateOne(agent_id) => {
                 let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                    runtime.agent_updates().update_agent(agent_id).await
+                    management
+                        .update_agent(MutationRequest::new(agent_id))
+                        .await
+                        .map_err(|err| vibex_core::VibexError::process(err.code, err.message))
                 });
                 self.spawn_agent_update_action_task(runner, cx);
             }
             AgentUpdatePanelAction::Rollback(agent_id) => {
                 let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                    runtime.agent_updates().rollback_agent(agent_id).await
+                    management
+                        .rollback_agent(MutationRequest::new(agent_id))
+                        .await
+                        .map_err(|err| vibex_core::VibexError::process(err.code, err.message))
                 });
                 self.spawn_agent_update_action_task(runner, cx);
             }
@@ -27460,13 +27792,21 @@ impl VibexWorkbench {
         >,
         cx: &mut Context<Self>,
     ) {
+        let authority_generation = self.authority_generation;
         self.agent_update_action_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
                     this.agent_update_action_task = None;
+                    if this.authority_generation != authority_generation {
+                        return;
+                    }
                     match outcome {
-                        Ok(Ok(_)) => {}
+                        Ok(Ok(snapshot)) => {
+                            if this.local_authority().is_none() {
+                                this.apply_agent_update_snapshot(snapshot, cx);
+                            }
+                        }
                         Ok(Err(error)) => {
                             this.push_agent_update_toast(
                                 NotificationType::Error,
@@ -31088,16 +31428,19 @@ impl VibexWorkbench {
         self.forge_hub_view
             .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let tokio_runtime = gpui_tokio::Tokio::handle(cx);
+        self.computer_tokio = Some(tokio_runtime.clone());
         let remote_terminal_transport = crate::code_workbench::remote_terminal_surface_transport(
             facade.terminal().clone(),
             tokio_runtime.clone(),
         );
-        // A paired runtime serves browser frames over Remote v2, which is not
-        // implemented yet; the transport reports that reason so the panel shows
-        // it instead of waiting for frames that never arrive.
+        let remote_browser_live = facade
+            .capabilities()
+            .browser
+            .supports(vibex_backend::BackendOperation::BrowserFrameSubscribe);
         let remote_browser_transport = crate::code_workbench::remote_browser_surface_transport(
             facade.browser().clone(),
             tokio_runtime.clone(),
+            remote_browser_live,
         );
         // Sandboxed HTML / MCP App UI surfaces are fetched via Remote v2 and
         // served locally on loopback, so they can render locally even when the
@@ -31121,12 +31464,81 @@ impl VibexWorkbench {
             workbench.set_ui_surface_browser_transport(remote_ui_browser_transport, cx);
         });
         self.management_view.update(cx, |management, cx| {
-            management.set_backend(facade.clone(), cx)
+            management.set_authority_storage_key(Some(sidebar_authority.clone()));
+            management.set_backend(facade.clone(), cx);
         });
-        // A paired seat has no local manager to apply the answers to, so the
-        // cards show the feature as not set up here rather than as on.
+        // Local microphone speech-to-text stays available while driving a
+        // remote authority, even on direct-boot-to-remote sessions.
+        let _ = self.ensure_local_speech_service(cx);
+        self.backend = Some(facade.clone());
+        // Hydrate remote system governance state (managed Agent updates,
+        // outbound network proxy, and remote enabled plugin themes).
+        self.refresh_remote_agent_updates(cx);
+        self.refresh_remote_network_proxy(cx);
+        self.sync_remote_plugin_themes(cx);
+        self.remote_relay_server_allows_live_preview = None;
+        if facade
+            .capabilities()
+            .phone
+            .supports(vibex_backend::BackendOperation::PhoneRead)
+        {
+            let remote_phone = facade.phone().clone();
+            let authority_generation = self.authority_generation;
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                remote_phone.relay_server_allows_phone_live_preview().await
+            });
+            cx.spawn(async move |entity, cx| {
+                if let Ok(Ok(allowed)) = runner.await {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.authority_generation != authority_generation {
+                            return;
+                        }
+                        this.remote_relay_server_allows_live_preview = Some(allowed);
+                        this.settings_view.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        self.start_remote_multimodal_control_bridges(facade.clone(), cx);
+        if facade
+            .capabilities()
+            .computer
+            .supports(vibex_backend::BackendOperation::ComputerRead)
+        {
+            self.detect_computer_driver(cx);
+        }
+        // Hydrate per-Agent built-in tool preferences from the remote authority
+        // when it supports them, and push current timeline display preferences.
+        if facade
+            .capabilities()
+            .agent
+            .supports(vibex_backend::BackendOperation::AgentToolPreferences)
+        {
+            let remote_agent = facade.agent().clone();
+            let authority_generation = self.authority_generation;
+            let runner =
+                gpui_tokio::Tokio::spawn(
+                    cx,
+                    async move { remote_agent.agent_tool_preferences().await },
+                );
+            cx.spawn(async move |entity, cx| {
+                if let Ok(Ok(preferences)) = runner.await {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.authority_generation != authority_generation {
+                            return;
+                        }
+                        this.ui_state.agent_tools = preferences;
+                        this.sync_agent_tool_state(cx);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
         self.sync_agent_tool_state(cx);
-        self.backend = Some(facade);
+        self.sync_timeline_display_settings_to_runtime(cx);
         self.sync_bots_from_backend(cx);
         self.attach_remote_event_stream(backend, cx);
         self.refresh_plugin_slots(cx);
@@ -31141,6 +31553,7 @@ impl VibexWorkbench {
             .to_string(),
         );
         self.mark_runtime_active(&runtime_id, cx);
+        self.reset_settings_for_authority_switch(cx);
         self.finish_startup_loading(cx);
         cx.notify();
     }
@@ -32630,7 +33043,7 @@ impl VibexWorkbench {
             .agent()
             .manager()
             .set_intelligent_ui_mode(self.ui_state.session.intelligent_ui_mode);
-        self.sync_timeline_display_settings_to_runtime();
+        self.sync_timeline_display_settings_to_runtime(cx);
         self.sync_all_composer_drafts_to_runtime();
         self.start_sidebar_organization_bridge(&runtime, cx);
         self.start_session_group_presentation_bridge(&runtime, cx);
@@ -32717,6 +33130,7 @@ impl VibexWorkbench {
         self.apply_agent_tool_preferences(cx);
         self.apply_computer_settings(cx);
         self.install_home_owner_control(runtime, cx);
+        self.reset_settings_for_authority_switch(cx);
         cx.notify();
     }
 
@@ -33034,6 +33448,147 @@ impl VibexWorkbench {
         ));
     }
 
+    /// Lightweight polling bridge tracking active Browser, Computer, and Phone
+    /// Agent-control sessions while connected to a remote runtime.
+    fn start_remote_multimodal_control_bridges(
+        &mut self,
+        facade: BackendFacade,
+        cx: &mut Context<Self>,
+    ) {
+        let caps = facade.capabilities();
+        let authority_generation = self.authority_generation;
+        if caps
+            .browser
+            .supports(vibex_backend::BackendOperation::BrowserSessionList)
+        {
+            let browser = facade.browser().clone();
+            let tokio = gpui_tokio::Tokio::handle(cx);
+            self.browser_control_task = Some(cx.spawn(
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    loop {
+                        let browser_call = browser.clone();
+                        let active = tokio
+                            .spawn(async move {
+                                browser_call.active_browser_agent_control_sessions().await
+                            })
+                            .await;
+                        if let Ok(Ok(ids)) = active {
+                            let active_ids: Vec<String> =
+                                ids.into_iter().map(|id| id.as_str().to_string()).collect();
+                            let keep = entity
+                                .update(cx, |this, cx| {
+                                    if this.authority_generation != authority_generation {
+                                        return false;
+                                    }
+                                    if this.sync_session_active_control_set(
+                                        AgentBuiltinTool::Browser,
+                                        &active_ids,
+                                    ) {
+                                        cx.notify();
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                return;
+                            }
+                        }
+                        cx.background_executor().timer(Duration::from_secs(3)).await;
+                    }
+                },
+            ));
+        }
+        if caps
+            .computer
+            .supports(vibex_backend::BackendOperation::ComputerRead)
+        {
+            let computer = facade.computer().clone();
+            let tokio = gpui_tokio::Tokio::handle(cx);
+            self.computer_attention_task = Some(cx.spawn(
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    loop {
+                        let computer_call = computer.clone();
+                        let active = tokio
+                            .spawn(async move {
+                                computer_call.active_computer_agent_control_sessions().await
+                            })
+                            .await;
+                        if let Ok(Ok(ids)) = active {
+                            let active_ids: Vec<String> =
+                                ids.into_iter().map(|id| id.as_str().to_string()).collect();
+                            let keep = entity
+                                .update(cx, |this, cx| {
+                                    if this.authority_generation != authority_generation {
+                                        return false;
+                                    }
+                                    if this.sync_session_active_control_set(
+                                        AgentBuiltinTool::Computer,
+                                        &active_ids,
+                                    ) {
+                                        cx.notify();
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                return;
+                            }
+                        }
+                        cx.background_executor().timer(Duration::from_secs(3)).await;
+                    }
+                },
+            ));
+        }
+        if caps
+            .phone
+            .supports(vibex_backend::BackendOperation::PhoneRead)
+        {
+            let phone = facade.phone().clone();
+            let tokio = gpui_tokio::Tokio::handle(cx);
+            self.phone_control_task = Some(cx.spawn(
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    loop {
+                        let phone_call = phone.clone();
+                        let leases = tokio
+                            .spawn(async move { phone_call.list_phone_active_leases().await })
+                            .await;
+                        if let Ok(Ok(leases)) = leases {
+                            let mut seen = BTreeSet::new();
+                            let mut active_ids = Vec::new();
+                            for lease in leases {
+                                if lease.control_state == vibex_core::PhoneControlState::UserStopped
+                                {
+                                    continue;
+                                }
+                                if seen.insert(lease.agent_session_id.clone()) {
+                                    active_ids.push(lease.agent_session_id);
+                                }
+                            }
+                            let keep = entity
+                                .update(cx, |this, cx| {
+                                    if this.authority_generation != authority_generation {
+                                        return false;
+                                    }
+                                    if this.sync_session_active_control_set(
+                                        AgentBuiltinTool::Phone,
+                                        &active_ids,
+                                    ) {
+                                        cx.notify();
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                return;
+                            }
+                        }
+                        cx.background_executor().timer(Duration::from_secs(3)).await;
+                    }
+                },
+            ));
+        }
+    }
+
     /// Reads the embedded runtime's published name off the UI thread.
     ///
     /// The name lives with the authority (a rename is durable), so it is read
@@ -33081,6 +33636,10 @@ impl VibexWorkbench {
         self.update_status_task = None;
         self.agent_update_status_task = None;
         self.agent_update_action_task = None;
+        self.remote_agent_update_settings = None;
+        self.remote_agent_update_sync_task = None;
+        self.remote_network_proxy = None;
+        self.remote_network_proxy_task = None;
         self.plugin_advisory_task = None;
         self.agent_update_snapshot = AgentUpdateSummarySnapshot::default();
         self.agent_update_last_handled_notice_seq = 0;
@@ -33453,13 +34012,19 @@ impl VibexWorkbench {
         self.forge_hub_view
             .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let tokio_runtime = gpui_tokio::Tokio::handle(cx);
+        self.computer_tokio = Some(tokio_runtime.clone());
         let remote_terminal_transport = crate::code_workbench::remote_terminal_surface_transport(
             facade.terminal().clone(),
             tokio_runtime.clone(),
         );
+        let remote_browser_live = facade
+            .capabilities()
+            .browser
+            .supports(vibex_backend::BackendOperation::BrowserFrameSubscribe);
         let remote_browser_transport = crate::code_workbench::remote_browser_surface_transport(
             facade.browser().clone(),
             tokio_runtime.clone(),
+            remote_browser_live,
         );
         let remote_ui_browser_transport = self.ensure_remote_ui_browser_transport(tokio_runtime);
         self.new_session_workspace
@@ -33477,8 +34042,12 @@ impl VibexWorkbench {
             workbench.set_ui_surface_browser_transport(remote_ui_browser_transport, cx);
         });
         self.management_view.update(cx, |management, cx| {
-            management.set_backend(facade.clone(), cx)
+            management.set_authority_storage_key(None);
+            management.set_backend(facade.clone(), cx);
         });
+        // Local microphone speech-to-text stays available while attached to a
+        // local home owner too.
+        let _ = self.ensure_local_speech_service(cx);
         self.sync_agent_tool_state(cx);
         self.backend = Some(facade);
         self.sync_bots_from_backend(cx);
@@ -33492,6 +34061,7 @@ impl VibexWorkbench {
             home_owner_kind_display_label(Some(owner_kind.as_str())),
         ));
         self.mark_runtime_active(LOCAL_RUNTIME_ID, cx);
+        self.reset_settings_for_authority_switch(cx);
         self.finish_startup_loading(cx);
 
         // Watch for the external local owner exiting cleanly; once it drops the
@@ -38412,23 +38982,21 @@ impl VibexWorkbench {
 
         if self.config_bound_runtime_id.as_deref() == Some(target_id.as_str()) {
             self.sync_agent_tool_state(cx);
-            // `sync_config_target_views` can run while `FoundationSettings` is
-            // already leased on the call stack (e.g. navigating from Settings
-            // to Management Center), so defer the settings refresh until the
-            // outer entity update releases its lease.
-            let settings_view = self.settings_view.clone();
-            cx.defer(move |cx| {
-                settings_view.update(cx, |settings, cx| {
-                    settings.operator_access.reset_loaded();
-                    settings.im_channels.reset_loaded();
-                    if settings.active_section == SettingsSection::OperatorAccess {
-                        OperatorAccessController::reload(settings, cx);
-                    } else if settings.active_section == SettingsSection::Channels {
-                        ImChannelsController::reload(settings, cx);
-                    }
-                });
-            });
+            self.reset_settings_for_authority_switch(cx);
         }
+    }
+
+    fn reset_settings_for_authority_switch(&self, cx: &mut Context<Self>) {
+        // Authority changes can run while `FoundationSettings` is already
+        // leased on the call stack (e.g. navigating from Settings to
+        // Management Center), so defer the settings refresh until the outer
+        // entity update releases its lease.
+        let settings_view = self.settings_view.clone();
+        cx.defer(move |cx| {
+            settings_view.update(cx, |settings, cx| {
+                settings.reset_for_authority_switch(cx);
+            });
+        });
     }
 
     /// Selects a runtime filter for the cross-instance Usage dashboard without
@@ -50521,7 +51089,7 @@ impl VibexWorkbench {
         };
         self.composer_drafts.save(session_id.as_str(), draft);
         if self.composer_queue_edit_in_composer.is_none() {
-            self.sync_composer_draft_to_runtime(session_id.as_str());
+            self.sync_composer_draft_to_runtime(session_id.as_str(), cx);
         }
     }
 
@@ -55936,6 +56504,7 @@ impl VibexWorkbench {
                 self.management_view
                     .update(cx, |management, cx| management.refresh(cx));
                 self.refresh_agent_auth_contexts(cx);
+                self.refresh_remote_agent_updates(cx);
                 match event.phase {
                     ProviderConfigChangePhase::ProfilesChanged => {
                         self.load_agent_configured_catalog(cx)
@@ -55955,6 +56524,8 @@ impl VibexWorkbench {
                             theme::reapply_installed_themes(&home_dir, None, cx);
                             self.reload_settings_theme_palette_cards(cx);
                             self.sync_workbench_window_backdrop_from_handle(cx);
+                        } else {
+                            self.sync_remote_plugin_themes(cx);
                         }
                         if self.management_matches_active_authority() {
                             self.management_view.update(cx, |management, cx| {
@@ -60245,7 +60816,7 @@ impl VibexWorkbench {
         // The message consumed the draft; the store must not hand it back when
         // the session is shown again.
         self.composer_drafts.consume(message.session_id.as_str());
-        self.sync_composer_draft_to_runtime(message.session_id.as_str());
+        self.sync_composer_draft_to_runtime(message.session_id.as_str(), cx);
         // The sent message becomes the newest history entry; a walk that was
         // still pointing at the previous timeline is stale from here on.
         self.reset_composer_history();
@@ -60328,7 +60899,7 @@ impl VibexWorkbench {
         self.reset_composer_rephrase();
         self.composer_queue_edit_in_composer = None;
         self.composer_drafts.consume(session_id.as_str());
-        self.sync_composer_draft_to_runtime(session_id.as_str());
+        self.sync_composer_draft_to_runtime(session_id.as_str(), cx);
         self.reset_composer_history();
         self.mark_composer_queue_for_recheck(&session_id);
         self.composer_queue_changed();
@@ -60414,7 +60985,7 @@ impl VibexWorkbench {
         // The message consumed the draft; the store must not hand it back when
         // the session is shown again.
         self.composer_drafts.consume(message.session_id.as_str());
-        self.sync_composer_draft_to_runtime(message.session_id.as_str());
+        self.sync_composer_draft_to_runtime(message.session_id.as_str(), cx);
         // The sent message becomes the newest history entry; a walk that was
         // still pointing at the previous timeline is stale from here on.
         self.reset_composer_history();
@@ -60575,7 +61146,7 @@ impl VibexWorkbench {
                                 this.composer_attachments.clear();
                                 this.composer_command_entry = None;
                                 this.composer_drafts.consume(session_id.as_str());
-                                this.sync_composer_draft_to_runtime(session_id.as_str());
+                                this.sync_composer_draft_to_runtime(session_id.as_str(), cx);
                                 this.clear_suggestions();
                                 this.reset_composer_rephrase();
                             }
@@ -62789,7 +63360,7 @@ impl VibexWorkbench {
                     schedule: None,
                 },
             );
-            self.sync_composer_draft_to_runtime(session_id.as_str());
+            self.sync_composer_draft_to_runtime(session_id.as_str(), cx);
             cx.notify();
             return;
         }
@@ -65801,7 +66372,11 @@ impl VibexWorkbench {
                 "{} {terminal_number}",
                 locale::text("Terminals", "终端", "終端")
             )),
-            shell: this_terminal_shell(&self.ui_state.terminal_preferences.shell),
+            shell: if self.remote_client.is_some() {
+                None
+            } else {
+                this_terminal_shell(&self.ui_state.terminal_preferences.shell)
+            },
             cwd,
             rows: 18,
             cols: 100,
@@ -65968,7 +66543,11 @@ impl VibexWorkbench {
         let request = TerminalCreateRequest {
             workspace_id,
             title: Some(PREVIEW_TERMINAL_TITLE.into()),
-            shell: this_terminal_shell(&self.ui_state.terminal_preferences.shell),
+            shell: if self.remote_client.is_some() {
+                None
+            } else {
+                this_terminal_shell(&self.ui_state.terminal_preferences.shell)
+            },
             cwd,
             rows: 28,
             cols: 100,
@@ -66323,15 +66902,23 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_some() {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self.remote_client.is_some()
+            && !backend
+                .capabilities()
+                .agent
+                .supports(vibex_backend::BackendOperation::AgentLocalHistory)
+        {
             hint_layer::push(
                 window,
                 hint_notification(
                     NotificationType::Info,
                     locale::text(
-                        "Importing local CLI history is only available when connected to the local runtime.",
-                        "仅在连接本机运行时时支持导入本地历史会话。",
-                        "僅在連接本機執行階段時支援匯入本機歷史工作階段。",
+                        "This remote runtime does not support scanning CLI history yet. Upgrade the remote runtime to enable history import.",
+                        "当前远程运行时版本暂不支持扫描历史会话，请升级远程运行时后再导入。",
+                        "目前遠端執行階段版本暫不支援掃描歷史工作階段，請升級遠端執行階段後再匯入。",
                     ),
                 ),
                 cx,
@@ -66346,7 +66933,7 @@ impl VibexWorkbench {
         let workbench = cx.weak_entity();
         let dialog_view: Entity<LocalHistoryImportDialog> = cx.new(|cx| {
             LocalHistoryImportDialog::new(
-                self.local_authority(),
+                Some(backend),
                 workbench.clone(),
                 focus_workspace.clone(),
                 initial_search.clone(),
@@ -68484,7 +69071,7 @@ impl VibexWorkbench {
         self.set_session_turn_pending(session_id, false);
         self.forget_session_view(session_id.as_str());
         self.composer_drafts.forget(session_id.as_str());
-        self.sync_composer_draft_to_runtime(session_id.as_str());
+        self.sync_composer_draft_to_runtime(session_id.as_str(), cx);
         self.reconcile_sidebar_state();
 
         if active && !self.new_session_open {
@@ -80394,9 +80981,7 @@ impl VibexWorkbench {
             }
             return;
         }
-        // A terminal is a local-only authority, so a paired runtime has none to
-        // switch to.
-        if self.local_authority().is_none() {
+        if self.terminal_transport(cx).is_none() {
             return;
         }
         self.switch_to_composer_terminal(window.window_handle(), window, cx);
@@ -81082,7 +81667,7 @@ impl VibexWorkbench {
         self.invalidate_timeline_render_caches();
         self.rebuild_timeline_sizes();
         self.queue_ui_state();
-        self.sync_timeline_display_settings_to_runtime();
+        self.sync_timeline_display_settings_to_runtime(cx);
         cx.notify();
     }
 
@@ -81117,7 +81702,7 @@ impl VibexWorkbench {
         self.invalidate_timeline_layout_measurements();
         self.rebuild_timeline_sizes();
         self.queue_ui_state();
-        self.sync_timeline_display_settings_to_runtime();
+        self.sync_timeline_display_settings_to_runtime(cx);
         cx.notify();
     }
 
@@ -81126,7 +81711,7 @@ impl VibexWorkbench {
         self.invalidate_timeline_layout_measurements();
         self.rebuild_timeline_sizes();
         self.queue_ui_state();
-        self.sync_timeline_display_settings_to_runtime();
+        self.sync_timeline_display_settings_to_runtime(cx);
         cx.notify();
     }
 
@@ -81135,7 +81720,7 @@ impl VibexWorkbench {
         self.invalidate_timeline_layout_measurements();
         self.rebuild_timeline_sizes();
         self.queue_ui_state();
-        self.sync_timeline_display_settings_to_runtime();
+        self.sync_timeline_display_settings_to_runtime(cx);
         cx.notify();
     }
 
@@ -81169,7 +81754,7 @@ impl VibexWorkbench {
         self.invalidate_timeline_layout_measurements();
         self.rebuild_timeline_sizes();
         self.queue_ui_state();
-        self.sync_timeline_display_settings_to_runtime();
+        self.sync_timeline_display_settings_to_runtime(cx);
         cx.notify();
     }
 
@@ -81179,15 +81764,12 @@ impl VibexWorkbench {
             self.agent_generation_stats = None;
         }
         self.queue_ui_state();
-        self.sync_timeline_display_settings_to_runtime();
+        self.sync_timeline_display_settings_to_runtime(cx);
         cx.notify();
     }
 
-    fn sync_timeline_display_settings_to_runtime(&self) {
-        let Some(runtime) = self.local_authority() else {
-            return;
-        };
-        runtime.set_timeline_display_settings(AgentTimelineDisplaySettings {
+    fn sync_timeline_display_settings_to_runtime(&self, cx: &App) {
+        let settings = AgentTimelineDisplaySettings {
             show_agent_generation_status: self.ui_state.session.show_agent_generation_status,
             reasoning_display_mode: match self.ui_state.session.reasoning_display_mode {
                 ReasoningDisplayMode::LatestAtBottom => {
@@ -81202,18 +81784,36 @@ impl VibexWorkbench {
                 .enhanced_command_execution_display,
             enhanced_file_operation_display: self.ui_state.session.enhanced_file_operation_display,
             auto_collapse_tool_calls: self.ui_state.session.auto_collapse_tool_calls,
-        });
+        };
+        if let Some(runtime) = self.local_authority() {
+            runtime.set_timeline_display_settings(settings);
+        } else if let Some(backend) = self.backend.clone()
+            && let Some(handle) = self.plugin_tokio_handle(cx)
+        {
+            handle.spawn(async move {
+                let _ = backend
+                    .agent()
+                    .set_timeline_display_settings(vibex_backend::MutationRequest::new(settings))
+                    .await;
+            });
+        }
     }
 
-    fn sync_composer_draft_to_runtime(&self, session_id: &str) {
-        let Some(runtime) = self.local_authority() else {
-            return;
-        };
+    fn sync_composer_draft_to_runtime(&self, session_id: &str, cx: &App) {
         let text = self.composer_drafts.get(session_id).and_then(|draft| {
             let (text, _) = composer_submission_payload(draft.content.text(), &draft.attachments);
             (!text.trim().is_empty()).then_some(text)
         });
-        runtime.set_session_composer_draft(session_id, text);
+        if let Some(runtime) = self.local_authority() {
+            runtime.set_session_composer_draft(session_id, text);
+        } else if let Some(backend) = self.backend.clone()
+            && let Ok(parsed_id) = VibexSessionId::parse(session_id.to_string())
+            && let Some(handle) = self.plugin_tokio_handle(cx)
+        {
+            handle.spawn(async move {
+                let _ = backend.agent().set_composer_draft(parsed_id, text).await;
+            });
+        }
     }
 
     fn sync_all_composer_drafts_to_runtime(&self) {
@@ -81242,6 +81842,59 @@ impl VibexWorkbench {
     /// Apply a draft proxy configuration and keep the workbench's copy in step
     /// with the normalized result the runtime accepted.
     fn apply_network_proxy(&mut self, next: NetworkProxyUiState, cx: &mut Context<Self>) -> bool {
+        if self
+            .remote_supports_management_op(vibex_backend::BackendOperation::ManagementNetworkProxy)
+            && let Some(backend) = self.backend.clone()
+        {
+            let normalized = match vibex_desktop_runtime::network_proxy::normalize_settings(&next) {
+                Ok(normalized) => normalized,
+                Err(error) => {
+                    self.queue_settings_operation_notice(
+                        SettingsOperationNotice::error(localize_network_proxy_error(&error)),
+                        cx,
+                    );
+                    return false;
+                }
+            };
+            self.remote_network_proxy = Some(normalized.clone());
+            let management = backend.management().clone();
+            let authority_generation = self.authority_generation;
+            let wire = vibex_desktop_runtime::network_proxy::to_wire(&normalized);
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                management
+                    .set_network_proxy(MutationRequest::new(wire))
+                    .await
+            });
+            self.remote_network_proxy_task = Some(cx.spawn(
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    let outcome = runner.await;
+                    let _ = entity.update(cx, |this, cx| {
+                        this.remote_network_proxy_task = None;
+                        if this.authority_generation != authority_generation {
+                            return;
+                        }
+                        match outcome {
+                            Ok(Ok(saved)) => {
+                                this.remote_network_proxy =
+                                    Some(vibex_desktop_runtime::network_proxy::from_wire(&saved));
+                            }
+                            Ok(Err(error)) => {
+                                this.queue_settings_operation_notice(
+                                    SettingsOperationNotice::error(localize_network_proxy_error(
+                                        &error.message,
+                                    )),
+                                    cx,
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                        this.settings_view.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    });
+                },
+            ));
+            return true;
+        }
         match vibex_desktop_runtime::network_proxy::configure(&next) {
             Ok(normalized) => {
                 self.ui_state.network_proxy = normalized;
@@ -81261,7 +81914,7 @@ impl VibexWorkbench {
     fn set_network_proxy_mode(&mut self, mode: NetworkProxyMode, cx: &mut Context<Self>) {
         let next = NetworkProxyUiState {
             mode,
-            ..self.ui_state.network_proxy.clone()
+            ..self.effective_network_proxy()
         };
         self.apply_network_proxy(next, cx);
         cx.notify();
@@ -81270,7 +81923,7 @@ impl VibexWorkbench {
     fn set_network_proxy_url(&mut self, value: String, cx: &mut Context<Self>) {
         let next = NetworkProxyUiState {
             proxy_url: (!value.trim().is_empty()).then_some(value.trim().to_string()),
-            ..self.ui_state.network_proxy.clone()
+            ..self.effective_network_proxy()
         };
         self.apply_network_proxy(next, cx);
         cx.notify();
@@ -81279,7 +81932,7 @@ impl VibexWorkbench {
     fn set_network_proxy_bypass(&mut self, value: String, cx: &mut Context<Self>) {
         let next = NetworkProxyUiState {
             bypass: value,
-            ..self.ui_state.network_proxy.clone()
+            ..self.effective_network_proxy()
         };
         self.apply_network_proxy(next, cx);
         cx.notify();
@@ -81405,8 +82058,21 @@ impl VibexWorkbench {
     /// expects the next frame to be refused, not the next session.
     fn set_phone_preferences(&mut self, next: PhoneUiState, cx: &mut Context<Self>) {
         self.ui_state.phone = next;
-        if let Some(runtime) = self.runtime.clone() {
-            runtime.set_relay_live_preview(self.ui_state.phone.live_preview_route.allows_relay());
+        let allow_relay = self.ui_state.phone.live_preview_route.allows_relay();
+        if let Some(runtime) = self.local_authority() {
+            runtime.set_relay_live_preview(allow_relay);
+        } else if let Some(backend) = self.backend.clone()
+            && backend
+                .capabilities()
+                .phone
+                .supports(vibex_backend::BackendOperation::PhoneControl)
+        {
+            let phone = backend.phone().clone();
+            gpui_tokio::Tokio::handle(cx).spawn(async move {
+                let _ = phone
+                    .set_phone_relay_live_preview(vibex_backend::MutationRequest::new(allow_relay))
+                    .await;
+            });
         }
         self.queue_ui_state();
         cx.notify();
@@ -81420,16 +82086,78 @@ impl VibexWorkbench {
         self.computer_status.clone().unwrap_or_default()
     }
 
+    fn computer_driver_state_from_wire(state: vibex_core::ComputerDriverState) -> DriverState {
+        match state {
+            vibex_core::ComputerDriverState::Unknown => DriverState::Unknown,
+            vibex_core::ComputerDriverState::Installed {
+                path,
+                version,
+                responsive,
+            } => DriverState::Installed {
+                path: PathBuf::from(path),
+                version,
+                responsive,
+            },
+            vibex_core::ComputerDriverState::Missing => DriverState::Missing,
+            vibex_core::ComputerDriverState::Installing => DriverState::Installing,
+            vibex_core::ComputerDriverState::InstallFailed { detail } => {
+                DriverState::InstallFailed { detail }
+            }
+        }
+    }
+
+    fn remote_driver_update_info(
+        driver: &DriverState,
+        latest_version: Option<String>,
+    ) -> Option<vibex_computer::driver::DriverUpdateInfo> {
+        let latest = latest_version?;
+        let current_version = match driver {
+            DriverState::Installed { version, .. } => version.clone(),
+            _ => None,
+        };
+        let update_available = match (
+            current_version
+                .as_deref()
+                .and_then(vibex_computer::parse_version_triple),
+            vibex_computer::parse_version_triple(&latest),
+        ) {
+            (Some(cur), Some(lat)) => lat > cur,
+            _ => false,
+        };
+        Some(vibex_computer::driver::DriverUpdateInfo {
+            current_version,
+            latest_version: Some(latest),
+            update_available,
+            release_notes_url: None,
+        })
+    }
+
     /// Pushes the stored decisions into the runtime and refreshes the page.
     ///
     /// Every settings change goes through here, which is what makes the switch
     /// a live action instead of a value that only takes effect after a restart.
     fn apply_computer_settings(&mut self, cx: &mut Context<Self>) {
         let settings = self.computer_settings();
-        let Some(runtime) = self.computer_runtime.clone() else {
-            return;
+        let local_runtime = self.computer_runtime.clone();
+        let remote_computer = if local_runtime.is_none() {
+            self.backend
+                .as_ref()
+                .filter(|b| {
+                    b.capabilities()
+                        .computer
+                        .supports(vibex_backend::BackendOperation::ComputerControl)
+                })
+                .map(|b| b.computer().clone())
+        } else {
+            None
         };
-        let handle = self.computer_tokio.clone();
+        if local_runtime.is_none() && remote_computer.is_none() {
+            return;
+        }
+        let handle = self
+            .computer_tokio
+            .clone()
+            .unwrap_or_else(|| gpui_tokio::Tokio::handle(cx));
         self.computer_status = Some(ComputerSettingsStatus {
             busy: true,
             note: Some(
@@ -81439,8 +82167,8 @@ impl VibexWorkbench {
         });
         let entity = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let outcome = match handle {
-                Some(handle) => handle
+            let outcome = if let Some(runtime) = local_runtime {
+                handle
                     .spawn(async move {
                         let runtime_settings = vibex_computer::service::ComputerRuntimeSettings {
                             enabled: settings.enabled,
@@ -81476,8 +82204,64 @@ impl VibexWorkbench {
                     })
                     .await
                     .ok()
-                    .flatten(),
-                None => None,
+                    .flatten()
+            } else if let Some(computer) = remote_computer {
+                handle
+                    .spawn(async move {
+                        let wire = vibex_core::ComputerRuntimeSettingsWire {
+                            enabled: settings.enabled,
+                            approval_policy: settings.approval_policy,
+                            allow_self_target: settings.allow_self_target,
+                            call_timeout_ms: settings.call_timeout_ms,
+                            wayland_opt_in: settings.wayland_opt_in,
+                            virtual_desktop: settings.virtual_desktop,
+                        };
+                        let applied = computer
+                            .apply_computer_settings(MutationRequest::new(wire))
+                            .await
+                            .map_err(|err| vibex_core::VibexError::process(err.code, err.message));
+                        let driver = computer
+                            .detect_computer_driver()
+                            .await
+                            .map(Self::computer_driver_state_from_wire)
+                            .unwrap_or(DriverState::Unknown);
+                        let driver_rollback = computer
+                            .computer_driver_rollback_target()
+                            .await
+                            .ok()
+                            .flatten();
+                        let driver_update = if driver.is_installed() {
+                            Self::remote_driver_update_info(
+                                &driver,
+                                computer.check_computer_driver_update().await.ok().flatten(),
+                            )
+                        } else {
+                            None
+                        };
+                        let availability =
+                            computer
+                                .computer_availability()
+                                .await
+                                .unwrap_or_else(|err| {
+                                    ComputerAvailability::unavailable(
+                                        ComputerUnavailableReason::RemoteRuntimeUnsupported,
+                                        Some(err.message),
+                                    )
+                                });
+                        Some((
+                            applied,
+                            driver,
+                            driver_update,
+                            driver_rollback,
+                            availability,
+                            None,
+                        ))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
             };
             let (note, driver, driver_update, driver_rollback, availability, wayland) =
                 match outcome {
@@ -81549,53 +82333,114 @@ impl VibexWorkbench {
 
     /// Re-probes the driver and the desktop without changing anything.
     fn detect_computer_driver(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.computer_runtime.clone() else {
-            return;
+        let local_runtime = self.computer_runtime.clone();
+        let remote_computer = if local_runtime.is_none() {
+            self.backend
+                .as_ref()
+                .filter(|b| {
+                    b.capabilities()
+                        .computer
+                        .supports(vibex_backend::BackendOperation::ComputerRead)
+                })
+                .map(|b| b.computer().clone())
+        } else {
+            None
         };
-        let handle = self.computer_tokio.clone();
+        if local_runtime.is_none() && remote_computer.is_none() {
+            return;
+        }
+        let handle = self
+            .computer_tokio
+            .clone()
+            .unwrap_or_else(|| gpui_tokio::Tokio::handle(cx));
         self.computer_status = Some(ComputerSettingsStatus {
             busy: true,
             ..self.computer_status()
         });
         let entity = cx.entity().downgrade();
         self.computer_driver_task = Some(cx.spawn(async move |_, cx| {
-            let Some(handle) = handle else {
-                return;
-            };
-            let (driver, driver_update, driver_rollback, availability, wayland) = handle
-                .spawn(async move {
-                    // Check again means "look at the desktop now": the cached
-                    // Wayland measurement goes first, so a window opened since
-                    // the last look can change the answer.
-                    runtime.forget_wayland_detection().await;
-                    let driver = runtime.detect_driver().await;
-                    let driver_rollback = runtime.driver_rollback_target().await;
-                    let driver_update = if driver.is_installed() {
-                        runtime.check_driver_update(true).await
-                    } else {
-                        None
-                    };
-                    let wayland = runtime.detect_wayland_windows().await;
-                    let availability = runtime.availability().await;
-                    (
-                        driver,
-                        driver_update,
-                        driver_rollback,
-                        availability,
-                        wayland,
-                    )
-                })
-                .await
-                .unwrap_or((
-                    DriverState::Unknown,
-                    None,
-                    None,
-                    ComputerAvailability::unavailable(
-                        ComputerUnavailableReason::EngineMissing,
-                        Some("the runtime did not answer".to_string()),
-                    ),
-                    None,
-                ));
+            let (driver, driver_update, driver_rollback, availability, wayland) =
+                if let Some(runtime) = local_runtime {
+                    handle
+                        .spawn(async move {
+                            // Check again means "look at the desktop now": the cached
+                            // Wayland measurement goes first, so a window opened since
+                            // the last look can change the answer.
+                            runtime.forget_wayland_detection().await;
+                            let driver = runtime.detect_driver().await;
+                            let driver_rollback = runtime.driver_rollback_target().await;
+                            let driver_update = if driver.is_installed() {
+                                runtime.check_driver_update(true).await
+                            } else {
+                                None
+                            };
+                            let wayland = runtime.detect_wayland_windows().await;
+                            let availability = runtime.availability().await;
+                            (
+                                driver,
+                                driver_update,
+                                driver_rollback,
+                                availability,
+                                wayland,
+                            )
+                        })
+                        .await
+                        .unwrap_or((
+                            DriverState::Unknown,
+                            None,
+                            None,
+                            ComputerAvailability::unavailable(
+                                ComputerUnavailableReason::EngineMissing,
+                                Some("the runtime did not answer".to_string()),
+                            ),
+                            None,
+                        ))
+                } else if let Some(computer) = remote_computer {
+                    handle
+                        .spawn(async move {
+                            let driver = computer
+                                .detect_computer_driver()
+                                .await
+                                .map(Self::computer_driver_state_from_wire)
+                                .unwrap_or(DriverState::Unknown);
+                            let driver_rollback = computer
+                                .computer_driver_rollback_target()
+                                .await
+                                .ok()
+                                .flatten();
+                            let driver_update = if driver.is_installed() {
+                                Self::remote_driver_update_info(
+                                    &driver,
+                                    computer.check_computer_driver_update().await.ok().flatten(),
+                                )
+                            } else {
+                                None
+                            };
+                            let availability = computer
+                                .computer_availability()
+                                .await
+                                .unwrap_or_else(|err| {
+                                    ComputerAvailability::unavailable(
+                                        ComputerUnavailableReason::RemoteRuntimeUnsupported,
+                                        Some(err.message),
+                                    )
+                                });
+                            (driver, driver_update, driver_rollback, availability, None)
+                        })
+                        .await
+                        .unwrap_or((
+                            DriverState::Unknown,
+                            None,
+                            None,
+                            ComputerAvailability::unavailable(
+                                ComputerUnavailableReason::RemoteRuntimeUnsupported,
+                                Some("the remote runtime did not answer".to_string()),
+                            ),
+                            None,
+                        ))
+                } else {
+                    return;
+                };
             let note = match &driver {
                 DriverState::Installed { path, .. } => Some(format!(
                     "{} {}.",
@@ -81661,10 +82506,26 @@ impl VibexWorkbench {
     }
 
     fn run_computer_driver_action(&mut self, action: ComputerDriverAction, cx: &mut Context<Self>) {
-        let Some(runtime) = self.computer_runtime.clone() else {
-            return;
+        let local_runtime = self.computer_runtime.clone();
+        let remote_computer = if local_runtime.is_none() {
+            self.backend
+                .as_ref()
+                .filter(|b| {
+                    b.capabilities()
+                        .computer
+                        .supports(vibex_backend::BackendOperation::ComputerControl)
+                })
+                .map(|b| b.computer().clone())
+        } else {
+            None
         };
-        let handle = self.computer_tokio.clone();
+        if local_runtime.is_none() && remote_computer.is_none() {
+            return;
+        }
+        let handle = self
+            .computer_tokio
+            .clone()
+            .unwrap_or_else(|| gpui_tokio::Tokio::handle(cx));
         self.computer_status = Some(ComputerSettingsStatus {
             busy: true,
             note: Some(
@@ -81691,45 +82552,112 @@ impl VibexWorkbench {
         });
         let entity = cx.entity().downgrade();
         self.computer_driver_task = Some(cx.spawn(async move |_, cx| {
-            let Some(handle) = handle else {
-                return;
-            };
-            let (driver, driver_update, driver_rollback, availability, wayland) = handle
-                .spawn(async move {
-                    let driver = match action {
-                        ComputerDriverAction::InstallPinned => runtime.install_driver().await,
-                        ComputerDriverAction::UpgradeLatest => runtime.upgrade_driver().await,
-                        ComputerDriverAction::Rollback => runtime.rollback_driver().await,
-                    };
-                    // A fresh driver is a fresh look at the desktop.
-                    runtime.forget_wayland_detection().await;
-                    let driver_rollback = runtime.driver_rollback_target().await;
-                    let driver_update = if driver.is_installed() {
-                        runtime.check_driver_update(true).await
-                    } else {
-                        None
-                    };
-                    let wayland = runtime.detect_wayland_windows().await;
-                    let availability = runtime.availability().await;
-                    (
-                        driver,
-                        driver_update,
-                        driver_rollback,
-                        availability,
-                        wayland,
-                    )
-                })
-                .await
-                .unwrap_or((
-                    DriverState::Unknown,
-                    None,
-                    None,
-                    ComputerAvailability::unavailable(
-                        ComputerUnavailableReason::EngineMissing,
-                        Some("the runtime did not answer".to_string()),
-                    ),
-                    None,
-                ));
+            let (driver, driver_update, driver_rollback, availability, wayland) =
+                if let Some(runtime) = local_runtime {
+                    handle
+                        .spawn(async move {
+                            let driver = match action {
+                                ComputerDriverAction::InstallPinned => {
+                                    runtime.install_driver().await
+                                }
+                                ComputerDriverAction::UpgradeLatest => {
+                                    runtime.upgrade_driver().await
+                                }
+                                ComputerDriverAction::Rollback => runtime.rollback_driver().await,
+                            };
+                            // A fresh driver is a fresh look at the desktop.
+                            runtime.forget_wayland_detection().await;
+                            let driver_rollback = runtime.driver_rollback_target().await;
+                            let driver_update = if driver.is_installed() {
+                                runtime.check_driver_update(true).await
+                            } else {
+                                None
+                            };
+                            let wayland = runtime.detect_wayland_windows().await;
+                            let availability = runtime.availability().await;
+                            (
+                                driver,
+                                driver_update,
+                                driver_rollback,
+                                availability,
+                                wayland,
+                            )
+                        })
+                        .await
+                        .unwrap_or((
+                            DriverState::Unknown,
+                            None,
+                            None,
+                            ComputerAvailability::unavailable(
+                                ComputerUnavailableReason::EngineMissing,
+                                Some("the runtime did not answer".to_string()),
+                            ),
+                            None,
+                        ))
+                } else if let Some(computer) = remote_computer {
+                    handle
+                        .spawn(async move {
+                            let driver = match action {
+                                ComputerDriverAction::InstallPinned => {
+                                    computer
+                                        .install_computer_driver(MutationRequest::new(()))
+                                        .await
+                                }
+                                ComputerDriverAction::UpgradeLatest => {
+                                    computer
+                                        .upgrade_computer_driver(MutationRequest::new(()))
+                                        .await
+                                }
+                                ComputerDriverAction::Rollback => {
+                                    computer
+                                        .rollback_computer_driver(MutationRequest::new(()))
+                                        .await
+                                }
+                            }
+                            .map(Self::computer_driver_state_from_wire)
+                            .unwrap_or_else(|err| {
+                                DriverState::InstallFailed {
+                                    detail: err.message,
+                                }
+                            });
+                            let driver_rollback = computer
+                                .computer_driver_rollback_target()
+                                .await
+                                .ok()
+                                .flatten();
+                            let driver_update = if driver.is_installed() {
+                                Self::remote_driver_update_info(
+                                    &driver,
+                                    computer.check_computer_driver_update().await.ok().flatten(),
+                                )
+                            } else {
+                                None
+                            };
+                            let availability = computer
+                                .computer_availability()
+                                .await
+                                .unwrap_or_else(|err| {
+                                    ComputerAvailability::unavailable(
+                                        ComputerUnavailableReason::RemoteRuntimeUnsupported,
+                                        Some(err.message),
+                                    )
+                                });
+                            (driver, driver_update, driver_rollback, availability, None)
+                        })
+                        .await
+                        .unwrap_or((
+                            DriverState::Unknown,
+                            None,
+                            None,
+                            ComputerAvailability::unavailable(
+                                ComputerUnavailableReason::RemoteRuntimeUnsupported,
+                                Some("the remote runtime did not answer".to_string()),
+                            ),
+                            None,
+                        ))
+                } else {
+                    return;
+                };
             let note = match &driver {
                 DriverState::Installed {
                     path,
@@ -81943,12 +82871,41 @@ impl VibexWorkbench {
         self.ui_state
             .agent_tools
             .set_enabled(&agent_id, tool, enabled);
-        self.queue_ui_state();
         if let Some(runtime) = self.local_authority() {
+            self.queue_ui_state();
             runtime
                 .agent()
                 .manager()
                 .set_agent_tool_enabled(&agent_id, tool, enabled);
+        } else if let Some(backend) = self.backend.clone()
+            && let Ok(parsed_agent) = AgentId::parse(agent_id.clone())
+        {
+            let authority_generation = self.authority_generation;
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend
+                    .agent()
+                    .set_agent_tool_enabled(vibex_backend::MutationRequest::new(
+                        vibex_core::AgentToolPreferenceUpdateRequest {
+                            agent_id: parsed_agent,
+                            tool,
+                            enabled,
+                        },
+                    ))
+                    .await
+            });
+            cx.spawn(async move |entity, cx| {
+                if let Ok(Ok(preferences)) = runner.await {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.authority_generation != authority_generation {
+                            return;
+                        }
+                        this.ui_state.agent_tools = preferences;
+                        this.sync_agent_tool_state(cx);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
         self.sync_agent_tool_state(cx);
         cx.notify();
@@ -82320,18 +83277,43 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    /// Stores the Utility / Helper AI preferences.
+    /// Stores the Utility / Helper AI preferences for the active authority
+    /// (local runtime or currently connected remote instance).
     fn set_helper_ai(&mut self, mut preferences: HelperAiUiState, cx: &mut Context<Self>) {
         preferences.normalize();
-        self.ui_state.helper_ai = preferences;
+        if let Some(client) = self.remote_client.as_ref() {
+            self.ui_state
+                .helper_ai_by_authority
+                .insert(client.runtime_id.clone(), preferences);
+        } else {
+            self.ui_state.helper_ai = preferences;
+        }
         self.queue_ui_state();
         cx.notify();
     }
 
-    /// The Utility / Helper AI preferences, for helpers outside the settings
-    /// page (the Git panel's commit-message button).
+    /// Whether the active runtime (local or remote) supports Helper AI calls.
+    pub(crate) fn helper_ai_supported(&self) -> bool {
+        self.local_authority().is_some()
+            || self.backend.as_ref().is_some_and(|backend| {
+                backend
+                    .capabilities()
+                    .management
+                    .supports(vibex_backend::BackendOperation::ManagementHelperAi)
+            })
+    }
+
+    /// The Utility / Helper AI preferences for the active runtime authority.
     pub(crate) fn helper_ai_preferences(&self) -> &HelperAiUiState {
-        &self.ui_state.helper_ai
+        static DEFAULT_HELPER_AI: std::sync::OnceLock<HelperAiUiState> = std::sync::OnceLock::new();
+        if let Some(client) = self.remote_client.as_ref() {
+            self.ui_state
+                .helper_ai_by_authority
+                .get(&client.runtime_id)
+                .unwrap_or_else(|| DEFAULT_HELPER_AI.get_or_init(HelperAiUiState::default))
+        } else {
+            &self.ui_state.helper_ai
+        }
     }
 
     /// Opens Settings on the Helper AI page.
@@ -82668,10 +83650,17 @@ impl VibexWorkbench {
             SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT,
             SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
         );
-        if self.ui_state.appearance.sidebar_frosted_glass_opacity_percent == clamped {
+        if self
+            .ui_state
+            .appearance
+            .sidebar_frosted_glass_opacity_percent
+            == clamped
+        {
             return;
         }
-        self.ui_state.appearance.sidebar_frosted_glass_opacity_percent = clamped;
+        self.ui_state
+            .appearance
+            .sidebar_frosted_glass_opacity_percent = clamped;
         self.queue_ui_state();
         cx.notify();
     }
@@ -83214,24 +84203,78 @@ impl VibexWorkbench {
     }
 
     fn open_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
-            if self.remote_client.is_some() {
-                hint_layer::push(
-                    window,
-                    hint_notification(
-                        NotificationType::Info,
-                        locale::text(
-                            "Device pairing applies to this machine's local runtime. Switch to Local to pair.",
-                            "设备配对仅适用于本机运行时，请先切换到本机后再配对。",
-                            "裝置配對僅適用於本機執行階段，請先切換到本機後再配對。",
-                        ),
-                    ),
-                    cx,
-                );
-            }
+        let Some(facade) = self.backend_facade() else {
             return;
         };
-        open_remote_access_pairing(runtime, window, cx);
+        let caps = facade.capabilities();
+        let can_open = caps
+            .device
+            .supports(vibex_backend::BackendOperation::DeviceConnectivity)
+            || caps
+                .device
+                .supports(vibex_backend::BackendOperation::DevicePairing)
+            || caps
+                .device
+                .supports(vibex_backend::BackendOperation::DeviceList);
+        if !can_open {
+            hint_layer::push(
+                window,
+                hint_notification(
+                    NotificationType::Info,
+                    locale::text(
+                        "Device pairing requires Full Control permission on this remote runtime.",
+                        "此远程运行时需要完整控制权限才能管理设备配对。",
+                        "此遠端執行階段需要完整控制權限才能管理裝置配對。",
+                    ),
+                ),
+                cx,
+            );
+            return;
+        }
+        let phone = facade
+            .capabilities()
+            .phone
+            .supports(vibex_backend::BackendOperation::PhoneRead)
+            .then(|| facade.phone().clone());
+        let (remote_target_label, active_transport_entries) =
+            if let Some(client) = self.remote_client.as_ref() {
+                let label = self
+                    .runtime_registry
+                    .remote(&client.runtime_id)
+                    .and_then(|entry| entry.display_name.clone())
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| {
+                        client
+                            .backend
+                            .transport()
+                            .server_info()
+                            .map(|info| info.server_display_name)
+                    })
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| client.runtime_id.clone());
+                let entries = if client.backend.transport().is_relay_route() {
+                    vec![
+                        vibex_topbar_ui::MobileConnectionEntryKind::OfficialRelay,
+                        vibex_topbar_ui::MobileConnectionEntryKind::SelfHostedRelay,
+                    ]
+                } else {
+                    vec![
+                        vibex_topbar_ui::MobileConnectionEntryKind::Direct,
+                        vibex_topbar_ui::MobileConnectionEntryKind::TailscaleServe,
+                    ]
+                };
+                (Some(label), entries)
+            } else {
+                (None, Vec::new())
+            };
+        open_remote_access_pairing(
+            facade.device().clone(),
+            phone,
+            remote_target_label,
+            active_transport_entries,
+            window,
+            cx,
+        );
     }
 
     /// The rounded panel below the title-bar arrow.
@@ -110286,7 +111329,8 @@ impl VibexWorkbench {
                 }),
         );
 
-        let helper_ai_enabled = self.ui_state.helper_ai.is_configured();
+        let helper_ai_enabled =
+            self.helper_ai_supported() && self.helper_ai_preferences().is_configured();
         let turn_translated = context.session_id.as_ref().is_some_and(|sid| {
             self.translation_state
                 .turn_has_translation(sid.as_str(), &context.turn_id)
@@ -137534,6 +138578,32 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    fn reset_for_authority_switch(&mut self, cx: &mut Context<Self>) {
+        self.operator_access.reset_loaded();
+        self.im_channels.reset_loaded();
+        self.helper_ai_catalog = HelperAiCatalog::default();
+        self.helper_ai_catalog_task = None;
+        self.helper_ai_test = HelperAiTestState::Idle;
+        self.helper_ai_test_task = None;
+        self.compute_workers.reset();
+        self.local_clients_status = LocalClientsSettingsState::Unloaded;
+        self.local_clients_task = None;
+        self.storage_usage_state = SettingsStorageUsageState::Unloaded;
+        self.storage_usage_task = None;
+        self.phone_devices.stop_polling();
+        match self.active_section {
+            SettingsSection::OperatorAccess => OperatorAccessController::reload(self, cx),
+            SettingsSection::Channels => ImChannelsController::reload(self, cx),
+            SettingsSection::HelperAi => self.request_helper_ai_catalog_load(cx),
+            SettingsSection::ComputeWorkers => self.refresh_compute_workers(cx),
+            SettingsSection::General => self.request_local_clients_refresh(cx),
+            SettingsSection::Data => self.request_storage_usage_probe(cx),
+            SettingsSection::Phone => self.refresh_phone_devices(cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
     pub(crate) fn reload_theme_palette_cards(&mut self, cx: &mut Context<Self>) {
         self.theme_palette_cards = build_theme_palette_cards();
         cx.notify();
@@ -137755,7 +138825,7 @@ impl FoundationSettings {
 
     fn helper_ai(&self, cx: &App) -> HelperAiUiState {
         self.workbench
-            .read_with(cx, |this, _| this.ui_state.helper_ai.clone())
+            .read_with(cx, |this, _| this.helper_ai_preferences().clone())
             .unwrap_or_default()
     }
 
@@ -137922,27 +138992,45 @@ impl FoundationSettings {
         {
             return;
         }
-        let runtime = self
+        let backend = self
             .workbench
-            .read_with(cx, |workbench, _| {
-                workbench
-                    .remote_client
-                    .is_none()
-                    .then(|| workbench.runtime.clone())
-                    .flatten()
-            })
+            .read_with(cx, |workbench, _| workbench.backend_facade())
             .ok()
             .flatten();
-        let Some(runtime) = runtime else {
+        let Some(backend) = backend.filter(|facade| {
+            facade
+                .capabilities()
+                .device
+                .supports(vibex_backend::BackendOperation::DeviceConnectivity)
+        }) else {
             self.local_clients_status = LocalClientsSettingsState::Unavailable;
             cx.notify();
             return;
         };
-        let controller = runtime.remote_connectivity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move { controller.snapshot().await });
+        let is_headless_remote = self
+            .workbench
+            .read_with(cx, |workbench, _| {
+                workbench
+                    .remote_client
+                    .as_ref()
+                    .and_then(|client| client.backend.transport().server_info())
+                    .is_some_and(|info| info.server_kind == vibex_core::RemoteServerKind::Headless)
+            })
+            .unwrap_or(false);
+        if is_headless_remote {
+            self.local_clients_status = LocalClientsSettingsState::Unavailable;
+            cx.notify();
+            return;
+        }
+        let device = backend.device().clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { device.remote_connectivity_snapshot().await },
+            );
         self.local_clients_status = LocalClientsSettingsState::Unloaded;
         self.local_clients_task = Some(cx.spawn(async move |entity, cx| {
-            let Ok(snapshot) = runner.await else {
+            let Ok(Ok(snapshot)) = runner.await else {
                 let _ = entity.update(cx, |this, cx| {
                     this.local_clients_task = None;
                     this.local_clients_status = LocalClientsSettingsState::Unavailable;
@@ -137960,23 +139048,25 @@ impl FoundationSettings {
     }
 
     fn set_local_clients_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let Some(runtime) = self
+        let Some(backend) = self
             .workbench
-            .read_with(cx, |workbench, _| {
-                workbench
-                    .remote_client
-                    .is_none()
-                    .then(|| workbench.runtime.clone())
-                    .flatten()
-            })
+            .read_with(cx, |workbench, _| workbench.backend_facade())
             .ok()
             .flatten()
+            .filter(|facade| {
+                facade
+                    .capabilities()
+                    .device
+                    .supports(vibex_backend::BackendOperation::DeviceConnectivity)
+            })
         else {
             return;
         };
-        let controller = runtime.remote_connectivity();
+        let device = backend.device().clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            controller.set_local_clients_enabled(enabled).await
+            device
+                .set_local_clients_enabled(vibex_backend::MutationRequest::new(enabled))
+                .await
         });
         self.local_clients_task = Some(cx.spawn(async move |entity, cx| {
             let outcome = runner.await;
@@ -138003,31 +139093,63 @@ impl FoundationSettings {
         ) {
             return;
         }
-        let Some(home) = self
+        let target = self
             .workbench
             .read_with(cx, |this, _| {
-                this.config.as_ref().map(|config| config.home_dir.clone())
+                if let Some(runtime) = this.local_authority() {
+                    Some(Ok(runtime.config().home_dir.clone()))
+                } else if let Some(backend) = this.backend.clone()
+                    && backend
+                        .capabilities()
+                        .management
+                        .supports(vibex_backend::BackendOperation::ManagementStorage)
+                {
+                    Some(Err(backend.management().clone()))
+                } else {
+                    None
+                }
             })
             .ok()
-            .flatten()
-        else {
+            .flatten();
+        let Some(target) = target else {
             self.storage_usage_state = SettingsStorageUsageState::Unavailable;
             cx.notify();
             return;
         };
 
         self.storage_usage_state = SettingsStorageUsageState::Loading;
-        let probe = cx.background_spawn(async move { storage_usage(&home).ok() });
-        self.storage_usage_task = Some(cx.spawn(async move |entity, cx| {
-            let usage = probe.await;
-            let _ = entity.update(cx, |this, cx| {
-                this.storage_usage_task = None;
-                this.storage_usage_state = usage
-                    .map(SettingsStorageUsageState::Ready)
-                    .unwrap_or(SettingsStorageUsageState::Unavailable);
-                cx.notify();
-            });
-        }));
+        match target {
+            Ok(home) => {
+                let probe = cx.background_spawn(async move { storage_usage(&home).ok() });
+                self.storage_usage_task = Some(cx.spawn(async move |entity, cx| {
+                    let usage = probe.await;
+                    let _ = entity.update(cx, |this, cx| {
+                        this.storage_usage_task = None;
+                        this.storage_usage_state = usage
+                            .map(SettingsStorageUsageState::Ready)
+                            .unwrap_or(SettingsStorageUsageState::Unavailable);
+                        cx.notify();
+                    });
+                }));
+            }
+            Err(management) => {
+                let probe =
+                    gpui_tokio::Tokio::spawn(
+                        cx,
+                        async move { management.storage_usage().await.ok() },
+                    );
+                self.storage_usage_task = Some(cx.spawn(async move |entity, cx| {
+                    let usage = probe.await.ok().flatten();
+                    let _ = entity.update(cx, |this, cx| {
+                        this.storage_usage_task = None;
+                        this.storage_usage_state = usage
+                            .map(SettingsStorageUsageState::Ready)
+                            .unwrap_or(SettingsStorageUsageState::Unavailable);
+                        cx.notify();
+                    });
+                }));
+            }
+        }
     }
 
     fn notify_settings_operation(
@@ -138192,17 +139314,30 @@ impl FoundationSettings {
         if self.storage_cleanup_task.is_some() {
             return;
         }
-        let Some(runtime) = self
+        let target = self
             .workbench
-            .read_with(cx, |this, _| this.runtime.clone())
+            .read_with(cx, |this, _| {
+                if let Some(runtime) = this.local_authority() {
+                    Some(Ok(runtime))
+                } else if let Some(backend) = this.backend.clone()
+                    && backend
+                        .capabilities()
+                        .management
+                        .supports(vibex_backend::BackendOperation::ManagementStorage)
+                {
+                    Some(Err(backend.management().clone()))
+                } else {
+                    None
+                }
+            })
             .ok()
-            .flatten()
-        else {
+            .flatten();
+        let Some(target) = target else {
             self.notify_settings_operation(
                 SettingsOperationNotice::error(locale::text(
-                    "The local runtime is not ready.",
-                    "本地运行时尚未就绪。",
-                    "本機執行階段尚未就緒。",
+                    "Storage cleanup is unavailable on this runtime.",
+                    "当前运行时暂不支持清理存储空间。",
+                    "目前執行階段暫不支援清理儲存空間。",
                 )),
                 cx,
             );
@@ -138210,7 +139345,15 @@ impl FoundationSettings {
         };
 
         self.storage_usage_state = SettingsStorageUsageState::Loading;
-        let runner = gpui_tokio::Tokio::spawn(cx, async move { runtime.clear_storage(kind).await });
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            match target {
+                Ok(runtime) => runtime.clear_storage(kind).await,
+                Err(management) => management
+                    .clear_storage(MutationRequest::new(kind))
+                    .await
+                    .map_err(|err| vibex_core::VibexError::process(err.code, err.message)),
+            }
+        });
         self.storage_cleanup_task = Some(cx.spawn(async move |entity, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
@@ -138277,7 +139420,7 @@ impl FoundationSettings {
 
     fn network_proxy(&self, cx: &App) -> NetworkProxyUiState {
         self.workbench
-            .read_with(cx, |this, _| this.ui_state.network_proxy.clone())
+            .read_with(cx, |this, _| this.effective_network_proxy())
             .unwrap_or_default()
     }
 
@@ -138502,8 +139645,28 @@ impl FoundationSettings {
             proxy_url: current.proxy_url,
             bypass: current.bypass,
         };
+        let remote_management = self
+            .workbench
+            .read_with(cx, |this, _| {
+                this.remote_supports_management_op(
+                    vibex_backend::BackendOperation::ManagementNetworkProxy,
+                )
+                .then(|| this.backend.as_ref().map(|b| b.management().clone()))
+                .flatten()
+            })
+            .ok()
+            .flatten();
         let probe = gpui_tokio::Tokio::spawn(cx, async move {
-            vibex_desktop_runtime::network_proxy::test_connection(&draft).await
+            if let Some(management) = remote_management {
+                let wire = vibex_desktop_runtime::network_proxy::to_wire(&draft);
+                management
+                    .test_network_proxy(wire)
+                    .await
+                    .map(|result| Duration::from_millis(result.latency_ms))
+                    .map_err(|err| err.message)
+            } else {
+                vibex_desktop_runtime::network_proxy::test_connection(&draft).await
+            }
         });
         let workbench = self.workbench.clone();
         self.proxy_test_task = Some(cx.spawn(async move |entity, cx| {
@@ -138814,12 +139977,20 @@ impl FoundationSettings {
 
     fn set_agent_updates_auto_check(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
-            this.ui_state
-                .desktop_behavior
-                .agent_updates
-                .auto_check_enabled = enabled;
+            if this.remote_supports_management_op(
+                vibex_backend::BackendOperation::ManagementAgentUpdates,
+            ) {
+                let mut next = this.effective_agent_update_settings();
+                next.auto_check_enabled = enabled;
+                this.remote_agent_update_settings = Some(next);
+            } else {
+                this.ui_state
+                    .desktop_behavior
+                    .agent_updates
+                    .auto_check_enabled = enabled;
+                this.queue_ui_state();
+            }
             this.sync_agent_update_settings(cx);
-            this.queue_ui_state();
             cx.notify();
         });
         cx.notify();
@@ -138831,9 +140002,17 @@ impl FoundationSettings {
         cx: &mut Context<Self>,
     ) {
         let _ = self.workbench.update(cx, |this, cx| {
-            this.ui_state.desktop_behavior.agent_updates.check_interval = interval;
+            if this.remote_supports_management_op(
+                vibex_backend::BackendOperation::ManagementAgentUpdates,
+            ) {
+                let mut next = this.effective_agent_update_settings();
+                next.check_interval = interval;
+                this.remote_agent_update_settings = Some(next);
+            } else {
+                this.ui_state.desktop_behavior.agent_updates.check_interval = interval;
+                this.queue_ui_state();
+            }
             this.sync_agent_update_settings(cx);
-            this.queue_ui_state();
             cx.notify();
         });
         cx.notify();
@@ -138841,13 +140020,21 @@ impl FoundationSettings {
 
     fn set_agent_updates_show_prompts(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
-            this.ui_state
-                .desktop_behavior
-                .agent_updates
-                .show_update_prompts = enabled;
+            if this.remote_supports_management_op(
+                vibex_backend::BackendOperation::ManagementAgentUpdates,
+            ) {
+                let mut next = this.effective_agent_update_settings();
+                next.show_update_prompts = enabled;
+                this.remote_agent_update_settings = Some(next);
+            } else {
+                this.ui_state
+                    .desktop_behavior
+                    .agent_updates
+                    .show_update_prompts = enabled;
+                this.queue_ui_state();
+            }
             this.sync_agent_update_settings(cx);
             this.sync_update_panel(cx);
-            this.queue_ui_state();
             cx.notify();
         });
         cx.notify();
@@ -138855,12 +140042,20 @@ impl FoundationSettings {
 
     fn set_agent_updates_notify_os(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
-            this.ui_state
-                .desktop_behavior
-                .agent_updates
-                .notify_os_enabled = enabled;
+            if this.remote_supports_management_op(
+                vibex_backend::BackendOperation::ManagementAgentUpdates,
+            ) {
+                let mut next = this.effective_agent_update_settings();
+                next.notify_os_enabled = enabled;
+                this.remote_agent_update_settings = Some(next);
+            } else {
+                this.ui_state
+                    .desktop_behavior
+                    .agent_updates
+                    .notify_os_enabled = enabled;
+                this.queue_ui_state();
+            }
             this.sync_agent_update_settings(cx);
-            this.queue_ui_state();
             cx.notify();
         });
         cx.notify();
@@ -138868,12 +140063,20 @@ impl FoundationSettings {
 
     fn set_agent_updates_auto_mode(&mut self, mode: AgentAutoUpdateMode, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
-            this.ui_state
-                .desktop_behavior
-                .agent_updates
-                .auto_update_mode = mode;
+            if this.remote_supports_management_op(
+                vibex_backend::BackendOperation::ManagementAgentUpdates,
+            ) {
+                let mut next = this.effective_agent_update_settings();
+                next.auto_update_mode = mode;
+                this.remote_agent_update_settings = Some(next);
+            } else {
+                this.ui_state
+                    .desktop_behavior
+                    .agent_updates
+                    .auto_update_mode = mode;
+                this.queue_ui_state();
+            }
             this.sync_agent_update_settings(cx);
-            this.queue_ui_state();
             cx.notify();
         });
         cx.notify();
@@ -141004,8 +142207,9 @@ impl FoundationSettings {
             .workbench
             .read_with(cx, |wb, cx| {
                 let appearance = wb.ui_state.appearance.clone();
-                let desktop_behavior = wb.ui_state.desktop_behavior.clone();
-                let network_proxy = wb.ui_state.network_proxy.clone();
+                let mut desktop_behavior = wb.ui_state.desktop_behavior.clone();
+                desktop_behavior.agent_updates = wb.effective_agent_update_settings();
+                let network_proxy = wb.effective_network_proxy();
                 let workbench_state = wb.ui_state.workbench.clone();
                 let sidebar_hierarchy = wb.ui_state.sidebar.hierarchy_mode;
                 let sidebar_top_nav_customized =
@@ -141048,7 +142252,12 @@ impl FoundationSettings {
                 let browser = wb.ui_state.browser.clone();
                 let computer = wb.computer_settings();
                 let computer_status = wb.computer_status();
-                let computer_local = wb.computer_runtime.is_some();
+                let computer_local = wb.computer_runtime.is_some()
+                    || wb.backend.as_ref().is_some_and(|b| {
+                        b.capabilities()
+                            .computer
+                            .supports(vibex_backend::BackendOperation::ComputerRead)
+                    });
                 let phone = wb.ui_state.phone.clone();
                 let speech = wb.ui_state.speech.clone();
                 let speech_meta = Arc::new(wb.build_speech_runtime_meta_snapshot());
@@ -141060,17 +142269,20 @@ impl FoundationSettings {
                 );
                 let relay_server_allows_live_preview = wb
                     .local_authority()
-                    .is_none_or(|runtime| runtime.relay_server_allows_live_preview());
-                let has_data_dir = wb.config.is_some();
-                let rc_import_available = wb.config.as_ref().is_some_and(|config| {
-                    config.mode == DesktopRuntimeMode::ReleaseStable
-                        && config
-                            .home_dir
-                            .parent()
-                            .and_then(vibex_desktop_runtime::rc_import_source)
-                            .is_some()
-                });
-                let helper_ai = wb.ui_state.helper_ai.clone();
+                    .map(|runtime| runtime.relay_server_allows_live_preview())
+                    .unwrap_or_else(|| wb.remote_relay_server_allows_live_preview.unwrap_or(true));
+                let is_local_authority = wb.local_authority().is_some();
+                let has_data_dir = is_local_authority && wb.config.is_some();
+                let rc_import_available = is_local_authority
+                    && wb.config.as_ref().is_some_and(|config| {
+                        config.mode == DesktopRuntimeMode::ReleaseStable
+                            && config
+                                .home_dir
+                                .parent()
+                                .and_then(vibex_desktop_runtime::rc_import_source)
+                                .is_some()
+                    });
+                let helper_ai = wb.helper_ai_preferences().clone();
                 let developer = wb.ui_state.developer.clone();
                 let shortcuts_overrides = wb.ui_state.keyboard.shortcuts.clone();
                 let background_image_resolved_path = wb
@@ -141110,8 +142322,9 @@ impl FoundationSettings {
                     .map(|runtime| runtime.app_update().installation().clone());
                 let update_snapshot = wb.update_snapshot.clone();
                 let agent_update_snapshot = (
-                    wb.local_authority().is_some(),
+                    wb.agent_updates_available(),
                     wb.agent_update_snapshot.clone(),
+                    wb.active_remote_authority_label(),
                 );
                 (
                     appearance,
@@ -141536,6 +142749,7 @@ impl FoundationSettings {
             ui_appearance,
             active_section,
             can_undo: self.has_changes(cx),
+            remote_authority_label: agent_update_snapshot.2,
             focus_search_seq: self.focus_search_seq,
             open_seq: self.open_seq,
             scroll_to_target: self.scroll_to_target.clone(),
@@ -141778,6 +142992,12 @@ impl FoundationSettings {
             }
             SettingsCommand::CloseDialog => {
                 self.close_settings_and_dialogs(window, cx);
+            }
+            SettingsCommand::SwitchToLocalRuntime => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.select_single_runtime_scope(LOCAL_RUNTIME_ID.to_string(), cx);
+                });
+                cx.notify();
             }
             SettingsCommand::OpenExternalUrl(url) => {
                 let _ = open_external_url(&url);
@@ -142956,11 +144176,23 @@ impl FoundationSettings {
             SettingsCommand::OpenDataDirectory => {
                 let home = self
                     .workbench
-                    .read_with(cx, |wb, _| wb.config.as_ref().map(|c| c.home_dir.clone()))
+                    .read_with(cx, |wb, _| {
+                        wb.local_authority()
+                            .map(|runtime| runtime.config().home_dir.clone())
+                    })
                     .ok()
                     .flatten();
                 if let Some(path) = home {
                     let _ = reveal_path_in_file_manager(&path);
+                } else {
+                    self.notify_settings_operation(
+                        SettingsOperationNotice::info(locale::text(
+                            "The data directory lives on the remote host.",
+                            "当前连接的是远程实例，数据目录位于远端主机上。",
+                            "目前連線的是遠端執行階段，資料目錄位於遠端主機上。",
+                        )),
+                        cx,
+                    );
                 }
             }
             SettingsCommand::ImportRcData => {
@@ -144369,13 +145601,23 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn start_onboarding_history_scan(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(backend) = self.backend.clone() else {
             return;
         };
+        if self.remote_client.is_some()
+            && !backend
+                .capabilities()
+                .agent
+                .supports(vibex_backend::BackendOperation::AgentLocalHistory)
+        {
+            return;
+        }
         self.onboarding.history_scan = onboarding::OnboardingHistoryScanState::Scanning;
-        let scan = gpui_tokio::Tokio::spawn(cx, async move {
-            runtime.agent().manager().scan_local_history().await
-        });
+        let scan =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.agent().scan_local_history().await },
+            );
         let entity = cx.weak_entity();
         self.onboarding.history_scan_task =
             Some(cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
@@ -144660,14 +145902,13 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(backend) = self.backend.clone() else {
             return;
         };
         let import_job = gpui_tokio::Tokio::spawn(cx, async move {
-            runtime
+            backend
                 .agent()
-                .manager()
-                .import_local_history(selections)
+                .import_local_history(vibex_backend::MutationRequest::new(selections))
                 .await
         });
         let entity = cx.weak_entity();
@@ -174640,8 +175881,7 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn set_local_clients_enabled("))
             .map(|(body, _)| body)
             .expect("the reader should remain inspectable");
-        assert!(read.contains("remote_connectivity()"));
-        assert!(read.contains("controller.snapshot().await"));
+        assert!(read.contains("remote_connectivity_snapshot().await"));
         assert!(read.contains("LocalClientsSettingsState::Unavailable"));
     }
 

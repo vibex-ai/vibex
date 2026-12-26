@@ -17,18 +17,22 @@ use qrcode::{Color as QrColor, EcLevel, QrCode};
 #[cfg(feature = "e2e-test-support")]
 use serde::{Deserialize, Serialize};
 use url::Url;
+use vibex_backend::{DeviceBackend, MutationRequest, PhoneBackend};
 use vibex_core::{
-    DeviceId, RemoteAuditListRequest, RemoteCreatePairingOfferResponse, RemoteDeleteDeviceRequest,
-    RemoteDeviceDetail, RemoteDevicePermissionLevel, RemoteDeviceStatus,
-    RemoteLanPairingRequestState, RemoteLanPairingWindowSnapshot, RemotePairingOfferSummary,
-    RemotePairingTransport, RemoteRenameDeviceRequest, RemoteRestoreDeviceRequest,
-    RemoteRevokeDeviceRequest, RequestId, VibexError, VibexResult, unix_timestamp_ms,
+    DeviceId, RemoteAuditListRequest, RemoteCancelPairingOfferRequest,
+    RemoteConnectivityClaimedEntryRequest, RemoteConnectivityEnableRequest,
+    RemoteConnectivityMethod, RemoteConnectivitySnapshot, RemoteCreatePairingOfferRequest,
+    RemoteCreatePairingOfferResponse, RemoteDeleteDeviceRequest, RemoteDeviceDetail,
+    RemoteDevicePermissionLevel, RemoteDeviceStatus, RemoteLanPairingDecision,
+    RemoteLanPairingRequestState, RemoteLanPairingWindowSnapshot, RemoteMethodState,
+    RemotePairingOfferStatusRequest, RemotePairingOfferSummary, RemotePairingTransport,
+    RemoteRecoveryAction, RemoteRenameDeviceRequest, RemoteRestoreDeviceRequest,
+    RemoteRevokeDeviceRequest, RemoteStartLanPairingRequest, RequestId, VibexError, VibexResult,
+    unix_timestamp_ms,
 };
-use vibex_desktop_runtime::{
-    DesktopRuntime, PhoneRuntime, RemoteConnectivityController, RemoteConnectivityMethod,
-    RemoteConnectivitySnapshot, RemoteHandle, RemoteMethodState, RemoteRecoveryAction,
-    normalize_https_origin,
-};
+#[cfg(feature = "e2e-test-support")]
+use vibex_desktop_runtime::DesktopRuntime;
+use vibex_desktop_runtime::normalize_https_origin;
 use vibex_phone::{PhoneControlState, PhoneDeviceInfo};
 use vibex_topbar_ui::{
     ConnectionEntryItem, LanPairingRequestItem, LanPairingWindowSnapshot,
@@ -822,9 +826,10 @@ struct MobilePairingNshHost {
 
 pub(crate) struct RemoteAccessPairing {
     focus_handle: FocusHandle,
-    controller: RemoteConnectivityController,
-    remote: RemoteHandle,
-    phone: Arc<PhoneRuntime>,
+    device: Arc<dyn DeviceBackend>,
+    phone: Option<Arc<dyn PhoneBackend>>,
+    remote_target_label: Option<String>,
+    active_transport_entries: Vec<MobileConnectionEntryKind>,
     state: PairingViewState,
     direct_origin_input: String,
     relay_origin_input: String,
@@ -848,12 +853,20 @@ pub(crate) struct RemoteAccessPairing {
 }
 
 impl RemoteAccessPairing {
-    fn new(runtime: Arc<DesktopRuntime>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        device: Arc<dyn DeviceBackend>,
+        phone: Option<Arc<dyn PhoneBackend>>,
+        remote_target_label: Option<String>,
+        active_transport_entries: Vec<MobileConnectionEntryKind>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle().tab_stop(false),
-            controller: runtime.remote_connectivity(),
-            remote: runtime.management().remote(),
-            phone: runtime.phone(),
+            device,
+            phone,
+            remote_target_label,
+            active_transport_entries,
             state: PairingViewState::default(),
             direct_origin_input: String::new(),
             relay_origin_input: String::new(),
@@ -956,15 +969,25 @@ impl RemoteAccessPairing {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_devices(cx);
         self.refresh_official_relay_quota(cx);
-        let controller = self.controller.clone();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move { controller.snapshot().await });
+        let device = self.device.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { device.remote_connectivity_snapshot().await },
+            );
         self.refresh_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
                     this.refresh_task = None;
                     match outcome {
-                        Ok(snapshot) => this.state.apply_connectivity(snapshot),
+                        Ok(Ok(snapshot)) => {
+                            this.sync_origin_inputs_from_snapshot(&snapshot);
+                            this.state.apply_connectivity(snapshot);
+                        }
+                        Ok(Err(error)) => {
+                            this.state.error_code = Some(error.code);
+                        }
                         Err(_) => {
                             this.state.error_code =
                                 Some("remote_connectivity_snapshot_failed".to_string())
@@ -980,17 +1003,17 @@ impl RemoteAccessPairing {
     /// quota has been reached so the setup row can be disabled immediately when
     /// the dialog opens.
     fn refresh_official_relay_quota(&mut self, cx: &mut Context<Self>) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let info = controller
-                .probe_relay_info(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN)
+            let info = device
+                .probe_relay_info(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string())
                 .await?;
             let snapshot = if info.traffic_quota.exceeded {
-                Some(controller.snapshot().await)
+                device.remote_connectivity_snapshot().await.ok()
             } else {
                 None
             };
-            Ok::<_, VibexError>((info.traffic_quota.exceeded, snapshot))
+            Ok::<_, vibex_backend::BackendError>((info.traffic_quota.exceeded, snapshot))
         });
         self.official_relay_probe_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -1015,20 +1038,23 @@ impl RemoteAccessPairing {
     /// loaded by the same refresh that fetches connectivity and again whenever
     /// a pairing or a revoke changes the registry.
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
-        let remote = self.remote.clone();
+        let device = self.device.clone();
         let phone = self.phone.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let devices = remote.list_devices();
-            let audit_count = remote
-                .list_audit(RemoteAuditListRequest {
+            let listed = device.list_devices_with_presence().await;
+            let audit_count = device
+                .audit_records(RemoteAuditListRequest {
                     device_id: None,
                     limit: Some(DEVICE_AUDIT_COUNT_LIMIT),
                 })
+                .await
                 .map(|records| records.len())
                 .unwrap_or_default();
-            let connected = remote.connected_device_ids();
-            let phone_devices = phone_device_map(phone.device_summaries());
-            (devices, audit_count, connected, phone_devices)
+            let phone_devices = match phone {
+                Some(p) => phone_device_map(p.list_phone_devices().await.unwrap_or_default()),
+                None => BTreeMap::new(),
+            };
+            (listed, audit_count, phone_devices)
         });
         self.devices_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -1036,7 +1062,7 @@ impl RemoteAccessPairing {
                 let _ = entity.update(cx, |this, cx| {
                     this.devices_task = None;
                     match outcome {
-                        Ok((Ok(devices), audit_count, connected, phone_devices)) => {
+                        Ok((Ok((devices, connected)), audit_count, phone_devices)) => {
                             this.state.devices = devices;
                             this.state.audit_count = audit_count;
                             this.state.audit_count_capped =
@@ -1048,7 +1074,7 @@ impl RemoteAccessPairing {
                             // A revoke can empty the page the pager was on.
                             this.state.select_device_page(this.state.device_page);
                         }
-                        Ok((Err(error), _, _, _)) => this.state.devices_error = Some(error.code),
+                        Ok((Err(error), _, _)) => this.state.devices_error = Some(error.code),
                         Err(_) => {
                             this.state.devices_error =
                                 Some("remote_device_list_task_failed".to_string())
@@ -1066,14 +1092,40 @@ impl RemoteAccessPairing {
         allowed: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = self.phone.set_device_allowed(&device_id, allowed) {
-            self.state.devices_error = Some(error.code);
+        let Some(phone) = self.phone.clone() else {
+            self.state.devices_error = Some("remote_phone_control_unavailable".to_string());
             cx.notify();
             return;
-        }
-        self.state.phone_devices = phone_device_map(self.phone.device_summaries());
-        self.state.devices_error = None;
-        cx.notify();
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            phone
+                .set_phone_device_allowed(MutationRequest::new((device_id, allowed)))
+                .await?;
+            let devices = phone.list_phone_devices().await.unwrap_or_default();
+            Ok::<_, vibex_backend::BackendError>(phone_device_map(devices))
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    match outcome {
+                        Ok(Ok(phone_devices)) => {
+                            this.state.phone_devices = phone_devices;
+                            this.state.devices_error = None;
+                        }
+                        Ok(Err(error)) => {
+                            this.state.devices_error = Some(error.code);
+                        }
+                        Err(_) => {
+                            this.state.devices_error =
+                                Some("remote_phone_control_task_failed".to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
     }
 
     /// Refreshes only the presence set while the device list stays open.
@@ -1086,12 +1138,19 @@ impl RemoteAccessPairing {
         if self.state.page != RemoteAccessPage::Devices {
             return;
         }
-        let remote = self.remote.clone();
+        let device = self.device.clone();
         let phone = self.phone.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             tokio::time::sleep(DEVICE_PRESENCE_POLL_INTERVAL).await;
-            let connected = remote.connected_device_ids();
-            let phone_devices = phone_device_map(phone.device_summaries());
+            let connected = device
+                .list_devices_with_presence()
+                .await
+                .map(|(_, ids)| ids)
+                .unwrap_or_default();
+            let phone_devices = match phone {
+                Some(p) => phone_device_map(p.list_phone_devices().await.unwrap_or_default()),
+                None => BTreeMap::new(),
+            };
             (connected, phone_devices)
         });
         self.presence_poll_task = Some(cx.spawn(
@@ -1130,14 +1189,16 @@ impl RemoteAccessPairing {
             cx.notify();
             return;
         };
-        let remote = self.remote.clone();
+        let device = self.device.clone();
         self.state.revoking_device = Some(device_id);
         self.state.error_code = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            remote.revoke_device(RemoteRevokeDeviceRequest {
-                device_id: device_id_value,
-                reason: Some("revoked from the mobile pairing dialog".to_string()),
-            })
+            device
+                .revoke_device(MutationRequest::new(RemoteRevokeDeviceRequest {
+                    device_id: device_id_value,
+                    reason: Some("revoked from the mobile pairing dialog".to_string()),
+                }))
+                .await
         });
         self.revoke_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -1183,14 +1244,16 @@ impl RemoteAccessPairing {
             cx.notify();
             return;
         };
-        let remote = self.remote.clone();
+        let device = self.device.clone();
         self.state.restoring_device = Some(device_id);
         self.state.error_code = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            remote.restore_device(RemoteRestoreDeviceRequest {
-                device_id: device_id_value,
-                reason: Some("restored from the mobile pairing dialog".to_string()),
-            })
+            device
+                .restore_device(MutationRequest::new(RemoteRestoreDeviceRequest {
+                    device_id: device_id_value,
+                    reason: Some("restored from the mobile pairing dialog".to_string()),
+                }))
+                .await
         });
         self.restore_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -1237,14 +1300,16 @@ impl RemoteAccessPairing {
             cx.notify();
             return;
         };
-        let remote = self.remote.clone();
+        let device = self.device.clone();
         self.state.deleting_device = Some(device_id);
         self.state.error_code = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            remote.delete_device(RemoteDeleteDeviceRequest {
-                device_id: device_id_value,
-                reason: Some("deleted from the mobile pairing dialog".to_string()),
-            })
+            device
+                .delete_device(MutationRequest::new(RemoteDeleteDeviceRequest {
+                    device_id: device_id_value,
+                    reason: Some("deleted from the mobile pairing dialog".to_string()),
+                }))
+                .await
         });
         self.delete_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -1291,14 +1356,16 @@ impl RemoteAccessPairing {
             cx.notify();
             return;
         };
-        let remote = self.remote.clone();
+        let device = self.device.clone();
         self.state.renaming_device = Some(device_id);
         self.state.error_code = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            remote.rename_device(RemoteRenameDeviceRequest {
-                device_id: device_id_value,
-                display_name,
-            })
+            device
+                .rename_device(MutationRequest::new(RemoteRenameDeviceRequest {
+                    device_id: device_id_value,
+                    display_name,
+                }))
+                .await
         });
         self.rename_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -1456,14 +1523,21 @@ impl RemoteAccessPairing {
     }
 
     fn enable_method(&mut self, method: RemoteConnectivityMethod, cx: &mut Context<Self>) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         match method {
             RemoteConnectivityMethod::TailscaleServe => {
                 self.begin_mutation(RemoteAccessMutation::Enable(method), cx, async move {
-                    controller
-                        .enable_tailscale(None)
+                    device
+                        .enable_remote_connectivity_method(MutationRequest::new(
+                            RemoteConnectivityEnableRequest {
+                                method: RemoteConnectivityMethod::TailscaleServe,
+                                origin: None,
+                                https_port: None,
+                            },
+                        ))
                         .await
                         .map(RemoteAccessMutationOutcome::Connectivity)
+                        .map_err(backend_err_to_vibex)
                 })
             }
             RemoteConnectivityMethod::Direct => {
@@ -1476,10 +1550,17 @@ impl RemoteAccessPairing {
                     }
                 };
                 self.begin_mutation(RemoteAccessMutation::Enable(method), cx, async move {
-                    controller
-                        .enable_direct(origin)
+                    device
+                        .enable_remote_connectivity_method(MutationRequest::new(
+                            RemoteConnectivityEnableRequest {
+                                method: RemoteConnectivityMethod::Direct,
+                                origin: Some(origin),
+                                https_port: None,
+                            },
+                        ))
                         .await
                         .map(RemoteAccessMutationOutcome::Connectivity)
+                        .map_err(backend_err_to_vibex)
                 });
             }
             RemoteConnectivityMethod::SelfHostedRelay => {
@@ -1511,10 +1592,17 @@ impl RemoteAccessPairing {
                     }
                 };
                 self.begin_mutation(RemoteAccessMutation::Enable(method), cx, async move {
-                    controller
-                        .enable_relay(origin)
+                    device
+                        .enable_remote_connectivity_method(MutationRequest::new(
+                            RemoteConnectivityEnableRequest {
+                                method: RemoteConnectivityMethod::SelfHostedRelay,
+                                origin: Some(origin),
+                                https_port: None,
+                            },
+                        ))
                         .await
                         .map(RemoteAccessMutationOutcome::Connectivity)
+                        .map_err(backend_err_to_vibex)
                 });
             }
         }
@@ -1522,41 +1610,50 @@ impl RemoteAccessPairing {
 
     fn confirm_tailscale_port(&mut self, port: u16, cx: &mut Context<Self>) {
         self.state.tailscale_port_prompt = None;
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         self.begin_mutation(
             RemoteAccessMutation::Enable(RemoteConnectivityMethod::TailscaleServe),
             cx,
             async move {
-                controller
-                    .enable_tailscale(Some(port))
+                device
+                    .enable_remote_connectivity_method(MutationRequest::new(
+                        RemoteConnectivityEnableRequest {
+                            method: RemoteConnectivityMethod::TailscaleServe,
+                            origin: None,
+                            https_port: Some(port),
+                        },
+                    ))
                     .await
                     .map(RemoteAccessMutationOutcome::Connectivity)
+                    .map_err(backend_err_to_vibex)
             },
         );
     }
 
     fn disable_method(&mut self, method: RemoteConnectivityMethod, cx: &mut Context<Self>) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         self.begin_mutation(RemoteAccessMutation::Disable(method), cx, async move {
-            controller
-                .disable_method(method)
+            device
+                .disable_remote_connectivity_method(MutationRequest::new(method))
                 .await
                 .map(RemoteAccessMutationOutcome::Connectivity)
+                .map_err(backend_err_to_vibex)
         });
     }
 
     fn repair_method(&mut self, method: RemoteConnectivityMethod, cx: &mut Context<Self>) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         self.begin_mutation(RemoteAccessMutation::Repair(method), cx, async move {
-            controller
-                .repair_method(method)
+            device
+                .repair_remote_connectivity_method(MutationRequest::new(method))
                 .await
                 .map(RemoteAccessMutationOutcome::Connectivity)
+                .map_err(backend_err_to_vibex)
         });
     }
 
     fn disable_all(&mut self, cx: &mut Context<Self>) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         let offer_id = self
             .state
             .active_offer
@@ -1564,14 +1661,18 @@ impl RemoteAccessPairing {
             .map(|offer| offer.offer_id().clone());
         self.begin_mutation(RemoteAccessMutation::DisableAll, cx, async move {
             if let Some(offer_id) = offer_id {
-                let _ = controller.cancel_pairing_offer(offer_id);
+                let _ = device
+                    .cancel_pairing_offer(MutationRequest::new(RemoteCancelPairingOfferRequest {
+                        offer_id,
+                    }))
+                    .await;
             }
-            let _ = controller.cancel_lan_pairing_window();
-            let _ = controller.cancel_zero_config_lan_pairing().await;
-            controller
-                .disable_all()
+            let _ = device.cancel_lan_pairing().await;
+            device
+                .disable_all_remote_connectivity(MutationRequest::new(()))
                 .await
                 .map(RemoteAccessMutationOutcome::DisabledAll)
+                .map_err(backend_err_to_vibex)
         });
     }
 
@@ -1587,12 +1688,19 @@ impl RemoteAccessPairing {
             self.state.selected_entry =
                 RemoteAccessEntry::from_remote_method(self.state.selected_method);
         }
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         let permission = self.state.permission;
         self.begin_mutation(RemoteAccessMutation::CreateOffer, cx, async move {
-            controller
-                .create_pairing_offer(permission, PAIRING_OFFER_TTL_MS)
+            device
+                .create_pairing_offer_v2(MutationRequest::new(RemoteCreatePairingOfferRequest {
+                    permission_level: permission,
+                    ttl_ms: Some(PAIRING_OFFER_TTL_MS),
+                    direct_candidates: Vec::new(),
+                    relay_candidate: None,
+                }))
+                .await
                 .map(RemoteAccessMutationOutcome::OfferCreated)
+                .map_err(backend_err_to_vibex)
         });
     }
 
@@ -1600,29 +1708,41 @@ impl RemoteAccessPairing {
         if self.state.active_lan_window.is_none() {
             return;
         }
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         self.begin_mutation(RemoteAccessMutation::CancelLanPairing, cx, async move {
-            controller
-                .cancel_lan_pairing_window()
+            device
+                .cancel_lan_pairing()
+                .await
                 .map(|_| RemoteAccessMutationOutcome::LanCanceled)
+                .map_err(backend_err_to_vibex)
         });
     }
 
     fn approve_lan_pairing(&mut self, request_id: RequestId, cx: &mut Context<Self>) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         self.begin_mutation(RemoteAccessMutation::ApproveLanPairing, cx, async move {
-            controller
-                .approve_lan_pairing_request(&request_id)
+            device
+                .decide_lan_pairing(MutationRequest::new(RemoteLanPairingDecision {
+                    request_id,
+                    approve: true,
+                }))
+                .await
                 .map(RemoteAccessMutationOutcome::LanWindow)
+                .map_err(backend_err_to_vibex)
         });
     }
 
     fn reject_lan_pairing(&mut self, request_id: RequestId, cx: &mut Context<Self>) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         self.begin_mutation(RemoteAccessMutation::RejectLanPairing, cx, async move {
-            controller
-                .reject_lan_pairing_request(&request_id)
+            device
+                .decide_lan_pairing(MutationRequest::new(RemoteLanPairingDecision {
+                    request_id,
+                    approve: false,
+                }))
+                .await
                 .map(RemoteAccessMutationOutcome::LanWindow)
+                .map_err(backend_err_to_vibex)
         });
     }
 
@@ -1631,16 +1751,22 @@ impl RemoteAccessPairing {
             return;
         }
         self.state.selected_entry = RemoteAccessEntry::LocalNetwork;
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         let permission = self.state.zero_config_permission;
         self.begin_mutation(
             RemoteAccessMutation::StartZeroConfigPairing,
             cx,
             async move {
-                controller
-                    .start_zero_config_lan_pairing(permission, PAIRING_OFFER_TTL_MS)
+                device
+                    .start_zero_config_lan_pairing(MutationRequest::new(
+                        RemoteStartLanPairingRequest {
+                            permission_level: permission,
+                            ttl_ms: Some(PAIRING_OFFER_TTL_MS),
+                        },
+                    ))
                     .await
                     .map(RemoteAccessMutationOutcome::ZeroConfigWindow)
+                    .map_err(backend_err_to_vibex)
             },
         );
     }
@@ -1649,41 +1775,52 @@ impl RemoteAccessPairing {
         if self.state.active_zero_config_window.is_none() {
             return;
         }
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         self.begin_mutation(
             RemoteAccessMutation::CancelZeroConfigPairing,
             cx,
             async move {
-                controller
-                    .cancel_zero_config_lan_pairing()
+                device
+                    .cancel_lan_pairing()
                     .await
                     .map(|_| RemoteAccessMutationOutcome::ZeroConfigCanceled)
+                    .map_err(backend_err_to_vibex)
             },
         );
     }
 
     fn approve_zero_config_pairing(&mut self, request_id: RequestId, cx: &mut Context<Self>) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         self.begin_mutation(
             RemoteAccessMutation::ApproveZeroConfigPairing,
             cx,
             async move {
-                controller
-                    .approve_zero_config_lan_pairing_request(&request_id)
+                device
+                    .decide_lan_pairing(MutationRequest::new(RemoteLanPairingDecision {
+                        request_id,
+                        approve: true,
+                    }))
+                    .await
                     .map(RemoteAccessMutationOutcome::ZeroConfigWindow)
+                    .map_err(backend_err_to_vibex)
             },
         );
     }
 
     fn reject_zero_config_pairing(&mut self, request_id: RequestId, cx: &mut Context<Self>) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         self.begin_mutation(
             RemoteAccessMutation::RejectZeroConfigPairing,
             cx,
             async move {
-                controller
-                    .reject_zero_config_lan_pairing_request(&request_id)
+                device
+                    .decide_lan_pairing(MutationRequest::new(RemoteLanPairingDecision {
+                        request_id,
+                        approve: false,
+                    }))
+                    .await
                     .map(RemoteAccessMutationOutcome::ZeroConfigWindow)
+                    .map_err(backend_err_to_vibex)
             },
         );
     }
@@ -1693,7 +1830,7 @@ impl RemoteAccessPairing {
         permission: RemoteDevicePermissionLevel,
         cx: &mut Context<Self>,
     ) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         let offer_id = self
             .state
             .active_offer
@@ -1701,16 +1838,33 @@ impl RemoteAccessPairing {
             .map(|offer| offer.offer_id().clone());
         self.begin_mutation(RemoteAccessMutation::RegenerateOffer, cx, async move {
             if let Some(offer_id) = offer_id {
-                match controller.cancel_pairing_offer(offer_id) {
+                match device
+                    .cancel_pairing_offer(MutationRequest::new(RemoteCancelPairingOfferRequest {
+                        offer_id,
+                    }))
+                    .await
+                {
                     Ok(_) => {}
                     Err(error) if offer_cancel_error_allows_replacement(&error.code) => {}
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(backend_err_to_vibex(error)),
                 }
             }
             Ok(
-                match controller.create_pairing_offer(permission, PAIRING_OFFER_TTL_MS) {
+                match device
+                    .create_pairing_offer_v2(MutationRequest::new(
+                        RemoteCreatePairingOfferRequest {
+                            permission_level: permission,
+                            ttl_ms: Some(PAIRING_OFFER_TTL_MS),
+                            direct_candidates: Vec::new(),
+                            relay_candidate: None,
+                        },
+                    ))
+                    .await
+                {
                     Ok(response) => RemoteAccessMutationOutcome::OfferCreated(response),
-                    Err(error) => RemoteAccessMutationOutcome::OfferCreationFailed(error),
+                    Err(error) => RemoteAccessMutationOutcome::OfferCreationFailed(
+                        backend_err_to_vibex(error),
+                    ),
                 },
             )
         });
@@ -1725,11 +1879,15 @@ impl RemoteAccessPairing {
         else {
             return;
         };
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         self.begin_mutation(RemoteAccessMutation::CancelOffer, cx, async move {
-            controller
-                .cancel_pairing_offer(offer_id)
+            device
+                .cancel_pairing_offer(MutationRequest::new(RemoteCancelPairingOfferRequest {
+                    offer_id,
+                }))
+                .await
                 .map(|_| RemoteAccessMutationOutcome::OfferCanceled)
+                .map_err(backend_err_to_vibex)
         });
     }
 
@@ -1851,10 +2009,13 @@ impl RemoteAccessPairing {
         else {
             return;
         };
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             tokio::time::sleep(OFFER_POLL_INTERVAL).await;
-            let summary = controller.pairing_offer_status(&offer_id)?;
+            let summary = device
+                .pairing_offer_status(RemotePairingOfferStatusRequest { offer_id })
+                .await
+                .map_err(backend_err_to_vibex)?;
             Ok::<_, VibexError>(OfferPollOutcome { summary })
         });
         self.offer_poll_task = Some(cx.spawn(
@@ -1912,10 +2073,13 @@ impl RemoteAccessPairing {
         if self.state.active_lan_window.is_none() {
             return;
         }
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             tokio::time::sleep(OFFER_POLL_INTERVAL).await;
-            controller.lan_pairing_window_status()
+            device
+                .lan_pairing_window()
+                .await
+                .map_err(backend_err_to_vibex)
         });
         self.lan_poll_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -1923,12 +2087,37 @@ impl RemoteAccessPairing {
                 let _ = entity.update(cx, |this, cx| {
                     this.lan_poll_task = None;
                     match outcome {
-                        Ok(Ok(snapshot)) => {
+                        Ok(Ok(Some(snapshot))) => {
                             let active = snapshot.discovery.expires_at_ms > unix_timestamp_ms();
                             this.state.active_lan_window = active.then_some(snapshot);
                             if active {
                                 this.schedule_lan_poll(cx);
                             }
+                        }
+                        Ok(Ok(None)) => {
+                            let had_approved_request =
+                                this.state.active_lan_window.as_ref().is_some_and(|window| {
+                                    window.pending_requests.iter().any(|request| {
+                                        request.state == RemoteLanPairingRequestState::Approved
+                                    })
+                                });
+                            this.clear_lan_window();
+                            if had_approved_request {
+                                this.refresh_devices(cx);
+                            }
+                            this.state.notice = Some(if had_approved_request {
+                                RemoteAccessNotice::success(locale::text(
+                                    "Device paired",
+                                    "设备已配对",
+                                    "裝置已配對",
+                                ))
+                            } else {
+                                RemoteAccessNotice::success(locale::text(
+                                    "Nearby pairing ended",
+                                    "附近配对已结束",
+                                    "附近配對已結束",
+                                ))
+                            });
                         }
                         Ok(Err(error))
                             if matches!(
@@ -1981,10 +2170,13 @@ impl RemoteAccessPairing {
         if self.state.active_zero_config_window.is_none() {
             return;
         }
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             tokio::time::sleep(OFFER_POLL_INTERVAL).await;
-            controller.zero_config_lan_pairing_window_status()
+            device
+                .lan_pairing_window()
+                .await
+                .map_err(backend_err_to_vibex)
         });
         self.zero_config_poll_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -1992,12 +2184,44 @@ impl RemoteAccessPairing {
                 let _ = entity.update(cx, |this, cx| {
                     this.zero_config_poll_task = None;
                     match outcome {
-                        Ok(Ok(snapshot)) => {
+                        Ok(Ok(Some(snapshot))) => {
                             let active = snapshot.discovery.expires_at_ms > unix_timestamp_ms();
                             this.state.active_zero_config_window = active.then_some(snapshot);
                             if active {
                                 this.schedule_zero_config_poll(cx);
                             }
+                        }
+                        Ok(Ok(None)) => {
+                            let had_approved_request =
+                                this.state.active_zero_config_window.as_ref().is_some_and(
+                                    |window| {
+                                        window.pending_requests.iter().any(|request| {
+                                            request.state == RemoteLanPairingRequestState::Approved
+                                        })
+                                    },
+                                );
+                            this.clear_zero_config_window();
+                            if had_approved_request {
+                                this.refresh_devices(cx);
+                            }
+                            let device = this.device.clone();
+                            gpui_tokio::Tokio::spawn(cx, async move {
+                                let _ = device.cancel_lan_pairing().await;
+                            })
+                            .detach();
+                            this.state.notice = Some(if had_approved_request {
+                                RemoteAccessNotice::success(locale::text(
+                                    "Device paired",
+                                    "设备已配对",
+                                    "裝置已配對",
+                                ))
+                            } else {
+                                RemoteAccessNotice::success(locale::text(
+                                    "Local pairing ended",
+                                    "局域网配对已结束",
+                                    "區域網路配對已結束",
+                                ))
+                            });
                         }
                         Ok(Err(error))
                             if matches!(
@@ -2019,9 +2243,9 @@ impl RemoteAccessPairing {
                             if had_approved_request {
                                 this.refresh_devices(cx);
                             }
-                            let controller = this.controller.clone();
+                            let device = this.device.clone();
                             gpui_tokio::Tokio::spawn(cx, async move {
-                                let _ = controller.cancel_zero_config_lan_pairing().await;
+                                let _ = device.cancel_lan_pairing().await;
                             })
                             .detach();
                             this.state.notice = Some(if had_approved_request {
@@ -2059,10 +2283,12 @@ impl RemoteAccessPairing {
         method: RemoteConnectivityMethod,
         cx: &mut Context<Self>,
     ) {
-        let controller = self.controller.clone();
+        let device = self.device.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            controller
-                .record_claimed_pairing_entry(&offer_id, method)
+            device
+                .record_claimed_pairing_entry(MutationRequest::new(
+                    RemoteConnectivityClaimedEntryRequest { offer_id, method },
+                ))
                 .await
         });
         cx.spawn(
@@ -2132,23 +2358,20 @@ impl RemoteAccessPairing {
         self.rename_task = None;
         self.mutation_task = None;
         if let Some(offer_id) = offer_id {
-            let controller = self.controller.clone();
+            let device = self.device.clone();
             gpui_tokio::Tokio::spawn(cx, async move {
-                let _ = controller.cancel_pairing_offer(offer_id);
+                let _ = device
+                    .cancel_pairing_offer(MutationRequest::new(RemoteCancelPairingOfferRequest {
+                        offer_id,
+                    }))
+                    .await;
             })
             .detach();
         }
-        if had_lan_window {
-            let controller = self.controller.clone();
+        if had_lan_window || had_zero_config_window {
+            let device = self.device.clone();
             gpui_tokio::Tokio::spawn(cx, async move {
-                let _ = controller.cancel_lan_pairing_window();
-            })
-            .detach();
-        }
-        if had_zero_config_window {
-            let controller = self.controller.clone();
-            gpui_tokio::Tokio::spawn(cx, async move {
-                let _ = controller.cancel_zero_config_lan_pairing().await;
+                let _ = device.cancel_lan_pairing().await;
             })
             .detach();
         }
@@ -2500,6 +2723,8 @@ impl RemoteAccessPairing {
             device_page: self.state.device_page,
             device_total_pages: self.state.device_page_count(),
             device_summary,
+            remote_target_label: self.remote_target_label.clone(),
+            active_transport_entries: self.active_transport_entries.clone(),
         }
     }
 
@@ -2994,7 +3219,11 @@ pub struct RemoteAccessPairingE2eDriver {
 #[cfg(feature = "e2e-test-support")]
 impl RemoteAccessPairingE2eDriver {
     pub fn new(runtime: Arc<DesktopRuntime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let pairing = cx.new(|cx| RemoteAccessPairing::new(runtime, window, cx));
+        let facade = Arc::new(vibex_backend::NativeBackend::new(runtime)).facade();
+        let device = facade.device().clone();
+        let phone = Some(facade.phone().clone());
+        let pairing =
+            cx.new(|cx| RemoteAccessPairing::new(device, phone, None, Vec::new(), window, cx));
         pairing.update(cx, |pairing, cx| {
             pairing.dispatch_action(RemoteAccessAction::Refresh, cx)
         });
@@ -3137,14 +3366,26 @@ impl Render for RemoteAccessPairing {
 }
 
 pub(crate) fn open_remote_access_pairing(
-    runtime: Arc<DesktopRuntime>,
+    device: Arc<dyn DeviceBackend>,
+    phone: Option<Arc<dyn PhoneBackend>>,
+    remote_target_label: Option<String>,
+    active_transport_entries: Vec<MobileConnectionEntryKind>,
     window: &mut Window,
     cx: &mut App,
 ) {
     if window.has_active_dialog(cx) {
         return;
     }
-    let view = cx.new(|cx| RemoteAccessPairing::new(runtime, window, cx));
+    let view = cx.new(|cx| {
+        RemoteAccessPairing::new(
+            device,
+            phone,
+            remote_target_label,
+            active_transport_entries,
+            window,
+            cx,
+        )
+    });
     let focus_handle = view.read(cx).focus_handle.clone();
     view.update(cx, |view, cx| {
         view.dispatch_action(RemoteAccessAction::Refresh, cx)
@@ -3221,6 +3462,10 @@ fn compose_private_offer(
         qr_matrix,
         qr_size_px,
     })
+}
+
+fn backend_err_to_vibex(error: vibex_backend::BackendError) -> VibexError {
+    VibexError::new(vibex_core::ErrorCategory::Remote, error.code, error.message)
 }
 
 fn pairing_transport_name(method: RemoteConnectivityMethod) -> &'static str {
@@ -3755,6 +4000,16 @@ fn recovery_label(action: RemoteRecoveryAction) -> &'static str {
 
 fn remote_error_label(code: &str) -> &'static str {
     match code {
+        "remote_connectivity_unavailable" => locale::text(
+            "Remote connectivity controls require an updated remote runtime with Full Control permission",
+            "远程访问配置需要支持该能力的远端运行时与完整控制权限",
+            "遠端存取設定需要支援該能力的遠端執行階段與完整控制權限",
+        ),
+        "remote_phone_control_unavailable" => locale::text(
+            "Phone control authorization is unavailable on this backend",
+            "当前后端不支持在此修改手机控制授权",
+            "目前後端不支援在此修改手機控制授權",
+        ),
         "remote_pairing_routes_unavailable" | "remote_zero_config_pairing_routes_unavailable" => {
             locale::text(
                 "Enable and validate at least one remote method",

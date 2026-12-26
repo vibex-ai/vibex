@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -25,9 +26,11 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, MutexGuard, RwLock};
 use tokio::time::timeout;
 use url::{Host, Url};
+#[cfg(test)]
+use vibex_core::RelayTrafficQuotaStatus;
 use vibex_core::{
     ErrorCategory, RelayErrorCode, RelayPeerId, RelayProtocolVersion, RelayRoomId,
-    RelayTrafficQuotaStatus, RemoteCancelPairingOfferRequest, RemoteCreatePairingOfferRequest,
+    RemoteCancelPairingOfferRequest, RemoteCreatePairingOfferRequest,
     RemoteCreatePairingOfferResponse, RemoteDevicePermissionLevel, RemoteLanPairingWindowSnapshot,
     RemotePairingCandidate, RemotePairingOfferSummary, RemotePairingTransport,
     RemoteProtocolVersionRange, RemoteZeroConfigLanPairingAdvertisement, RequestId, VibexError,
@@ -45,8 +48,13 @@ use crate::{
     ZeroConfigLanPairingAdvertiser,
 };
 
+pub use vibex_core::{
+    LocalClientsSnapshot, REMOTE_CONNECTIVITY_SCHEMA_VERSION, RelayPublicationFeatures,
+    RelayPublicationInfo, RemoteConnectivityMethod, RemoteConnectivitySnapshot,
+    RemoteMethodSnapshot, RemoteMethodState, RemoteRecoveryAction, RemoteRouteOwnership,
+};
+
 pub const REMOTE_ACCESS_SETTINGS_FILE: &str = "remote-access.json";
-pub const REMOTE_CONNECTIVITY_SCHEMA_VERSION: u16 = 1;
 pub const DIRECT_LOOPBACK_BIND_ADDR: &str = "127.0.0.1:1428";
 pub const DIRECT_LOOPBACK_TARGET: &str = "http://127.0.0.1:1428";
 pub const LOCAL_LAN_GATEWAY_PORT: u16 = 1429;
@@ -64,161 +72,6 @@ const DIRECT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECT_PROBE_MAX_BYTES: usize = 128 * 1024;
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_CLIENT_ORIGINS: [&str; 1] = ["https://localhost"];
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteConnectivityMethod {
-    TailscaleServe,
-    Direct,
-    SelfHostedRelay,
-}
-
-impl RemoteConnectivityMethod {
-    pub const ALL: [Self; 3] = [Self::TailscaleServe, Self::Direct, Self::SelfHostedRelay];
-
-    pub const fn wire_name(self) -> &'static str {
-        match self {
-            Self::TailscaleServe => "tailscale_serve",
-            Self::Direct => "direct",
-            Self::SelfHostedRelay => "self_hosted_relay",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteMethodState {
-    #[default]
-    Disabled,
-    Checking,
-    ConfirmationNeeded,
-    Enabling,
-    Online,
-    Degraded,
-    RepairRequired,
-    Conflict,
-    Stopping,
-    Error,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteRecoveryAction {
-    #[default]
-    None,
-    Retry,
-    ConfirmPort,
-    RepairRoute,
-    Configure,
-    ManualCommand,
-    RePair,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteRouteOwnership {
-    #[default]
-    None,
-    DesktopCreated,
-    External,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteMethodSnapshot {
-    pub method: RemoteConnectivityMethod,
-    pub desired_enabled: bool,
-    pub state: RemoteMethodState,
-    pub origin: Option<String>,
-    pub https_port: Option<u16>,
-    pub candidate_available: bool,
-    pub last_validated_at_ms: Option<i64>,
-    pub ownership: RemoteRouteOwnership,
-    pub error_code: Option<String>,
-    pub recovery_action: RemoteRecoveryAction,
-}
-
-impl fmt::Debug for RemoteMethodSnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RemoteMethodSnapshot")
-            .field("method", &self.method)
-            .field("desired_enabled", &self.desired_enabled)
-            .field("state", &self.state)
-            .field("origin", &self.origin)
-            .field("https_port", &self.https_port)
-            .field("candidate_available", &self.candidate_available)
-            .field("last_validated_at_ms", &self.last_validated_at_ms)
-            .field("ownership", &self.ownership)
-            .field("error_code", &self.error_code)
-            .field("recovery_action", &self.recovery_action)
-            .finish()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteConnectivitySnapshot {
-    pub schema_version: u16,
-    pub desired_enabled: bool,
-    pub running: bool,
-    pub generation: u64,
-    pub methods: Vec<RemoteMethodSnapshot>,
-    pub active_route: Option<RemoteConnectivityMethod>,
-    pub last_successful_pairing_entry: Option<RemoteConnectivityMethod>,
-    pub direct_route_count: usize,
-    pub relay_connected: bool,
-    pub gateway_running: bool,
-    pub gateway_bound_addr: Option<SocketAddr>,
-    /// Same-machine client access, which is independent of every remote method
-    /// above and reports separately so a settings surface can offer it without
-    /// implying the desktop is reachable from outside this machine.
-    pub local_clients: LocalClientsSnapshot,
-}
-
-/// State of the loopback listener that serves clients on this machine.
-///
-/// `enabled` is the stored intent and `listening` is what actually happened, so
-/// a port conflict reads as "requested but not listening" instead of a switch
-/// that silently does nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalClientsSnapshot {
-    pub enabled: bool,
-    pub listening: bool,
-    /// Where the local Gateway is bound. It is the loopback address when only
-    /// same-machine clients are allowed, and the wildcard address when
-    /// local-network pairing has widened it.
-    pub bound_addr: Option<SocketAddr>,
-}
-
-impl fmt::Debug for RemoteConnectivitySnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RemoteConnectivitySnapshot")
-            .field("schema_version", &self.schema_version)
-            .field("desired_enabled", &self.desired_enabled)
-            .field("running", &self.running)
-            .field("generation", &self.generation)
-            .field("methods", &self.methods)
-            .field("active_route", &self.active_route)
-            .field(
-                "last_successful_pairing_entry",
-                &self.last_successful_pairing_entry,
-            )
-            .field("direct_route_count", &self.direct_route_count)
-            .field("relay_connected", &self.relay_connected)
-            .field("gateway_running", &self.gateway_running)
-            .field("gateway_bound_addr", &self.gateway_bound_addr)
-            .field("local_clients", &self.local_clients)
-            .finish()
-    }
-}
-
-impl RemoteConnectivitySnapshot {
-    pub fn method(&self, method: RemoteConnectivityMethod) -> Option<&RemoteMethodSnapshot> {
-        self.methods.iter().find(|item| item.method == method)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1089,56 +942,30 @@ fn gateway_authority_allowlists(network_origins: Vec<String>) -> (Vec<String>, V
     (allowed_hosts, allowed_origins)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RelayPublicationInfo {
-    pub protocol_version: RelayProtocolVersion,
-    pub features: RelayPublicationFeatures,
-    #[serde(default)]
-    pub traffic_quota: RelayTrafficQuotaStatus,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RelayPublicationFeatures {
-    pub pc_websocket: bool,
-    pub device_websocket: bool,
-    pub websocket_frames: bool,
-    pub http_pair_bridge: bool,
-    #[serde(default = "default_true")]
-    pub phone_live_preview: bool,
-}
-
-impl RelayPublicationInfo {
-    fn validate_transport_capabilities(&self) -> VibexResult<()> {
-        if self.protocol_version != RelayProtocolVersion::foundation() {
-            return Err(VibexError::capability(
-                "relay_protocol_incompatible",
-                "the Relay protocol is incompatible",
-            ));
-        }
-        if !self.features.pc_websocket
-            || !self.features.device_websocket
-            || !self.features.websocket_frames
-            || !self.features.http_pair_bridge
-        {
-            return Err(VibexError::capability(
-                "relay_transport_unavailable",
-                "the Relay does not expose the required mobile transport surface",
-            ));
-        }
-        if self.traffic_quota.exceeded {
-            return Err(VibexError::process(
-                RelayErrorCode::TrafficLimitExceeded.as_str(),
-                "the Relay traffic limit has been reached",
-            ));
-        }
-        Ok(())
+fn validate_relay_transport_capabilities(info: &RelayPublicationInfo) -> VibexResult<()> {
+    if info.protocol_version != RelayProtocolVersion::foundation() {
+        return Err(VibexError::capability(
+            "relay_protocol_incompatible",
+            "the Relay protocol is incompatible",
+        ));
     }
+    if !info.features.pc_websocket
+        || !info.features.device_websocket
+        || !info.features.websocket_frames
+        || !info.features.http_pair_bridge
+    {
+        return Err(VibexError::capability(
+            "relay_transport_unavailable",
+            "the Relay does not expose the required mobile transport surface",
+        ));
+    }
+    if info.traffic_quota.exceeded {
+        return Err(VibexError::process(
+            RelayErrorCode::TrafficLimitExceeded.as_str(),
+            "the Relay traffic limit has been reached",
+        ));
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -2209,11 +2036,44 @@ impl RemoteConnectivityController {
         let relay_refusal_code = relay_status_is_refusal(&relay_status)
             .then(|| relay_status.last_error_code.clone())
             .flatten();
+        let gateway_config = self.inner.gateway.current_config();
+        let is_headless = self.is_headless();
         let methods = RemoteConnectivityMethod::ALL
             .into_iter()
             .map(|method| {
                 let runtime = state.methods.get(&method).expect("all methods initialized");
                 let desired_enabled = desired_for(&state.settings, method);
+                if is_headless && !desired_enabled && runtime.candidate.is_none() {
+                    let external_candidate = match method {
+                        RemoteConnectivityMethod::Direct => gateway_config
+                            .pairing_routes
+                            .direct_candidates
+                            .iter()
+                            .find(|c| c.transport == RemotePairingTransport::Direct),
+                        RemoteConnectivityMethod::TailscaleServe => gateway_config
+                            .pairing_routes
+                            .direct_candidates
+                            .iter()
+                            .find(|c| c.transport == RemotePairingTransport::Tailnet),
+                        RemoteConnectivityMethod::SelfHostedRelay => {
+                            gateway_config.pairing_routes.relay_candidate.as_ref()
+                        }
+                    };
+                    if let Some(candidate) = external_candidate {
+                        return RemoteMethodSnapshot {
+                            method,
+                            desired_enabled: true,
+                            state: RemoteMethodState::Online,
+                            origin: Some(candidate.url.clone()),
+                            https_port: None,
+                            candidate_available: true,
+                            last_validated_at_ms: None,
+                            ownership: RemoteRouteOwnership::External,
+                            error_code: None,
+                            recovery_action: RemoteRecoveryAction::None,
+                        };
+                    }
+                }
                 let is_exhausted_relay = method == RemoteConnectivityMethod::SelfHostedRelay
                     && desired_enabled
                     && relay_quota_exhausted;
@@ -2901,7 +2761,7 @@ impl RemoteConnectivityController {
         }
         let publication = self.inner.relay_probe.probe(&origin).await;
         let publication_info = match publication.and_then(|info| {
-            info.validate_transport_capabilities()?;
+            validate_relay_transport_capabilities(&info)?;
             Ok(info)
         }) {
             Ok(info) => info,
@@ -3413,6 +3273,12 @@ impl RemoteConnectivityController {
         &self,
         enabled: bool,
     ) -> VibexResult<RemoteConnectivitySnapshot> {
+        if self.is_headless() {
+            return Err(VibexError::capability(
+                "remote_local_clients_headless_unsupported",
+                "headless servers manage listeners via VIBEX_BIND_ADDR rather than the desktop local-client switch",
+            ));
+        }
         let _lifecycle = self.inner.lifecycle_operation.write().await;
         {
             let mut state = self.inner.state.lock().await;
@@ -3556,6 +3422,26 @@ impl RemoteConnectivityController {
         listener_enabled: bool,
     ) -> VibexResult<()> {
         let previous = self.inner.gateway.current_config();
+        if self.is_headless() {
+            // Headless servers (`vibex-server`) own their HTTP/WS listener via
+            // `VIBEX_BIND_ADDR` and external routes via `VIBEX_PUBLIC_HOST`.
+            // Merge controller-managed routes (such as Relay) into pairing
+            // routes without stopping or rebinding the headless listener.
+            let mut merged = routes;
+            for candidate in &previous.pairing_routes.direct_candidates {
+                if !merged
+                    .direct_candidates
+                    .iter()
+                    .any(|existing| existing.url == candidate.url)
+                {
+                    merged.direct_candidates.push(candidate.clone());
+                }
+            }
+            merged.direct_candidates.truncate(MAX_DIRECT_CANDIDATES);
+            self.inner.gateway.set_pairing_routes(merged)?;
+            self.stop_lan_advertiser_if_inactive();
+            return Ok(());
+        }
         if previous.pairing_routes != routes {
             let _ = self.inner.zero_config_lan_advertiser.stop();
             self.inner.gateway.cancel_zero_config_lan_pairing().await?;
@@ -3888,7 +3774,7 @@ impl RemoteConnectivityController {
         };
         let publication = self.inner.relay_probe.probe(&origin).await;
         let publication_info = match publication.and_then(|info| {
-            info.validate_transport_capabilities()?;
+            validate_relay_transport_capabilities(&info)?;
             Ok(info)
         }) {
             Ok(info) => info,
@@ -6078,16 +5964,20 @@ mod tests {
             },
             traffic_quota: RelayTrafficQuotaStatus::default(),
         };
-        info.validate_transport_capabilities().unwrap();
+        validate_relay_transport_capabilities(&info).unwrap();
         info.traffic_quota.exceeded = true;
         assert_eq!(
-            info.validate_transport_capabilities().unwrap_err().code,
+            validate_relay_transport_capabilities(&info)
+                .unwrap_err()
+                .code,
             RelayErrorCode::TrafficLimitExceeded.as_str()
         );
         info.traffic_quota.exceeded = false;
         info.features.websocket_frames = false;
         assert_eq!(
-            info.validate_transport_capabilities().unwrap_err().code,
+            validate_relay_transport_capabilities(&info)
+                .unwrap_err()
+                .code,
             "relay_transport_unavailable"
         );
     }

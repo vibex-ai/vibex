@@ -463,6 +463,74 @@ pub async fn run_plugin_oauth_connect(
         .map_err(|err| format!("auth/store_failed: {}", err.message))
 }
 
+/// Runs the browser + loopback callback half of an OAuth 2.0 / PKCE flow using
+/// non-secret [`vibex_core::PluginOAuthConnectParams`] fetched from a local or
+/// remote authority, returning the callback code payload so the authority can
+/// perform the token exchange with its Keychain-stored `client_secret`.
+pub async fn run_remote_plugin_oauth_connect(
+    params: vibex_core::PluginOAuthConnectParams,
+) -> Result<vibex_core::PluginOAuthCodeExchangeRequest, String> {
+    let oauth = &params.oauth;
+    if !is_valid_plugin_public_https_url(&oauth.authorize_url)
+        || !is_valid_plugin_public_https_url(&oauth.token_url)
+    {
+        return Err(
+            "validation/oauth_url_invalid: OAuth endpoints must be public https:// URLs".to_owned(),
+        );
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|err| format!("auth/loopback_bind_failed: {err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("auth/loopback_addr_failed: {err}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
+
+    let state = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let pkce_verifier = oauth
+        .pkce
+        .then(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
+    let pkce_challenge = pkce_verifier.as_deref().map(|verifier| {
+        let digest = Sha256::digest(verifier.as_bytes());
+        URL_SAFE_NO_PAD.encode(digest)
+    });
+
+    let mut auth_url = Url::parse(&oauth.authorize_url)
+        .map_err(|err| format!("validation/oauth_url_invalid: {err}"))?;
+    {
+        let mut qp = auth_url.query_pairs_mut();
+        qp.append_pair("response_type", "code");
+        qp.append_pair("client_id", &params.client_id);
+        qp.append_pair("redirect_uri", &redirect_uri);
+        qp.append_pair("state", &state);
+        if !oauth.scopes.is_empty() {
+            qp.append_pair("scope", &oauth.scopes.join(" "));
+        }
+        if let Some(challenge) = &pkce_challenge {
+            qp.append_pair("code_challenge", challenge);
+            qp.append_pair("code_challenge_method", "S256");
+        }
+        for (k, v) in &oauth.extra_authorize_params {
+            if !k.trim().is_empty() {
+                qp.append_pair(k.trim(), v.trim());
+            }
+        }
+    }
+
+    crate::platform::open_external_url(auth_url.as_str())
+        .map_err(|err| format!("auth/browser_open_failed: {err}"))?;
+
+    let code = await_loopback_callback(listener, &state, &oauth.provider_name).await?;
+    Ok(vibex_core::PluginOAuthCodeExchangeRequest {
+        plugin_id: params.plugin_id,
+        code,
+        redirect_uri,
+        pkce_verifier,
+    })
+}
+
 fn resolve_client_id(
     service: &PluginConfigService,
     plugin_id: &PluginId,

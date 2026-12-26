@@ -3266,6 +3266,11 @@ pub struct DesktopUiStateV1 {
     /// they run. Off until the user picks a source.
     #[serde(default)]
     pub helper_ai: crate::HelperAiUiState,
+    /// Per-remote-authority Helper AI preferences keyed by remote runtime id,
+    /// so each remote instance keeps its own provider/route selection without
+    /// clobbering the local runtime's Helper AI configuration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub helper_ai_by_authority: BTreeMap<String, crate::HelperAiUiState>,
     pub right_rail: RightRailUiState,
     #[serde(default)]
     pub session: SessionUiState,
@@ -3325,6 +3330,7 @@ impl Default for DesktopUiStateV1 {
             computer_panel_session_ids: Vec::new(),
             phone_panel_session_devices: BTreeMap::new(),
             helper_ai: crate::HelperAiUiState::default(),
+            helper_ai_by_authority: BTreeMap::new(),
             right_rail: RightRailUiState::default(),
             session: SessionUiState::default(),
             desktop_behavior: DesktopBehaviorUiState::default(),
@@ -3358,6 +3364,15 @@ impl DesktopUiStateV1 {
         self.computer.normalize();
         self.speech.normalize();
         self.helper_ai.normalize();
+        self.helper_ai_by_authority = std::mem::take(&mut self.helper_ai_by_authority)
+            .into_iter()
+            .filter_map(|(authority_id, mut state)| {
+                let key = bounded_required(&authority_id, 128)?;
+                state.normalize();
+                Some((key, state))
+            })
+            .take(128)
+            .collect();
         self.arena.normalize();
         self.bot_sidebar.normalize();
         self.bot_live_configs = std::mem::take(&mut self.bot_live_configs)

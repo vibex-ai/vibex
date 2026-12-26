@@ -118,6 +118,58 @@ pub struct FileMutationRequest {
     pub overwrite: bool,
 }
 
+/// Maximum raw byte payload per chunked binary write RPC (fits inside Relay
+/// E2EE envelopes after base64 + JSON framing).
+pub const FILE_WRITE_BYTES_MAX_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Maximum total byte size accepted by workspace binary file writes (64 MiB).
+pub const FILE_WRITE_BYTES_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Bounded binary file write request (single-shot or chunked by `offset`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileWriteBytesRequest {
+    pub workspace_id: WorkspaceId,
+    pub path: String,
+    pub bytes_base64: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default = "default_true")]
+    pub truncate: bool,
+    #[serde(default = "default_true")]
+    pub create_if_missing: bool,
+    #[serde(default = "default_true")]
+    pub overwrite: bool,
+}
+
+impl std::fmt::Debug for FileWriteBytesRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileWriteBytesRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("path", &self.path)
+            .field("bytes_base64_len", &self.bytes_base64.len())
+            .field("offset", &self.offset)
+            .field("truncate", &self.truncate)
+            .field("create_if_missing", &self.create_if_missing)
+            .field("overwrite", &self.overwrite)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileWriteBytesResponse {
+    pub workspace_id: WorkspaceId,
+    pub path: String,
+    pub bytes_written: u64,
+    pub total_size: u64,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSearchRequest {

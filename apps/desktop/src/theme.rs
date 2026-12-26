@@ -401,6 +401,62 @@ pub fn reapply_installed_themes(home: &std::path::Path, window: Option<&mut Wind
     }
 }
 
+/// Loads enabled plugin themes received from a remote authority alongside the
+/// desktop's local user themes and immediately reapplies the active appearance.
+pub fn reapply_remote_plugin_themes(
+    home: &std::path::Path,
+    payloads: Vec<vibex_core::PluginEnabledThemePayload>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    *ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    let mut registrations = Vec::new();
+    let mut visuals_batch = crate::plugin_theme_visuals::ThemeVisualsRegistry::default();
+    for payload in payloads {
+        match vibex_ui::load_plugin_themes_str(
+            payload.plugin_id.as_str(),
+            &payload.plugin_slug,
+            &payload.version,
+            &payload.theme_json,
+        ) {
+            Ok((compiled, errors)) => {
+                for error in &errors {
+                    tracing::warn!(
+                        plugin = %payload.plugin_id,
+                        code = error.stable_code(),
+                        "remote plugin theme entry skipped: {error}"
+                    );
+                }
+                crate::plugin_theme_visuals::collect_visuals_for_optional_source(
+                    &mut visuals_batch,
+                    None,
+                    &payload.contribution,
+                    &compiled,
+                );
+                registrations.extend(compiled);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    plugin = %payload.plugin_id,
+                    code = error.stable_code(),
+                    "remote plugin theme file skipped: {error}"
+                );
+            }
+        }
+    }
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
+    let _ = reload_user_and_plugin_themes(home, registrations);
+    let saved = LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some((appearance, backdrop)) = saved {
+        apply_appearance_inner(&appearance, backdrop, window, cx, false);
+    }
+}
+
 /// Temporarily paints a candidate plugin theme live across the desktop without
 /// persisting changes to SQLite, including Theme Pack v2 wallpapers,
 /// decorations, effects, and icon overrides when `visuals_source` is provided.

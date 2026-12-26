@@ -42,6 +42,14 @@ impl RemoteAgentTimelineDisplaySettingsSource for TimelineDisplaySettingsBridge 
     async fn timeline_display_settings(&self) -> VibexResult<AgentTimelineDisplaySettings> {
         Ok(self.get())
     }
+
+    async fn set_timeline_display_settings(
+        &self,
+        settings: AgentTimelineDisplaySettings,
+    ) -> VibexResult<AgentTimelineDisplaySettings> {
+        self.set(settings);
+        Ok(self.get())
+    }
 }
 
 #[cfg(test)]

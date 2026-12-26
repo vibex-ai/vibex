@@ -10,6 +10,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use flate2::read::GzDecoder;
 use semver::{Version, VersionReq};
 use serde_json::Value;
@@ -23,18 +25,20 @@ use vibex_core::{
     PLUGIN_THEME_ALLOWED_ICON_SLOTS, PLUGIN_THEME_MAX_DECORATIONS, PluginActionKind,
     PluginActionStatus, PluginAdvisory, PluginAutoUpdatePolicy, PluginAutoUpdateRequest,
     PluginBatchIdsRequest, PluginBatchResult, PluginCategory, PluginCheckFinding,
-    PluginCheckReport, PluginCheckSeverity, PluginDetailResponse, PluginId,
-    PluginInstalledListResponse, PluginLifecycleState, PluginLocalAttachRequest, PluginManifest,
-    PluginOAuthStatus, PluginPermissionsUpdateRequest, PluginPinVersionRequest,
-    PluginResolvedScreenshot, PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
-    PluginSettingsUpdateRequest, PluginSourceKind, PluginThemeContribution,
-    PluginThemePreviewPayload, PluginThemePreviewRequest, PluginToolsExposedRequest,
-    PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest, PluginUninstallRequest,
-    PluginVersionRecord, Prompt, PromptId, PromptKind, PromptScopeKind, PromptStatus,
-    ProviderSecretBackend, ProviderSecretSetupState, PublishedPluginsResponse, Skill, SkillId,
-    SkillScopeKind, SkillSourceKind, SkillStatus, VibexError, VibexResult,
+    PluginCheckReport, PluginCheckSeverity, PluginDetailResponse, PluginEnabledThemePayload,
+    PluginId, PluginInstalledListResponse, PluginLifecycleState, PluginLocalAttachRequest,
+    PluginManifest, PluginOAuthCodeExchangeRequest, PluginOAuthConnectParams,
+    PluginOAuthContribution, PluginOAuthStatus, PluginPermissionsUpdateRequest,
+    PluginPinVersionRequest, PluginResolvedScreenshot, PluginSecretSetRequest, PluginSecretStatus,
+    PluginSetEnabledRequest, PluginSettingsUpdateRequest, PluginSourceKind,
+    PluginThemeContribution, PluginThemePreviewPayload, PluginThemePreviewRequest,
+    PluginToolsExposedRequest, PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest,
+    PluginUninstallRequest, PluginVersionRecord, Prompt, PromptId, PromptKind, PromptScopeKind,
+    PromptStatus, ProviderSecretBackend, ProviderSecretSetupState, PublishedPluginsResponse, Skill,
+    SkillId, SkillScopeKind, SkillSourceKind, SkillStatus, VibexError, VibexResult,
     is_nsh_runtime_version_compatible, is_plugin_segment, is_safe_plugin_relative_path,
-    is_safe_plugin_svg_bytes, is_valid_plugin_semver, unix_timestamp_ms,
+    is_safe_plugin_svg_bytes, is_valid_plugin_public_https_url, is_valid_plugin_semver,
+    unix_timestamp_ms,
 };
 use vibex_db::{
     DbConnection, McpServerRepository, PluginActionClaim, PluginRepository, PromptRepository,
@@ -1571,6 +1575,284 @@ impl PluginConfigService {
         Ok(cleared)
     }
 
+    /// Resolves non-secret OAuth connect parameters for `plugin_id` so a local
+    /// or remote desktop client can open the browser and listen for the
+    /// loopback callback without ever receiving `client_secret`.
+    pub fn prepare_plugin_oauth_connect(
+        &self,
+        plugin_id: &PluginId,
+    ) -> VibexResult<PluginOAuthConnectParams> {
+        let conn = self.open_migrated_db()?;
+        let Some(plugin) = PluginRepository::get_plugin(&conn, plugin_id)? else {
+            return Err(VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{plugin_id}` is not installed"),
+            ));
+        };
+        let Some(oauth) = plugin.manifest.contributes.oauth.clone() else {
+            return Err(VibexError::validation(
+                "plugin_oauth_not_configured",
+                format!("plugin `{plugin_id}` does not declare an OAuth contribution"),
+            ));
+        };
+        if !is_valid_plugin_public_https_url(&oauth.authorize_url)
+            || !is_valid_plugin_public_https_url(&oauth.token_url)
+        {
+            return Err(VibexError::validation(
+                "plugin_oauth_url_invalid",
+                "OAuth endpoints must be public https:// URLs",
+            ));
+        }
+        let client_id = self.resolve_plugin_oauth_client_id(plugin_id, &oauth)?;
+        Ok(PluginOAuthConnectParams {
+            plugin_id: plugin_id.clone(),
+            client_id,
+            oauth,
+        })
+    }
+
+    /// Exchanges an authorization code on the authority host using the host's
+    /// Keychain-stored `client_secret` (when declared) and persists the
+    /// resulting OAuth tokens exclusively on the authority.
+    pub fn exchange_plugin_oauth_code(
+        &self,
+        req: PluginOAuthCodeExchangeRequest,
+    ) -> VibexResult<PluginOAuthStatus> {
+        let code = req.code.trim();
+        if code.is_empty() {
+            return Err(VibexError::validation(
+                "plugin_oauth_code_missing",
+                "OAuth authorization code is required",
+            ));
+        }
+        let redirect_uri = req.redirect_uri.trim();
+        let parsed_redirect = url::Url::parse(redirect_uri).map_err(|_| {
+            VibexError::validation(
+                "plugin_oauth_redirect_invalid",
+                "OAuth redirect_uri must be a valid loopback callback URL",
+            )
+        })?;
+        let is_loopback = parsed_redirect.scheme() == "http"
+            && matches!(
+                parsed_redirect.host_str(),
+                Some("127.0.0.1" | "localhost" | "[::1]")
+            )
+            && parsed_redirect.path() == "/oauth/callback";
+        if !is_loopback {
+            return Err(VibexError::validation(
+                "plugin_oauth_redirect_invalid",
+                "OAuth redirect_uri must target a local loopback /oauth/callback endpoint",
+            ));
+        }
+
+        let params = self.prepare_plugin_oauth_connect(&req.plugin_id)?;
+        let oauth = &params.oauth;
+        let client_secret = match oauth.client_secret_setting.as_deref() {
+            Some(key) if !key.trim().is_empty() => {
+                self.resolve_plugin_secret_plaintext(&req.plugin_id, key.trim())?
+            }
+            _ => None,
+        };
+
+        let http = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .user_agent("Vibex-Plugin-OAuth/0.2")
+            .build()
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_oauth_http_client_failed",
+                    format!("failed to initialize OAuth HTTP client: {err}"),
+                )
+            })?;
+
+        let use_basic = oauth
+            .token_auth_method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("basic"));
+
+        let mut request = http
+            .post(&oauth.token_url)
+            .header(reqwest::header::ACCEPT, "application/json");
+
+        if use_basic {
+            let secret = client_secret.as_deref().ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_oauth_missing_client_secret",
+                    "configure OAuth Client Secret in plugin settings before connecting",
+                )
+            })?;
+            let basic = BASE64_STANDARD.encode(format!("{}:{secret}", params.client_id));
+            request = request.header(reqwest::header::AUTHORIZATION, format!("Basic {basic}"));
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "grant_type".to_owned(),
+                Value::String("authorization_code".to_owned()),
+            );
+            body.insert("code".to_owned(), Value::String(code.to_owned()));
+            body.insert(
+                "redirect_uri".to_owned(),
+                Value::String(redirect_uri.to_owned()),
+            );
+            if let Some(verifier) = req
+                .pkce_verifier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body.insert(
+                    "code_verifier".to_owned(),
+                    Value::String(verifier.to_owned()),
+                );
+            }
+            request = request.json(&Value::Object(body));
+        } else {
+            let mut form: Vec<(&str, String)> = vec![
+                ("grant_type", "authorization_code".to_owned()),
+                ("code", code.to_owned()),
+                ("redirect_uri", redirect_uri.to_owned()),
+                ("client_id", params.client_id.clone()),
+            ];
+            if let Some(secret) = &client_secret {
+                form.push(("client_secret", secret.clone()));
+            }
+            if let Some(verifier) = req
+                .pkce_verifier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                form.push(("code_verifier", verifier.to_owned()));
+            }
+            let encoded_body = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
+                .finish();
+            request = request
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(encoded_body);
+        }
+
+        let response = request.send().map_err(|err| {
+            VibexError::provider(
+                "plugin_oauth_token_exchange_failed",
+                format!("OAuth token exchange failed: {err}"),
+            )
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(VibexError::provider(
+                "plugin_oauth_token_exchange_rejected",
+                format!(
+                    "OAuth provider rejected token exchange with HTTP {}",
+                    status.as_u16()
+                ),
+            ));
+        }
+
+        const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
+        let mut raw_body = Vec::new();
+        response
+            .take((MAX_OAUTH_TOKEN_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut raw_body)
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_oauth_token_read_failed",
+                    format!("failed to read OAuth token response: {err}"),
+                )
+            })?;
+        if raw_body.len() > MAX_OAUTH_TOKEN_RESPONSE_BYTES {
+            return Err(VibexError::provider(
+                "plugin_oauth_token_response_too_large",
+                "OAuth token response exceeded maximum allowed size",
+            ));
+        }
+
+        let token_json: Value = serde_json::from_slice(&raw_body).map_err(|err| {
+            VibexError::provider(
+                "plugin_oauth_token_parse_failed",
+                format!("failed to parse OAuth token response JSON: {err}"),
+            )
+        })?;
+        let access_token = token_json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                VibexError::provider(
+                    "plugin_oauth_token_missing",
+                    "OAuth provider response lacked `access_token`",
+                )
+            })?;
+        let refresh_token = token_json
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expires_at_ms = token_json
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .filter(|secs| *secs > 0)
+            .map(|secs| unix_timestamp_ms() + secs.saturating_mul(1_000));
+        let account_label = extract_oauth_account_label_from_token(&token_json);
+        let scopes = token_json
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(|s| {
+                s.split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<String>>()
+            })
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| oauth.scopes.clone());
+
+        self.store_plugin_oauth_tokens(
+            &req.plugin_id,
+            access_token,
+            refresh_token,
+            expires_at_ms,
+            account_label.as_deref(),
+            scopes,
+        )
+    }
+
+    fn resolve_plugin_oauth_client_id(
+        &self,
+        plugin_id: &PluginId,
+        oauth: &PluginOAuthContribution,
+    ) -> VibexResult<String> {
+        if let Some(key) = oauth
+            .client_id_setting
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(val) =
+                self.resolve_plugin_template_string(plugin_id, &format!("${{setting:{key}}}"))
+            && !val.trim().is_empty()
+        {
+            return Ok(val.trim().to_owned());
+        }
+        if let Some(default_id) = oauth
+            .default_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(default_id.to_owned());
+        }
+        Err(VibexError::validation(
+            "plugin_oauth_missing_client_id",
+            format!(
+                "configure {} OAuth Client ID in plugin settings first",
+                oauth.provider_name
+            ),
+        ))
+    }
+
     pub fn set_plugin_permissions(
         &self,
         req: PluginPermissionsUpdateRequest,
@@ -1814,6 +2096,24 @@ impl PluginConfigService {
             }
         }
         Ok(results)
+    }
+
+    /// Wire-safe projection of enabled plugin themes (without host-local paths)
+    /// so remote desktop clients can hydrate and apply remote authority themes.
+    pub fn list_enabled_plugin_theme_payloads(
+        &self,
+    ) -> VibexResult<Vec<PluginEnabledThemePayload>> {
+        let sources = self.collect_enabled_plugin_themes()?;
+        Ok(sources
+            .into_iter()
+            .map(|src| PluginEnabledThemePayload {
+                plugin_id: src.plugin_id,
+                plugin_slug: src.plugin_slug,
+                version: src.version,
+                theme_json: src.theme_json,
+                contribution: src.contribution,
+            })
+            .collect())
     }
 
     /// Loads a validated theme JSON payload for transient live try-on without
@@ -2454,6 +2754,35 @@ fn plugin_oauth_status_on_conn(
         expires_at_ms: None,
         scopes: Vec::new(),
     })
+}
+
+fn extract_oauth_account_label_from_token(json: &Value) -> Option<String> {
+    for key in [
+        "workspace_name",
+        "team_name",
+        "account_name",
+        "email",
+        "login",
+    ] {
+        if let Some(s) = json
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    if let Some(name) = json
+        .pointer("/owner/user/name")
+        .or_else(|| json.pointer("/owner/user/person/email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(name.to_owned());
+    }
+    None
 }
 
 /// Expands `${secret:<key>}`, `${setting:<key>}`, and `${oauth:access_token}`

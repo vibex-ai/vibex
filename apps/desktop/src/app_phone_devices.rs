@@ -9,15 +9,14 @@
 //! unavailable while keeping local live preview preferences editable.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{Context, Task};
+use vibex_backend::{BackendFacade, BackendOperation, BackendResult, MutationRequest};
 use vibex_core::{
     DeviceId, RemoteDeleteDeviceRequest, RemoteDeviceDetail, RemoteDeviceStatus,
-    RemoteRenameDeviceRequest, RemoteRestoreDeviceRequest, RemoteRevokeDeviceRequest, VibexResult,
+    RemoteRenameDeviceRequest, RemoteRestoreDeviceRequest, RemoteRevokeDeviceRequest,
 };
-use vibex_desktop_runtime::{ComputeRuntime, DesktopRuntime, PhoneRuntime, RemoteHandle};
 use vibex_phone::PhoneDeviceInfo;
 use vibex_settings_ui::bridge::{
     PairedPhoneDeviceRow, PhoneDeviceTone, PhoneDevicesSnapshot, PhoneDevicesStatus,
@@ -41,16 +40,22 @@ struct PhoneDevicesReadPayload {
     compute_worker_ids: BTreeSet<String>,
 }
 
-fn read_phone_devices_payload(
-    remote: &RemoteHandle,
-    phone: &PhoneRuntime,
-    compute: &ComputeRuntime,
-) -> VibexResult<PhoneDevicesReadPayload> {
-    let devices = remote.list_devices()?;
-    let connected_devices = connected_device_keys(remote.connected_device_ids());
-    let phone_devices = phone_device_map(phone.device_summaries());
-    let compute_worker_ids = compute
-        .list_workers()
+async fn read_phone_devices_payload(
+    backend: &BackendFacade,
+) -> BackendResult<PhoneDevicesReadPayload> {
+    let (devices, connected) = backend.device().list_devices_with_presence().await?;
+    let connected_devices = connected_device_keys(connected);
+    let phone_devices = phone_device_map(
+        backend
+            .phone()
+            .list_phone_devices()
+            .await
+            .unwrap_or_default(),
+    );
+    let compute_worker_ids = backend
+        .management()
+        .list_compute_workers(false)
+        .await
         .unwrap_or_default()
         .into_iter()
         .map(|worker| worker.device_id)
@@ -216,40 +221,46 @@ pub(super) fn project_paired_phone_rows(
 }
 
 impl FoundationSettings {
-    /// Returns the local runtime authority, or `None` after marking the paired
-    /// phones card unavailable when attached to a remote runtime.
-    fn phone_local_runtime(&mut self, cx: &mut Context<Self>) -> Option<Arc<DesktopRuntime>> {
-        let runtime = self
+    /// Returns the active backend facade when phone-control reading is supported
+    /// on the active authority (local or remote), or marks the card unavailable.
+    fn phone_backend(&mut self, cx: &mut Context<Self>) -> Option<BackendFacade> {
+        let backend = self
             .workbench
-            .read_with(cx, |workbench, _| workbench.local_authority())
+            .read_with(cx, |workbench, _| workbench.backend_facade())
             .ok()
-            .flatten();
-        if runtime.is_none() {
+            .flatten()
+            .filter(|facade| {
+                facade
+                    .capabilities()
+                    .phone
+                    .supports(BackendOperation::PhoneRead)
+                    && facade
+                        .capabilities()
+                        .device
+                        .supports(BackendOperation::DeviceList)
+            });
+        if backend.is_none() {
             self.phone_devices.available = Some(false);
             self.phone_devices.stop_polling();
             self.phone_devices.device_tasks.clear();
             self.phone_devices.error = None;
             cx.notify();
         }
-        runtime
+        backend
     }
 
     pub(super) fn refresh_phone_devices(&mut self, cx: &mut Context<Self>) {
         if self.phone_devices.read_task.is_some() {
             return;
         }
-        let Some(runtime) = self.phone_local_runtime(cx) else {
+        let Some(backend) = self.phone_backend(cx) else {
             return;
         };
-        let remote = runtime.remote();
-        let phone = runtime.phone();
-        let compute = runtime.compute();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            tokio::task::spawn_blocking(move || {
-                read_phone_devices_payload(&remote, &phone, &compute)
-            })
-            .await
-        });
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { read_phone_devices_payload(&backend).await },
+            );
         self.phone_devices.read_task = Some(cx.spawn(async move |entity, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
@@ -257,7 +268,7 @@ impl FoundationSettings {
                 host.read_task = None;
                 host.available = Some(true);
                 match outcome {
-                    Ok(Ok(Ok(payload))) => {
+                    Ok(Ok(payload)) => {
                         host.apply_payload(payload);
                         host.error = None;
                     }
@@ -286,18 +297,12 @@ impl FoundationSettings {
         {
             return;
         }
-        let Some(runtime) = self.phone_local_runtime(cx) else {
+        let Some(backend) = self.phone_backend(cx) else {
             return;
         };
-        let remote = runtime.remote();
-        let phone = runtime.phone();
-        let compute = runtime.compute();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             tokio::time::sleep(PHONE_DEVICES_POLL_INTERVAL).await;
-            tokio::task::spawn_blocking(move || {
-                read_phone_devices_payload(&remote, &phone, &compute)
-            })
-            .await
+            read_phone_devices_payload(&backend).await
         });
         self.phone_devices.poll_task = Some(cx.spawn(async move |entity, cx| {
             let outcome = runner.await;
@@ -306,7 +311,7 @@ impl FoundationSettings {
                 if this.active_section != SettingsSection::Phone || this.closing_dialog {
                     return;
                 }
-                if let Ok(Ok(Ok(payload))) = outcome
+                if let Ok(Ok(payload)) = outcome
                     && this.phone_devices.apply_payload(payload)
                 {
                     cx.notify();
@@ -322,23 +327,20 @@ impl FoundationSettings {
         allowed: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.phone_local_runtime(cx) else {
+        let Some(backend) = self.phone_backend(cx) else {
             return;
         };
         if self.phone_devices.device_tasks.contains_key(&device_id) {
             return;
         }
-        let phone = runtime.phone();
-        let remote = runtime.remote();
-        let compute = runtime.compute();
         self.phone_devices.error = None;
         let key = device_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            tokio::task::spawn_blocking(move || {
-                phone.set_device_allowed(&device_id, allowed)?;
-                read_phone_devices_payload(&remote, &phone, &compute)
-            })
-            .await
+            backend
+                .phone()
+                .set_phone_device_allowed(MutationRequest::new((device_id, allowed)))
+                .await?;
+            read_phone_devices_payload(&backend).await
         });
         let task = cx.spawn({
             let key = key.clone();
@@ -347,7 +349,7 @@ impl FoundationSettings {
                 let _ = entity.update(cx, |this, cx| {
                     this.phone_devices.device_tasks.remove(&key);
                     match outcome {
-                        Ok(Ok(Ok(payload))) => {
+                        Ok(Ok(payload)) => {
                             this.phone_devices.apply_payload(payload);
                             this.phone_devices.error = None;
                         }
@@ -370,7 +372,7 @@ impl FoundationSettings {
         cx.notify();
     }
 
-    fn run_phone_device_mutation<F>(
+    fn run_phone_device_mutation<F, Fut>(
         &mut self,
         device_id: String,
         success_notice: &'static str,
@@ -378,9 +380,10 @@ impl FoundationSettings {
         operation: F,
         cx: &mut Context<Self>,
     ) where
-        F: FnOnce(&RemoteHandle, DeviceId) -> VibexResult<()> + Send + 'static,
+        F: FnOnce(BackendFacade, DeviceId) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = BackendResult<()>> + Send + 'static,
     {
-        let Some(runtime) = self.phone_local_runtime(cx) else {
+        let Some(backend) = self.phone_backend(cx) else {
             return;
         };
         if self.phone_devices.device_tasks.contains_key(&device_id) {
@@ -392,17 +395,11 @@ impl FoundationSettings {
             cx.notify();
             return;
         };
-        let remote = runtime.remote();
-        let phone = runtime.phone();
-        let compute = runtime.compute();
         self.phone_devices.error = None;
         let key = device_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            tokio::task::spawn_blocking(move || {
-                operation(&remote, parsed_id)?;
-                read_phone_devices_payload(&remote, &phone, &compute)
-            })
-            .await
+            operation(backend.clone(), parsed_id).await?;
+            read_phone_devices_payload(&backend).await
         });
         let task = cx.spawn({
             let key = key.clone();
@@ -411,7 +408,7 @@ impl FoundationSettings {
                 let _ = entity.update(cx, |this, cx| {
                     this.phone_devices.device_tasks.remove(&key);
                     match outcome {
-                        Ok(Ok(Ok(payload))) => {
+                        Ok(Ok(payload)) => {
                             this.phone_devices.apply_payload(payload);
                             this.phone_devices.error = None;
                             this.notify_settings_operation(
@@ -455,12 +452,14 @@ impl FoundationSettings {
             device_id,
             ok,
             err,
-            move |remote, device_id| {
-                remote
-                    .rename_device(RemoteRenameDeviceRequest {
+            move |backend, device_id| async move {
+                backend
+                    .device()
+                    .rename_device(MutationRequest::new(RemoteRenameDeviceRequest {
                         device_id,
                         display_name: trimmed,
-                    })
+                    }))
+                    .await
                     .map(|_| ())
             },
             cx,
@@ -482,12 +481,14 @@ impl FoundationSettings {
             device_id,
             ok,
             err,
-            move |remote, device_id| {
-                remote
-                    .revoke_device(RemoteRevokeDeviceRequest {
+            move |backend, device_id| async move {
+                backend
+                    .device()
+                    .revoke_device(MutationRequest::new(RemoteRevokeDeviceRequest {
                         device_id,
                         reason: Some("revoked from phone control settings".to_string()),
-                    })
+                    }))
+                    .await
                     .map(|_| ())
             },
             cx,
@@ -509,12 +510,14 @@ impl FoundationSettings {
             device_id,
             ok,
             err,
-            move |remote, device_id| {
-                remote
-                    .restore_device(RemoteRestoreDeviceRequest {
+            move |backend, device_id| async move {
+                backend
+                    .device()
+                    .restore_device(MutationRequest::new(RemoteRestoreDeviceRequest {
                         device_id,
                         reason: Some("restored from phone control settings".to_string()),
-                    })
+                    }))
+                    .await
                     .map(|_| ())
             },
             cx,
@@ -532,12 +535,14 @@ impl FoundationSettings {
             device_id,
             ok,
             err,
-            move |remote, device_id| {
-                remote
-                    .delete_device(RemoteDeleteDeviceRequest {
+            move |backend, device_id| async move {
+                backend
+                    .device()
+                    .delete_device(MutationRequest::new(RemoteDeleteDeviceRequest {
                         device_id,
                         reason: Some("deleted from phone control settings".to_string()),
-                    })
+                    }))
+                    .await
                     .map(|_| ())
             },
             cx,

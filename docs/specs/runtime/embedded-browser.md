@@ -19,8 +19,10 @@ The runtime owns everything that has authority:
 | The operation ledger and its persistence | |
 
 A client never holds a CDP connection. It reaches the browser through
-`BrowserBackend` (native: in-process service; remote: Remote v2), which mirrors
-the `TerminalBackend` seam.
+`BrowserBackend` (native: in-process service; remote: Remote v2 via
+`RemoteWorkbenchRequest::BrowserRpc` and `RemoteAttachmentKind::Browser` /
+`RemoteBinaryFrameKind::BrowserFrame`, gated by `browser` and `browser_frames`
+in `enabled_features`), which mirrors the `TerminalBackend` seam.
 
 ## Detection
 

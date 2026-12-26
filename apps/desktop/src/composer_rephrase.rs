@@ -823,9 +823,9 @@ pub(super) fn rephrase_error_copy(code: &str, message: &str) -> String {
     }
     let text = match code {
         vibex_core::HELPER_UNAVAILABLE => locale::text(
-            "Rephrasing runs on a local runtime only.",
-            "改写仅在本地运行时中可用。",
-            "改寫僅在本機執行階段中可用。",
+            "Helper AI rephrasing is not supported by this remote runtime.",
+            "当前远程运行时不支持辅助 AI 改写。",
+            "目前遠端執行階段不支援輔助 AI 改寫。",
         ),
         REPHRASE_LOST_ATTACHMENT => locale::text(
             "The rewrite dropped or changed a mention or attachment, so it wasn't applied. Try again.",
@@ -985,10 +985,10 @@ impl VibexWorkbench {
     /// The phase a fresh panel opens on: the setup hint when the Helper AI
     /// cannot run here, ready otherwise.
     fn composer_rephrase_entry_phase(&self) -> ComposerRephrasePhase {
-        if self.remote_client.is_some() {
+        if !self.helper_ai_supported() {
             return rephrase_error(vibex_core::HELPER_UNAVAILABLE, "");
         }
-        if helper_ai_target(&self.ui_state.helper_ai).is_none() {
+        if helper_ai_target(self.helper_ai_preferences()).is_none() {
             return ComposerRephrasePhase::NeedsSetup;
         }
         ComposerRephrasePhase::Idle
@@ -1203,7 +1203,7 @@ impl VibexWorkbench {
             )
         })
         .collect::<Vec<_>>();
-        let helper = self.ui_state.helper_ai.clone();
+        let helper = self.helper_ai_preferences().clone();
         let workspace_id = match target {
             RephraseTarget::Session(_) => self
                 .view_session()
@@ -1693,8 +1693,8 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let target = target.clone();
-        let include_project_context = self.ui_state.helper_ai.include_project_context;
-        let helper_model = rephrase_helper_model_label(&self.ui_state.helper_ai);
+        let include_project_context = self.helper_ai_preferences().include_project_context;
+        let helper_model = rephrase_helper_model_label(self.helper_ai_preferences());
         let Some(rephrase) = self.rephrase_slot(&target) else {
             return Empty.into_any_element();
         };

@@ -2257,6 +2257,109 @@ pub struct PluginUiBundleBytes {
 }
 
 // ---------------------------------------------------------------------------
+/// Maximum raw byte size of a `.vbxpkg` archive uploaded over Remote v2 (16 MiB).
+pub const PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Starter template kinds offered in the `Create with AI` starter dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginStarterTemplate {
+    NativeUi,
+    Theme,
+    McpBundle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginScaffoldRequest {
+    pub template: PluginStarterTemplate,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub publisher: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub target_parent_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginScaffoldResult {
+    pub directory: String,
+    pub plugin_id: PluginId,
+    pub manifest: PluginManifest,
+    pub check_report: PluginCheckReport,
+    pub starter_prompt: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInstallArchiveBytesRequest {
+    pub file_name: String,
+    pub archive_base64: String,
+    #[serde(default)]
+    pub approved_permissions: Vec<String>,
+}
+
+impl std::fmt::Debug for PluginInstallArchiveBytesRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PluginInstallArchiveBytesRequest")
+            .field("file_name", &self.file_name)
+            .field("archive_base64_len", &self.archive_base64.len())
+            .field("approved_permissions", &self.approved_permissions)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginEnabledThemePayload {
+    pub plugin_id: PluginId,
+    pub plugin_slug: String,
+    pub version: String,
+    pub theme_json: String,
+    pub contribution: PluginThemeContribution,
+}
+
+/// Public OAuth parameters resolved by the authority so a remote client can
+/// drive browser sign-in locally without ever receiving the host `client_secret`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginOAuthConnectParams {
+    pub plugin_id: PluginId,
+    pub client_id: String,
+    pub oauth: PluginOAuthContribution,
+}
+
+/// Callback parameters sent back to the authority so it performs the token
+/// exchange with its keychain-stored `client_secret` and persists tokens locally.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginOAuthCodeExchangeRequest {
+    pub plugin_id: PluginId,
+    pub code: String,
+    pub redirect_uri: String,
+    #[serde(default)]
+    pub pkce_verifier: Option<String>,
+}
+
+impl std::fmt::Debug for PluginOAuthCodeExchangeRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PluginOAuthCodeExchangeRequest")
+            .field("plugin_id", &self.plugin_id)
+            .field("code", &"<redacted>")
+            .field("redirect_uri", &self.redirect_uri)
+            .field(
+                "pkce_verifier",
+                &self.pkce_verifier.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 // Remote v2 Plugin RPC Envelope
 // ---------------------------------------------------------------------------
 
@@ -2371,6 +2474,29 @@ pub enum RemotePluginAction {
     FetchUiBundle {
         request: PluginUiBundleRequest,
     },
+    ScaffoldPlugin {
+        request: PluginScaffoldRequest,
+        idempotency_key: Option<String>,
+    },
+    InstallArchiveBytes {
+        request: PluginInstallArchiveBytesRequest,
+        idempotency_key: Option<String>,
+    },
+    ListEnabledThemes,
+    GetOAuthStatus {
+        plugin_id: PluginId,
+    },
+    PrepareOAuthConnect {
+        plugin_id: PluginId,
+    },
+    ExchangeOAuthCode {
+        request: PluginOAuthCodeExchangeRequest,
+        idempotency_key: Option<String>,
+    },
+    ClearOAuthTokens {
+        plugin_id: PluginId,
+        idempotency_key: Option<String>,
+    },
 }
 
 impl RemotePluginAction {
@@ -2387,6 +2513,9 @@ impl RemotePluginAction {
                 | Self::GetPublisherAccount
                 | Self::ListMyPublished
                 | Self::FetchUiBundle { .. }
+                | Self::ListEnabledThemes
+                | Self::GetOAuthStatus { .. }
+                | Self::PrepareOAuthConnect { .. }
         )
     }
 

@@ -125,21 +125,7 @@ pub enum BrowserServiceEvent {
 /// The bytes travel with the runtime's answer rather than the panel fetching
 /// them: on a paired runtime the panel cannot reach the site at all, and the
 /// icon is what makes a browser tab look like a browser tab.
-#[derive(Clone, PartialEq, Eq)]
-pub struct BrowserFavicon {
-    pub bytes: Vec<u8>,
-    pub mime: String,
-}
-
-impl std::fmt::Debug for BrowserFavicon {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("BrowserFavicon")
-            .field("mime", &self.mime)
-            .field("bytes_len", &self.bytes.len())
-            .finish()
-    }
-}
+pub use vibex_core::{BrowserFavicon, BrowserSelectMenu, BrowserSelectOption};
 
 /// Identifies the owner of a browser session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -510,25 +496,6 @@ impl BrowserFrameSubscription {
             }
         }
     }
-}
-
-/// One option of a page `<select>`, as the panel's fallback menu shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrowserSelectOption {
-    pub value: String,
-    pub label: String,
-}
-
-/// A `<select>` the panel offers to drive itself.
-///
-/// `index` locates the element among the page's selects for the call that
-/// applies the choice; a live element handle cannot survive between two CDP
-/// evaluations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrowserSelectMenu {
-    pub index: u32,
-    pub value: String,
-    pub options: Vec<BrowserSelectOption>,
 }
 
 /// The outcome of one tool call.

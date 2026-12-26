@@ -631,6 +631,7 @@ pub struct ManagementCenter {
     /// so live theme try-on previews can always stage Theme Pack v2 assets
     /// locally for the desktop shell.
     local_home_dir: Option<PathBuf>,
+    authority_storage_key: Option<String>,
     /// Authority-agnostic handle for the sections whose Remote v2 contract is
     /// implemented. A paired runtime leaves `runtime` empty, so these sections
     /// are the only ones that can drive a headless authority.
@@ -1233,6 +1234,7 @@ impl ManagementCenter {
         Self {
             runtime: None,
             local_home_dir: None,
+            authority_storage_key: None,
             backend: None,
             terminal_transport: None,
             navigation: ManagementNavigation::default(),
@@ -1488,6 +1490,10 @@ impl ManagementCenter {
         self.gateway_refresh_task = None;
         self.gateway_name_editing = false;
         self.gateway_name_error = None;
+        self.provider_favorites.clear();
+        self.provider_favorites_path = None;
+        self.dismissed_user_presets.clear();
+        self.dismissed_user_presets_path = None;
         self.providers.clear();
         self.provider_bindings.clear();
         self.model_routes.clear();
@@ -1650,6 +1656,10 @@ impl ManagementCenter {
         self.local_home_dir = Some(home_dir);
     }
 
+    pub fn set_authority_storage_key(&mut self, key: Option<String>) {
+        self.authority_storage_key = key;
+    }
+
     /// Installs the authority-agnostic backend handle.
     ///
     /// A local authority also installs `runtime`; a paired remote authority
@@ -1810,6 +1820,7 @@ impl ManagementCenter {
             self.reset_for_instance_switch(cx);
         }
         self.local_home_dir = Some(runtime.config().home_dir.clone());
+        self.authority_storage_key = None;
         self.runtime = Some(runtime);
         self.error = None;
         self.notice = None;
@@ -8569,15 +8580,38 @@ impl ManagementCenter {
         }));
     }
 
-    fn ensure_provider_favorites_loaded(&mut self) {
-        let Some(runtime) = self.runtime.as_ref() else {
-            return;
+    fn management_prefs_dir(&self) -> Option<PathBuf> {
+        if let Some(runtime) = self.runtime.as_ref() {
+            return Some(runtime.config().home_dir.clone());
+        }
+        let local_home = self.local_home_dir.as_ref()?;
+        let scope = self
+            .authority_storage_key
+            .as_deref()
+            .unwrap_or("remote")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let scope = if scope.is_empty() {
+            "remote".to_string()
+        } else {
+            scope
         };
+        Some(local_home.join("remote-management-prefs").join(scope))
+    }
+
+    fn ensure_provider_favorites_loaded(&mut self) {
         if self.provider_favorites_path.is_none() {
-            let path = runtime
-                .config()
-                .home_dir
-                .join("management-provider-favorites.json");
+            let Some(base_dir) = self.management_prefs_dir() else {
+                return;
+            };
+            let path = base_dir.join("management-provider-favorites.json");
             if let Ok(bytes) = read_management_json_bounded(&path, MAX_MANAGEMENT_PREFS_JSON_BYTES)
                 && let Ok(ids) = serde_json::from_slice::<Vec<String>>(&bytes)
             {
@@ -8599,6 +8633,7 @@ impl ManagementCenter {
     }
 
     fn toggle_provider_favorite(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        self.ensure_provider_favorites_loaded();
         if !self.provider_favorites.remove(&profile_id) {
             self.provider_favorites.insert(profile_id);
         }
@@ -8608,14 +8643,11 @@ impl ManagementCenter {
 
     /// Reads the templates the user removed from the preset library.
     fn ensure_dismissed_user_presets_loaded(&mut self) {
-        let Some(runtime) = self.runtime.as_ref() else {
-            return;
-        };
         if self.dismissed_user_presets_path.is_none() {
-            let path = runtime
-                .config()
-                .home_dir
-                .join("management-provider-preset-dismissals.json");
+            let Some(base_dir) = self.management_prefs_dir() else {
+                return;
+            };
+            let path = base_dir.join("management-provider-preset-dismissals.json");
             if let Ok(bytes) = read_management_json_bounded(&path, MAX_MANAGEMENT_PREFS_JSON_BYTES)
                 && let Ok(ids) = serde_json::from_slice::<Vec<String>>(&bytes)
             {

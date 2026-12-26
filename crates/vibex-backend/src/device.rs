@@ -1,12 +1,14 @@
 use vibex_core::{
-    RemoteAuditListRequest, RemoteAuditRecord, RemoteCancelPairingOfferRequest,
+    DeviceId, RelayPublicationInfo, RemoteAuditListRequest, RemoteAuditRecord,
+    RemoteCancelPairingOfferRequest, RemoteConnectivityClaimedEntryRequest,
+    RemoteConnectivityEnableRequest, RemoteConnectivityMethod, RemoteConnectivitySnapshot,
     RemoteCreatePairingCodeRequest, RemoteCreatePairingCodeResponse,
     RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceDetail,
     RemoteLanPairingDecision, RemoteLanPairingWindowSnapshot, RemotePairingOfferSummary,
     RemoteRenameDeviceRequest, RemoteRevokeDeviceRequest, RemoteStartLanPairingRequest,
 };
 
-use crate::{BackendBound, BackendFuture, MutationRequest};
+use crate::{BackendBound, BackendError, BackendFuture, MutationRequest};
 
 pub trait DeviceBackend: BackendBound {
     fn create_pairing_offer(
@@ -131,4 +133,104 @@ pub trait DeviceBackend: BackendBound {
         &self,
         request: RemoteAuditListRequest,
     ) -> BackendFuture<'_, Vec<RemoteAuditRecord>>;
+
+    /// Paired devices alongside the live set of currently connected device ids.
+    fn list_devices_with_presence(
+        &self,
+    ) -> BackendFuture<'_, (Vec<RemoteDeviceDetail>, Vec<DeviceId>)> {
+        Box::pin(async move {
+            let devices = self.list_devices().await?;
+            Ok((devices, Vec::new()))
+        })
+    }
+
+    fn remote_connectivity_snapshot(&self) -> BackendFuture<'_, RemoteConnectivitySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_connectivity_unavailable",
+                "remote connectivity controls are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn enable_remote_connectivity_method(
+        &self,
+        _request: MutationRequest<RemoteConnectivityEnableRequest>,
+    ) -> BackendFuture<'_, RemoteConnectivitySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_connectivity_unavailable",
+                "remote connectivity controls are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn disable_remote_connectivity_method(
+        &self,
+        _request: MutationRequest<RemoteConnectivityMethod>,
+    ) -> BackendFuture<'_, RemoteConnectivitySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_connectivity_unavailable",
+                "remote connectivity controls are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn repair_remote_connectivity_method(
+        &self,
+        _request: MutationRequest<RemoteConnectivityMethod>,
+    ) -> BackendFuture<'_, RemoteConnectivitySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_connectivity_unavailable",
+                "remote connectivity controls are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn disable_all_remote_connectivity(
+        &self,
+        _request: MutationRequest<()>,
+    ) -> BackendFuture<'_, RemoteConnectivitySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_connectivity_unavailable",
+                "remote connectivity controls are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn set_local_clients_enabled(
+        &self,
+        _request: MutationRequest<bool>,
+    ) -> BackendFuture<'_, RemoteConnectivitySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_connectivity_unavailable",
+                "local client listener controls are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn probe_relay_info(&self, _origin: String) -> BackendFuture<'_, RelayPublicationInfo> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_connectivity_unavailable",
+                "relay info probing is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn record_claimed_pairing_entry(
+        &self,
+        _request: MutationRequest<RemoteConnectivityClaimedEntryRequest>,
+    ) -> BackendFuture<'_, RemoteConnectivitySnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "remote_connectivity_unavailable",
+                "remote connectivity controls are unavailable on this backend",
+            ))
+        })
+    }
 }

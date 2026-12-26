@@ -17,6 +17,7 @@ use vibex_core::{
     PluginLifecycleState, PluginLocalAttachRequest, PluginManifest, VibexError, VibexResult,
     is_plugin_segment,
 };
+pub use vibex_core::{PluginScaffoldRequest, PluginScaffoldResult, PluginStarterTemplate};
 use vibex_db::PluginRepository;
 
 use crate::plugin::PluginConfigService;
@@ -44,39 +45,6 @@ You are authoring a Vibex plugin (`vibex-plugin.v1`).
 4. Run `plugin_preview_load` to attach or reload the plugin in local dev mode (permission expansions pause behind explicit user approval).
 5. Run `plugin_publish` to prepare a publish draft; Vibex presents the native Publish Confirmation Card using host-held GitHub credentials (never ask the user for raw tokens).
 "#;
-
-/// Starter template kinds offered in the `Create with AI` starter dialog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginStarterTemplate {
-    NativeUi,
-    Theme,
-    McpBundle,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginScaffoldRequest {
-    pub template: PluginStarterTemplate,
-    pub slug: String,
-    pub name: String,
-    #[serde(default)]
-    pub publisher: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub target_parent_dir: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginScaffoldResult {
-    pub directory: String,
-    pub plugin_id: PluginId,
-    pub manifest: PluginManifest,
-    pub check_report: PluginCheckReport,
-    pub starter_prompt: String,
-}
 
 /// One lightweight plugin `agentTool` projected onto Vibex's internal loopback
 /// MCP bridge (`/mcp/vibex/plugins/<slug>`) when `expose_tools_to_agents == true`.

@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub use vibex_core::{StorageCleanupKind, StorageCleanupReport, StorageUsage};
 use vibex_core::{VibexError, VibexResult};
 use vibex_db::{
     AdapterDiagnosticsRepository, TerminalSessionRepository, apply_migrations, open_database,
@@ -9,18 +10,101 @@ use vibex_db::{
 
 use crate::DesktopRuntime;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StorageCleanupKind {
-    SessionsAndAttachments,
-    Terminals,
-    Diagnostics,
+pub fn storage_usage(home: &Path) -> VibexResult<StorageUsage> {
+    if !home.is_absolute() || !home.is_dir() {
+        return Err(VibexError::validation(
+            "desktop_storage_home_invalid",
+            "runtime home directory must be an existing absolute directory",
+        ));
+    }
+    let mut usage = StorageUsage::default();
+    collect_storage_usage(home, home, &mut usage).map_err(|error| {
+        VibexError::storage(
+            "desktop_storage_usage_failed",
+            "failed to inspect desktop storage usage",
+        )
+        .with_diagnostic("errorKind", format!("{:?}", error.kind()))
+    })?;
+    Ok(usage)
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StorageCleanupReport {
-    pub removed_records: u64,
-    pub removed_files: u64,
-    pub reclaimed_bytes: u64,
+fn collect_storage_usage(root: &Path, path: &Path, usage: &mut StorageUsage) -> io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_storage_usage(root, &path, usage)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let bytes = entry.metadata()?.len();
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let folded = relative.to_string_lossy().to_ascii_lowercase();
+        match storage_bucket(&folded) {
+            StorageBucket::Database => {
+                usage.database_bytes = usage.database_bytes.saturating_add(bytes)
+            }
+            StorageBucket::Attachment => {
+                usage.attachment_bytes = usage.attachment_bytes.saturating_add(bytes)
+            }
+            StorageBucket::Diagnostic => {
+                usage.diagnostic_bytes = usage.diagnostic_bytes.saturating_add(bytes)
+            }
+            StorageBucket::AgentInstallation => {
+                usage.agent_installation_bytes =
+                    usage.agent_installation_bytes.saturating_add(bytes)
+            }
+            StorageBucket::Terminal => {
+                usage.terminal_bytes = usage.terminal_bytes.saturating_add(bytes)
+            }
+            StorageBucket::Session => {
+                usage.session_bytes = usage.session_bytes.saturating_add(bytes)
+            }
+            StorageBucket::Other => usage.other_bytes = usage.other_bytes.saturating_add(bytes),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageBucket {
+    Database,
+    Session,
+    Terminal,
+    Attachment,
+    Diagnostic,
+    AgentInstallation,
+    Other,
+}
+
+pub fn storage_bucket(relative_path: &str) -> StorageBucket {
+    if relative_path.ends_with("vibex.db")
+        || relative_path.ends_with("vibex.db-wal")
+        || relative_path.ends_with("vibex.db-shm")
+    {
+        StorageBucket::Database
+    } else if relative_path == "acp-agents" || relative_path.starts_with("acp-agents/") {
+        StorageBucket::AgentInstallation
+    } else if relative_path.contains("attachment") || relative_path.contains("upload") {
+        StorageBucket::Attachment
+    } else if relative_path.contains("diagnostic")
+        || relative_path.contains("backup")
+        || relative_path.contains("log")
+    {
+        StorageBucket::Diagnostic
+    } else if relative_path.contains("terminal") || relative_path.contains("pty") {
+        StorageBucket::Terminal
+    } else if relative_path.contains("session") || relative_path.contains("transcript") {
+        StorageBucket::Session
+    } else {
+        StorageBucket::Other
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,5 +385,38 @@ mod tests {
         assert!(!root.path().join("diagnostics").exists());
         assert!(root.path().join("keep.txt").exists());
         assert!(root.path().join("catalog.json").exists());
+    }
+
+    #[test]
+    fn storage_usage_buckets_runtime_files_and_skips_symlinks() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("vibex.db"), vec![0u8; 100]).unwrap();
+        fs::create_dir_all(root.path().join("acp-agents/codex")).unwrap();
+        fs::write(root.path().join("acp-agents/codex/bin"), vec![0u8; 50]).unwrap();
+        fs::create_dir_all(root.path().join("clipboard-attachments")).unwrap();
+        fs::write(
+            root.path().join("clipboard-attachments/a.png"),
+            vec![0u8; 25],
+        )
+        .unwrap();
+        fs::create_dir_all(root.path().join("diagnostics")).unwrap();
+        fs::write(root.path().join("diagnostics/d.log"), vec![0u8; 10]).unwrap();
+        fs::write(root.path().join("other.json"), vec![0u8; 7]).unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(
+                root.path().join("vibex.db"),
+                root.path().join("vibex.db.link"),
+            );
+        }
+
+        let usage = storage_usage(root.path()).unwrap();
+        assert_eq!(usage.database_bytes, 100);
+        assert_eq!(usage.agent_installation_bytes, 50);
+        assert_eq!(usage.attachment_bytes, 25);
+        assert_eq!(usage.diagnostic_bytes, 10);
+        assert_eq!(usage.other_bytes, 7);
+        assert_eq!(usage.total_bytes(), 192);
     }
 }

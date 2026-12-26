@@ -175,7 +175,7 @@ RemoteBinaryFrameKind =
   terminal_input | terminal_output | terminal_snapshot |
   browser_frame | browser_input |
   file_upload_chunk | file_download_chunk | file_snapshot |
-  phone_screen_frame | unknown
+  phone_screen_frame | computer_frame | unknown
 RemoteAttachRequestV2 { attachment_id, kind, resource_id, scope_id,
   generation, after_sequence }
 RemoteGateway::{start, stop, restart, status, disconnect_device, call_device_rpc}

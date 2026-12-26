@@ -3238,6 +3238,18 @@ impl crate::PluginBackend for DisconnectedBackend {
     }
 }
 
+impl crate::PhoneBackend for DisconnectedBackend {
+    fn list_phone_devices(&self) -> BackendFuture<'_, Vec<vibex_core::PhoneDeviceInfo>> {
+        disconnected_future!()
+    }
+}
+
+impl crate::ComputerBackend for DisconnectedBackend {
+    fn computer_availability(&self) -> BackendFuture<'_, vibex_core::ComputerAvailability> {
+        disconnected_future!()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
