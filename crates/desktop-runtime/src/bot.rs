@@ -98,6 +98,7 @@ const BOT_STANDBY_MAX_GLOBAL_SLOTS: usize = 1;
 const BOT_WATCH_PR_INITIAL_POLL_MS: i64 = 60_000;
 const BOT_WATCH_PR_AUTOFIX_BACKOFF_MS: i64 = 180_000;
 const BOT_WATCH_PR_DEDUP_BACKOFF_MS: i64 = 60_000;
+const MAX_BOT_META_JSON_BYTES: usize = 4 * 1024 * 1024;
 const BOT_WATCH_PR_DEFAULT_WINDOW_MS: i64 = 2 * 60 * 60 * 1000;
 const BOT_WATCH_PR_ESCALATED_CORRELATION_PREFIX: &str = "bot_watch_pr_escalated:";
 const BOT_NEEDS_YOU_DETAIL_MAX_CHARS: usize = 512;
@@ -10976,15 +10977,19 @@ impl BotService {
 
     fn load_suggestions_for_slug(&self, slug: &str) -> VibexResult<Vec<BotUpNextSuggestion>> {
         let path = self.suggestions_file_path(slug);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = std::fs::read_to_string(&path).map_err(|err| {
-            VibexError::storage(
-                "bot_suggestions_read_failed",
-                format!("failed to read bot suggestions: {err}"),
-            )
-        })?;
+        let raw = match crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+            &path,
+            MAX_BOT_META_JSON_BYTES,
+        ) {
+            Ok(raw) => raw,
+            Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "bot_suggestions_read_failed",
+                    format!("failed to read bot suggestions: {err}"),
+                ));
+            }
+        };
         serde_json::from_str(&raw).map_err(|err| {
             VibexError::storage(
                 "bot_suggestions_decode_failed",
@@ -11223,15 +11228,20 @@ impl BotService {
 
     fn load_offers_for_slug(&self, slug: &str) -> VibexResult<Vec<BotOfferCard>> {
         let path = self.offers_file_path(slug);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = std::fs::read_to_string(&path).map_err(|err| {
-            VibexError::storage(
-                "bot_offers_read_failed",
-                format!("failed to read bot offers: {err}"),
-            )
-        })?;
+        let (raw, mtime_ms) =
+            match crate::bounded_fs::read_regular_file_to_string_with_mtime_nofollow_bounded(
+                &path,
+                MAX_BOT_META_JSON_BYTES,
+            ) {
+                Ok(result) => result,
+                Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => return Ok(Vec::new()),
+                Err(err) => {
+                    return Err(VibexError::storage(
+                        "bot_offers_read_failed",
+                        format!("failed to read bot offers: {err}"),
+                    ));
+                }
+            };
         let mut offers: Vec<BotOfferCard> = serde_json::from_str(&raw).map_err(|err| {
             VibexError::storage(
                 "bot_offers_decode_failed",
@@ -11239,11 +11249,7 @@ impl BotService {
             )
         })?;
         if offers.iter().any(|card| card.created_at_ms <= 0)
-            && let Some(mtime_ms) = std::fs::metadata(&path)
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|dur| dur.as_millis() as i64)
+            && let Some(mtime_ms) = mtime_ms
             && mtime_ms > 0
         {
             for card in &mut offers {
@@ -35053,5 +35059,204 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn load_suggestions_and_offers_for_slug_enforce_bounded_nofollow_regular_files() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+        let slug = "bounded-meta-bot";
+        let now = unix_timestamp_ms();
+        let bot_id = BotId::new();
+
+        // 1. Missing suggestions.json and offers.json return empty Vec.
+        assert!(
+            bots.service
+                .load_suggestions_for_slug(slug)
+                .expect("missing suggestions returns empty")
+                .is_empty()
+        );
+        assert!(
+            bots.service
+                .load_offers_for_slug(slug)
+                .expect("missing offers returns empty")
+                .is_empty()
+        );
+
+        let suggestions_path = bots.service.suggestions_file_path(slug);
+        let offers_path = bots.service.offers_file_path(slug);
+        let meta_dir = suggestions_path.parent().expect("meta dir");
+        std::fs::create_dir_all(meta_dir).expect("create meta dir");
+
+        // 2. Valid regular files load cleanly, and offers with created_at_ms <= 0
+        //    backfill from the already-opened file handle's mtime.
+        let suggestions = vec![BotUpNextSuggestion {
+            id: "sug-bounded-1".to_string(),
+            bot_id: bot_id.clone(),
+            title: "Check bounded reader".to_string(),
+            detail: "Verify single-open bounded JSON reads".to_string(),
+            project_id: None,
+            orphan_workspace_id: None,
+            status: BotSuggestionStatus::Listed,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }];
+        let offers = vec![
+            BotOfferCard {
+                offer_id: "offer-backfill".to_string(),
+                kind: "project_access".to_string(),
+                title: "Backfill timestamp".to_string(),
+                description: "Needs mtime backfill.".to_string(),
+                action_label: "Allow".to_string(),
+                payload: serde_json::json!({}),
+                accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
+            },
+            BotOfferCard {
+                offer_id: "offer-explicit".to_string(),
+                kind: "project_access".to_string(),
+                title: "Keep explicit timestamp".to_string(),
+                description: "Should keep existing timestamp.".to_string(),
+                action_label: "Allow".to_string(),
+                payload: serde_json::json!({}),
+                accepted: false,
+                dismissed: false,
+                created_at_ms: 1_700_000_000_000,
+                session_id: None,
+            },
+        ];
+        bots.service
+            .write_suggestions_for_slug(slug, &suggestions)
+            .expect("write suggestions");
+        bots.service
+            .write_offers_for_slug(slug, &offers)
+            .expect("write offers");
+
+        let loaded_suggestions = bots
+            .service
+            .load_suggestions_for_slug(slug)
+            .expect("load valid suggestions");
+        assert_eq!(loaded_suggestions.len(), 1);
+        assert_eq!(loaded_suggestions[0].id, "sug-bounded-1");
+
+        let loaded_offers = bots
+            .service
+            .load_offers_for_slug(slug)
+            .expect("load valid offers");
+        assert_eq!(loaded_offers.len(), 2);
+        assert!(
+            loaded_offers[0].created_at_ms > 0,
+            "created_at_ms == 0 must be backfilled from open handle mtime"
+        );
+        assert_eq!(loaded_offers[1].created_at_ms, 1_700_000_000_000);
+
+        // 3. Oversized files (> 4 MiB) are rejected.
+        let oversize_sug = std::fs::File::create(&suggestions_path).expect("create oversize sug");
+        oversize_sug
+            .set_len((MAX_BOT_META_JSON_BYTES + 1) as u64)
+            .expect("set oversize sug len");
+        drop(oversize_sug);
+        let sug_over_err = bots
+            .service
+            .load_suggestions_for_slug(slug)
+            .expect_err("oversized suggestions must fail");
+        assert_eq!(sug_over_err.code, "bot_suggestions_read_failed");
+
+        let oversize_off = std::fs::File::create(&offers_path).expect("create oversize off");
+        oversize_off
+            .set_len((MAX_BOT_META_JSON_BYTES + 1) as u64)
+            .expect("set oversize off len");
+        drop(oversize_off);
+        let off_over_err = bots
+            .service
+            .load_offers_for_slug(slug)
+            .expect_err("oversized offers must fail");
+        assert_eq!(off_over_err.code, "bot_offers_read_failed");
+
+        // 4. Directories are rejected.
+        std::fs::remove_file(&suggestions_path).expect("remove oversize sug");
+        std::fs::create_dir_all(&suggestions_path).expect("create sug dir");
+        let sug_dir_err = bots
+            .service
+            .load_suggestions_for_slug(slug)
+            .expect_err("directory at suggestions.json must fail");
+        assert_eq!(sug_dir_err.code, "bot_suggestions_read_failed");
+        std::fs::remove_dir_all(&suggestions_path).expect("remove sug dir");
+
+        std::fs::remove_file(&offers_path).expect("remove oversize off");
+        std::fs::create_dir_all(&offers_path).expect("create off dir");
+        let off_dir_err = bots
+            .service
+            .load_offers_for_slug(slug)
+            .expect_err("directory at offers.json must fail");
+        assert_eq!(off_dir_err.code, "bot_offers_read_failed");
+        std::fs::remove_dir_all(&offers_path).expect("remove off dir");
+
+        // 5. On Unix, symlinks (valid or dangling) and FIFOs are rejected without blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let external_json = home.path().join("external-empty-array.json");
+            std::fs::write(&external_json, "[]").expect("write external json");
+
+            symlink(&external_json, &suggestions_path).expect("symlink suggestions");
+            let sug_link_err = bots
+                .service
+                .load_suggestions_for_slug(slug)
+                .expect_err("symlinked suggestions.json must fail");
+            assert_eq!(sug_link_err.code, "bot_suggestions_read_failed");
+            std::fs::remove_file(&suggestions_path).expect("remove sug symlink");
+
+            symlink(&external_json, &offers_path).expect("symlink offers");
+            let off_link_err = bots
+                .service
+                .load_offers_for_slug(slug)
+                .expect_err("symlinked offers.json must fail");
+            assert_eq!(off_link_err.code, "bot_offers_read_failed");
+            std::fs::remove_file(&offers_path).expect("remove off symlink");
+
+            let missing_target = home.path().join("does-not-exist.json");
+            symlink(&missing_target, &suggestions_path).expect("dangling sug symlink");
+            let sug_dangling_err = bots
+                .service
+                .load_suggestions_for_slug(slug)
+                .expect_err("dangling symlinked suggestions.json must fail");
+            assert_eq!(sug_dangling_err.code, "bot_suggestions_read_failed");
+            std::fs::remove_file(&suggestions_path).expect("remove dangling sug symlink");
+
+            symlink(&missing_target, &offers_path).expect("dangling off symlink");
+            let off_dangling_err = bots
+                .service
+                .load_offers_for_slug(slug)
+                .expect_err("dangling symlinked offers.json must fail");
+            assert_eq!(off_dangling_err.code, "bot_offers_read_failed");
+            std::fs::remove_file(&offers_path).expect("remove dangling off symlink");
+
+            let c_sug = CString::new(suggestions_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_sug.as_ptr(), 0o600) }, 0);
+            let sug_fifo_err = bots
+                .service
+                .load_suggestions_for_slug(slug)
+                .expect_err("FIFO suggestions.json must fail without blocking");
+            assert_eq!(sug_fifo_err.code, "bot_suggestions_read_failed");
+            std::fs::remove_file(&suggestions_path).expect("remove sug fifo");
+
+            let c_off = CString::new(offers_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_off.as_ptr(), 0o600) }, 0);
+            let off_fifo_err = bots
+                .service
+                .load_offers_for_slug(slug)
+                .expect_err("FIFO offers.json must fail without blocking");
+            assert_eq!(off_fifo_err.code, "bot_offers_read_failed");
+            std::fs::remove_file(&offers_path).expect("remove off fifo");
+        }
     }
 }

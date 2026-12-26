@@ -62,6 +62,15 @@ fn read_regular_file_bounded_impl(
     max_bytes: usize,
     follow_symlinks: bool,
 ) -> Result<Vec<u8>, BoundedReadError> {
+    read_regular_file_bounded_with_meta_impl(path, max_bytes, follow_symlinks)
+        .map(|(bytes, _)| bytes)
+}
+
+fn read_regular_file_bounded_with_meta_impl(
+    path: &Path,
+    max_bytes: usize,
+    follow_symlinks: bool,
+) -> Result<(Vec<u8>, std::fs::Metadata), BoundedReadError> {
     #[cfg(not(unix))]
     {
         let meta = if follow_symlinks {
@@ -132,7 +141,7 @@ fn read_regular_file_bounded_impl(
     if bytes.len() > max_bytes {
         return Err(BoundedReadError::TooLarge { max_bytes });
     }
-    Ok(bytes)
+    Ok((bytes, meta))
 }
 
 /// UTF-8 variant of [`read_regular_file_nofollow_bounded`].
@@ -143,6 +152,24 @@ pub(crate) fn read_regular_file_to_string_nofollow_bounded(
     let bytes = read_regular_file_nofollow_bounded(path, max_bytes)?;
     String::from_utf8(bytes)
         .map_err(|error| BoundedReadError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
+}
+
+/// UTF-8 variant of [`read_regular_file_nofollow_bounded`] that also returns
+/// the opened file handle's modification timestamp in Unix milliseconds without
+/// issuing a second TOCTOU path `metadata` call.
+pub(crate) fn read_regular_file_to_string_with_mtime_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(String, Option<i64>), BoundedReadError> {
+    let (bytes, meta) = read_regular_file_bounded_with_meta_impl(path, max_bytes, false)?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|dur| i64::try_from(dur.as_millis()).ok());
+    let content = String::from_utf8(bytes)
+        .map_err(|error| BoundedReadError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+    Ok((content, mtime_ms))
 }
 
 /// UTF-8 variant of [`read_regular_file_bounded`].
@@ -306,6 +333,43 @@ mod tests {
             symlink(&fifo, &fifo_link).unwrap();
             assert!(matches!(
                 read_regular_file_bounded(&fifo_link, 64),
+                Err(BoundedReadError::NotRegularOrSymlink)
+            ));
+        }
+    }
+
+    #[test]
+    fn read_regular_file_to_string_with_mtime_nofollow_bounded_returns_mtime_and_rejects_special() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("missing.json");
+        assert!(matches!(
+            read_regular_file_to_string_with_mtime_nofollow_bounded(&missing, 64),
+            Err(BoundedReadError::NotFound(_))
+        ));
+
+        let valid = dir.path().join("valid.json");
+        std::fs::write(&valid, r#"{"ok":true}"#).unwrap();
+        let (content, mtime_ms) =
+            read_regular_file_to_string_with_mtime_nofollow_bounded(&valid, 64).unwrap();
+        assert_eq!(content, r#"{"ok":true}"#);
+        assert!(mtime_ms.is_some_and(|ms| ms > 0));
+
+        let oversize = dir.path().join("oversize.json");
+        std::fs::write(&oversize, "x".repeat(65)).unwrap();
+        assert!(matches!(
+            read_regular_file_to_string_with_mtime_nofollow_bounded(&oversize, 64),
+            Err(BoundedReadError::TooLarge { max_bytes: 64 })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let link = dir.path().join("link.json");
+            symlink(&valid, &link).unwrap();
+            assert!(matches!(
+                read_regular_file_to_string_with_mtime_nofollow_bounded(&link, 64),
                 Err(BoundedReadError::NotRegularOrSymlink)
             ));
         }
