@@ -21,13 +21,14 @@ use vibex_mobile_ui::screens::new_session::{
     WorkspaceChoice,
 };
 use vibex_mobile_ui::screens::session::{
-    self, ActivityDetail, ActivityGlyph, ActivityView, AttachmentItem, CommandEntry,
-    ComposerHistoryEntry, ConversationState, EntryKind, GoalPhaseView, GoalView, PaletteStatus,
-    PendingPermission, PendingQuestion, PermissionChoice, PermissionOption, PlanStepState,
-    PlanStepView, PlanView, QuestionField, QuestionFieldKind, QueuedMessageView, RuntimeChoiceView,
-    RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView, SessionHost, SessionState,
-    SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView, SidebarSectionKind,
-    SidebarSectionView, SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange,
+    self, ActivityDetail, ActivityGlyph, ActivityImagePreview, ActivityImageState, ActivityView,
+    AttachmentItem, CommandEntry, ComposerHistoryEntry, ConversationState, EntryKind,
+    GoalPhaseView, GoalView, PaletteStatus, PendingPermission, PendingQuestion, PermissionChoice,
+    PermissionOption, PlanStepState, PlanStepView, PlanView, QuestionField, QuestionFieldKind,
+    QueuedMessageView, RuntimeChoiceView, RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView,
+    SessionHost, SessionState, SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView,
+    SidebarSectionKind, SidebarSectionView, SidebarTree, TimelineEntry, TokenUsageView,
+    TurnFileChange,
 };
 use vibex_mobile_ui::screens::team::TeamTaskView;
 use vibex_mobile_ui::screens::terminal::{
@@ -189,6 +190,7 @@ fn TurnShell() -> impl IntoElement {
         label: "photo.jpg".to_owned(),
         mime_type: "image/jpeg".to_owned(),
         uri: "data:image/jpeg;base64,".to_owned(),
+        thumbnail_uri: None,
     }];
     host.editable_sequence = signal(24);
     let preview = host.attachment_preview;
@@ -964,6 +966,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
                 label: "photo.jpg".to_owned(),
                 mime_type: "image/jpeg".to_owned(),
                 uri: "data:image/jpeg;base64,".to_owned(),
+                thumbnail_uri: None,
             });
         });
     });
@@ -1602,6 +1605,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_toggle_turn: Rc::new(|_| {}),
         on_reveal_row: Rc::new(|_, _| {}),
         on_toggle_detail: Rc::new(|_, _| {}),
+        on_retry_activity_image: Rc::new(|_, _| {}),
         on_fork: Rc::new(|_| {}),
         on_load_older: Rc::new(|| {}),
         session_terminal: SessionTerminalHost {
@@ -2370,6 +2374,7 @@ fn ActivityTimelineShell() -> impl IntoElement {
                     text: format!("Contents of {path}\nFetched from the worktree"),
                     copy: format!("Contents of {path}\nFetched from the worktree"),
                 }],
+                images: ActivityImageState::None,
             });
             row
         })
@@ -7565,12 +7570,14 @@ fn UserImageThumbnailShell() -> impl IntoElement {
             label: "pasted-image.png".to_owned(),
             mime_type: "image/png".to_owned(),
             uri: SAMPLE_PNG.to_owned(),
+            thumbnail_uri: None,
         },
         AttachmentItem {
             id: "bot-user:1:1".to_owned(),
             label: "hydrating-image.png".to_owned(),
             mime_type: "image/png".to_owned(),
             uri: "vibex-inline-attachment://1".to_owned(),
+            thumbnail_uri: None,
         },
     ];
     host.timeline = signal(vec![user]);
@@ -8790,4 +8797,141 @@ fn folder_and_session_group_menus_support_archive() {
     app.wait_for("Archive group and its sessions").unwrap();
     app.press("Archive group and its sessions").unwrap();
     app.wait_for("archived-group=group-1").unwrap();
+}
+
+#[component]
+fn ViewedImageActivityShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let preview = host.attachment_preview;
+    let opened_full_uri = signal(String::new());
+    let retried_row = signal(String::new());
+    host.on_open_attachment = Rc::new(move |item: &AttachmentItem| {
+        opened_full_uri.set(item.uri.clone());
+        preview.set(Some(item.clone()));
+    });
+    host.on_retry_activity_image = Rc::new(move |row_id: &str, seq: i64| {
+        retried_row.set(format!("retried={row_id}:{seq}"));
+    });
+
+    let mut fold = entry("turn-header:t1", EntryKind::ProcessHeader, "", "");
+    fold.turn_id = "t1".to_owned();
+    fold.expanded = true;
+    fold.expandable = true;
+
+    let mut ready_row = entry("img-ready", EntryKind::Tool, "Viewed 1 image", "");
+    ready_row.parent_id = Some(fold.id.clone());
+    ready_row.turn_id = "t1".to_owned();
+    ready_row.last_sequence = 10;
+    ready_row.expanded = true;
+    ready_row.expandable = true;
+    ready_row.activity = Some(ActivityView {
+        glyph: ActivityGlyph::Image,
+        target: "screenshot.png".to_owned(),
+        path: Some("shots/screenshot.png".to_owned()),
+        failed: false,
+        error: None,
+        duration: None,
+        added_lines: None,
+        removed_lines: None,
+        details_pending: false,
+        details_loading: false,
+        details: vec![ActivityDetail {
+            label: "Path".to_owned(),
+            text: "shots/screenshot.png".to_owned(),
+            copy: "shots/screenshot.png".to_owned(),
+        }],
+        images: ActivityImageState::Ready(vec![ActivityImagePreview {
+            id: "img-ready:img:0".to_owned(),
+            label: "screenshot.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            thumbnail_uri: "file:///cache/thumb-512-abc.jpg".to_owned(),
+            full_uri: "file:///cache/full-abc.png".to_owned(),
+            width: 2048,
+            height: 1536,
+        }]),
+    });
+
+    let mut loading_row = entry("img-loading", EntryKind::Tool, "Viewing 1 image", "");
+    loading_row.parent_id = Some(fold.id.clone());
+    loading_row.turn_id = "t1".to_owned();
+    loading_row.last_sequence = 11;
+    loading_row.expanded = true;
+    loading_row.expandable = true;
+    loading_row.streaming = true;
+    loading_row.activity = Some(ActivityView {
+        glyph: ActivityGlyph::Image,
+        target: "loading.png".to_owned(),
+        path: Some("shots/loading.png".to_owned()),
+        failed: false,
+        error: None,
+        duration: None,
+        added_lines: None,
+        removed_lines: None,
+        details_pending: true,
+        details_loading: true,
+        details: Vec::new(),
+        images: ActivityImageState::Loading,
+    });
+
+    let mut failed_row = entry("img-failed", EntryKind::Tool, "Viewed 1 image", "");
+    failed_row.parent_id = Some(fold.id.clone());
+    failed_row.turn_id = "t1".to_owned();
+    failed_row.last_sequence = 12;
+    failed_row.expanded = true;
+    failed_row.expandable = true;
+    failed_row.activity = Some(ActivityView {
+        glyph: ActivityGlyph::Image,
+        target: "missing.png".to_owned(),
+        path: Some("shots/missing.png".to_owned()),
+        failed: false,
+        error: None,
+        duration: None,
+        added_lines: None,
+        removed_lines: None,
+        details_pending: false,
+        details_loading: false,
+        details: Vec::new(),
+        images: ActivityImageState::Failed,
+    });
+
+    host.timeline = signal(vec![fold, ready_row, loading_row, failed_row]);
+    view()
+        .flex_1()
+        .flex_col()
+        .child(text(move || opened_full_uri.get()).text_size(px(10.0)))
+        .child(text(move || retried_row.get()).text_size(px(10.0)))
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn viewed_image_activity_renders_ready_loading_failed_cards_and_opens_full_preview() {
+    let mut config = EngineConfig::new(Root::of::<ViewedImageActivityShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1200.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // Ready card renders with aspect-ratio-preserving bounds (2048x1536 -> 240x180).
+    app.wait_for("Viewed 1 image").unwrap();
+    app.wait_for("id:activity-viewed-image:img-ready:img:0")
+        .unwrap();
+    let card_layout = app
+        .screen()
+        .layout("id:activity-viewed-image:img-ready:img:0")
+        .unwrap()
+        .expect("viewed image card layout");
+    assert_eq!(card_layout.bounds.size.width.0.round(), 240.0);
+    assert_eq!(card_layout.bounds.size.height.0.round(), 180.0);
+
+    // Loading and failed cards render their states cleanly.
+    app.wait_for("id:activity-viewed-image-loading").unwrap();
+    app.wait_for("id:activity-viewed-image-failed").unwrap();
+
+    // Tapping failed card invokes explicit retry callback.
+    app.press("id:activity-viewed-image-failed").unwrap();
+    app.wait_for("retried=img-failed:12").unwrap();
+
+    // Tapping ready thumbnail opens the full-screen preview sheet with full-res URI.
+    app.press("id:activity-viewed-image:img-ready:img:0")
+        .unwrap();
+    app.wait_for("text:file:///cache/full-abc.png").unwrap();
+    app.wait_for("Attachment").unwrap();
 }

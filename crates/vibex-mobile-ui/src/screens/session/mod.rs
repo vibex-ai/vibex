@@ -148,6 +148,43 @@ pub struct ActivityDetail {
     pub copy: String,
 }
 
+/// One materialized image preview attached to a timeline activity row (such as
+/// an Agent `read` / `view_file` / `view_image` call).
+///
+/// Stores only compact cache URIs (`file://...`) and upright intrinsic
+/// dimensions — never multi-MB base64 strings — so `publish()` and reactive
+/// reads never clone raw image payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityImagePreview {
+    pub id: String,
+    pub label: String,
+    pub mime_type: String,
+    /// Compact URI pointing to the off-thread downscaled thumbnail (`<= 512px`)
+    /// rendered inside the scrolling timeline.
+    pub thumbnail_uri: String,
+    /// Compact URI pointing to the full-resolution cached file opened on tap
+    /// in the full-screen attachment preview sheet.
+    pub full_uri: String,
+    /// Upright intrinsic width in pixels (`0` if unknown).
+    pub width: u32,
+    /// Upright intrinsic height in pixels (`0` if unknown).
+    pub height: u32,
+}
+
+/// Hydration state for an activity row's viewed-image preview(s).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ActivityImageState {
+    /// Not a viewed-image row (or no image preview to display).
+    #[default]
+    None,
+    /// Image bytes are being fetched from the host or downscaled off-thread.
+    Loading,
+    /// Materialized thumbnail preview(s) are ready to render.
+    Ready(Vec<ActivityImagePreview>),
+    /// Hydration failed; the card offers an explicit tap-to-retry action.
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivityView {
     pub glyph: ActivityGlyph,
@@ -163,6 +200,43 @@ pub struct ActivityView {
     pub details_pending: bool,
     pub details_loading: bool,
     pub details: Vec<ActivityDetail>,
+    pub images: ActivityImageState,
+}
+
+/// Localized header copy for an Agent image-read row, matching desktop's
+/// `Viewed N image(s)` / `Viewing N image(s)` disclosure labels.
+pub fn viewed_image_label(count: usize, running: bool) -> String {
+    viewed_image_label_for_locale(count, running, copy::language().locale())
+}
+
+fn viewed_image_label_for_locale(
+    count: usize,
+    running: bool,
+    locale: vibex_locale::locale::Locale,
+) -> String {
+    let count = count.max(1);
+    match (running, count) {
+        (true, 1) => locale
+            .text("Viewing 1 image", "正在查看 1 张图像", "正在檢視 1 張圖像")
+            .to_owned(),
+        (true, n) => locale
+            .text(
+                "Viewing {n} images",
+                "正在查看 {n} 张图像",
+                "正在檢視 {n} 張圖像",
+            )
+            .replace("{n}", &n.to_string()),
+        (false, 1) => locale
+            .text("Viewed 1 image", "已查看 1 张图像", "已檢視 1 張圖像")
+            .to_owned(),
+        (false, n) => locale
+            .text(
+                "Viewed {n} images",
+                "已查看 {n} 张图像",
+                "已檢視 {n} 張圖像",
+            )
+            .replace("{n}", &n.to_string()),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -590,14 +664,31 @@ type QuestionAction = Rc<dyn Fn(&str, QuestionResponse)>;
 /// What the person typed into the terminal.
 type TerminalInput = Rc<dyn Fn(&str)>;
 
-/// A file or photo waiting to be sent with the message.
+/// A file or photo waiting to be sent with the message or previewed in the
+/// timeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachmentItem {
     pub id: String,
     pub label: String,
     pub mime_type: String,
-    /// A `data:` URL the runtime materializes.
+    /// Full-resolution URI (`file://...` once materialized, `data:` while
+    /// staged in the composer, or `vibex-inline-attachment://...` while hydrating).
     pub uri: String,
+    /// Optional compact URI (`file://...`) pointing to a downscaled thumbnail
+    /// used in scrolling timeline tiles, preserving full-res `uri` for tap preview.
+    pub thumbnail_uri: Option<String>,
+}
+
+impl AttachmentItem {
+    /// Returns the compact thumbnail URI when materialized, falling back to
+    /// `self.uri`.
+    pub fn display_thumbnail_uri(&self) -> &str {
+        self.thumbnail_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|uri| !uri.is_empty())
+            .unwrap_or(self.uri.as_str())
+    }
 }
 
 /// Opens a path (a directory or a file) in the files surface.
@@ -849,6 +940,8 @@ pub struct SessionHost {
     pub on_reveal_row: RevealRow,
     /// Opens a row's full detail, by row id and sequence.
     pub on_toggle_detail: ToggleDetail,
+    /// Explicitly retries hydrating an activity row's viewed-image preview.
+    pub on_retry_activity_image: ToggleDetail,
     /// Whether the conversation find bar is open.
     pub find_open: Signal<bool>,
     pub on_toggle_find: Action,
@@ -3557,6 +3650,7 @@ fn timeline_view(
         },
         toggle_turn: host.on_toggle_turn.clone(),
         toggle_detail: host.on_toggle_detail.clone(),
+        retry_activity_image: host.on_retry_activity_image.clone(),
         fork: host.on_fork.clone(),
         editable_sequence: host.editable_sequence,
         edit: host.on_edit_message.clone(),
@@ -5029,6 +5123,7 @@ fn inline_token_activator(
 struct TranscriptActions {
     toggle_turn: Rc<dyn Fn(&str)>,
     toggle_detail: ToggleDetail,
+    retry_activity_image: ToggleDetail,
     fork: Rc<dyn Fn(i64)>,
     editable_sequence: Signal<i64>,
     edit: EditMessage,
@@ -5518,6 +5613,7 @@ fn entry_element(
     let TranscriptActions {
         toggle_turn: on_toggle_turn,
         toggle_detail: on_toggle_detail,
+        retry_activity_image: on_retry_activity_image,
         fork: on_fork,
         editable_sequence,
         edit: on_edit_message,
@@ -5592,6 +5688,8 @@ fn entry_element(
     });
     let toggle_detail: Rc<dyn Fn()> =
         Rc::new(move || on_toggle_detail(&row_id.get_untracked(), sequence.get_untracked()));
+    let retry_activity_image: Rc<dyn Fn()> =
+        Rc::new(move || on_retry_activity_image(&row_id.get_untracked(), sequence.get_untracked()));
     view()
         .w_full()
         .flex_col()
@@ -5623,6 +5721,7 @@ fn entry_element(
             move || bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::User)),
             {
                 let on_activate_inline_token = on_activate_inline_token.clone();
+                let on_open_attachment = on_open_attachment.clone();
                 move || {
                     crate::screens::bot_chat::bot_user_bubble(
                         body,
@@ -5760,19 +5859,25 @@ fn entry_element(
         ))
         .child(when(
             move || !bot_chat_active.get() && kind.get() == Some(EntryKind::Tool),
-            move || {
-                activity_row(
-                    title,
-                    body,
-                    entry,
-                    streaming,
-                    expanded,
-                    expandable,
-                    rail,
-                    toggle_detail.clone(),
-                    find.query,
-                    find_active,
-                )
+            {
+                let on_open_attachment = on_open_attachment.clone();
+                let retry_activity_image = retry_activity_image.clone();
+                move || {
+                    activity_row(
+                        title,
+                        body,
+                        entry,
+                        streaming,
+                        expanded,
+                        expandable,
+                        rail,
+                        toggle_detail.clone(),
+                        on_open_attachment.clone(),
+                        retry_activity_image.clone(),
+                        find.query,
+                        find_active,
+                    )
+                }
             },
         ))
         .child(when(
@@ -6054,13 +6159,28 @@ pub(crate) fn is_renderable_image_uri(uri: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("data:image/") {
+    let bytes = trimmed.as_bytes();
+    if bytes
+        .get(..11)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"data:image/"))
+    {
         return trimmed
             .split_once(',')
             .is_some_and(|(_, payload)| !payload.trim().is_empty());
     }
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if bytes
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"file://"))
+    {
+        return !trimmed[7..].trim().is_empty();
+    }
+    if bytes
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .get(..8)
+            .is_some_and(|head| head.eq_ignore_ascii_case(b"https://"))
+    {
         let rest = trimmed.split_once("://").map_or("", |(_, tail)| tail);
         return !rest.trim().is_empty();
     }
@@ -6077,7 +6197,7 @@ pub(crate) fn attachment_thumbnail_state(item: &AttachmentItem) -> AttachmentThu
     if uri.starts_with(INLINE_ATTACHMENT_URI_PREFIX) {
         return AttachmentThumbnailState::Hydrating;
     }
-    if is_renderable_image_uri(uri) {
+    if is_renderable_image_uri(item.display_thumbnail_uri()) || is_renderable_image_uri(uri) {
         return AttachmentThumbnailState::Ready;
     }
     AttachmentThumbnailState::None
@@ -6165,9 +6285,13 @@ pub(crate) fn message_image_thumbnails(
                             })
                         },
                         move || {
-                            image(move || ImageSrc::from(item.with(|entry| entry.uri.clone())))
-                                .size_full()
-                                .object_fit(nsh_core::ResizeMode::Cover)
+                            image(move || {
+                                ImageSrc::from(
+                                    item.with(|entry| entry.display_thumbnail_uri().to_owned()),
+                                )
+                            })
+                            .size_full()
+                            .object_fit(nsh_core::ResizeMode::Cover)
                         },
                     ))
                     .child(when(
@@ -6613,6 +6737,8 @@ fn activity_row(
     expandable: Memo<bool>,
     rail: Rail,
     on_toggle: Rc<dyn Fn()>,
+    on_open_attachment: OpenAttachment,
+    on_retry_image: Rc<dyn Fn()>,
     query: Signal<String>,
     active: Memo<bool>,
 ) -> impl IntoElement {
@@ -6811,10 +6937,20 @@ fn activity_row(
                     .text_color(theme::accent_red)
                 },
             ))
-            .child(when(
-                move || expanded.get(),
-                move || activity_details_view(activity, body, query, active),
-            )),
+            .child(when(move || expanded.get(), {
+                let on_open_attachment = on_open_attachment.clone();
+                let on_retry_image = on_retry_image.clone();
+                move || {
+                    activity_details_view(
+                        activity,
+                        body,
+                        on_open_attachment.clone(),
+                        on_retry_image.clone(),
+                        query,
+                        active,
+                    )
+                }
+            })),
     )
 }
 
@@ -6841,18 +6977,213 @@ fn activity_glyph_icon(glyph: ActivityGlyph) -> ImageSrc {
     }
 }
 
+/// Maximum width of a viewed-image preview card inside the mobile timeline.
+pub(crate) const VIEWED_IMAGE_MAX_WIDTH_PT: f32 = 260.0;
+/// Maximum height of a viewed-image preview card inside the mobile timeline.
+pub(crate) const VIEWED_IMAGE_MAX_HEIGHT_PT: f32 = 180.0;
+/// Smallest edge length so tiny icons remain easy to tap on touch screens.
+const VIEWED_IMAGE_MIN_EDGE_PT: f32 = 48.0;
+/// Fallback 16:10 plate aspect ratio when image dimensions are unavailable.
+const VIEWED_IMAGE_FALLBACK_ASPECT: f32 = 16.0 / 10.0;
+
+/// Computes bounded, aspect-ratio-preserving preview card dimensions in logical
+/// points: preserves intrinsic aspect ratio, never upscales small images past
+/// their intrinsic pixels, shrinks cleanly on narrow mobile viewports, and
+/// falls back to a clean 16:10 plate when dimensions are unknown.
+pub(crate) fn viewed_image_card_size(
+    intrinsic: Option<(u32, u32)>,
+    available_width: f32,
+) -> (f32, f32) {
+    let max_width = VIEWED_IMAGE_MAX_WIDTH_PT
+        .min(if available_width.is_finite() && available_width > 0.0 {
+            available_width
+        } else {
+            VIEWED_IMAGE_MAX_WIDTH_PT
+        })
+        .max(VIEWED_IMAGE_MIN_EDGE_PT);
+    let max_height = VIEWED_IMAGE_MAX_HEIGHT_PT;
+
+    let Some((width, height)) = intrinsic
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .map(|(w, h)| (w as f32, h as f32))
+    else {
+        let card_w = max_width.min(max_height * VIEWED_IMAGE_FALLBACK_ASPECT);
+        return (
+            card_w.round(),
+            (card_w / VIEWED_IMAGE_FALLBACK_ASPECT).round(),
+        );
+    };
+
+    let scale = (max_width / width).min(max_height / height).min(1.0);
+    let card_w = (width * scale)
+        .clamp(VIEWED_IMAGE_MIN_EDGE_PT.min(max_width), max_width)
+        .round();
+    let card_h = (height * scale)
+        .clamp(VIEWED_IMAGE_MIN_EDGE_PT.min(max_height), max_height)
+        .round();
+    (card_w, card_h)
+}
+
+fn viewed_image_preview_section(
+    images: ActivityImageState,
+    on_open_attachment: OpenAttachment,
+    on_retry_image: Rc<dyn Fn()>,
+) -> AnyElement {
+    let available_width = (window().width.0 - 72.0).max(120.0);
+    match images {
+        ActivityImageState::None => view().into_element(),
+        ActivityImageState::Loading => {
+            let (card_w, card_h) = viewed_image_card_size(None, available_width);
+            view()
+                .test_id("activity-viewed-image-loading")
+                .w(px(card_w))
+                .h(px(card_h))
+                .max_w_full()
+                .rounded(px(theme::RADIUS_GROUP))
+                .border_1()
+                .border_color(theme::hairline)
+                .bg(theme::fill)
+                .items_center()
+                .justify_center()
+                .gap(px(theme::SPACING_XS))
+                .child(
+                    svg(icon!("image"))
+                        .size(px(22.0))
+                        .text_color(theme::text_muted),
+                )
+                .child(
+                    text(copy::text(
+                        "Loading image…",
+                        "正在加载图片…",
+                        "正在載入圖片…",
+                    ))
+                    .text_size(px(theme::font_caption()))
+                    .text_color(theme::text_muted),
+                )
+                .into_element()
+        }
+        ActivityImageState::Failed => {
+            let (card_w, _) = viewed_image_card_size(None, available_width);
+            let on_retry = on_retry_image;
+            button()
+                .test_id("activity-viewed-image-failed")
+                .accessibility_label(copy::text(
+                    "Retry loading image preview",
+                    "重试加载图片预览",
+                    "重試載入圖片預覽",
+                ))
+                .on_press(move || {
+                    crate::motion::tick();
+                    on_retry();
+                })
+                .w(px(card_w))
+                .min_h(px(84.0))
+                .max_w_full()
+                .px(px(theme::SPACING_MD))
+                .py(px(theme::SPACING_SM))
+                .rounded(px(theme::RADIUS_GROUP))
+                .border_1()
+                .border_color(theme::hairline)
+                .bg(theme::fill)
+                .items_center()
+                .justify_center()
+                .gap(px(theme::SPACING_XS))
+                .active(|style| style.bg(theme::row_pressed_bg()))
+                .child(
+                    svg(icon!("image"))
+                        .size(px(20.0))
+                        .text_color(theme::text_muted),
+                )
+                .child(
+                    text(copy::text(
+                        "Image preview unavailable",
+                        "无法加载图片预览",
+                        "無法載入圖片預覽",
+                    ))
+                    .text_size(px(theme::font_caption()))
+                    .text_color(theme::text_secondary),
+                )
+                .child(
+                    text(copy::text("Tap to retry", "轻点重试", "點選重試"))
+                        .text_size(px(theme::font_micro()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent_blue),
+                )
+                .into_element()
+        }
+        ActivityImageState::Ready(previews) => view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(theme::SPACING_SM))
+            .children(previews.into_iter().map(move |preview| {
+                let on_open = on_open_attachment.clone();
+                let intrinsic = (preview.width > 0 && preview.height > 0)
+                    .then_some((preview.width, preview.height));
+                let (card_w, card_h) = viewed_image_card_size(intrinsic, available_width);
+                let test_id = format!("activity-viewed-image:{}", preview.id);
+                let accessibility_label = format!(
+                    "{}: {}",
+                    copy::text("Preview image", "预览图片", "預覽圖片"),
+                    preview.label
+                );
+                let thumb_uri = preview.thumbnail_uri.clone();
+                let attachment_for_preview = AttachmentItem {
+                    id: preview.id,
+                    label: preview.label,
+                    mime_type: preview.mime_type,
+                    uri: preview.full_uri,
+                    thumbnail_uri: Some(preview.thumbnail_uri),
+                };
+                button()
+                    .test_id(&test_id)
+                    .accessibility_label(accessibility_label)
+                    .on_press(move || {
+                        crate::motion::tick();
+                        on_open(&attachment_for_preview);
+                    })
+                    .w(px(card_w))
+                    .h(px(card_h))
+                    .max_w_full()
+                    .rounded(px(theme::RADIUS_GROUP))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme::hairline)
+                    .bg(theme::fill)
+                    .items_center()
+                    .justify_center()
+                    .active(|style| style.opacity(0.8))
+                    .child(
+                        image(ImageSrc::from(thumb_uri))
+                            .size_full()
+                            .object_fit(nsh_core::ResizeMode::Contain),
+                    )
+            }))
+            .into_element(),
+    }
+}
+
 fn activity_details_view(
     activity: Memo<Option<ActivityView>>,
     body: Memo<String>,
+    on_open_attachment: OpenAttachment,
+    on_retry_image: Rc<dyn Fn()>,
     query: Signal<String>,
     active: Memo<bool>,
 ) -> impl IntoElement {
     dynamic(move || {
-        let (details_loading, details_pending) = activity.with(|activity| {
-            activity.as_ref().map_or((false, false), |activity| {
-                (activity.details_loading, activity.details_pending)
-            })
+        let (details_loading, details_pending, images) = activity.with(|activity| {
+            activity
+                .as_ref()
+                .map_or((false, false, ActivityImageState::None), |activity| {
+                    (
+                        activity.details_loading,
+                        activity.details_pending,
+                        activity.images.clone(),
+                    )
+                })
         });
+        let has_image_section = images != ActivityImageState::None;
         let details = activity
             .with(|activity| activity.as_ref().map(|activity| activity.details.clone()))
             .unwrap_or_else(|| {
@@ -6868,7 +7199,14 @@ fn activity_details_view(
             .min_w(px(0.0))
             .gap(px(theme::SPACING_SM))
             .pb(px(theme::SPACING_SM))
-            .when(details.is_empty(), |body| {
+            .when(has_image_section, |body| {
+                body.child(viewed_image_preview_section(
+                    images,
+                    on_open_attachment.clone(),
+                    on_retry_image.clone(),
+                ))
+            })
+            .when(details.is_empty() && !has_image_section, |body| {
                 body.child(
                     text(if details_loading {
                         copy::text("Loading details…", "正在加载详情…", "正在載入詳細資料…")
@@ -15840,10 +16178,27 @@ mod tests {
             label: "粘贴的图片.png".to_owned(),
             mime_type: "image/png".to_owned(),
             uri: "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+            thumbnail_uri: None,
         };
         assert_eq!(
             attachment_thumbnail_state(&ready),
             AttachmentThumbnailState::Ready
+        );
+
+        let file_backed = AttachmentItem {
+            id: "a1-file".to_owned(),
+            label: "shot.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: "file:///cache/full-abc.png".to_owned(),
+            thumbnail_uri: Some("file:///cache/thumb-abc.jpg".to_owned()),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&file_backed),
+            AttachmentThumbnailState::Ready
+        );
+        assert_eq!(
+            file_backed.display_thumbnail_uri(),
+            "file:///cache/thumb-abc.jpg"
         );
 
         let empty_data = AttachmentItem {
@@ -15851,6 +16206,7 @@ mod tests {
             label: "photo.jpg".to_owned(),
             mime_type: "image/jpeg".to_owned(),
             uri: "data:image/jpeg;base64,".to_owned(),
+            thumbnail_uri: None,
         };
         assert_eq!(
             attachment_thumbnail_state(&empty_data),
@@ -15862,6 +16218,7 @@ mod tests {
             label: "粘贴的图片.png".to_owned(),
             mime_type: "image/png".to_owned(),
             uri: "vibex-inline-attachment://0".to_owned(),
+            thumbnail_uri: None,
         };
         assert_eq!(
             attachment_thumbnail_state(&hydrating),
@@ -15873,6 +16230,7 @@ mod tests {
             label: "粘贴的图片.png".to_owned(),
             mime_type: "image/png".to_owned(),
             uri: String::new(),
+            thumbnail_uri: None,
         };
         assert_eq!(
             attachment_thumbnail_state(&failed_cleared),
@@ -15884,6 +16242,7 @@ mod tests {
             label: "spec.pdf".to_owned(),
             mime_type: "application/pdf".to_owned(),
             uri: "file:///repo/spec.pdf".to_owned(),
+            thumbnail_uri: None,
         };
         assert_eq!(
             attachment_thumbnail_state(&pdf),
@@ -15904,5 +16263,79 @@ mod tests {
         assert_eq!(chips.len(), 2);
         assert_eq!(chips[0].id, "a4");
         assert_eq!(chips[1].id, "a5");
+    }
+
+    #[test]
+    fn viewed_image_card_size_preserves_aspect_ratio_and_never_upscales() {
+        use super::viewed_image_card_size;
+
+        // 4:3 large image shrinks within 260x180 while keeping 4:3 ratio (240x180).
+        assert_eq!(
+            viewed_image_card_size(Some((2048, 1536)), 320.0),
+            (240.0, 180.0)
+        );
+        // Wide 16:9 image clamps by width to 260x146.
+        assert_eq!(
+            viewed_image_card_size(Some((3840, 2160)), 320.0),
+            (260.0, 146.0)
+        );
+        // Narrow viewport clamps width cleanly.
+        assert_eq!(
+            viewed_image_card_size(Some((1600, 900)), 180.0),
+            (180.0, 101.0)
+        );
+        // Small icon is never upscaled beyond its intrinsic pixels.
+        assert_eq!(viewed_image_card_size(Some((64, 64)), 320.0), (64.0, 64.0));
+        // Unknown dimensions produce a 16:10 fallback plate.
+        assert_eq!(viewed_image_card_size(None, 320.0), (260.0, 163.0));
+    }
+
+    #[test]
+    fn viewed_image_label_localizes_singular_plural_and_running_states() {
+        use super::viewed_image_label_for_locale;
+        use vibex_locale::locale::Locale;
+
+        assert_eq!(
+            viewed_image_label_for_locale(1, false, Locale::ZhCn),
+            "已查看 1 张图像"
+        );
+        assert_eq!(
+            viewed_image_label_for_locale(3, false, Locale::ZhCn),
+            "已查看 3 张图像"
+        );
+        assert_eq!(
+            viewed_image_label_for_locale(1, true, Locale::ZhCn),
+            "正在查看 1 张图像"
+        );
+        assert_eq!(
+            viewed_image_label_for_locale(2, true, Locale::ZhCn),
+            "正在查看 2 张图像"
+        );
+
+        assert_eq!(
+            viewed_image_label_for_locale(1, false, Locale::ZhTw),
+            "已檢視 1 張圖像"
+        );
+        assert_eq!(
+            viewed_image_label_for_locale(1, true, Locale::ZhTw),
+            "正在檢視 1 張圖像"
+        );
+
+        assert_eq!(
+            viewed_image_label_for_locale(1, false, Locale::En),
+            "Viewed 1 image"
+        );
+        assert_eq!(
+            viewed_image_label_for_locale(2, false, Locale::En),
+            "Viewed 2 images"
+        );
+        assert_eq!(
+            viewed_image_label_for_locale(1, true, Locale::En),
+            "Viewing 1 image"
+        );
+        assert_eq!(
+            viewed_image_label_for_locale(0, false, Locale::En),
+            "Viewed 1 image"
+        );
     }
 }

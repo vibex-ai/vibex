@@ -38,22 +38,6 @@ const PREVIEW_FALLBACK_ASPECT_RATIO: f32 = 16.0 / 10.0;
 /// in rem.
 pub(super) const PREVIEW_BODY_BOTTOM_PAD_REMS: f32 = 0.5;
 
-const IMAGE_PATH_KEYS: &[&str] = &[
-    "file_path",
-    "FilePath",
-    "path",
-    "filePath",
-    "absolute_path",
-    "AbsolutePath",
-    "target_file",
-    "TargetFile",
-    "targetFile",
-    "file",
-    "image_path",
-    "ImagePath",
-    "imagePath",
-];
-
 /// The picture a read activity points at.
 ///
 /// Only successful reads qualify: an edit, a write, or a failed read keeps its
@@ -103,40 +87,13 @@ pub(super) fn image_read_path_for_payload(
     {
         return Some(path);
     }
-    if let Some(raw) = tool_call_image_input_path(tool)
+    if let Some(raw) = vibex_core::tool_call_image_input_path(tool)
         && let Some(path) = resolve_local_image_path(&raw, workspace_root)
     {
         return Some(path);
     }
-    let target = activity.target().trim();
-    let target = target
-        .strip_prefix("image ")
-        .or_else(|| target.strip_prefix("Image "))
-        .unwrap_or(target);
+    let target = vibex_core::strip_image_read_target_prefix(activity.target());
     resolve_local_image_path(target, workspace_root)
-}
-
-fn tool_call_image_input_path(tool: &vibex_core::ToolCallPayload) -> Option<String> {
-    let source = tool
-        .raw_extension
-        .as_ref()
-        .and_then(|extension| extension.raw_input.as_deref())
-        .filter(|source| !source.trim().is_empty())
-        .or(tool.input_summary.as_deref())?
-        .trim();
-    let serde_json::Value::Object(object) =
-        serde_json::from_str::<serde_json::Value>(source).ok()?
-    else {
-        return None;
-    };
-    IMAGE_PATH_KEYS.iter().find_map(|key| {
-        object
-            .get(*key)?
-            .as_str()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    })
 }
 
 fn resolve_local_image_path(raw: &str, workspace_root: Option<&str>) -> Option<PathBuf> {

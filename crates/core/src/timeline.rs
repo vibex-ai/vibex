@@ -691,6 +691,10 @@ const RAW_EVENT_SUMMARY_LIMIT: usize = 512;
 const RAW_EVENT_ITEM_LIMIT: usize = 16;
 const RAW_EVENT_KEY_LIMIT: usize = 64;
 const RAW_EVENT_URI_LIMIT: usize = 1_024;
+/// Maximum serialized byte length for inline media `data` or `data:` `uri` on
+/// an [`AgentEventContentBlock`] (~10 MiB raw binary -> ~13.34 MiB base64 plus
+/// data-URI prefix, safely under the 16 MiB Relay frame ceiling).
+pub const RAW_EVENT_MEDIA_DATA_LIMIT: usize = 14 * 1024 * 1024;
 const RAW_EVENT_TRUNCATION_SUFFIX: &str = "...(truncated)";
 
 fn bounded_event_bytes(value: &str, limit: usize) -> (String, bool) {
@@ -790,6 +794,17 @@ impl<'de> Deserialize<'de> for AgentEventRawOutput {
 pub struct AgentEventContentBlock {
     pub block_type: String,
     pub summary: String,
+    /// Optional MIME type for media content blocks (for example `"image/png"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// Optional inline base64 payload (or `data:image/...` URI) for detail-depth
+    /// media content blocks. Stripped by [`AgentEventRawExtension::into_summary`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    /// Optional URI reference for a media block (either `data:image/...` or a
+    /// host-local path/URI before remote inlining).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
     #[serde(skip)]
     sanitized: bool,
 }
@@ -800,22 +815,158 @@ impl fmt::Debug for AgentEventContentBlock {
             .debug_struct("AgentEventContentBlock")
             .field("block_type", &self.block_type)
             .field("summary", &"<redacted>")
+            .field("mime_type", &self.mime_type)
+            .field("data_bytes", &self.data.as_ref().map(String::len))
+            .field("has_uri", &self.uri.is_some())
             .finish()
     }
 }
 
 impl AgentEventContentBlock {
     pub fn new(block_type: impl Into<String>, summary: impl Into<String>) -> (Self, bool) {
+        Self::new_with_media(block_type, summary, None, None, None)
+    }
+
+    pub fn new_with_media(
+        block_type: impl Into<String>,
+        summary: impl Into<String>,
+        mime_type: Option<String>,
+        data: Option<String>,
+        uri: Option<String>,
+    ) -> (Self, bool) {
         let (block_type, type_truncated) = bounded_event_value(block_type, RAW_EVENT_KEY_LIMIT);
         let (summary, summary_truncated) = bounded_event_value(summary, RAW_EVENT_SUMMARY_LIMIT);
+        let (mime_type, mime_truncated) = match mime_type {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    (None, false)
+                } else {
+                    let (bounded, cut) = bounded_text(trimmed, RAW_EVENT_KEY_LIMIT);
+                    (Some(bounded), cut)
+                }
+            }
+            None => (None, false),
+        };
+        let (data, data_truncated) = match data {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    (None, false)
+                } else if trimmed.len() > RAW_EVENT_MEDIA_DATA_LIMIT {
+                    // Never slice base64 mid-stream: drop oversized media payloads cleanly.
+                    (None, true)
+                } else {
+                    (Some(trimmed.to_string()), false)
+                }
+            }
+            None => (None, false),
+        };
+        let (uri, uri_truncated) = match uri {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    (None, false)
+                } else if is_data_uri(trimmed) {
+                    if trimmed.len() > RAW_EVENT_MEDIA_DATA_LIMIT {
+                        (None, true)
+                    } else {
+                        (Some(trimmed.to_string()), false)
+                    }
+                } else {
+                    let (bounded, cut) = bounded_event_value(trimmed, RAW_EVENT_URI_LIMIT);
+                    (Some(bounded), cut)
+                }
+            }
+            None => (None, false),
+        };
+        let sanitized = type_truncated
+            || summary_truncated
+            || mime_truncated
+            || data_truncated
+            || uri_truncated;
         (
             Self {
                 block_type,
                 summary,
-                sanitized: type_truncated || summary_truncated,
+                mime_type,
+                data,
+                uri,
+                sanitized,
             },
-            type_truncated || summary_truncated,
+            sanitized,
         )
+    }
+
+    /// Creates a detail-depth image content block carrying base64 image data.
+    pub fn image_base64(
+        summary: impl Into<String>,
+        mime_type: impl Into<String>,
+        base64_data: impl Into<String>,
+    ) -> (Self, bool) {
+        Self::new_with_media(
+            "image",
+            summary,
+            Some(mime_type.into()),
+            Some(base64_data.into()),
+            None,
+        )
+    }
+
+    /// Whether this content block represents an image block.
+    pub fn is_image_block(&self) -> bool {
+        self.block_type.eq_ignore_ascii_case("image")
+            || self
+                .mime_type
+                .as_deref()
+                .is_some_and(|mime| has_ascii_prefix_ignore_case(mime.trim(), b"image/"))
+            || self.data.as_deref().is_some_and(is_data_image_uri)
+            || self.uri.as_deref().is_some_and(is_data_image_uri)
+    }
+
+    /// Whether this image block already carries inline renderable image bytes
+    /// (raw base64 in `data` or a `data:image/...` URI in `data`/`uri`).
+    pub fn has_inline_image_payload(&self) -> bool {
+        if !self.is_image_block() {
+            return false;
+        }
+        if let Some(data) = self
+            .data
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            if is_data_uri(data) {
+                return is_data_image_uri(data)
+                    && data
+                        .split_once(',')
+                        .is_some_and(|(_, payload)| !payload.trim().is_empty());
+            }
+            return true;
+        }
+        self.uri.as_deref().map(str::trim).is_some_and(|uri| {
+            is_data_image_uri(uri)
+                && uri
+                    .split_once(',')
+                    .is_some_and(|(_, payload)| !payload.trim().is_empty())
+        })
+    }
+
+    /// Estimated decoded raw bytes held by inline media fields on this block.
+    pub fn estimated_inline_media_raw_bytes(&self) -> u64 {
+        let data_bytes = self
+            .data
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map_or(0, |value| ((value.len() as u64) * 3) / 4);
+        let uri_bytes = self
+            .uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| is_data_uri(value))
+            .map_or(0, |value| ((value.len() as u64) * 3) / 4);
+        data_bytes.saturating_add(uri_bytes)
     }
 }
 
@@ -828,10 +979,24 @@ impl<'de> Deserialize<'de> for AgentEventContentBlock {
         #[serde(rename_all = "camelCase")]
         struct Wire {
             block_type: String,
+            #[serde(default)]
             summary: String,
+            #[serde(default, alias = "mime_type")]
+            mime_type: Option<String>,
+            #[serde(default)]
+            data: Option<String>,
+            #[serde(default)]
+            uri: Option<String>,
         }
         let wire = Wire::deserialize(deserializer)?;
-        Ok(Self::new(wire.block_type, wire.summary).0)
+        Ok(Self::new_with_media(
+            wire.block_type,
+            wire.summary,
+            wire.mime_type,
+            wire.data,
+            wire.uri,
+        )
+        .0)
     }
 }
 
@@ -1956,6 +2121,311 @@ pub fn infer_image_mime_from_path(path: &str) -> Option<&'static str> {
     }
 }
 
+/// Structured JSON input keys that commonly carry a file or image path on
+/// read tool calls (`read`, `view_file`, `view_image`, etc.).
+pub const TOOL_IMAGE_PATH_KEYS: &[&str] = &[
+    "file_path",
+    "FilePath",
+    "path",
+    "filePath",
+    "absolute_path",
+    "AbsolutePath",
+    "target_file",
+    "TargetFile",
+    "targetFile",
+    "file",
+    "image_path",
+    "ImagePath",
+    "imagePath",
+];
+
+fn looks_like_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// Extracts a raw path string from a tool call's structured JSON input
+/// (`raw_extension.raw_input` or `input_summary`).
+pub fn tool_call_image_input_path(tool: &ToolCallPayload) -> Option<String> {
+    let source = tool
+        .raw_extension
+        .as_ref()
+        .and_then(|extension| extension.raw_input.as_deref())
+        .filter(|source| !source.trim().is_empty())
+        .or(tool.input_summary.as_deref())?
+        .trim();
+    let serde_json::Value::Object(object) =
+        serde_json::from_str::<serde_json::Value>(source).ok()?
+    else {
+        return None;
+    };
+    TOOL_IMAGE_PATH_KEYS.iter().find_map(|key| {
+        object
+            .get(*key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Strips optional leading read-verb and `"image "` prefixes from a tool
+/// summary or target line so a bare image path can be parsed cleanly.
+pub fn strip_image_read_target_prefix(raw: &str) -> &str {
+    let mut target = raw.trim();
+    for prefix in [
+        "reading ", "Reading ", "viewed ", "Viewed ", "read ", "Read ", "view ", "View ",
+    ] {
+        if let Some(rest) = target.strip_prefix(prefix) {
+            target = rest.trim_start();
+            break;
+        }
+    }
+    target
+        .strip_prefix("image ")
+        .or_else(|| target.strip_prefix("Image "))
+        .unwrap_or(target)
+        .trim()
+}
+
+/// Returns the inferred image MIME type when `raw` names a local (absolute,
+/// `file://`, or workspace-relative) image file rather than a remote URL,
+/// `asset:` URI, or inline `data:` URI.
+pub fn local_image_read_reference_mime(raw: &str) -> Option<&'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() || is_data_uri(raw) {
+        return None;
+    }
+    if has_ascii_prefix_ignore_case(raw, b"file:") {
+        let decoded = crate::local_path_string_from_file_uri(raw)?;
+        return infer_image_mime_from_path(&decoded);
+    }
+    if !looks_like_windows_drive_path(raw)
+        && !std::path::Path::new(raw).is_absolute()
+        && url::Url::parse(raw).is_ok()
+    {
+        return None;
+    }
+    infer_image_mime_from_path(raw)
+}
+
+/// Resolves a local image read reference (`file://`, absolute path, or
+/// workspace-relative path) to a lexically normalized host [`std::path::PathBuf`]
+/// and its inferred image MIME type without touching the filesystem.
+pub fn resolve_local_image_read_path(
+    raw: &str,
+    workspace_root: Option<&str>,
+) -> Option<(std::path::PathBuf, &'static str)> {
+    let raw = raw.trim();
+    if raw.is_empty() || is_data_uri(raw) {
+        return None;
+    }
+    let path = if has_ascii_prefix_ignore_case(raw, b"file:") {
+        std::path::PathBuf::from(crate::local_path_string_from_file_uri(raw)?)
+    } else if looks_like_windows_drive_path(raw) || std::path::Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else if url::Url::parse(raw).is_ok() {
+        return None;
+    } else {
+        std::path::PathBuf::from(raw)
+    };
+    let is_abs = path.is_absolute() || path.has_root() || looks_like_windows_drive_path(raw);
+    let path = if is_abs {
+        path
+    } else {
+        let root = workspace_root?.trim();
+        if root.is_empty() {
+            return None;
+        }
+        let root_path = crate::local_path_string_from_file_uri(root)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(root));
+        root_path.join(path)
+    };
+    let normalized = normalize_lexical_path(path);
+    let mime = infer_image_mime_from_path(&normalized.to_string_lossy())?;
+    Some((normalized, mime))
+}
+
+fn normalize_lexical_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn normalized_tool_terms(value: &str) -> String {
+    let mut terms = String::with_capacity(value.len());
+    let mut previous_was_lower_or_digit = false;
+    let mut previous_was_separator = true;
+    for character in value.trim().chars() {
+        if character.is_ascii_alphanumeric() {
+            if character.is_ascii_uppercase()
+                && previous_was_lower_or_digit
+                && !previous_was_separator
+            {
+                terms.push(' ');
+            }
+            terms.push(character.to_ascii_lowercase());
+            previous_was_lower_or_digit =
+                character.is_ascii_lowercase() || character.is_ascii_digit();
+            previous_was_separator = false;
+        } else if !previous_was_separator && !terms.is_empty() {
+            terms.push(' ');
+            previous_was_lower_or_digit = false;
+            previous_was_separator = true;
+        }
+    }
+    terms.truncate(terms.trim_end().len());
+    terms
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolSemanticCategory {
+    FileRead,
+    Other,
+}
+
+fn classify_tool_semantic_category(value: &str) -> Option<ToolSemanticCategory> {
+    let terms = normalized_tool_terms(value);
+    let has_any = |candidates: &[&str]| {
+        terms
+            .split_whitespace()
+            .any(|term| candidates.contains(&term))
+    };
+
+    if value.trim_start().starts_with("mcp__")
+        || has_any(&["todo", "todos", "plan", "checklist"])
+        || has_any(&[
+            "command",
+            "execute",
+            "exec",
+            "shell",
+            "terminal",
+            "bash",
+            "powershell",
+            "run",
+            "ran",
+        ])
+        || has_any(&["web", "fetch", "url", "browse", "http", "https"])
+        || has_any(&["search", "searched", "grep", "find", "query", "rg"])
+        || has_any(&[
+            "list",
+            "listed",
+            "glob",
+            "directory",
+            "directories",
+            "folder",
+            "folders",
+            "tree",
+        ])
+        || has_any(&["delete", "deleted", "remove", "removed", "trash"])
+        || has_any(&["create", "created", "write", "wrote", "add", "added", "new"])
+        || has_any(&[
+            "edit", "edited", "patch", "patched", "replace", "replaced", "update", "updated",
+        ])
+    {
+        Some(ToolSemanticCategory::Other)
+    } else if has_any(&[
+        "read",
+        "view",
+        "viewed",
+        "open",
+        "opened",
+        "inspect",
+        "inspected",
+        "load",
+        "loaded",
+    ]) {
+        Some(ToolSemanticCategory::FileRead)
+    } else if has_any(&[
+        "agent",
+        "subagent",
+        "collaboration",
+        "delegate",
+        "task",
+        "image",
+        "picture",
+        "photo",
+        "mcp",
+        "plugin",
+        "integration",
+        "skill",
+    ]) {
+        Some(ToolSemanticCategory::Other)
+    } else {
+        None
+    }
+}
+
+/// Whether `tool` represents a non-failed file/image read tool call (`read`,
+/// `read_file`, `view_file`, `view_image`, etc.), matching the activity
+/// classifier used by desktop and mobile timelines.
+pub fn is_file_read_tool_call(tool: &ToolCallPayload) -> bool {
+    if tool.status == ToolCallStatus::Failed {
+        return false;
+    }
+    classify_tool_semantic_category(&tool.tool_name)
+        .or_else(|| classify_tool_semantic_category(&tool.summary))
+        == Some(ToolSemanticCategory::FileRead)
+}
+
+/// Extracts the raw local image path/URI referenced by a successful file-read
+/// [`ToolCallPayload`] (checking single location URI, structured JSON input
+/// keys, and stripped summary target).
+pub fn tool_call_image_read_reference(tool: &ToolCallPayload) -> Option<String> {
+    if !is_file_read_tool_call(tool) {
+        return None;
+    }
+    if let Some(uri) = tool
+        .raw_extension
+        .as_ref()
+        .filter(|extension| extension.locations.len() == 1)
+        .and_then(|extension| extension.locations.first())
+        .map(|location| location.uri.as_str())
+        && local_image_read_reference_mime(uri).is_some()
+    {
+        return Some(uri.trim().to_string());
+    }
+    if let Some(raw) = tool_call_image_input_path(tool)
+        && local_image_read_reference_mime(&raw).is_some()
+    {
+        return Some(raw);
+    }
+    let target = strip_image_read_target_prefix(&tool.summary);
+    if local_image_read_reference_mime(target).is_some() {
+        return Some(target.to_string());
+    }
+    None
+}
+
+/// Extracts the raw local image path/URI referenced by a successful image-read
+/// [`TimelinePayload`] (`FileOperation(Read)` or read `ToolCall`).
+pub fn timeline_payload_image_read_reference(payload: &TimelinePayload) -> Option<String> {
+    match payload {
+        TimelinePayload::FileOperation(file)
+            if file.operation == FileOperationKind::Read
+                && local_image_read_reference_mime(&file.path).is_some() =>
+        {
+            Some(file.path.trim().to_string())
+        }
+        TimelinePayload::ToolCall(tool) => tool_call_image_read_reference(tool),
+        _ => None,
+    }
+}
+
 /// Returns the image MIME type when `attachment` references a host-local image
 /// file (`file://...` or an absolute POSIX/Windows filesystem path) that a
 /// remote client cannot read from its own disk.
@@ -2170,7 +2640,14 @@ impl TimelinePayload {
                     + extension
                         .content_blocks
                         .iter()
-                        .map(|block| text(&block.block_type) + text(&block.summary) + ELEMENT_BYTES)
+                        .map(|block| {
+                            text(&block.block_type)
+                                + text(&block.summary)
+                                + optional(&block.mime_type)
+                                + optional(&block.data)
+                                + optional(&block.uri)
+                                + ELEMENT_BYTES
+                        })
                         .sum::<usize>()
                     + extension
                         .locations
@@ -4142,5 +4619,141 @@ mod tests {
             inline_text_offset: None,
         };
         assert_eq!(host_local_image_attachment_mime(&utf8_path_att), None);
+    }
+
+    #[test]
+    fn tool_call_into_summary_strips_image_content_blocks_while_preserving_read_reference() {
+        let session = VibexSessionId::new();
+        let large_base64 = "A".repeat(128 * 1024);
+        let (image_block, sanitized) =
+            AgentEventContentBlock::image_base64("shot.png", "image/png", large_base64.clone());
+        assert!(!sanitized);
+        assert!(image_block.is_image_block());
+        assert!(image_block.has_inline_image_payload());
+        assert!(image_block.estimated_inline_media_raw_bytes() >= 90 * 1024);
+
+        // Round-trip serde preserves media fields and stays backwards compatible
+        // with legacy blocks that omit them.
+        let encoded = serde_json::to_string(&image_block).expect("serialize image block");
+        let decoded: AgentEventContentBlock =
+            serde_json::from_str(&encoded).expect("deserialize image block");
+        assert_eq!(decoded, image_block);
+        let legacy: AgentEventContentBlock =
+            serde_json::from_str(r#"{"blockType":"text","summary":"hello"}"#)
+                .expect("deserialize legacy block");
+        assert_eq!(legacy.block_type, "text");
+        assert_eq!(legacy.summary, "hello");
+        assert_eq!(legacy.mime_type, None);
+        assert_eq!(legacy.data, None);
+        assert_eq!(legacy.uri, None);
+
+        // Oversized inline data is rejected cleanly rather than truncated mid-base64.
+        let (oversized, was_sanitized) = AgentEventContentBlock::image_base64(
+            "huge.png",
+            "image/png",
+            "B".repeat(RAW_EVENT_MEDIA_DATA_LIMIT + 16),
+        );
+        assert!(was_sanitized);
+        assert_eq!(oversized.data, None);
+        assert!(!oversized.has_inline_image_payload());
+
+        let item = TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session,
+            sequence: 7,
+            timestamp_ms: 7_000,
+            source: TimelineSource::Agent,
+            kind: TimelineItemKind::ToolCall,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::ToolCall(ToolCallPayload {
+                tool_call_id: "read-img-1".into(),
+                tool_name: "read".into(),
+                status: ToolCallStatus::Completed,
+                summary: "Read shots/ui.png".into(),
+                input_summary: Some(r#"{"file_path":"shots/ui.png"}"#.into()),
+                output_summary: None,
+                raw_extension: Some(AgentEventRawExtension::new(
+                    vec![image_block],
+                    Some(r#"{"file_path":"shots/ui.png"}"#.into()),
+                    None,
+                    vec![AgentEventLocation::new("shots/ui.png", None, None).0],
+                    BTreeMap::new(),
+                    false,
+                )),
+            }),
+        };
+
+        let full_bytes = item.payload.approximate_bytes();
+        assert!(full_bytes > large_base64.len());
+
+        let summary = item.clone().into_summary();
+        assert_eq!(summary.payload_depth, TimelinePayloadDepth::Summary);
+        assert!(summary.payload.approximate_bytes() < 2_048);
+        let TimelinePayload::ToolCall(summary_tool) = &summary.payload else {
+            panic!("expected ToolCall");
+        };
+        assert!(
+            summary_tool
+                .raw_extension
+                .as_ref()
+                .expect("raw_extension kept")
+                .content_blocks
+                .is_empty(),
+            "into_summary() must clear ToolCall.raw_extension.content_blocks"
+        );
+        assert_eq!(
+            timeline_payload_image_read_reference(&summary.payload).as_deref(),
+            Some("shots/ui.png")
+        );
+
+        let remote_summary = item.into_remote_summary();
+        assert_eq!(remote_summary.payload_depth, TimelinePayloadDepth::Summary);
+        assert!(remote_summary.payload.approximate_bytes() < 2_048);
+    }
+
+    #[test]
+    fn shared_image_read_path_helpers_match_desktop_rules() {
+        let workspace = Some("/work/vibex");
+        assert_eq!(
+            resolve_local_image_read_path("../shots/a.png", workspace),
+            Some((std::path::PathBuf::from("/work/shots/a.png"), "image/png"))
+        );
+        assert_eq!(
+            resolve_local_image_read_path("file:///home/peat/chart.webp", None),
+            Some((
+                std::path::PathBuf::from("/home/peat/chart.webp"),
+                "image/webp"
+            ))
+        );
+        assert_eq!(
+            resolve_local_image_read_path("https://example.com/shot.png", workspace),
+            None
+        );
+        assert_eq!(
+            resolve_local_image_read_path("data:image/png;base64,AAAA", workspace),
+            None
+        );
+        assert_eq!(
+            resolve_local_image_read_path("docs/pic.png", None),
+            None,
+            "relative paths require a workspace root to resolve on host"
+        );
+        assert_eq!(
+            local_image_read_reference_mime("docs/pic.png"),
+            Some("image/png"),
+            "mobile can still identify relative image read references before host resolution"
+        );
+        assert_eq!(
+            local_image_read_reference_mime("https://example.com/shot.png"),
+            None
+        );
+        assert_eq!(
+            strip_image_read_target_prefix("Viewed image /tmp/diagram.jpg"),
+            "/tmp/diagram.jpg"
+        );
     }
 }

@@ -88,17 +88,18 @@ use vibex_mobile_ui::{
         ProjectBrowserHost, WorkspaceChoice,
     },
     screens::session::{
-        ActivityDetail, ActivityGlyph, ActivityView, AgentReadinessView, AttachmentItem,
-        CommandEntry, ComposerHistoryEntry, ConversationState, EntryKind, GoalControl,
-        GoalPhaseView, GoalView, MessageDelivery, PaletteStatus, PendingPermission,
-        PendingQuestion, PermissionChoice, PermissionOption, PlanStepState, PlanStepView, PlanView,
-        PredictedInputView, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption,
-        QuestionResponse, QueuedMessageView, RuntimeChoiceView, RuntimeFeatureView,
-        RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView, ScheduledSendView, SessionHost,
-        SessionState, SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView,
-        SidebarSectionKind, SidebarSectionView, SidebarSessionFilter, SidebarSessionFilters,
-        SidebarSessionSortMode, SidebarSideChatBadgeState, SidebarTree, TimelineEntry,
-        TokenUsageView, TurnFileChange, VoiceComposerHost, mention_query, skill_query, slash_query,
+        ActivityDetail, ActivityGlyph, ActivityImagePreview, ActivityImageState, ActivityView,
+        AgentReadinessView, AttachmentItem, CommandEntry, ComposerHistoryEntry, ConversationState,
+        EntryKind, GoalControl, GoalPhaseView, GoalView, MessageDelivery, PaletteStatus,
+        PendingPermission, PendingQuestion, PermissionChoice, PermissionOption, PlanStepState,
+        PlanStepView, PlanView, PredictedInputView, QuestionAnswer, QuestionField,
+        QuestionFieldKind, QuestionOption, QuestionResponse, QueuedMessageView, RuntimeChoiceView,
+        RuntimeFeatureView, RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView,
+        ScheduledSendView, SessionHost, SessionState, SessionSummary, SessionTerminalHost,
+        SidebarRowKind, SidebarRowView, SidebarSectionKind, SidebarSectionView,
+        SidebarSessionFilter, SidebarSessionFilters, SidebarSessionSortMode,
+        SidebarSideChatBadgeState, SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange,
+        VoiceComposerHost, mention_query, skill_query, slash_query, viewed_image_label,
     },
     screens::team::TeamTaskView,
     screens::terminal::TerminalChoice,
@@ -108,7 +109,16 @@ use vibex_ui::{
     tool_detail,
 };
 
-use crate::{pairing::error_text, runtime_prefs::RuntimePreferences, sidebar};
+use crate::{
+    pairing::error_text,
+    runtime_prefs::RuntimePreferences,
+    sidebar,
+    timeline_image_cache::{
+        MOBILE_TIMELINE_THUMBNAIL_MAX_EDGE_PX, MOBILE_USER_THUMBNAIL_MAX_EDGE_PX,
+        MaterializedImage, MobileImageCache, MobileImageCacheKey, RawInlineImageSource,
+        extract_tool_call_image_sources, materialize_inline_images_off_thread,
+    },
+};
 
 /// Fallback item count when a timeline read is not bounded by a turn window.
 const TIMELINE_LIMIT: u32 = 200;
@@ -344,8 +354,22 @@ struct CachedTimeline {
     items: Vec<vibex_core::TimelineItem>,
 }
 
+/// Hydrated `UserMessage` attachment entry cached by `(session_id, sequence)`.
+///
+/// Stores compact materialized `file://` thumbnail + full-res URIs (never
+/// multi-MB `data:` strings once materialized off-thread).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HydratedUserAttachment {
+    label: String,
+    mime_type: Option<String>,
+    /// Full-resolution URI (`file://...` once materialized, or non-data URI).
+    uri: Option<String>,
+    /// Downscaled thumbnail URI (`file://...`, `<= 256px`) for scrolling tiles.
+    thumbnail_uri: Option<String>,
+}
+
 /// Hydrated `UserMessage` attachments cached by `(session_id, sequence)`.
-type HydratedUserAttachmentsCache = BTreeMap<(String, i64), Vec<MessageAttachment>>;
+type HydratedUserAttachmentsCache = BTreeMap<(String, i64), Vec<HydratedUserAttachment>>;
 
 /// Full in-memory snapshot of a recently visited session so switching sessions
 /// renders immediately and only fetches incremental deltas.
@@ -1172,6 +1196,19 @@ pub struct SessionService {
     expanded_rows: Rc<RefCell<std::collections::BTreeSet<String>>>,
     row_details: Rc<RefCell<ActivityDetailsCache>>,
     loading_row_details: Rc<RefCell<std::collections::BTreeSet<(String, i64)>>>,
+    /// Bounded off-thread LRU cache (memory handles + content-addressed disk
+    /// files) for viewed-image tool previews and hydrated user attachments.
+    image_cache: Rc<RefCell<MobileImageCache>>,
+    /// Explicit user expand/collapse choices for viewed-image activity rows.
+    viewed_image_overrides: Rc<RefCell<BTreeMap<String, bool>>>,
+    /// In-flight `(row_id, sequence)` viewed-image hydrations (capped at
+    /// [`MAX_CONCURRENT_VIEWED_IMAGE_HYDRATIONS`]).
+    viewed_image_loading: Rc<RefCell<BTreeSet<(String, i64)>>>,
+    /// FIFO queue of pending viewed-image hydrations awaiting an RPC slot.
+    viewed_image_queue: Rc<RefCell<std::collections::VecDeque<(String, i64)>>>,
+    /// Failed `(row_id, sequence)` viewed-image hydrations; cached so live
+    /// events never loop retries until explicitly retried by tap.
+    viewed_image_failed: Rc<RefCell<BTreeSet<(String, i64)>>>,
     /// The open session's runtime selection and the runtime's catalogue.
     runtime_state: Rc<RefCell<Option<AgentSessionRuntimeSelectionState>>>,
     runtime_catalog: Signal<Option<SessionRuntimeOptionCatalog>>,
@@ -1614,6 +1651,11 @@ impl SessionService {
             expanded_rows: Rc::new(RefCell::new(std::collections::BTreeSet::new())),
             row_details: Rc::new(RefCell::new(BTreeMap::new())),
             loading_row_details: Rc::new(RefCell::new(Default::default())),
+            image_cache: Rc::new(RefCell::new(MobileImageCache::new_default())),
+            viewed_image_overrides: Rc::new(RefCell::new(BTreeMap::new())),
+            viewed_image_loading: Rc::new(RefCell::new(BTreeSet::new())),
+            viewed_image_queue: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+            viewed_image_failed: Rc::new(RefCell::new(BTreeSet::new())),
             runtime_state: Rc::new(RefCell::new(None)),
             runtime_catalog: signal(None),
             runtime_prefs: Rc::new(RefCell::new(runtime_prefs)),
@@ -2512,6 +2554,12 @@ impl SessionService {
                 let service = self.clone();
                 Rc::new(move |row_id: &str, sequence: i64| {
                     service.toggle_row_detail(row_id, sequence)
+                })
+            },
+            on_retry_activity_image: {
+                let service = self.clone();
+                Rc::new(move |row_id: &str, sequence: i64| {
+                    service.retry_activity_image(row_id, sequence)
                 })
             },
             on_load_older: {
@@ -4336,6 +4384,9 @@ impl SessionService {
                             self.row_details
                                 .borrow_mut()
                                 .retain(|_, (cached, _)| *cached != sequence);
+                            self.viewed_image_failed
+                                .borrow_mut()
+                                .retain(|(_, failed_seq)| *failed_seq != sequence);
                             if is_streaming_delta && gapless {
                                 self.schedule_streaming_publish();
                             } else {
@@ -5063,6 +5114,15 @@ impl SessionService {
         self.expanded_rows.borrow_mut().clear();
         self.row_details.borrow_mut().clear();
         self.loading_row_details.borrow_mut().clear();
+        self.viewed_image_overrides.borrow_mut().clear();
+        self.viewed_image_loading.borrow_mut().clear();
+        self.viewed_image_queue.borrow_mut().clear();
+        self.viewed_image_failed.borrow_mut().clear();
+        self.hydrated_user_attachments.borrow_mut().clear();
+        self.hydrated_user_attachments_order.borrow_mut().clear();
+        self.hydrated_user_attachments_loading.borrow_mut().clear();
+        self.hydrated_user_attachments_failed.borrow_mut().clear();
+        let _ = self.image_cache.borrow_mut().clear_all();
         self.timeline.set(Vec::new());
         self.has_older.set(false);
         self.loading_older.set(false);
@@ -5981,6 +6041,7 @@ impl SessionService {
                 label: item.label,
                 mime_type: item.mime_type,
                 uri,
+                thumbnail_uri: None,
             };
             if target_active {
                 self.attachments.update(|list| list.push(attachment));
@@ -9211,13 +9272,19 @@ impl SessionService {
     fn commit_published_timeline(
         &self,
         active: Option<String>,
-        entries: Vec<TimelineEntry>,
+        mut entries: Vec<TimelineEntry>,
         plan: Option<PlanView>,
         goal: Option<GoalView>,
         predicted_input: Option<PredictedInputView>,
         needs_continue: bool,
         editable: i64,
     ) {
+        let viewed_images_to_hydrate = apply_viewed_image_auto_expansion(
+            &mut entries,
+            &self.viewed_image_overrides.borrow(),
+            &self.viewed_image_failed.borrow(),
+            MAX_AUTO_HYDRATE_VIEWED_IMAGE_ROWS,
+        );
         let inline_html_to_prefetch: Vec<(String, u32)> = entries
             .iter()
             .filter_map(|entry| entry.smart_card.as_ref())
@@ -9239,6 +9306,10 @@ impl SessionService {
             self.timeline.set(entries);
         }
         if let Some(session_id) = active.as_deref() {
+            let _ = self
+                .image_cache
+                .borrow_mut()
+                .retain_only_session(Some(session_id));
             for (surface_id, revision) in inline_html_to_prefetch {
                 self.prefetch_inline_ui_surface_html(session_id, surface_id, revision);
             }
@@ -9249,6 +9320,9 @@ impl SessionService {
                     break;
                 }
                 self.prefetch_user_message_attachments(session_id, sequence);
+            }
+            for (row_id, sequence) in viewed_images_to_hydrate {
+                self.enqueue_viewed_image_hydration(session_id, &row_id, sequence);
             }
         }
         // The runtime's rows have arrived, so the placeholder turn steps aside.
@@ -9296,13 +9370,68 @@ impl SessionService {
         turn: &TimelineConversationTurn,
         items: &[vibex_core::TimelineItem],
     ) -> TimelineEntry {
-        let expanded = self.expanded_rows.borrow().contains(&row.id);
         let kind = entry_kind(row.kind);
         let item = row_item(row, items);
         let payload = item.map(|item| &item.payload);
         let shared = (kind == EntryKind::Tool)
             .then(|| Activity::project(row, payload, copy::language().locale()));
         let finished = activity::turn_finished(turn);
+        let running = if shared.is_some() {
+            activity::is_running(row, !finished)
+        } else {
+            row.streaming && !finished
+        };
+        let active_session_id = item
+            .map(|item| item.session_id.as_str().to_owned())
+            .or_else(|| self.active.get_untracked());
+        let cached_images = active_session_id.as_deref().and_then(|session_id| {
+            let key = MobileImageCacheKey::ActivityRow {
+                session_id: session_id.to_owned(),
+                row_id: row.id.clone(),
+                sequence: row.last_sequence,
+            };
+            self.image_cache
+                .borrow()
+                .get(&key)
+                .map(|images| images.to_vec())
+        });
+        let image_read_ref = shared
+            .as_ref()
+            .and_then(|activity| activity_image_read_reference(activity, payload));
+        let has_inline_blocks = payload_has_inline_image_blocks(payload);
+        let is_viewed_image_read = image_read_ref.is_some();
+        let is_image_activity =
+            is_viewed_image_read || cached_images.is_some() || has_inline_blocks;
+        let request_key = (row.id.clone(), row.last_sequence);
+        let expanded = if is_viewed_image_read {
+            self.viewed_image_overrides
+                .borrow()
+                .get(&row.id)
+                .copied()
+                .unwrap_or(false)
+        } else {
+            self.expanded_rows.borrow().contains(&row.id)
+        };
+        let images = if let Some(cached) = cached_images.filter(|list| !list.is_empty()) {
+            ActivityImageState::Ready(materialized_to_activity_previews(&row.id, &cached))
+        } else if is_image_activity {
+            if self.viewed_image_failed.borrow().contains(&request_key) {
+                ActivityImageState::Failed
+            } else if expanded
+                || self.viewed_image_loading.borrow().contains(&request_key)
+                || self
+                    .viewed_image_queue
+                    .borrow()
+                    .iter()
+                    .any(|queued| queued == &request_key)
+            {
+                ActivityImageState::Loading
+            } else {
+                ActivityImageState::None
+            }
+        } else {
+            ActivityImageState::None
+        };
         let detail_cached = self.row_details.borrow();
         let details = detail_cached
             .get(&row.id)
@@ -9311,21 +9440,26 @@ impl SessionService {
             && item.is_some_and(|item| {
                 item.payload_depth == vibex_core::TimelinePayloadDepth::Summary
             });
+        let viewed_image_count = match &images {
+            ActivityImageState::Ready(previews) if !previews.is_empty() => previews.len(),
+            _ => 1,
+        };
+        let title = if is_viewed_image_read {
+            viewed_image_label(viewed_image_count, running)
+        } else {
+            shared.as_ref().map_or_else(
+                || row.title.clone(),
+                |activity| activity.action().to_owned(),
+            )
+        };
         TimelineEntry {
             id: row.id.clone(),
             render_key: None,
             kind,
-            title: shared.as_ref().map_or_else(
-                || row.title.clone(),
-                |activity| activity.action().to_owned(),
-            ),
+            title,
             body: row.body.clone(),
             meta: row_meta(payload),
-            streaming: if shared.is_some() {
-                activity::is_running(row, !finished)
-            } else {
-                row.streaming && !finished
-            },
+            streaming: running,
             turn_id: turn.id.clone(),
             expanded,
             expandable: shared.is_some() || kind == EntryKind::Reasoning,
@@ -9369,7 +9503,11 @@ impl SessionService {
                 })
                 .flatten(),
             activity: shared.map(|shared| ActivityView {
-                glyph: activity_glyph(shared.icon()),
+                glyph: if is_viewed_image_read {
+                    ActivityGlyph::Image
+                } else {
+                    activity_glyph(shared.icon())
+                },
                 target: shared.target().to_owned(),
                 path: shared.path().map(str::to_owned),
                 failed: shared.is_failed(),
@@ -9394,6 +9532,7 @@ impl SessionService {
                             Vec::new()
                         }
                     }),
+                images,
             }),
         }
     }
@@ -9452,6 +9591,38 @@ impl SessionService {
 
     /// Opens or closes one row's full detail, reading it on first open.
     fn toggle_row_detail(&self, row_id: &str, sequence: i64) {
+        let row_state = self.timeline.with_untracked(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.id == row_id)
+                .map(|entry| {
+                    let is_viewed_image = entry.activity.as_ref().is_some_and(|activity| {
+                        activity.glyph == ActivityGlyph::Image
+                            || activity.images != ActivityImageState::None
+                    });
+                    (entry.expanded, is_viewed_image)
+                })
+        });
+        if let Some((was_expanded, true)) = row_state {
+            if was_expanded {
+                self.viewed_image_overrides
+                    .borrow_mut()
+                    .insert(row_id.to_owned(), false);
+                self.expanded_rows.borrow_mut().remove(row_id);
+                self.publish();
+                return;
+            }
+            self.viewed_image_overrides
+                .borrow_mut()
+                .insert(row_id.to_owned(), true);
+            self.expanded_rows.borrow_mut().insert(row_id.to_owned());
+            if let Some(session_id) = self.active.get_untracked() {
+                self.enqueue_viewed_image_hydration(&session_id, row_id, sequence);
+            }
+            self.publish();
+            return;
+        }
+
         let mut expanded = self.expanded_rows.borrow_mut();
         if expanded.remove(row_id) {
             drop(expanded);
@@ -9461,6 +9632,231 @@ impl SessionService {
         expanded.insert(row_id.to_owned());
         drop(expanded);
         self.load_row_detail(row_id, sequence);
+    }
+
+    /// Explicitly retries hydrating an activity row's viewed-image preview
+    /// after a failure.
+    fn retry_activity_image(&self, row_id: &str, sequence: i64) {
+        if sequence <= 0 {
+            return;
+        }
+        let Some(session_id) = self.active.get_untracked() else {
+            return;
+        };
+        let key = (row_id.to_owned(), sequence);
+        self.viewed_image_failed.borrow_mut().remove(&key);
+        self.viewed_image_overrides
+            .borrow_mut()
+            .insert(row_id.to_owned(), true);
+        self.expanded_rows.borrow_mut().insert(row_id.to_owned());
+        self.enqueue_viewed_image_hydration(&session_id, row_id, sequence);
+        self.publish();
+    }
+
+    /// Enqueues bounded hydration (`fetch_timeline_item` + off-thread thumbnail
+    /// downscaling) for a viewed-image activity row. Deduplicates in-flight
+    /// requests, respects `MAX_CONCURRENT_VIEWED_IMAGE_HYDRATIONS`, and skips
+    /// already-cached or previously failed rows.
+    fn enqueue_viewed_image_hydration(&self, session_id: &str, row_id: &str, sequence: i64) {
+        if sequence <= 0 {
+            return;
+        }
+        let cache_key = MobileImageCacheKey::ActivityRow {
+            session_id: session_id.to_owned(),
+            row_id: row_id.to_owned(),
+            sequence,
+        };
+        if self
+            .image_cache
+            .borrow_mut()
+            .get_and_touch(&cache_key)
+            .is_some()
+        {
+            return;
+        }
+        let request_key = (row_id.to_owned(), sequence);
+        if self.viewed_image_failed.borrow().contains(&request_key)
+            || self.viewed_image_loading.borrow().contains(&request_key)
+            || self
+                .viewed_image_queue
+                .borrow()
+                .iter()
+                .any(|queued| queued == &request_key)
+        {
+            return;
+        }
+        if self.viewed_image_loading.borrow().len() >= MAX_CONCURRENT_VIEWED_IMAGE_HYDRATIONS {
+            let mut queue = self.viewed_image_queue.borrow_mut();
+            if queue.len() < MAX_VIEWED_IMAGE_QUEUE_LEN {
+                queue.push_back(request_key);
+            }
+            return;
+        }
+        self.start_viewed_image_hydration(session_id, row_id, sequence);
+    }
+
+    fn drain_viewed_image_queue(&self) {
+        let Some(session_id) = self.active.get_untracked() else {
+            self.viewed_image_queue.borrow_mut().clear();
+            return;
+        };
+        while self.viewed_image_loading.borrow().len() < MAX_CONCURRENT_VIEWED_IMAGE_HYDRATIONS {
+            let next = self.viewed_image_queue.borrow_mut().pop_front();
+            let Some((row_id, sequence)) = next else {
+                break;
+            };
+            let cache_key = MobileImageCacheKey::ActivityRow {
+                session_id: session_id.clone(),
+                row_id: row_id.clone(),
+                sequence,
+            };
+            if self.image_cache.borrow().get(&cache_key).is_some()
+                || self
+                    .viewed_image_failed
+                    .borrow()
+                    .contains(&(row_id.clone(), sequence))
+            {
+                continue;
+            }
+            self.start_viewed_image_hydration(&session_id, &row_id, sequence);
+        }
+    }
+
+    fn start_viewed_image_hydration(&self, session_id: &str, row_id: &str, sequence: i64) {
+        let Ok(parsed_session) = VibexSessionId::parse(session_id.to_owned()) else {
+            return;
+        };
+        let request_key = (row_id.to_owned(), sequence);
+        if !self
+            .viewed_image_loading
+            .borrow_mut()
+            .insert(request_key.clone())
+        {
+            return;
+        }
+        let fallback_label = self.timeline.with_untracked(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.id == row_id)
+                .and_then(|entry| entry.activity.as_ref())
+                .map(|activity| activity.target.clone())
+                .filter(|target| !target.trim().is_empty())
+        });
+        // If the local model item already holds inline image content blocks,
+        // skip the network RPC and only decode/downscale off-thread.
+        let local_sources = {
+            let model = self.model.borrow();
+            model
+                .items
+                .iter()
+                .rev()
+                .find(|item| item.session_id.as_str() == session_id && item.sequence == sequence)
+                .map(|item| {
+                    extract_tool_call_image_sources(&item.payload, fallback_label.as_deref())
+                })
+                .filter(|sources| !sources.is_empty())
+        };
+
+        let service = self.clone();
+        let backend = self.backend.clone();
+        let session_id_owned = session_id.to_owned();
+        let row_id_owned = row_id.to_owned();
+        let generation = self.row_detail_generation.get();
+        let cache_generation = self.image_cache.borrow().generation();
+        let cache_dir = self.image_cache.borrow().cache_dir();
+        let decode_sem = self.image_cache.borrow().decode_semaphore();
+
+        spawn(async move {
+            let (fetched_details, materialized) = if let Some(sources) = local_sources {
+                let images = crate::runtime::handle()
+                    .spawn(materialize_inline_images_off_thread(
+                        cache_dir,
+                        decode_sem,
+                        sources,
+                        MOBILE_TIMELINE_THUMBNAIL_MAX_EDGE_PX,
+                    ))
+                    .await
+                    .unwrap_or_default();
+                (None, images)
+            } else {
+                let fallback_for_task = fallback_label.clone();
+                let outcome = crate::runtime::handle()
+                    .spawn(async move {
+                        let item = backend
+                            .fetch_timeline_item(FetchTimelineItemRequest {
+                                session_id: parsed_session,
+                                sequence,
+                                include_full_detail: true,
+                            })
+                            .await?;
+                        let sources = extract_tool_call_image_sources(
+                            &item.payload,
+                            fallback_for_task.as_deref(),
+                        );
+                        let images = materialize_inline_images_off_thread(
+                            cache_dir,
+                            decode_sem,
+                            sources,
+                            MOBILE_TIMELINE_THUMBNAIL_MAX_EDGE_PX,
+                        )
+                        .await;
+                        Ok::<_, BackendError>((item, images))
+                    })
+                    .await;
+                match outcome {
+                    Ok(Ok((item, images))) => {
+                        let details =
+                            vibex_desktop_model::timeline_rows(std::slice::from_ref(&item))
+                                .into_iter()
+                                .next()
+                                .map(|row| activity_details(&row, Some(&item.payload)));
+                        (details, images)
+                    }
+                    _ => (None, Vec::new()),
+                }
+            };
+
+            if !service.alive.get()
+                || service.row_detail_generation.get() != generation
+                || service.image_cache.borrow().generation() != cache_generation
+                || service.active.get_untracked().as_deref() != Some(session_id_owned.as_str())
+            {
+                service
+                    .image_cache
+                    .borrow()
+                    .discard_unreferenced(&materialized);
+                return;
+            }
+            service
+                .viewed_image_loading
+                .borrow_mut()
+                .remove(&request_key);
+            if let Some(details) = fetched_details {
+                service
+                    .row_details
+                    .borrow_mut()
+                    .insert(row_id_owned.clone(), (sequence, details));
+            }
+            if !materialized.is_empty() {
+                let cache_key = MobileImageCacheKey::ActivityRow {
+                    session_id: session_id_owned.clone(),
+                    row_id: row_id_owned,
+                    sequence,
+                };
+                service
+                    .image_cache
+                    .borrow_mut()
+                    .insert(cache_key, session_id_owned, materialized);
+                service
+                    .viewed_image_failed
+                    .borrow_mut()
+                    .remove(&request_key);
+            } else {
+                service.viewed_image_failed.borrow_mut().insert(request_key);
+            }
+            service.drain_viewed_image_queue();
+            service.publish();
+        });
     }
 
     /// Reads one open row's full detail when the row only holds its summary.
@@ -9481,14 +9877,24 @@ impl SessionService {
         let Some(active) = self.active.get_untracked() else {
             return;
         };
-        let Ok(session_id) = VibexSessionId::parse(active) else {
+        let Ok(session_id) = VibexSessionId::parse(active.clone()) else {
             return;
         };
+        let fallback_label = self.timeline.with_untracked(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.id == row_id)
+                .and_then(|entry| entry.activity.as_ref())
+                .map(|activity| activity.target.clone())
+                .filter(|target| !target.trim().is_empty())
+        });
         let service = self.clone();
         let backend = self.backend.clone();
         let row_id = row_id.to_owned();
         let generation = self.row_detail_generation.get();
         let request_key = (row_id.clone(), sequence);
+        let cache_dir = self.image_cache.borrow().cache_dir();
+        let decode_sem = self.image_cache.borrow().decode_semaphore();
         let started = self
             .loading_row_details
             .borrow_mut()
@@ -9500,16 +9906,29 @@ impl SessionService {
         spawn(async move {
             let result = crate::runtime::handle()
                 .spawn(async move {
-                    backend
+                    let item = backend
                         .fetch_timeline_item(FetchTimelineItemRequest {
                             session_id,
                             sequence,
                             include_full_detail: true,
                         })
-                        .await
+                        .await?;
+                    let sources =
+                        extract_tool_call_image_sources(&item.payload, fallback_label.as_deref());
+                    let images = materialize_inline_images_off_thread(
+                        cache_dir,
+                        decode_sem,
+                        sources,
+                        MOBILE_TIMELINE_THUMBNAIL_MAX_EDGE_PX,
+                    )
+                    .await;
+                    Ok::<_, BackendError>((item, images))
                 })
                 .await;
             if !service.alive.get() || service.row_detail_generation.get() != generation {
+                if let Ok(Ok((_, images))) = &result {
+                    service.image_cache.borrow().discard_unreferenced(images);
+                }
                 return;
             }
             service
@@ -9521,10 +9940,13 @@ impl SessionService {
                     .iter()
                     .any(|entry| entry.id == row_id && entry.last_sequence == sequence)
             }) {
+                if let Ok(Ok((_, images))) = &result {
+                    service.image_cache.borrow().discard_unreferenced(images);
+                }
                 return;
             }
             match result {
-                Ok(Ok(item)) => {
+                Ok(Ok((item, images))) => {
                     let details = vibex_desktop_model::timeline_rows(std::slice::from_ref(&item))
                         .into_iter()
                         .next()
@@ -9533,7 +9955,18 @@ impl SessionService {
                     service
                         .row_details
                         .borrow_mut()
-                        .insert(row_id, (sequence, details));
+                        .insert(row_id.clone(), (sequence, details));
+                    if !images.is_empty() {
+                        let cache_key = MobileImageCacheKey::ActivityRow {
+                            session_id: active.clone(),
+                            row_id,
+                            sequence,
+                        };
+                        service
+                            .image_cache
+                            .borrow_mut()
+                            .insert(cache_key, active, images);
+                    }
                 }
                 Ok(Err(error)) => service.fail(&error),
                 Err(error) => service.fail(&BackendError::failed(
@@ -9783,8 +10216,9 @@ impl SessionService {
     }
 
     /// Hydrates a remote summary `UserMessage` item's inline image attachments
-    /// via `fetch_timeline_item` so thumbnails and full-screen previews render
-    /// real host-side pictures over LAN/Relay.
+    /// via `fetch_timeline_item`, materializing inline `data:image/...` payloads
+    /// off-thread into bounded downscaled `file://` thumbnails + full-res cache
+    /// files so reactive UI state never clones multi-MB base64 strings.
     fn prefetch_user_message_attachments(&self, session_id: &str, sequence: i64) {
         if sequence <= 0 {
             return;
@@ -9814,39 +10248,97 @@ impl SessionService {
         let session_id = session_id.to_owned();
         let service = self.clone();
         let backend = self.backend.clone();
+        let generation = self.row_detail_generation.get();
+        let cache_generation = self.image_cache.borrow().generation();
+        let cache_dir = self.image_cache.borrow().cache_dir();
+        let decode_sem = self.image_cache.borrow().decode_semaphore();
         spawn(async move {
             let outcome = crate::runtime::handle()
                 .spawn(async move {
-                    backend
+                    let item = backend
                         .fetch_timeline_item(FetchTimelineItemRequest {
                             session_id: parsed_session,
                             sequence,
                             include_full_detail: true,
                         })
-                        .await
+                        .await?;
+                    let TimelinePayload::UserMessage(message) = item.payload else {
+                        return Ok::<_, BackendError>(None);
+                    };
+                    let has_resolved = message.attachments.iter().any(|att| {
+                        att.uri.as_deref().map(str::trim).is_some_and(|uri| {
+                            !uri.is_empty() && vibex_core::inline_attachment_index(uri).is_none()
+                        })
+                    });
+                    if !has_resolved {
+                        return Ok(None);
+                    }
+                    let mut hydrated_list = Vec::with_capacity(message.attachments.len());
+                    let mut materialized_files = Vec::new();
+                    for att in &message.attachments {
+                        let raw_uri = att.uri.as_deref().map(str::trim).unwrap_or_default();
+                        if vibex_core::is_data_image_uri(raw_uri) {
+                            let source = RawInlineImageSource {
+                                label: att.display_label().to_owned(),
+                                mime_type: att.mime_type.clone(),
+                                payload: raw_uri.to_owned(),
+                            };
+                            let mut mats = materialize_inline_images_off_thread(
+                                cache_dir.clone(),
+                                Arc::clone(&decode_sem),
+                                vec![source],
+                                MOBILE_USER_THUMBNAIL_MAX_EDGE_PX,
+                            )
+                            .await;
+                            if let Some(mat) = mats.pop() {
+                                hydrated_list.push(HydratedUserAttachment {
+                                    label: att.display_label().to_owned(),
+                                    mime_type: Some(mat.mime_type.clone()),
+                                    uri: Some(mat.full_uri.clone()),
+                                    thumbnail_uri: Some(mat.thumbnail_uri.clone()),
+                                });
+                                materialized_files.push(mat);
+                                continue;
+                            }
+                        }
+                        hydrated_list.push(HydratedUserAttachment {
+                            label: att.display_label().to_owned(),
+                            mime_type: att.mime_type.clone(),
+                            uri: (!raw_uri.is_empty()
+                                && vibex_core::inline_attachment_index(raw_uri).is_none())
+                            .then(|| raw_uri.to_owned()),
+                            thumbnail_uri: None,
+                        });
+                    }
+                    Ok(Some((hydrated_list, materialized_files)))
                 })
                 .await;
+
+            if !service.alive.get()
+                || service.row_detail_generation.get() != generation
+                || service.image_cache.borrow().generation() != cache_generation
+                || service.active.get_untracked().as_deref() != Some(session_id.as_str())
+            {
+                if let Ok(Ok(Some((_, files)))) = &outcome {
+                    service.image_cache.borrow().discard_unreferenced(files);
+                }
+                return;
+            }
             service
                 .hydrated_user_attachments_loading
                 .borrow_mut()
                 .remove(&cache_key);
-            let hydrated = match outcome {
-                Ok(Ok(item)) => match item.payload {
-                    TimelinePayload::UserMessage(message)
-                        if message.attachments.iter().any(|att| {
-                            att.uri.as_deref().map(str::trim).is_some_and(|uri| {
-                                !uri.is_empty()
-                                    && vibex_core::inline_attachment_index(uri).is_none()
-                            })
-                        }) =>
-                    {
-                        Some(message.attachments)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(attachments) = hydrated {
+            if let Ok(Ok(Some((attachments, materialized_files)))) = outcome {
+                if !materialized_files.is_empty() {
+                    service.image_cache.borrow_mut().insert(
+                        MobileImageCacheKey::UserMessage {
+                            session_id: session_id.clone(),
+                            sequence,
+                        },
+                        session_id.clone(),
+                        materialized_files,
+                    );
+                }
                 insert_bounded_hydrated_attachments(
                     &mut service.hydrated_user_attachments.borrow_mut(),
                     &mut service.hydrated_user_attachments_order.borrow_mut(),
@@ -9854,7 +10346,7 @@ impl SessionService {
                     attachments.clone(),
                 );
                 // If the user opened the preview sheet while this item was still
-                // hydrating, swap in the resolved image URI live.
+                // hydrating, swap in the resolved full-resolution file:// URI live.
                 service.attachment_preview.update(|preview| {
                     let Some(open) = preview.as_mut() else {
                         return;
@@ -9866,6 +10358,7 @@ impl SessionService {
                         })
                     {
                         open.uri = uri.to_owned();
+                        open.thumbnail_uri = resolved.thumbnail_uri.clone();
                         if let Some(mime) = resolved
                             .mime_type
                             .as_deref()
@@ -9933,6 +10426,7 @@ impl SessionService {
                         .mime_type
                         .unwrap_or_else(|| vibex_core::UI_SURFACE_QUOTE_MIME_TYPE.to_owned()),
                     uri: attachment.uri.unwrap_or_default(),
+                    thumbnail_uri: None,
                 };
                 self.attachments.update(|items| {
                     items.retain(|existing| existing.id != item.id);
@@ -10771,6 +11265,7 @@ impl SessionService {
                 label,
                 mime_type,
                 uri,
+                thumbnail_uri: None,
             });
         });
     }
@@ -10832,6 +11327,7 @@ impl SessionService {
                     label: file.name,
                     mime_type,
                     uri,
+                    thumbnail_uri: None,
                 });
             });
         }
@@ -10888,6 +11384,7 @@ impl SessionService {
                     label: file.name,
                     mime_type,
                     uri,
+                    thumbnail_uri: None,
                 });
             });
         }
@@ -20297,14 +20794,148 @@ fn row_meta(payload: Option<&TimelinePayload>) -> String {
 /// Maximum number of hydrated `UserMessage` attachment sets retained in memory
 /// across sessions so mobile RAM stays bounded on image-heavy histories.
 const MAX_HYDRATED_USER_ATTACHMENT_ITEMS: usize = 32;
-/// Maximum number of concurrent `fetch_timeline_item` image hydrations in flight.
+/// Maximum number of concurrent `fetch_timeline_item` user-attachment hydrations in flight.
 const MAX_CONCURRENT_ATTACHMENT_HYDRATIONS: usize = 4;
+/// Maximum most-recent visible viewed-image rows auto-expanded and auto-hydrated
+/// on open so a session with dozens of historical image reads never floods
+/// mobile network or RAM. Older rows stay collapsed and hydrate lazily on tap.
+const MAX_AUTO_HYDRATE_VIEWED_IMAGE_ROWS: usize = 3;
+/// Maximum concurrent `fetch_timeline_item` viewed-image hydrations in flight.
+const MAX_CONCURRENT_VIEWED_IMAGE_HYDRATIONS: usize = 2;
+/// Defensive upper bound on pending viewed-image hydration queue length.
+const MAX_VIEWED_IMAGE_QUEUE_LEN: usize = 64;
+
+fn activity_image_read_reference(
+    shared: &Activity,
+    payload: Option<&TimelinePayload>,
+) -> Option<String> {
+    if shared.is_failed() || shared.icon() != ActivityKind::FileRead {
+        return None;
+    }
+    if let Some(path) = shared.path()
+        && vibex_core::local_image_read_reference_mime(path).is_some()
+    {
+        return Some(path.trim().to_owned());
+    }
+    if let Some(payload) = payload
+        && let Some(raw_ref) = vibex_core::timeline_payload_image_read_reference(payload)
+    {
+        return Some(raw_ref);
+    }
+    let stripped = vibex_core::strip_image_read_target_prefix(shared.target());
+    if vibex_core::local_image_read_reference_mime(stripped).is_some() {
+        return Some(stripped.to_owned());
+    }
+    None
+}
+
+fn payload_has_inline_image_blocks(payload: Option<&TimelinePayload>) -> bool {
+    payload
+        .and_then(TimelinePayload::raw_extension)
+        .is_some_and(|extension| {
+            extension
+                .content_blocks
+                .iter()
+                .any(vibex_core::AgentEventContentBlock::has_inline_image_payload)
+        })
+}
+
+fn materialized_to_activity_previews(
+    row_id: &str,
+    materialized: &[MaterializedImage],
+) -> Vec<ActivityImagePreview> {
+    materialized
+        .iter()
+        .enumerate()
+        .map(|(index, image)| ActivityImagePreview {
+            id: format!("{row_id}:img:{index}"),
+            label: image.label.clone(),
+            mime_type: image.mime_type.clone(),
+            thumbnail_uri: image.thumbnail_uri.clone(),
+            full_uri: image.full_uri.clone(),
+            width: image.width,
+            height: image.height,
+        })
+        .collect()
+}
+
+/// Auto-expands up to `max_auto` most-recent **visible** viewed-image rows that
+/// do not have an explicit user override, and returns `(row_id, sequence)` pairs
+/// for visible expanded viewed-image rows that still need hydration.
+///
+/// Rows inside collapsed `ProcessHeader` / `ActivityGroup` containers are never
+/// auto-expanded or auto-hydrated, preventing network/RAM floods on sessions
+/// with long image-read histories.
+fn apply_viewed_image_auto_expansion(
+    entries: &mut [TimelineEntry],
+    overrides: &BTreeMap<String, bool>,
+    failed: &BTreeSet<(String, i64)>,
+    max_auto: usize,
+) -> Vec<(String, i64)> {
+    let mut open_containers: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
+    let mut visible_flags = vec![false; entries.len()];
+    for (index, entry) in entries.iter().enumerate() {
+        let shown = entry
+            .parent_id
+            .as_deref()
+            .is_none_or(|id| open_containers.get(id).copied().unwrap_or(false));
+        if matches!(
+            entry.kind,
+            EntryKind::ProcessHeader | EntryKind::ActivityGroup
+        ) {
+            open_containers.insert(entry.id.clone(), shown && entry.expanded);
+        }
+        visible_flags[index] = shown;
+    }
+
+    let mut auto_budget = max_auto;
+    let mut to_hydrate = Vec::new();
+    for index in (0..entries.len()).rev() {
+        if !visible_flags[index] {
+            continue;
+        }
+        let entry = &mut entries[index];
+        if entry.kind != EntryKind::Tool || entry.last_sequence <= 0 {
+            continue;
+        }
+        let Some(activity) = entry.activity.as_mut() else {
+            continue;
+        };
+        let is_viewed_image = activity.glyph == ActivityGlyph::Image;
+        if !is_viewed_image {
+            continue;
+        }
+        let explicit = overrides.get(&entry.id).copied();
+        if explicit.is_none() && !entry.expanded && auto_budget > 0 {
+            entry.expanded = true;
+            auto_budget -= 1;
+        }
+        if !entry.expanded {
+            continue;
+        }
+        let key = (entry.id.clone(), entry.last_sequence);
+        match &activity.images {
+            ActivityImageState::Ready(_) => {}
+            ActivityImageState::Failed => {}
+            ActivityImageState::None | ActivityImageState::Loading => {
+                if failed.contains(&key) {
+                    activity.images = ActivityImageState::Failed;
+                } else {
+                    activity.images = ActivityImageState::Loading;
+                    to_hydrate.push(key);
+                }
+            }
+        }
+    }
+    to_hydrate
+}
 
 fn insert_bounded_hydrated_attachments(
-    cache: &mut BTreeMap<(String, i64), Vec<MessageAttachment>>,
+    cache: &mut HydratedUserAttachmentsCache,
     order: &mut std::collections::VecDeque<(String, i64)>,
     key: (String, i64),
-    attachments: Vec<MessageAttachment>,
+    attachments: Vec<HydratedUserAttachment>,
 ) {
     if !cache.contains_key(&key) {
         order.push_back(key.clone());
@@ -20322,13 +20953,14 @@ fn insert_bounded_hydrated_attachments(
 ///
 /// Remote timeline summaries replace `data:image/...` and host-local image paths
 /// with `vibex-inline-attachment://{index}` markers. When hydrated bytes have
-/// arrived, they are substituted in place; when hydration has failed for this
-/// sequence, the unresolved marker is cleared so the UI falls back cleanly from
-/// the loading skeleton tile to the attachment chip.
+/// been materialized off-thread, compact `file://` URIs are substituted in
+/// place; when hydration has failed for this sequence, the unresolved marker is
+/// cleared so the UI falls back cleanly from the loading skeleton tile to the
+/// attachment chip.
 fn resolve_user_attachments(
     id_prefix: &str,
     attachments: &[MessageAttachment],
-    hydrated: Option<&[MessageAttachment]>,
+    hydrated: Option<&[HydratedUserAttachment]>,
     hydration_failed: bool,
 ) -> Vec<AttachmentItem> {
     attachments
@@ -20337,7 +20969,7 @@ fn resolve_user_attachments(
         .map(|(index, attachment)| {
             let raw_uri = attachment.uri.as_deref().unwrap_or_default().trim();
             let raw_mime = attachment.mime_type.as_deref().unwrap_or_default().trim();
-            let (uri, mime_type) =
+            let (uri, thumbnail_uri, mime_type) =
                 if let Some(target_idx) = vibex_core::inline_attachment_index(raw_uri) {
                     if let Some(resolved) = hydrated
                         .and_then(|list| list.get(target_idx).or_else(|| list.get(index)))
@@ -20354,20 +20986,25 @@ fn resolve_user_attachments(
                             .map(str::trim)
                             .filter(|m| !m.is_empty())
                             .unwrap_or(raw_mime);
-                        (resolved_uri.to_owned(), resolved_mime.to_owned())
+                        (
+                            resolved_uri.to_owned(),
+                            resolved.thumbnail_uri.clone(),
+                            resolved_mime.to_owned(),
+                        )
                     } else if hydration_failed {
-                        (String::new(), raw_mime.to_owned())
+                        (String::new(), None, raw_mime.to_owned())
                     } else {
-                        (raw_uri.to_owned(), raw_mime.to_owned())
+                        (raw_uri.to_owned(), None, raw_mime.to_owned())
                     }
                 } else {
-                    (raw_uri.to_owned(), raw_mime.to_owned())
+                    (raw_uri.to_owned(), None, raw_mime.to_owned())
                 };
             AttachmentItem {
                 id: format!("{id_prefix}:{index}"),
                 label: attachment.display_label().to_owned(),
                 mime_type,
                 uri,
+                thumbnail_uri,
             }
         })
         .collect()
@@ -20379,7 +21016,7 @@ fn resolve_user_attachments(
 fn seed_hydrated_attachments_from_pending(
     pending: &PendingTurn,
     items: &[vibex_core::TimelineItem],
-    cache: &mut BTreeMap<(String, i64), Vec<MessageAttachment>>,
+    cache: &mut HydratedUserAttachmentsCache,
     order: &mut std::collections::VecDeque<(String, i64)>,
     failed: &mut BTreeSet<(String, i64)>,
 ) {
@@ -20387,7 +21024,7 @@ fn seed_hydrated_attachments_from_pending(
         || !pending
             .attachments
             .iter()
-            .any(|att| att.uri.trim().to_ascii_lowercase().starts_with("data:"))
+            .any(|att| vibex_core::is_data_uri(&att.uri))
     {
         return;
     }
@@ -20421,11 +21058,11 @@ fn seed_hydrated_attachments_from_pending(
     let seeded = pending
         .attachments
         .iter()
-        .map(|att| MessageAttachment {
+        .map(|att| HydratedUserAttachment {
             label: att.label.clone(),
             mime_type: (!att.mime_type.trim().is_empty()).then(|| att.mime_type.clone()),
             uri: (!att.uri.trim().is_empty()).then(|| att.uri.clone()),
-            inline_text_offset: None,
+            thumbnail_uri: att.thumbnail_uri.clone(),
         })
         .collect();
     failed.remove(&key);
@@ -20436,7 +21073,7 @@ fn seed_hydrated_attachments_from_pending(
 fn row_attachments(
     row: &TimelineRow,
     payload: Option<&TimelinePayload>,
-    hydrated: Option<&[MessageAttachment]>,
+    hydrated: Option<&[HydratedUserAttachment]>,
     hydration_failed: bool,
 ) -> Vec<AttachmentItem> {
     let Some(TimelinePayload::UserMessage(message)) = payload else {
@@ -20711,7 +21348,7 @@ fn project_bot_timeline_entries(
     pending_has_authoritative: bool,
     effective_state: Option<AgentSessionState>,
     ui_surface_html_cache: &BTreeMap<String, String>,
-    hydrated_user_attachments: &BTreeMap<(String, i64), Vec<MessageAttachment>>,
+    hydrated_user_attachments: &HydratedUserAttachmentsCache,
     hydrated_user_attachments_failed: &BTreeSet<(String, i64)>,
 ) -> Vec<TimelineEntry> {
     let resolved_surfaces = vibex_ui::resolve_session_ui_surfaces(items);
@@ -21992,6 +22629,7 @@ mod tests {
             label: "photo.jpg".to_owned(),
             mime_type: "image/jpeg".to_owned(),
             uri: "data:image/jpeg;base64,".to_owned(),
+            thumbnail_uri: None,
         };
         assert!(
             swap_attachment_draft(&mut drafts, Some("one"), "two", vec![first.clone()]).is_empty()
@@ -22007,7 +22645,7 @@ mod tests {
 
     #[test]
     fn runtime_source_label_names_providers_routes_and_accounts() {
-        let _guard = COPY_PREFERENCE_LOCK
+        let _guard = crate::session::tests::COPY_PREFERENCE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let previous = super::copy::preference();
@@ -27628,6 +28266,11 @@ mod background_send_reconciliation_tests {
         catalog_committed: Option<vibex_backend::SessionCatalogSnapshot>,
         catalog_seeded: Option<vibex_backend::SessionCatalogSnapshot>,
         fetch_calls: usize,
+        fetch_item_results: std::collections::BTreeMap<i64, Vec<BackendResult<TimelineItem>>>,
+        fetch_item_calls: Vec<i64>,
+        fetch_item_in_flight: usize,
+        fetch_item_max_in_flight: usize,
+        fetch_item_delay_ms: u64,
     }
 
     #[derive(Clone)]
@@ -27760,6 +28403,40 @@ mod background_send_reconciliation_tests {
                 } else {
                     Ok(empty_timeline_page(request.session_id))
                 }
+            })
+        }
+
+        fn fetch_timeline_item(
+            &self,
+            request: vibex_core::FetchTimelineItemRequest,
+        ) -> BackendFuture<'_, TimelineItem> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let (delay_ms, result) = {
+                    let mut guard = state.lock().unwrap();
+                    guard.fetch_item_calls.push(request.sequence);
+                    guard.fetch_item_in_flight += 1;
+                    if guard.fetch_item_in_flight > guard.fetch_item_max_in_flight {
+                        guard.fetch_item_max_in_flight = guard.fetch_item_in_flight;
+                    }
+                    let delay_ms = guard.fetch_item_delay_ms;
+                    let result = guard
+                        .fetch_item_results
+                        .get_mut(&request.sequence)
+                        .and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)))
+                        .unwrap_or_else(|| {
+                            Err(BackendError::failed("item_not_found", "no scripted item"))
+                        });
+                    (delay_ms, result)
+                };
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                {
+                    let mut guard = state.lock().unwrap();
+                    guard.fetch_item_in_flight = guard.fetch_item_in_flight.saturating_sub(1);
+                }
+                result
             })
         }
 
@@ -31590,15 +32267,19 @@ mod background_send_reconciliation_tests {
         assert_eq!(pending_resolved[0].uri, "vibex-inline-attachment://0");
         assert_eq!(pending_resolved[1].uri, "file:///repo/notes.txt");
 
-        // 2. Once hydrated bytes arrive, substitute the real data:image URI.
-        let hydrated = vec![MessageAttachment {
+        // 2. Once hydrated bytes are materialized, substitute compact file:// URIs.
+        let hydrated = vec![super::HydratedUserAttachment {
             label: "粘贴的图片.png".to_owned(),
             mime_type: Some("image/png".to_owned()),
-            uri: Some(SAMPLE_PNG.to_owned()),
-            inline_text_offset: Some(0),
+            uri: Some("file:///cache/full-abc.png".to_owned()),
+            thumbnail_uri: Some("file:///cache/thumb-abc.jpg".to_owned()),
         }];
         let ready = resolve_user_attachments("row-1", &summary_attachments, Some(&hydrated), false);
-        assert_eq!(ready[0].uri, SAMPLE_PNG);
+        assert_eq!(ready[0].uri, "file:///cache/full-abc.png");
+        assert_eq!(
+            ready[0].thumbnail_uri.as_deref(),
+            Some("file:///cache/thumb-abc.jpg")
+        );
         assert_eq!(ready[0].mime_type, "image/png");
 
         // 3. When hydration fails, clear the marker so no infinite skeleton remains.
@@ -31636,6 +32317,7 @@ mod background_send_reconciliation_tests {
                 label: "粘贴的图片.png".to_owned(),
                 mime_type: "image/png".to_owned(),
                 uri: SAMPLE_PNG.to_owned(),
+                thumbnail_uri: None,
             }],
             title: "搓一个形象".to_owned(),
             agent_id: String::new(),
@@ -31678,6 +32360,456 @@ mod background_send_reconciliation_tests {
         assert!(cache.len() <= super::MAX_HYDRATED_USER_ATTACHMENT_ITEMS);
         assert!(!cache.contains_key(&("sess-evict".to_owned(), 100)));
         assert!(cache.contains_key(&("sess-evict".to_owned(), 144)));
+    }
+
+    #[test]
+    fn viewed_image_auto_expansion_bounds_budget_and_skips_collapsed_turns() {
+        use super::{
+            ActivityGlyph, ActivityImageState, ActivityView, BTreeMap, BTreeSet, EntryKind,
+            TimelineEntry, apply_viewed_image_auto_expansion,
+        };
+
+        let make_header = |id: &str, expanded: bool| TimelineEntry {
+            id: id.to_owned(),
+            kind: EntryKind::ProcessHeader,
+            expanded,
+            expandable: true,
+            ..TimelineEntry::default()
+        };
+        let make_img_row = |id: &str, seq: i64, parent: &str| TimelineEntry {
+            id: id.to_owned(),
+            kind: EntryKind::Tool,
+            title: "已查看 1 张图像".to_owned(),
+            parent_id: Some(parent.to_owned()),
+            last_sequence: seq,
+            expandable: true,
+            expanded: false,
+            activity: Some(ActivityView {
+                glyph: ActivityGlyph::Image,
+                target: format!("shot-{seq}.png"),
+                path: Some(format!("shots/shot-{seq}.png")),
+                failed: false,
+                error: None,
+                duration: None,
+                added_lines: None,
+                removed_lines: None,
+                details_pending: true,
+                details_loading: false,
+                details: Vec::new(),
+                images: ActivityImageState::None,
+            }),
+            ..TimelineEntry::default()
+        };
+
+        // 1. Collapsed turn with historical image reads fires ZERO auto-hydrations.
+        // 2. Open turn with 5 image reads only auto-expands & hydrates the 3 newest.
+        let mut entries = vec![
+            make_header("turn-old", false),
+            make_img_row("row-old-1", 1, "turn-old"),
+            make_img_row("row-old-2", 2, "turn-old"),
+            make_header("turn-live", true),
+            make_img_row("row-1", 10, "turn-live"),
+            make_img_row("row-2", 11, "turn-live"),
+            make_img_row("row-3", 12, "turn-live"),
+            make_img_row("row-4", 13, "turn-live"),
+            make_img_row("row-5", 14, "turn-live"),
+        ];
+        let mut overrides = BTreeMap::new();
+        let mut failed = BTreeSet::new();
+        failed.insert(("row-4".to_owned(), 13));
+        // User explicitly collapsed row-5: must stay collapsed and not hydrate.
+        overrides.insert("row-5".to_owned(), false);
+
+        let to_hydrate = apply_viewed_image_auto_expansion(&mut entries, &overrides, &failed, 3);
+
+        // Old collapsed turn rows stay untouched.
+        assert!(!entries[1].expanded);
+        assert!(!entries[2].expanded);
+        // row-5 was explicitly collapsed.
+        assert!(!entries[8].expanded);
+        // Auto budget (3) expands row-4 (failed), row-3, row-2; row-1 stays collapsed.
+        assert!(!entries[4].expanded, "row-1 exceeds auto budget");
+        assert!(entries[5].expanded, "row-2 auto-expanded");
+        assert!(entries[6].expanded, "row-3 auto-expanded");
+        assert!(entries[7].expanded, "row-4 auto-expanded");
+        assert_eq!(
+            entries[7].activity.as_ref().unwrap().images,
+            ActivityImageState::Failed,
+            "failed row must not re-enter hydration loop"
+        );
+        // Only non-failed visible expanded rows (row-3, row-2) enqueue RPCs.
+        assert_eq!(
+            to_hydrate,
+            vec![("row-3".to_owned(), 12), ("row-2".to_owned(), 11)]
+        );
+    }
+
+    #[test]
+    fn activity_image_read_detection_and_localized_projection_avoid_data_uri_bloat() {
+        use super::{
+            Activity, ActivityGlyph, ActivityImageState, BTreeMap, MaterializedImage,
+            activity_image_read_reference, materialized_to_activity_previews, viewed_image_label,
+        };
+        use std::path::PathBuf;
+        use vibex_core::{
+            AgentEventLocation, AgentEventRawExtension, TimelineItem, TimelineItemId,
+            TimelinePayload, TimelineRedactionState, TimelineSource, ToolCallPayload,
+            ToolCallStatus, VibexSessionId,
+        };
+
+        let _guard = crate::session::tests::COPY_PREFERENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous_pref = super::copy::preference();
+        super::copy::set_preference(super::copy::LanguagePreference::SimplifiedChinese);
+
+        let payload = TimelinePayload::ToolCall(ToolCallPayload {
+            tool_call_id: "read-img".into(),
+            tool_name: "read".into(),
+            status: ToolCallStatus::Completed,
+            summary: "Read shots/screen.png".into(),
+            input_summary: Some(r#"{"file_path":"shots/screen.png"}"#.into()),
+            output_summary: None,
+            raw_extension: Some(AgentEventRawExtension::new(
+                Vec::new(),
+                Some(r#"{"file_path":"shots/screen.png"}"#.into()),
+                None,
+                vec![AgentEventLocation::new("shots/screen.png", None, None).0],
+                BTreeMap::new(),
+                false,
+            )),
+        });
+        let item = TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: VibexSessionId::new(),
+            sequence: 5,
+            timestamp_ms: 5_000,
+            source: TimelineSource::Agent,
+            kind: payload.kind(),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+            payload: payload.clone(),
+        };
+        let row = vibex_desktop_model::timeline_rows(&[item]).remove(0);
+        let shared = Activity::project(&row, Some(&payload), super::copy::language().locale());
+        assert_eq!(
+            activity_image_read_reference(&shared, Some(&payload)).as_deref(),
+            Some("shots/screen.png")
+        );
+        assert_eq!(viewed_image_label(1, false), "已查看 1 张图像");
+        assert_eq!(viewed_image_label(1, true), "正在查看 1 张图像");
+
+        // Materialized preview view model carries compact file:// URIs, never data: blobs.
+        let mat = MaterializedImage {
+            label: "screen.png".into(),
+            mime_type: "image/png".into(),
+            digest: "0123456789abcdef0123456789abcdef".into(),
+            thumbnail_uri: "file:///cache/thumb-512-0123456789abcdef0123456789abcdef.jpg".into(),
+            full_uri: "file:///cache/full-0123456789abcdef0123456789abcdef.png".into(),
+            thumbnail_path: PathBuf::from("/cache/thumb.jpg"),
+            full_path: PathBuf::from("/cache/full.png"),
+            width: 2048,
+            height: 1536,
+            thumbnail_width: 512,
+            thumbnail_height: 384,
+            full_bytes: 500_000,
+            thumbnail_bytes: 24_000,
+        };
+        let previews = materialized_to_activity_previews(&row.id, &[mat]);
+        assert_eq!(previews.len(), 1);
+        assert!(previews[0].thumbnail_uri.starts_with("file://"));
+        assert!(previews[0].full_uri.starts_with("file://"));
+        assert!(!vibex_core::is_data_uri(&previews[0].thumbnail_uri));
+        assert!(!vibex_core::is_data_uri(&previews[0].full_uri));
+        assert_eq!((previews[0].width, previews[0].height), (2048, 1536));
+        assert_ne!(
+            ActivityImageState::Ready(previews),
+            ActivityImageState::None
+        );
+        assert_eq!(ActivityGlyph::Image, ActivityGlyph::Image);
+
+        super::copy::set_preference(previous_pref);
+    }
+
+    #[component]
+    fn ViewedImageHydrationLifecycleView() -> impl IntoElement {
+        use base64::Engine as _;
+        use vibex_core::{
+            AgentEventContentBlock, AgentEventLocation, AgentEventRawExtension, ToolCallPayload,
+            ToolCallStatus,
+        };
+
+        let cache_dir = tempfile::tempdir().expect("cache tempdir");
+        let cache_dir_path = cache_dir.path().to_path_buf();
+        let session_id = VibexSessionId::new();
+
+        // Build a real 2048x1536 JPEG so off-thread downscaling shrinks it to 512x384.
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2048,
+            1536,
+            image::Rgb([180, 70, 30]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg_bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .expect("encode 2048x1536 jpeg");
+        let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+
+        let make_read_summary = |seq: i64, name: &str| TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: seq,
+            timestamp_ms: seq * 1_000,
+            source: TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::ToolCall,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+            payload: TimelinePayload::ToolCall(ToolCallPayload {
+                tool_call_id: format!("read-{seq}"),
+                tool_name: "read".into(),
+                status: ToolCallStatus::Completed,
+                summary: format!("Read shots/{name}"),
+                input_summary: Some(format!(r#"{{"file_path":"shots/{name}"}}"#)),
+                output_summary: None,
+                raw_extension: Some(AgentEventRawExtension::new(
+                    Vec::new(),
+                    Some(format!(r#"{{"file_path":"shots/{name}"}}"#)),
+                    None,
+                    vec![AgentEventLocation::new(format!("shots/{name}"), None, None).0],
+                    std::collections::BTreeMap::new(),
+                    false,
+                )),
+            }),
+        };
+
+        let make_read_detail = |seq: i64, name: &str| TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: seq,
+            timestamp_ms: seq * 1_000,
+            source: TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::ToolCall,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::ToolCall(ToolCallPayload {
+                tool_call_id: format!("read-{seq}"),
+                tool_name: "read".into(),
+                status: ToolCallStatus::Completed,
+                summary: format!("Read shots/{name}"),
+                input_summary: Some(format!(r#"{{"file_path":"shots/{name}"}}"#)),
+                output_summary: None,
+                raw_extension: Some(AgentEventRawExtension::new(
+                    vec![
+                        AgentEventContentBlock::image_base64(name, "image/jpeg", jpeg_b64.clone())
+                            .0,
+                    ],
+                    Some(format!(r#"{{"file_path":"shots/{name}"}}"#)),
+                    None,
+                    vec![AgentEventLocation::new(format!("shots/{name}"), None, None).0],
+                    std::collections::BTreeMap::new(),
+                    false,
+                )),
+            }),
+        };
+
+        let mut fetch_item_results = std::collections::BTreeMap::new();
+        fetch_item_results.insert(2, vec![Ok(make_read_detail(2, "a.jpg"))]);
+        fetch_item_results.insert(3, vec![Ok(make_read_detail(3, "b.jpg"))]);
+        // Seq 4 fails once, then succeeds on explicit tap-to-retry!
+        fetch_item_results.insert(
+            4,
+            vec![
+                Err(BackendError::failed("host_io", "temporary error")),
+                Ok(make_read_detail(4, "c.jpg")),
+            ],
+        );
+
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            fetch_item_results,
+            fetch_item_delay_ms: 25,
+            ..Default::default()
+        });
+        let state_ref = backend.state.clone();
+
+        let mut service = SessionService::build_unstarted(
+            &test_bundle(),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        )
+        .unwrap();
+        service.backend = Arc::new(backend);
+        *service.image_cache.borrow_mut() =
+            super::MobileImageCache::with_limits(cache_dir_path.clone(), 8, 32 * 1024 * 1024);
+        service.active.set(Some(session_id.as_str().to_owned()));
+        service
+            .session_states
+            .borrow_mut()
+            .insert(session_id.as_str().to_owned(), AgentSessionState::Running);
+        {
+            let mut model = service.model.borrow_mut();
+            model.replace_authoritative(
+                session_id.clone(),
+                vec![
+                    make_user_timeline_item(&session_id, 1, "check images"),
+                    make_read_summary(2, "a.jpg"),
+                    make_read_summary(3, "b.jpg"),
+                    make_read_summary(4, "c.jpg"),
+                ],
+            );
+        }
+
+        let status = signal("running".to_owned());
+        let flow = service.clone();
+        spawn(async move {
+            let _keep_dir = cache_dir;
+            flow.publish();
+
+            // Wait for the 3 visible auto-expanded image reads to finish hydrating.
+            for _ in 0..80 {
+                timer(Duration::from_millis(25)).await;
+                let settled = flow.timeline.with_untracked(|entries| {
+                    let imgs: Vec<_> = entries
+                        .iter()
+                        .filter_map(|e| e.activity.as_ref())
+                        .filter(|a| a.glyph == super::ActivityGlyph::Image)
+                        .collect();
+                    imgs.len() == 3
+                        && imgs
+                            .iter()
+                            .all(|a| !matches!(a.images, super::ActivityImageState::Loading))
+                });
+                if settled {
+                    break;
+                }
+            }
+
+            // Concurrency cap must never exceed MAX_CONCURRENT_VIEWED_IMAGE_HYDRATIONS (2).
+            let max_in_flight = state_ref.lock().unwrap().fetch_item_max_in_flight;
+            assert!(
+                (1..=super::MAX_CONCURRENT_VIEWED_IMAGE_HYDRATIONS).contains(&max_in_flight),
+                "max in-flight RPCs ({max_in_flight}) must stay within cap {}",
+                super::MAX_CONCURRENT_VIEWED_IMAGE_HYDRATIONS
+            );
+
+            // Inspect hydrated rows: seq 2 & 3 ready with file:// thumbnails (512x384) & full (2048x1536),
+            // zero data: URIs in UI state; seq 4 failed and did not loop retries.
+            let mut failed_row_id = None;
+            let mut ready_disk_paths = Vec::new();
+            flow.timeline.with_untracked(|entries| {
+                for entry in entries {
+                    let Some(activity) = entry.activity.as_ref() else {
+                        continue;
+                    };
+                    if activity.glyph != super::ActivityGlyph::Image {
+                        continue;
+                    }
+                    match (entry.last_sequence, &activity.images) {
+                        (2 | 3, super::ActivityImageState::Ready(previews)) => {
+                            assert_eq!(previews.len(), 1);
+                            let preview = &previews[0];
+                            assert!(preview.thumbnail_uri.starts_with("file://"));
+                            assert!(preview.full_uri.starts_with("file://"));
+                            assert!(!vibex_core::is_data_uri(&preview.thumbnail_uri));
+                            assert!(!vibex_core::is_data_uri(&preview.full_uri));
+                            assert_eq!((preview.width, preview.height), (2048, 1536));
+                            let thumb_path = url::Url::parse(&preview.thumbnail_uri)
+                                .unwrap()
+                                .to_file_path()
+                                .unwrap();
+                            let full_path = url::Url::parse(&preview.full_uri)
+                                .unwrap()
+                                .to_file_path()
+                                .unwrap();
+                            assert_eq!(image::image_dimensions(&thumb_path).unwrap(), (512, 384));
+                            assert_eq!(image::image_dimensions(&full_path).unwrap(), (2048, 1536));
+                            ready_disk_paths.push(thumb_path);
+                            ready_disk_paths.push(full_path);
+                        }
+                        (4, super::ActivityImageState::Failed) => {
+                            failed_row_id = Some(entry.id.clone());
+                        }
+                        other => panic!("unexpected viewed-image state: {other:?}"),
+                    }
+                }
+            });
+
+            // Re-publishing must NOT retry failed seq 4 automatically.
+            let calls_before = state_ref.lock().unwrap().fetch_item_calls.len();
+            flow.publish();
+            timer(Duration::from_millis(40)).await;
+            assert_eq!(
+                state_ref.lock().unwrap().fetch_item_calls.len(),
+                calls_before
+            );
+
+            // Explicit tap-to-retry recovers seq 4!
+            let failed_id = failed_row_id.expect("seq 4 row id");
+            flow.retry_activity_image(&failed_id, 4);
+            for _ in 0..80 {
+                timer(Duration::from_millis(25)).await;
+                let recovered = flow.timeline.with_untracked(|entries| {
+                    entries.iter().any(|e| {
+                        e.last_sequence == 4
+                            && matches!(
+                                e.activity.as_ref().map(|a| &a.images),
+                                Some(super::ActivityImageState::Ready(_))
+                            )
+                    })
+                });
+                if recovered {
+                    break;
+                }
+            }
+            assert!(flow.timeline.with_untracked(|entries| {
+                entries.iter().any(|e| {
+                    e.last_sequence == 4
+                        && matches!(
+                            e.activity.as_ref().map(|a| &a.images),
+                            Some(super::ActivityImageState::Ready(_))
+                        )
+                })
+            }));
+
+            // Session switch cleanup clears in-memory LRU handles AND unlinks cached disk files.
+            flow.clear_active_session_chrome();
+            assert_eq!(flow.image_cache.borrow().len(), 0);
+            assert_eq!(flow.image_cache.borrow().total_disk_bytes(), 0);
+            for path in &ready_disk_paths {
+                assert!(
+                    !path.exists(),
+                    "session switch must remove cached image file {}",
+                    path.display()
+                );
+            }
+
+            status.set("passed".to_owned());
+        });
+
+        view().child(text(move || status.get()))
+    }
+
+    #[test]
+    fn viewed_image_hydration_caps_concurrency_downscales_and_cleans_up_on_session_switch() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            ViewedImageHydrationLifecycleView,
+        >()))
+        .unwrap();
+        app.wait_for("passed").unwrap();
     }
 
     #[test]

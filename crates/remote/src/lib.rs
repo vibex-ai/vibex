@@ -8747,7 +8747,17 @@ async fn dispatch_agent_request_part_2(
                 correlation_id,
             )?;
             let mut item = manager.fetch_timeline_item(request.request).await?;
-            inline_remote_timeline_item_image_attachments(&mut item).await;
+            let workspace_root = if needs_remote_tool_image_workspace_root(&item) {
+                manager
+                    .get_session(&item.session_id)
+                    .await
+                    .ok()
+                    .map(|session| session.workspace_root)
+            } else {
+                None
+            };
+            inline_remote_timeline_item_image_attachments(&mut item, workspace_root.as_deref())
+                .await;
             serde_json::to_value(RemoteAgentTimelineItemFetchResponse { item })
                 .map_err(remote_payload_encode_error)
         }
@@ -12815,12 +12825,58 @@ async fn read_bounded_remote_image_file(
     read_bounded_async_bytes(file, remaining_budget, initial_capacity).await
 }
 
+async fn open_non_symlink_regular_image_file(path: &Path) -> Option<tokio::fs::File> {
+    let lstat = tokio::fs::symlink_metadata(path).await.ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return None;
+    }
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let fstat = file.metadata().await.ok()?;
+    if !fstat.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return None;
+        }
+    }
+    Some(file)
+}
+
+fn needs_remote_tool_image_workspace_root(item: &vibex_core::TimelineItem) -> bool {
+    match &item.payload {
+        vibex_core::TimelinePayload::ToolCall(_)
+        | vibex_core::TimelinePayload::FileOperation(_) => {
+            let has_local_uri_block = item.payload.raw_extension().is_some_and(|extension| {
+                extension.content_blocks.iter().any(|block| {
+                    block.is_image_block()
+                        && !block.has_inline_image_payload()
+                        && block
+                            .uri
+                            .as_deref()
+                            .is_some_and(|uri| !uri.trim().is_empty())
+                })
+            });
+            has_local_uri_block
+                || vibex_core::timeline_payload_image_read_reference(&item.payload).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// Replaces host-local image attachment paths on a `UserMessage` detail item
-/// with `data:<mime>;base64,...` URIs so remote clients (SSH, LAN, Relay,
-/// mobile) can display pictures from sessions created locally on the host.
-async fn inline_remote_timeline_item_image_attachments(item: &mut vibex_core::TimelineItem) {
+/// and populates image `content_blocks` on `ToolCall` / `FileOperation` image
+/// reads so remote clients (SSH, LAN, Relay, mobile) can render pictures from
+/// sessions created locally on the host.
+async fn inline_remote_timeline_item_image_attachments(
+    item: &mut vibex_core::TimelineItem,
+    workspace_root: Option<&str>,
+) {
     inline_remote_timeline_item_image_attachments_with_budget(
         item,
+        workspace_root,
         MAX_REMOTE_INLINE_ITEM_IMAGE_BYTES,
     )
     .await;
@@ -12828,46 +12884,195 @@ async fn inline_remote_timeline_item_image_attachments(item: &mut vibex_core::Ti
 
 async fn inline_remote_timeline_item_image_attachments_with_budget(
     item: &mut vibex_core::TimelineItem,
+    workspace_root: Option<&str>,
     max_inline_bytes: u64,
 ) {
     use base64::Engine as _;
 
-    let vibex_core::TimelinePayload::UserMessage(message) = &mut item.payload else {
-        return;
-    };
-    let existing_inline_raw_bytes: u64 = message
-        .attachments
-        .iter()
-        .filter_map(|attachment| attachment.uri.as_deref().map(str::trim))
-        .filter(|uri| uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:"))
-        .map(|uri| ((uri.len() as u64) * 3) / 4)
-        .sum();
+    match &mut item.payload {
+        vibex_core::TimelinePayload::UserMessage(message) => {
+            let existing_inline_raw_bytes: u64 = message
+                .attachments
+                .iter()
+                .filter_map(|attachment| attachment.uri.as_deref().map(str::trim))
+                .filter(|uri| uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:"))
+                .map(|uri| ((uri.len() as u64) * 3) / 4)
+                .sum();
+            let mut remaining_budget = max_inline_bytes.saturating_sub(existing_inline_raw_bytes);
+
+            for attachment in message.attachments.iter_mut() {
+                if remaining_budget == 0 {
+                    break;
+                }
+                let Some((path, mime)) = remote_host_local_image_path_and_mime(attachment) else {
+                    continue;
+                };
+                let Ok(file) = tokio::fs::File::open(&path).await else {
+                    continue;
+                };
+                let Some(bytes) = read_bounded_remote_image_file(file, remaining_budget).await
+                else {
+                    continue;
+                };
+                let byte_len = bytes.len() as u64;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                remaining_budget = remaining_budget.saturating_sub(byte_len);
+                attachment.uri = Some(format!("data:{mime};base64,{encoded}"));
+                if attachment
+                    .mime_type
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+                {
+                    attachment.mime_type = Some(mime);
+                }
+            }
+        }
+        vibex_core::TimelinePayload::ToolCall(_)
+        | vibex_core::TimelinePayload::FileOperation(_) => {
+            inline_remote_tool_call_image_blocks(
+                &mut item.payload,
+                workspace_root,
+                max_inline_bytes,
+            )
+            .await;
+        }
+        _ => {}
+    }
+}
+
+async fn inline_remote_tool_call_image_blocks(
+    payload: &mut vibex_core::TimelinePayload,
+    workspace_root: Option<&str>,
+    max_inline_bytes: u64,
+) {
+    use base64::Engine as _;
+
+    let existing_inline_raw_bytes: u64 = payload.raw_extension().map_or(0, |extension| {
+        extension
+            .content_blocks
+            .iter()
+            .map(vibex_core::AgentEventContentBlock::estimated_inline_media_raw_bytes)
+            .fold(0_u64, u64::saturating_add)
+    });
     let mut remaining_budget = max_inline_bytes.saturating_sub(existing_inline_raw_bytes);
 
-    for attachment in message.attachments.iter_mut() {
-        if remaining_budget == 0 {
-            break;
+    // 1. Preserve existing inline image blocks and safely inline any host-local
+    // URI references already present in `raw_extension.content_blocks`.
+    if let Some(extension) = payload.raw_extension_mut() {
+        for block in extension.content_blocks.iter_mut() {
+            if remaining_budget == 0 {
+                break;
+            }
+            if !block.is_image_block() || block.has_inline_image_payload() {
+                continue;
+            }
+            let Some(raw_uri) = block
+                .uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            else {
+                continue;
+            };
+            let Some((path, inferred_mime)) =
+                vibex_core::resolve_local_image_read_path(raw_uri, workspace_root)
+            else {
+                continue;
+            };
+            let Some(file) = open_non_symlink_regular_image_file(&path).await else {
+                continue;
+            };
+            let Some(bytes) = read_bounded_remote_image_file(file, remaining_budget).await else {
+                continue;
+            };
+            let byte_len = bytes.len() as u64;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            if encoded.len() > vibex_core::RAW_EVENT_MEDIA_DATA_LIMIT {
+                continue;
+            }
+            remaining_budget = remaining_budget.saturating_sub(byte_len);
+            if block
+                .mime_type
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+            {
+                block.mime_type = Some(inferred_mime.to_string());
+            }
+            block.data = Some(encoded);
+            block.uri = None;
         }
-        let Some((path, mime)) = remote_host_local_image_path_and_mime(attachment) else {
-            continue;
-        };
-        let Ok(file) = tokio::fs::File::open(&path).await else {
-            continue;
-        };
-        let Some(bytes) = read_bounded_remote_image_file(file, remaining_budget).await else {
-            continue;
-        };
-        let byte_len = bytes.len() as u64;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        remaining_budget = remaining_budget.saturating_sub(byte_len);
-        attachment.uri = Some(format!("data:{mime};base64,{encoded}"));
-        if attachment
-            .mime_type
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
+    }
+
+    let has_inline_image = payload.raw_extension().is_some_and(|extension| {
+        extension
+            .content_blocks
+            .iter()
+            .any(vibex_core::AgentEventContentBlock::has_inline_image_payload)
+    });
+    if has_inline_image || remaining_budget == 0 {
+        return;
+    }
+
+    // 2. Host-local fallback for successful image reads (`read` / `view_file` /
+    // `view_image` / `FileOperation(Read)`) whose `content_blocks` did not carry
+    // inline image bytes.
+    let Some(raw_ref) = vibex_core::timeline_payload_image_read_reference(payload) else {
+        return;
+    };
+    let Some((path, mime)) = vibex_core::resolve_local_image_read_path(&raw_ref, workspace_root)
+    else {
+        return;
+    };
+    let Some(file) = open_non_symlink_regular_image_file(&path).await else {
+        return;
+    };
+    let Some(bytes) = read_bounded_remote_image_file(file, remaining_budget).await else {
+        return;
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    if encoded.len() > vibex_core::RAW_EVENT_MEDIA_DATA_LIMIT {
+        return;
+    }
+    let label = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(mime)
+        .to_string();
+
+    let extension_slot = match payload {
+        vibex_core::TimelinePayload::ToolCall(tool) => &mut tool.raw_extension,
+        vibex_core::TimelinePayload::FileOperation(file) => &mut file.raw_extension,
+        _ => return,
+    };
+    let extension = extension_slot.get_or_insert_with(|| {
+        vibex_core::AgentEventRawExtension::new(
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            false,
+        )
+    });
+    if let Some(existing_empty) = extension
+        .content_blocks
+        .iter_mut()
+        .find(|block| block.is_image_block() && !block.has_inline_image_payload())
+    {
+        existing_empty.mime_type = Some(mime.to_string());
+        existing_empty.data = Some(encoded);
+        existing_empty.uri = None;
+        if existing_empty.summary.trim().is_empty()
+            || existing_empty.summary.eq_ignore_ascii_case("image")
+            || existing_empty.summary.eq_ignore_ascii_case(mime)
         {
-            attachment.mime_type = Some(mime);
+            existing_empty.summary = label;
         }
+    } else {
+        extension
+            .content_blocks
+            .push(vibex_core::AgentEventContentBlock::image_base64(label, mime, encoded).0);
     }
 }
 
@@ -20022,7 +20227,7 @@ mod tests {
             }),
         };
 
-        inline_remote_timeline_item_image_attachments_with_budget(&mut item, 64).await;
+        inline_remote_timeline_item_image_attachments_with_budget(&mut item, None, 64).await;
 
         let vibex_core::TimelinePayload::UserMessage(message) = &item.payload else {
             panic!("expected UserMessage payload");
@@ -20056,6 +20261,191 @@ mod tests {
                 .is_some_and(|uri| uri.starts_with("data:image/png;base64,")),
             "20-byte image within remaining 24-byte budget should be inlined"
         );
+    }
+
+    #[tokio::test]
+    async fn inline_remote_tool_call_images_preserves_existing_blocks_and_falls_back_to_host_file()
+    {
+        use base64::Engine as _;
+
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let shots_dir = workspace.path().join("shots");
+        std::fs::create_dir_all(&shots_dir).expect("create shots dir");
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6, 7, 8];
+        let relative_img_path = shots_dir.join("ui.png");
+        std::fs::write(&relative_img_path, &png_bytes).expect("write png");
+
+        let make_tool_item = |payload: vibex_core::TimelinePayload| vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: vibex_core::VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 1_000,
+            source: vibex_core::TimelineSource::Agent,
+            kind: payload.kind(),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload,
+        };
+
+        // 1. Existing inline image block in ToolCall.raw_extension.content_blocks is preserved.
+        let preset_b64 = base64::engine::general_purpose::STANDARD.encode(b"preset-bytes");
+        let mut preset_item = make_tool_item(vibex_core::TimelinePayload::ToolCall(
+            vibex_core::ToolCallPayload {
+                tool_call_id: "read-preset".into(),
+                tool_name: "read".into(),
+                status: vibex_core::ToolCallStatus::Completed,
+                summary: "Read shots/ui.png".into(),
+                input_summary: Some(r#"{"file_path":"shots/ui.png"}"#.into()),
+                output_summary: None,
+                raw_extension: Some(vibex_core::AgentEventRawExtension::new(
+                    vec![
+                        vibex_core::AgentEventContentBlock::image_base64(
+                            "ui.png",
+                            "image/png",
+                            preset_b64.clone(),
+                        )
+                        .0,
+                    ],
+                    None,
+                    None,
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    false,
+                )),
+            },
+        ));
+        inline_remote_timeline_item_image_attachments_with_budget(
+            &mut preset_item,
+            Some(&workspace.path().to_string_lossy()),
+            1024,
+        )
+        .await;
+        let vibex_core::TimelinePayload::ToolCall(preset_tool) = &preset_item.payload else {
+            panic!("expected ToolCall");
+        };
+        let preset_blocks = &preset_tool
+            .raw_extension
+            .as_ref()
+            .expect("raw_extension")
+            .content_blocks;
+        assert_eq!(preset_blocks.len(), 1);
+        assert_eq!(preset_blocks[0].data.as_deref(), Some(preset_b64.as_str()));
+
+        // 2. Host-local fallback resolves relative path against workspace_root and populates
+        // base64 image block (even updating an existing summary-only "image" block in place).
+        let mut fallback_item = make_tool_item(vibex_core::TimelinePayload::ToolCall(
+            vibex_core::ToolCallPayload {
+                tool_call_id: "read-fallback".into(),
+                tool_name: "read".into(),
+                status: vibex_core::ToolCallStatus::Completed,
+                summary: "Read shots/ui.png".into(),
+                input_summary: Some(r#"{"file_path":"shots/ui.png"}"#.into()),
+                output_summary: None,
+                raw_extension: Some(vibex_core::AgentEventRawExtension::new(
+                    vec![vibex_core::AgentEventContentBlock::new("image", "image/png").0],
+                    Some(r#"{"file_path":"shots/ui.png"}"#.into()),
+                    None,
+                    vec![vibex_core::AgentEventLocation::new("shots/ui.png", None, None).0],
+                    std::collections::BTreeMap::new(),
+                    false,
+                )),
+            },
+        ));
+        inline_remote_timeline_item_image_attachments_with_budget(
+            &mut fallback_item,
+            Some(&workspace.path().to_string_lossy()),
+            1024,
+        )
+        .await;
+        let vibex_core::TimelinePayload::ToolCall(fallback_tool) = &fallback_item.payload else {
+            panic!("expected ToolCall");
+        };
+        let fallback_blocks = &fallback_tool
+            .raw_extension
+            .as_ref()
+            .expect("raw_extension")
+            .content_blocks;
+        assert_eq!(fallback_blocks.len(), 1);
+        assert_eq!(fallback_blocks[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(fallback_blocks[0].summary, "ui.png");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(fallback_blocks[0].data.as_deref().expect("base64 data"))
+            .expect("valid base64");
+        assert_eq!(decoded, png_bytes);
+
+        // 3. Budget enforcement rejects files larger than max_inline_bytes.
+        let mut over_budget = make_tool_item(vibex_core::TimelinePayload::FileOperation(
+            vibex_core::FileOperationPayload {
+                operation: vibex_core::FileOperationKind::Read,
+                path: "shots/ui.png".into(),
+                summary: "Read shots/ui.png".into(),
+                old_text: None,
+                new_text: None,
+                patch: None,
+                raw_extension: None,
+            },
+        ));
+        inline_remote_timeline_item_image_attachments_with_budget(
+            &mut over_budget,
+            Some(&workspace.path().to_string_lossy()),
+            png_bytes.len() as u64 - 1,
+        )
+        .await;
+        assert!(
+            over_budget.payload.raw_extension().is_none(),
+            "file exceeding budget must not be inlined"
+        );
+
+        // 4. Failed ToolCall does NOT trigger host-local fallback.
+        let mut failed_item = make_tool_item(vibex_core::TimelinePayload::ToolCall(
+            vibex_core::ToolCallPayload {
+                tool_call_id: "read-failed".into(),
+                tool_name: "read".into(),
+                status: vibex_core::ToolCallStatus::Failed,
+                summary: "Read shots/ui.png".into(),
+                input_summary: Some(r#"{"file_path":"shots/ui.png"}"#.into()),
+                output_summary: Some("permission denied".into()),
+                raw_extension: None,
+            },
+        ));
+        inline_remote_timeline_item_image_attachments_with_budget(
+            &mut failed_item,
+            Some(&workspace.path().to_string_lossy()),
+            1024,
+        )
+        .await;
+        assert!(failed_item.payload.raw_extension().is_none());
+
+        // 5. Symlink files are rejected by non-symlink regular-file safety checks.
+        #[cfg(unix)]
+        {
+            let link_path = shots_dir.join("linked.png");
+            std::os::unix::fs::symlink(&relative_img_path, &link_path).expect("create symlink");
+            let mut symlink_item = make_tool_item(vibex_core::TimelinePayload::ToolCall(
+                vibex_core::ToolCallPayload {
+                    tool_call_id: "read-symlink".into(),
+                    tool_name: "view_image".into(),
+                    status: vibex_core::ToolCallStatus::Completed,
+                    summary: "Viewed image".into(),
+                    input_summary: Some(r#"{"image_path":"shots/linked.png"}"#.into()),
+                    output_summary: None,
+                    raw_extension: None,
+                },
+            ));
+            inline_remote_timeline_item_image_attachments_with_budget(
+                &mut symlink_item,
+                Some(&workspace.path().to_string_lossy()),
+                1024,
+            )
+            .await;
+            assert!(
+                symlink_item.payload.raw_extension().is_none(),
+                "symlinked host image must be rejected"
+            );
+        }
     }
 
     #[test]

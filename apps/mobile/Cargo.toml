@@ -28,14 +28,16 @@ log.workspace = true
 # Commit times are shown in the reader's own zone and language.
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 mdns-sd.workspace = true
-image = { workspace = true, features = ["png", "jpeg"] }
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 rqrr = "0.11"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 futures-channel.workspace = true
 futures-util.workspace = true
 # One pairing address attempt is bounded; `background` work is a Tokio task.
 tokio = { workspace = true, features = ["time"] }
+url.workspace = true
 vibex-mobile-ui = { path = "../../crates/vibex-mobile-ui", default-features = false }
 vibex-ui = { path = "../../crates/vibex-ui", default-features = false }
 
