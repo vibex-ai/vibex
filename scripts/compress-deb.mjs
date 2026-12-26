@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  lstatSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -211,8 +212,26 @@ export function normalizeControlTarVersion(tarBuffer) {
  * Returns `null` when the archive is already xz-compressed, so packaging steps
  * that run the script twice stay idempotent.
  */
-export function compressDebPackage(path) {
+export function compressDebPackage(path, options = {}) {
+  const {
+    maxArchiveBytes = MAX_ARCHIVE_BYTES,
+    maxDecompressedBytes = MAX_ARCHIVE_BYTES
+  } = options ?? {};
+  const stats = lstatSync(path);
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new Error(`refusing non-regular .deb path: ${path}`);
+  }
+  if (stats.size > maxArchiveBytes) {
+    throw new Error(
+      `.deb archive exceeds maximum allowed size (${maxArchiveBytes} bytes): ${path}`
+    );
+  }
   const original = readFileSync(path);
+  if (original.length > maxArchiveBytes) {
+    throw new Error(
+      `.deb archive exceeds maximum allowed size (${maxArchiveBytes} bytes): ${path}`
+    );
+  }
   const members = parseAr(original);
   const replacements = new Map([
     ["control.tar.gz", "control.tar.xz"],
@@ -222,7 +241,7 @@ export function compressDebPackage(path) {
   for (const member of members) {
     const replacement = replacements.get(member.name);
     if (!replacement) continue;
-    let tar = gunzipSync(member.data);
+    let tar = gunzipSync(member.data, { maxOutputLength: maxDecompressedBytes });
     if (member.name === "control.tar.gz") {
       tar = normalizeControlTarVersion(tar);
     }

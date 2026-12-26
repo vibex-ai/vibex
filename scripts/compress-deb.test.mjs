@@ -5,7 +5,15 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
@@ -131,4 +139,61 @@ test("compressDebPackage rejects corrupted archives without leaving .tmp artifac
   writeFileSync(debPath, "not-an-ar-archive");
   assert.throws(() => compressDebPackage(debPath), /ar magic/);
   assert.deepEqual(readdirSync(dir), ["corrupt.deb"]);
+});
+
+test("compressDebPackage rejects gzip bombs exceeding maxDecompressedBytes without leaving .tmp artifacts", (t) => {
+  const dir = mkdtempSync(join(resolveTestTempRoot(), "vibex-compress-deb-bomb-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const debPath = join(dir, "bomb.deb");
+  const bombDataGz = gzipSync(Buffer.alloc(64 * 1024, 0));
+  const debBytes = buildAr([
+    { name: "debian-binary", data: Buffer.from("2.0\n", "utf8") },
+    { name: "control.tar.xz", data: Buffer.from("already-xz", "utf8") },
+    { name: "data.tar.gz", data: bombDataGz }
+  ]);
+  writeFileSync(debPath, debBytes);
+
+  assert.throws(
+    () => compressDebPackage(debPath, { maxDecompressedBytes: 8 * 1024 }),
+    (err) => err instanceof RangeError || err?.code === "ERR_BUFFER_TOO_LARGE"
+  );
+  assert.deepEqual(readdirSync(dir), ["bomb.deb"], "no .tmp artifacts may remain");
+  assert.deepEqual(readFileSync(debPath), debBytes, "original archive must stay untouched");
+});
+
+test("compressDebPackage rejects symlinked paths, non-regular files, and oversized archives", (t) => {
+  const dir = mkdtempSync(join(resolveTestTempRoot(), "vibex-compress-deb-guard-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const targetPath = join(dir, "target.deb");
+  const controlTar = buildTarSingleFile(
+    "./control",
+    "Package: vibex-desktop\nVersion: 0.2.0\nArchitecture: amd64\n"
+  );
+  const debBytes = buildAr([
+    { name: "debian-binary", data: Buffer.from("2.0\n", "utf8") },
+    { name: "control.tar.gz", data: gzipSync(controlTar) }
+  ]);
+  writeFileSync(targetPath, debBytes);
+
+  const linkPath = join(dir, "link.deb");
+  symlinkSync(targetPath, linkPath);
+  assert.throws(() => compressDebPackage(linkPath), /refusing non-regular \.deb path/);
+  assert.deepEqual(readFileSync(targetPath), debBytes, "symlink target must not be modified");
+
+  const dirPath = join(dir, "dir.deb");
+  mkdirSync(dirPath);
+  assert.throws(() => compressDebPackage(dirPath), /refusing non-regular \.deb path/);
+
+  const oversizedPath = join(dir, "oversized.deb");
+  writeFileSync(oversizedPath, Buffer.alloc(1024, 0x41));
+  assert.throws(
+    () => compressDebPackage(oversizedPath, { maxArchiveBytes: 512 }),
+    /exceeds maximum allowed size \(512 bytes\)/
+  );
 });
