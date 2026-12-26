@@ -674,6 +674,7 @@ pub enum PluginCategory {
     Development,
     Data,
     Productivity,
+    #[serde(other)]
     Other,
 }
 
@@ -3462,8 +3463,12 @@ pub const PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginStarterTemplate {
+    #[serde(alias = "native-ui")]
     NativeUi,
     Theme,
+    #[serde(alias = "connectors")]
+    Connector,
+    #[serde(alias = "mcp-bundle")]
     McpBundle,
 }
 
@@ -4473,6 +4478,34 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<PluginCategory>(serde_json::json!("other")).unwrap(),
             PluginCategory::Other
+        );
+        assert_eq!(
+            serde_json::from_value::<PluginCategory>(serde_json::json!("future_category")).unwrap(),
+            PluginCategory::Other
+        );
+        assert_eq!(
+            serde_json::to_value(PluginStarterTemplate::Connector).unwrap(),
+            serde_json::json!("connector")
+        );
+        assert_eq!(
+            serde_json::from_value::<PluginStarterTemplate>(serde_json::json!("connector"))
+                .unwrap(),
+            PluginStarterTemplate::Connector
+        );
+        assert_eq!(
+            serde_json::from_value::<PluginStarterTemplate>(serde_json::json!("connectors"))
+                .unwrap(),
+            PluginStarterTemplate::Connector
+        );
+        assert_eq!(
+            serde_json::from_value::<PluginStarterTemplate>(serde_json::json!("native-ui"))
+                .unwrap(),
+            PluginStarterTemplate::NativeUi
+        );
+        assert_eq!(
+            serde_json::from_value::<PluginStarterTemplate>(serde_json::json!("mcp-bundle"))
+                .unwrap(),
+            PluginStarterTemplate::McpBundle
         );
     }
 

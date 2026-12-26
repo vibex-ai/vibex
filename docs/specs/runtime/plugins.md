@@ -578,7 +578,7 @@ Vibex exposes a dedicated set of runtime-governed authoring tools to Agents insi
 
 | Runtime Tool | Side Effect | Permission / Approval Policy |
 | --- | --- | --- |
-| `plugin_scaffold` | Creates starter folder (`native-ui`, `theme`, or `mcp-bundle` template) inside workspace or plugin dev root | Standard workspace file write approval |
+| `plugin_scaffold` | Creates starter folder (`native_ui`, `theme`, `connector`, or `mcp_bundle` template) inside workspace or plugin dev root | Standard workspace file write approval |
 | `plugin_check` | Read-only validation executing the exact ruleset used by marketplace ingestion (manifest schema, SemVer, file/byte ceilings, symlink/traversal checks, icon validation, theme 4.5:1 contrast check, static JS bundle & `.nshc` prohibition check, permission inventory extraction) | Auto-allowed (read-only, zero network) |
 | `plugin_preview_load` | Mounts/reloads local dev directory into sandboxed preview slots and registers hot theme preview | Requires user approval on first load and whenever `manifest_permissions_hash` or content digest changes after approval |
 | `plugin_publish` | Prepares a publish draft (`slug`, `version`, `visibility`, `releaseNotes`, `checkedFiles`, `addsSummary`, `fileDiff`) and opens a **blocking native Publish Confirmation Card** | Auto-opens confirmation UI; actual upload runs **only** after explicit user click, using `DesktopRuntime`-held credentials |

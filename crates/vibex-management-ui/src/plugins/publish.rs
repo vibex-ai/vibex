@@ -1,4 +1,4 @@
-//! Zero-server Published Creator Console, `Create with AI` 3-card starter
+//! Zero-server Published Creator Console, `Create with AI` 4-card starter
 //! modal, GitHub OAuth 2.0 Device Flow dialog, and Native Publish Confirmation
 //! Card (`docs/specs/surfaces/plugins.md` §6).
 
@@ -470,7 +470,7 @@ fn render_published_row(
         .into_element()
 }
 
-/// 3-card `Create with AI` Starter Modal (`Native UI`, `Theme`, `AI Workflow Bundle`).
+/// 4-card `Create with AI` Starter Modal (`Native Panel`, `Theme`, `Connector`, `AI Workflow Bundle`).
 pub fn render_create_with_ai_modal(
     local: PluginsLocalState,
     locale: NshLocale,
@@ -500,8 +500,18 @@ pub fn render_create_with_ai_modal(
             ),
         ),
         (
-            PluginCreateStarterTemplate::McpBundle,
+            PluginCreateStarterTemplate::Connector,
             icons::plug(),
+            locale.tr("Connector Plugin", "连接器插件", "連接器外掛"),
+            locale.tr(
+                "External API, webhook, and scheduled sync with secret-injected HTTP proxy.",
+                "外部服务 API、Webhook 与定时同步集成，支持密钥注入代理与 OAuth。",
+                "外部服務 API、Webhook 與排程同步整合，支援金鑰注入代理與 OAuth。",
+            ),
+        ),
+        (
+            PluginCreateStarterTemplate::McpBundle,
+            icons::layers(),
             locale.tr("AI Workflow Bundle", "AI 工作流能力包", "AI 工作流能力包"),
             locale.tr(
                 "Reusable Agent skills, prompts, and schema-validated lightweight tools.",
@@ -511,54 +521,67 @@ pub fn render_create_with_ai_modal(
         ),
     ];
 
-    let mut card_row = view().w_full().flex_row().gap(px(10.0));
-    for (tpl, icon_path, title, desc) in templates {
-        let is_selected = selected == tpl;
-        card_row = card_row.child(
-            button()
-                .on_press(move || local.create_template.set(tpl))
-                .flex_1()
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .bg(if is_selected {
-                    theme.surface_subtle
-                } else {
-                    theme.surface_card
-                })
-                .border_1()
-                .border_color(if is_selected {
-                    theme.primary
-                } else {
-                    theme.card_border
-                })
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(svg(icon_path).size(px(15.0)).text_color(if is_selected {
-                            theme.primary
-                        } else {
-                            theme.fg_muted
-                        }))
-                        .child(
-                            text(title)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                        ),
-                )
-                .child(text(desc).text_size(px(11.5)).text_color(theme.fg_muted)),
-        );
+    let mut card_grid = view().w_full().flex_col().gap(px(10.0));
+    for chunk in templates.chunks(2) {
+        let mut row = view().w_full().flex_row().gap(px(10.0));
+        for &(tpl, ref icon_path, title, desc) in chunk {
+            let is_selected = selected == tpl;
+            row = row.child(
+                button()
+                    .on_press(move || local.create_template.set(tpl))
+                    .flex_1()
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(if is_selected {
+                        theme.surface_subtle
+                    } else {
+                        theme.surface_card
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        theme.primary
+                    } else {
+                        theme.card_border
+                    })
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(svg(icon_path.clone()).size(px(15.0)).text_color(
+                                if is_selected {
+                                    theme.primary
+                                } else {
+                                    theme.fg_muted
+                                },
+                            ))
+                            .child(
+                                text(title)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg),
+                            ),
+                    )
+                    .child(text(desc).text_size(px(11.5)).text_color(theme.fg_muted)),
+            );
+        }
+        card_grid = card_grid.child(row);
     }
+
+    let (slug_placeholder, name_placeholder) = match selected {
+        PluginCreateStarterTemplate::NativeUi => ("my-awesome-plugin", "My Awesome Plugin"),
+        PluginCreateStarterTemplate::Theme => ("my-custom-theme", "My Custom Theme"),
+        PluginCreateStarterTemplate::Connector => ("my-service-connector", "My Service Connector"),
+        PluginCreateStarterTemplate::McpBundle => ("my-workflow-kit", "My Workflow Kit"),
+    };
 
     let body = view()
         .w_full()
         .flex_col()
         .gap(px(12.0))
-        .child(card_row)
+        .child(card_grid)
         .child(
             view()
                 .w_full()
@@ -576,7 +599,7 @@ pub fn render_create_with_ai_modal(
                 )
                 .child(text_field(
                     local.create_slug,
-                    "my-awesome-plugin",
+                    slug_placeholder,
                     true,
                     false,
                     true,
@@ -598,7 +621,7 @@ pub fn render_create_with_ai_modal(
                 )
                 .child(text_field(
                     local.create_name,
-                    "My Awesome Plugin",
+                    name_placeholder,
                     false,
                     false,
                     false,

@@ -324,6 +324,7 @@ pub enum PluginCreateStarterTemplate {
     #[default]
     NativeUi,
     Theme,
+    Connector,
     McpBundle,
 }
 

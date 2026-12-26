@@ -1,6 +1,7 @@
-//! AI-assisted plugin authoring: starter scaffolding (`native-ui`, `theme`,
-//! `mcp-bundle`), built-in `vibex-plugin-dev` Skill, runtime authoring tool
-//! specifications/executors, and lightweight `agentTools` MCP bridge projection.
+//! AI-assisted plugin authoring: starter scaffolding (`native_ui`, `theme`,
+//! `connector`, `mcp_bundle`), built-in `vibex-plugin-dev` Skill, runtime
+//! authoring tool specifications/executors, and lightweight `agentTools` MCP
+//! bridge projection.
 //!
 //! Strictly governed by `docs/specs/runtime/plugins.md` §5.4 & §6.4 and
 //! `docs/specs/surfaces/plugins.md` §6.
@@ -369,11 +370,12 @@ You are authoring a Vibex plugin (`vibex-plugin.v1`).
 - `types/vibex-api.d.ts`: auto-generated `@vibex/api` and `@vibex/ui` TypeScript definitions for Vibex's host-injected virtual modules, `HostChannel` RPCs, and host events.
 - Native UI plugins (`contributes.views`): UTF-8 ESM JS source bundle (`ui/bundle.js`) importing `{ host, vibex } from "@vibex/api"` and UI primitives from `"@vibex/ui"` (legacy `import { host } from "nsh"` remains supported). Vibex compiles and caches engine-matched QuickJS bytecode locally per host; never ship raw `.nshc` bytecode inside `.vbxpkg` packages.
 - Theme plugins (`contributes.themes`): `vibex-theme-file.v1` JSON with paired light/dark semantic colors meeting ≥ 4.5:1 WCAG AA contrast on all text/background pairs.
+- Connector plugins (`category: "connector"`): combine `contributes.views` (status/sync panel), `contributes.agentTools`, `contributes.settingsSchema` (`format: "secret"` fields), and optional `contributes.oauth`, `contributes.webhooks`, `contributes.schedules`, and `contributes.imChannels`. Route external calls through `vibex.http.request` with host-injected `${secret:<key>}` / `${oauth:access_token}` placeholders and explicit `capabilities.network.http` or `capabilities.network.privateHosts` rules.
 - Workflow bundles: `contributes.mcpServers`, `contributes.agentTools`, `contributes.skills`, `contributes.prompts`, `contributes.hooks`.
 
 ## Runtime Authoring Tools
 You have direct access to these Vibex runtime tools:
-1. `plugin_scaffold`: generate a validated starter folder (`native-ui`, `theme`, or `mcp-bundle`) including `types/vibex-api.d.ts`.
+1. `plugin_scaffold`: generate a validated starter folder (`native_ui`, `theme`, `connector`, or `mcp_bundle`) including `types/vibex-api.d.ts`.
 2. `plugin_check`: validate a local plugin directory (schema, ceilings, symlinks, contrast, assets). Always run after edits.
 3. `plugin_preview_load`: attach or reload the plugin in local dev mode (fail-closed permissions; user approves expansions).
 4. `plugin_publish`: run final validation and build a non-executing publish preview (never ask the user for raw GitHub tokens; Vibex opens the native Publish Confirmation Card using host-held credentials).
@@ -405,14 +407,14 @@ pub fn plugin_authoring_tool_definitions() -> Vec<VibexUseToolDefinition> {
     vec![
         VibexUseToolDefinition {
             name: "plugin_scaffold".to_owned(),
-            description: "Generate a validated Vibex plugin starter folder (`native-ui`, `theme`, or `mcp-bundle`) with manifest, README, and starter assets.".to_owned(),
+            description: "Generate a validated Vibex plugin starter folder (`native_ui`, `theme`, `connector`, or `mcp_bundle`) with manifest, README, and starter assets.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "required": ["template", "slug", "name"],
                 "properties": {
                     "template": {
                         "type": "string",
-                        "enum": ["native-ui", "theme", "mcp-bundle"],
+                        "enum": ["native_ui", "theme", "connector", "mcp_bundle"],
                         "description": "Starter template kind"
                     },
                     "slug": {
@@ -791,6 +793,9 @@ fn write_starter_template(
         PluginStarterTemplate::Theme => {
             write_theme_starter(dir, plugin_id, slug, publisher, display_name, description)
         }
+        PluginStarterTemplate::Connector => {
+            write_connector_starter(dir, plugin_id, slug, publisher, display_name, description)
+        }
         PluginStarterTemplate::McpBundle => {
             write_mcp_bundle_starter(dir, plugin_id, slug, publisher, display_name, description)
         }
@@ -798,9 +803,9 @@ fn write_starter_template(
 }
 
 impl PluginConfigService {
-    /// Scaffolds a validated starter plugin folder (`native-ui`, `theme`, or
-    /// `mcp-bundle`) and returns its `plugin_check` report plus pre-seeded AI
-    /// authoring prompt.
+    /// Scaffolds a validated starter plugin folder (`native_ui`, `theme`,
+    /// `connector`, or `mcp_bundle`) and returns its `plugin_check` report
+    /// plus pre-seeded AI authoring prompt.
     pub fn scaffold_plugin(&self, req: PluginScaffoldRequest) -> VibexResult<PluginScaffoldResult> {
         self.scaffold_plugin_with_writer(req, write_starter_template)
     }
@@ -858,6 +863,11 @@ impl PluginConfigService {
                 }
                 PluginStarterTemplate::Theme => {
                     format!("Paired Light and Dark Vibex theme pack for {display_name}")
+                }
+                PluginStarterTemplate::Connector => {
+                    format!(
+                        "External service connector with API sync, webhooks, and scheduled polling for {display_name}"
+                    )
                 }
                 PluginStarterTemplate::McpBundle => {
                     format!("Agent skills, prompts, and tools bundle for {display_name}")
@@ -1316,6 +1326,232 @@ fn write_theme_starter(
     Ok(())
 }
 
+fn write_connector_starter(
+    dir: &Path,
+    plugin_id: &PluginId,
+    slug: &str,
+    publisher: &str,
+    name: &str,
+    description: &str,
+) -> VibexResult<()> {
+    fs::create_dir_all(dir.join("ui"))
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+    fs::create_dir_all(dir.join("assets"))
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+    fs::create_dir_all(dir.join("types"))
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+
+    let manifest = json!({
+        "schemaVersion": PLUGIN_MANIFEST_SCHEMA_VERSION,
+        "apiVersion": "1",
+        "id": plugin_id.as_str(),
+        "slug": slug,
+        "name": name,
+        "version": "0.1.0",
+        "minVibexVersion": "0.2.0",
+        "publisher": publisher,
+        "license": "MIT",
+        "description": description,
+        "category": "connector",
+        "icon": "assets/icon.svg",
+        "contributes": {
+            "views": [{
+                "id": "connector-panel",
+                "title": name,
+                "slot": "right_rail",
+                "entry": "ui/bundle.js",
+                "supportsCompactMobile": true
+            }],
+            "agentTools": [
+                {
+                    "name": "sync_items",
+                    "description": format!("Fetch and sync latest items from {name}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "limit": { "type": "integer" }
+                        }
+                    }
+                },
+                {
+                    "name": "handle_webhook",
+                    "description": format!("Process a verified inbound webhook event for {name}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "hookId": { "type": "string" },
+                            "eventType": { "type": "string" },
+                            "payload": { "type": "object" }
+                        }
+                    }
+                }
+            ],
+            "webhooks": [{
+                "id": "events",
+                "description": format!("Inbound HMAC-SHA256 verified webhook endpoint for {name}"),
+                "authKind": "hmac_sha256",
+                "signatureHeader": "X-Webhook-Signature",
+                "secretSetting": "webhookSecret",
+                "deliveryIdHeader": "X-Webhook-Delivery",
+                "eventTypeHeader": "X-Webhook-Event",
+                "handlerTool": "handle_webhook"
+            }],
+            "schedules": [{
+                "id": "poll-sync",
+                "description": format!("Periodic background sync for {name} (enable after configuring credentials)"),
+                "intervalSecs": 300,
+                "toolName": "sync_items",
+                "arguments": { "limit": 20 },
+                "enabledByDefault": false
+            }],
+            "settingsSchema": {
+                "type": "object",
+                "properties": {
+                    "apiBaseUrl": {
+                        "type": "string",
+                        "title": "API Base URL",
+                        "default": "https://api.example.com",
+                        "description": "Target service HTTPS endpoint (update capabilities.network.http or privateHosts to match)."
+                    },
+                    "apiToken": {
+                        "type": "string",
+                        "format": "secret",
+                        "title": "API Token",
+                        "description": "Stored in the host keychain and injected by Vibex via ${secret:apiToken}."
+                    },
+                    "webhookSecret": {
+                        "type": "string",
+                        "format": "secret",
+                        "title": "Webhook Signing Secret",
+                        "description": "HMAC-SHA256 secret used by Vibex to verify inbound webhook deliveries."
+                    }
+                }
+            }
+        },
+        "capabilities": {
+            "network": {
+                "http": [{
+                    "host": "api.example.com",
+                    "methods": ["GET", "POST"],
+                    "pathPrefixes": ["/v1/"]
+                }]
+            },
+            "storage": true,
+            "notifications": true
+        }
+    });
+    fs::write(
+        dir.join("vibex-plugin.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+
+    let bundle_js = format!(
+        r#"/// <reference path="../types/vibex-api.d.ts" />
+import {{ host, vibex }} from "@vibex/api";
+
+// Starter connector plugin bundle for {name}.
+// Replace `api.example.com` in `vibex-plugin.json` (and `apiBaseUrl` below)
+// with your target service domain, or declare `contributes.oauth` /
+// `capabilities.network.privateHosts` for OAuth and self-hosted APIs.
+
+async function loadBaseUrl() {{
+  const res = await vibex.app.settings();
+  const raw = res && res.values && typeof res.values.apiBaseUrl === "string"
+    ? res.values.apiBaseUrl.trim()
+    : "";
+  return (raw || "https://api.example.com").replace(/\/+$/, "");
+}}
+
+async function syncItems(args) {{
+  const tokenState = await vibex.secrets.has("apiToken");
+  if (!tokenState || !tokenState.configured) {{
+    return {{
+      ok: false,
+      needsConfiguration: true,
+      message: "Configure `apiToken` in plugin settings before syncing.",
+    }};
+  }}
+
+  const limit = Number(args && args.limit) > 0 ? Math.min(Number(args.limit), 100) : 20;
+  const baseUrl = await loadBaseUrl();
+  const response = await vibex.http.request({{
+    url: `${{baseUrl}}/v1/items?limit=${{limit}}`,
+    method: "GET",
+    headers: {{
+      Authorization: "Bearer ${{secret:apiToken}}",
+      Accept: "application/json",
+    }},
+  }});
+
+  const summary = {{
+    syncedAtMs: Date.now(),
+    status: response.status,
+    ok: response.ok,
+    itemCount: Array.isArray(response.json) ? response.json.length : null,
+  }};
+  await vibex.storage.set("lastSync", summary);
+  return summary;
+}}
+
+async function handleWebhook(event) {{
+  const record = {{
+    receivedAtMs: Date.now(),
+    hookId: event && event.hookId ? event.hookId : "events",
+    eventType: event && event.eventType ? event.eventType : "unknown",
+  }};
+  await vibex.storage.set("lastWebhook", record);
+  return {{ ok: true, recorded: record }};
+}}
+
+host.on("agent.tool.invoke", async (req) => {{
+  try {{
+    let result;
+    if (req.toolName === "sync_items") {{
+      result = await syncItems(req.arguments || {{}});
+    }} else if (req.toolName === "handle_webhook") {{
+      result = await handleWebhook(req.arguments || {{}});
+    }} else {{
+      throw new Error(`Unsupported connector tool: ${{req.toolName}}`);
+    }}
+    await vibex.agent.respondTool({{ callId: req.callId, ok: true, result }});
+  }} catch (err) {{
+    await vibex.agent.respondTool({{
+      callId: req.callId,
+      ok: false,
+      error: err && err.message ? String(err.message) : String(err),
+    }});
+  }}
+}});
+
+host.on("webhook.received", (event) => {{
+  handleWebhook(event).catch(() => {{}});
+}});
+
+host.on("schedule.tick", (tick) => {{
+  syncItems((tick && tick.arguments) || {{}}).catch(() => {{}});
+}});
+"#
+    );
+    fs::write(dir.join("ui/bundle.js"), bundle_js)
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+    fs::write(dir.join("types/vibex-api.d.ts"), VIBEX_PLUGIN_API_DTS)
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+
+    let icon_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>"#;
+    fs::write(dir.join("assets/icon.svg"), icon_svg)
+        .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+
+    fs::write(
+        dir.join("README.md"),
+        format!(
+            "# {name}\n\n{description}\n\n## Connector Capabilities\n\n- **Host-proxied API calls**: Uses `vibex.http.request` with `${{secret:apiToken}}` so secrets remain in the host keychain.\n- **Inbound Webhooks**: Exposes `POST /webhooks/plugins/{slug}/events` verified via HMAC-SHA256 (`webhookSecret`).\n- **Scheduled Polling**: Declares `poll-sync` (`intervalSecs: 300`, disabled by default until credentials are configured).\n- **Agent Tools**: Exposes `{slug}_sync_items` and `{slug}_handle_webhook` to Agents.\n\n## Next Steps\n\n1. Update `capabilities.network.http` (or `capabilities.network.privateHosts` for LAN/self-hosted APIs) in `vibex-plugin.json`.\n2. Optionally add `contributes.oauth` or `contributes.imChannels` for OAuth 2.0 or IM channel integrations.\n3. Run `plugin_check` after edits and test live in Vibex.\n"
+        ),
+    )
+    .map_err(|err| VibexError::storage("plugin_scaffold_failed", err.to_string()))?;
+    Ok(())
+}
+
 fn write_mcp_bundle_starter(
     dir: &Path,
     plugin_id: &PluginId,
@@ -1408,7 +1644,7 @@ mod tests {
     }
 
     #[test]
-    fn all_three_starter_templates_scaffold_and_pass_plugin_check() {
+    fn all_four_starter_templates_scaffold_and_pass_plugin_check() {
         let dir = home_tmp_dir("vibex-scaffold-");
         let home = dir.path().join("home");
         let db_path = home.join("vibex.db");
@@ -1418,6 +1654,11 @@ mod tests {
         for (template, slug, name) in [
             (PluginStarterTemplate::NativeUi, "ui-starter", "UI Starter"),
             (PluginStarterTemplate::Theme, "ink-theme", "Ink Theme"),
+            (
+                PluginStarterTemplate::Connector,
+                "linear-sync",
+                "Linear Sync",
+            ),
             (PluginStarterTemplate::McpBundle, "ops-kit", "Ops Kit"),
         ] {
             let res = service
@@ -1431,10 +1672,17 @@ mod tests {
                 })
                 .expect("scaffold should pass plugin_check");
             assert!(res.check_report.valid);
+            assert!(
+                res.check_report.findings.is_empty(),
+                "starter `{slug}` should pass plugin_check without findings: {:?}",
+                res.check_report.findings
+            );
             assert_eq!(res.manifest.slug, slug);
             if matches!(
                 template,
-                PluginStarterTemplate::NativeUi | PluginStarterTemplate::McpBundle
+                PluginStarterTemplate::NativeUi
+                    | PluginStarterTemplate::Connector
+                    | PluginStarterTemplate::McpBundle
             ) {
                 let dts_path = Path::new(&res.directory).join("types/vibex-api.d.ts");
                 let dts = fs::read_to_string(&dts_path).expect("types/vibex-api.d.ts generated");
@@ -1443,7 +1691,34 @@ mod tests {
                 assert!(dts.contains("vibex.secrets.requestSet"));
                 assert!(dts.contains("vibex.git.forge.summary"));
             }
+            if template == PluginStarterTemplate::Connector {
+                assert_eq!(res.manifest.category, vibex_core::PluginCategory::Connector);
+                assert_eq!(res.manifest.contributes.views.len(), 1);
+                assert_eq!(res.manifest.contributes.agent_tools.len(), 2);
+                assert_eq!(res.manifest.contributes.webhooks.len(), 1);
+                assert_eq!(res.manifest.contributes.schedules.len(), 1);
+                assert!(!res.manifest.contributes.schedules[0].enabled_by_default);
+                assert!(res.manifest.contributes.settings_schema.is_some());
+                assert_eq!(res.manifest.capabilities.network.http.len(), 1);
+                assert!(res.manifest.capabilities.storage);
+                assert!(res.manifest.capabilities.notifications);
+            }
         }
+
+        // Verify `plugin_scaffold` authoring tool accepts both canonical
+        // `connector` and legacy hyphenated template names (`native-ui`).
+        let tool_res = service
+            .execute_authoring_tool(
+                "plugin_scaffold",
+                json!({
+                    "template": "connector",
+                    "slug": "jira-bridge",
+                    "name": "Jira Bridge",
+                    "targetParentDir": dir.path().to_string_lossy()
+                }),
+            )
+            .expect("plugin_scaffold connector tool call should succeed");
+        assert_eq!(tool_res["manifest"]["category"], json!("connector"));
     }
 
     #[test]

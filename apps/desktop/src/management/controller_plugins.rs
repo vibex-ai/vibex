@@ -1024,10 +1024,57 @@ impl ManagementCenter {
             },
             force_refresh,
         };
+        let is_remote = self.runtime.is_none();
+        let requested_category = request.category;
+        let fallback_request = PluginMarketSearchRequest {
+            category: None,
+            limit: 50,
+            offset: 0,
+            cursor: None,
+            ..request.clone()
+        };
         cx.notify();
         self.plugins.market_task = Some(cx.spawn(async move |this, cx| {
             let result = management_off_thread(cx, async move {
-                backend.plugin().search_plugin_market(request).await
+                match backend.plugin().search_plugin_market(request).await {
+                    Ok(resp) => Ok(resp),
+                    Err(err)
+                        if should_fallback_remote_market_category(
+                            is_remote,
+                            requested_category,
+                            &err,
+                        ) =>
+                    {
+                        let target_cat = requested_category.unwrap_or(PluginCategory::Other);
+                        let mut merged = backend
+                            .plugin()
+                            .search_plugin_market(fallback_request.clone())
+                            .await?;
+                        let mut pages = 1usize;
+                        while merged.has_more && pages < 4 {
+                            let Some(cursor) = merged.next_cursor.clone() else {
+                                break;
+                            };
+                            let next_req = PluginMarketSearchRequest {
+                                cursor: Some(cursor),
+                                ..fallback_request.clone()
+                            };
+                            let Ok(next_page) =
+                                backend.plugin().search_plugin_market(next_req).await
+                            else {
+                                break;
+                            };
+                            merged.entries.extend(next_page.entries);
+                            merged.has_more = next_page.has_more;
+                            merged.next_cursor = next_page.next_cursor;
+                            pages += 1;
+                        }
+                        Ok(filter_market_search_response_for_category(
+                            merged, target_cat,
+                        ))
+                    }
+                    Err(err) => Err(err),
+                }
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -2829,9 +2876,11 @@ impl ManagementCenter {
             cx.notify();
             return;
         };
+        let is_remote = self.runtime.is_none();
         let starter_tpl = match template {
             PluginCreateStarterTemplate::NativeUi => vibex_core::PluginStarterTemplate::NativeUi,
             PluginCreateStarterTemplate::Theme => vibex_core::PluginStarterTemplate::Theme,
+            PluginCreateStarterTemplate::Connector => vibex_core::PluginStarterTemplate::Connector,
             PluginCreateStarterTemplate::McpBundle => vibex_core::PluginStarterTemplate::McpBundle,
         };
         let publisher = self
@@ -2892,7 +2941,21 @@ impl ManagementCenter {
                         }
                     }
                     Err(err) => {
-                        this.plugins.error = Some(err.message);
+                        this.plugins.error = Some(
+                            if is_remote
+                                && starter_tpl == vibex_core::PluginStarterTemplate::Connector
+                                && is_remote_payload_invalid_error(&err)
+                            {
+                                management_locale_text(
+                                    "The remote runtime is on an older version that does not support the Connector plugin starter template yet. Please upgrade the remote instance.",
+                                    "该远程实例版本较旧，尚未支持连接器插件模板，请先升级远程实例。",
+                                    "該遠端執行階段版本較舊，尚未支援連接器外掛範本，請先升級遠端執行階段。",
+                                )
+                                .to_owned()
+                            } else {
+                                err.message
+                            },
+                        );
                     }
                 }
                 cx.notify();
@@ -3570,9 +3633,125 @@ fn collect_publish_preview_file_list(root: &std::path::Path) -> Vec<String> {
     out
 }
 
+fn is_remote_payload_invalid_error(err: &vibex_backend::BackendError) -> bool {
+    err.code == "remote_agent_payload_invalid"
+        || err
+            .message
+            .contains("remote Agent operation payload is invalid")
+}
+
+fn should_fallback_remote_market_category(
+    is_remote: bool,
+    category: Option<PluginCategory>,
+    err: &vibex_backend::BackendError,
+) -> bool {
+    is_remote
+        && matches!(
+            category,
+            Some(PluginCategory::Connector | PluginCategory::Other)
+        )
+        && is_remote_payload_invalid_error(err)
+}
+
+fn filter_market_search_response_for_category(
+    mut resp: vibex_core::PluginMarketSearchResponse,
+    category: PluginCategory,
+) -> vibex_core::PluginMarketSearchResponse {
+    resp.entries.retain(|entry| entry.category == category);
+    resp.total_matches = resp.entries.len();
+    resp.has_more = false;
+    resp.next_cursor = None;
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_market_category_fallback_triggers_only_for_new_categories_on_older_remotes() {
+        let payload_err = vibex_backend::BackendError::from(vibex_core::VibexError::validation(
+            "remote_agent_payload_invalid",
+            "remote Agent operation payload is invalid",
+        ));
+        let network_err = vibex_backend::BackendError::from(vibex_core::VibexError::new(
+            vibex_core::ErrorCategory::Remote,
+            "remote_unavailable",
+            "connection lost",
+        ));
+
+        assert!(should_fallback_remote_market_category(
+            true,
+            Some(PluginCategory::Connector),
+            &payload_err,
+        ));
+        assert!(should_fallback_remote_market_category(
+            true,
+            Some(PluginCategory::Other),
+            &payload_err,
+        ));
+        assert!(!should_fallback_remote_market_category(
+            false,
+            Some(PluginCategory::Connector),
+            &payload_err,
+        ));
+        assert!(!should_fallback_remote_market_category(
+            true,
+            Some(PluginCategory::Theme),
+            &payload_err,
+        ));
+        assert!(!should_fallback_remote_market_category(
+            true,
+            Some(PluginCategory::Connector),
+            &network_err,
+        ));
+    }
+
+    #[test]
+    fn filter_market_search_response_for_category_retains_matching_entries_and_clears_paging() {
+        let make_entry = |id: &str, category: PluginCategory| PluginMarketEntry {
+            plugin_id: PluginId::parse(id).unwrap(),
+            slug: id.split('.').nth(1).unwrap().to_owned(),
+            name: id.to_owned(),
+            name_locales: BTreeMap::new(),
+            publisher: "vibex-ai".to_owned(),
+            trust_tier: PluginTrustTier::Official,
+            category,
+            description: String::new(),
+            description_locales: BTreeMap::new(),
+            latest_version: "1.0.0".to_owned(),
+            compatible_version: Some("1.0.0".to_owned()),
+            min_vibex_version: "0.2.0".to_owned(),
+            repository_url: None,
+            homepage_url: None,
+            license: Some("MIT".to_owned()),
+            stars: 0,
+            downloads: 0,
+            has_native_ui: true,
+            has_themes: false,
+            has_mcp_servers: false,
+            theme_swatch: None,
+            updated_at_ms: 0,
+        };
+        let resp = vibex_core::PluginMarketSearchResponse {
+            entries: vec![
+                make_entry("vibex-ai.theme", PluginCategory::Theme),
+                make_entry("vibex-ai.linear", PluginCategory::Connector),
+            ],
+            total_matches: 2,
+            has_more: true,
+            next_cursor: Some("cursor-1".to_owned()),
+            catalog_generated_at_ms: Some(123),
+            catalog_stale: false,
+        };
+
+        let filtered = filter_market_search_response_for_category(resp, PluginCategory::Connector);
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].plugin_id.as_str(), "vibex-ai.linear");
+        assert_eq!(filtered.total_matches, 1);
+        assert!(!filtered.has_more);
+        assert!(filtered.next_cursor.is_none());
+    }
 
     #[test]
     fn plugin_host_state_reset_preserves_user_favorites_across_instance_switch() {

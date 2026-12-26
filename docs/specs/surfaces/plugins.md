@@ -204,10 +204,11 @@ Clicking `Try theme` on any Discover card or Theme Detail page activates a trans
 
 ### 6.1 `Create with AI` Flow
 
-Clicking `Create with AI` opens a compact starter dialog with three cards:
-1. **Native UI Plugin** (`nsh(js)` TSX panel + optional Host APIs)
+Clicking `Create with AI` opens a compact starter dialog with four cards:
+1. **Native Panel Plugin** (`nsh(js)` panel + optional Host APIs)
 2. **Theme Plugin** (Light/Dark palette + syntax + optional wallpaper)
-3. **AI Workflow Bundle** (MCP Server + Skills + Prompts + Commands)
+3. **Connector Plugin** (External API proxy + `${secret:...}` / OAuth + Webhooks + Scheduled sync + Agent tools)
+4. **AI Workflow Bundle** (MCP Server + Skills + Prompts + Commands)
 
 Confirming launches a dedicated Agent session pre-seeded with the built-in `vibex-plugin-dev` Skill, starter scaffold, and generated `@vibex/api` `.d.ts` definitions:
 - The session attaches the new folder in `LocalDev` mode (`Created with AI` badge in `Installed`).
