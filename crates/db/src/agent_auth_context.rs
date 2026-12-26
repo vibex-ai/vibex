@@ -20,6 +20,11 @@ pub struct AgentAuthContextMetadataUpdate {
     pub plan_tier: Option<String>,
     pub account_email: Option<String>,
     pub sign_in_expires_at_ms: Option<i64>,
+    /// When `true`, explicitly replaces any previously persisted
+    /// `sign_in_expires_at_ms` with `self.sign_in_expires_at_ms` (clearing it
+    /// to `NULL` when `None`, e.g., for refreshable OAuth logins or upgrades
+    /// from v0.2.0 rows that persisted a short-lived token `exp`).
+    pub clear_sign_in_expires_at: bool,
     pub authenticated_via_method: Option<String>,
 }
 
@@ -264,9 +269,13 @@ impl AgentAuthContextRepository {
             .account_email
             .as_deref()
             .or(current.account_email.as_deref());
-        let next_expires = metadata
-            .sign_in_expires_at_ms
-            .or(current.sign_in_expires_at_ms);
+        let next_expires = if metadata.clear_sign_in_expires_at {
+            metadata.sign_in_expires_at_ms
+        } else {
+            metadata
+                .sign_in_expires_at_ms
+                .or(current.sign_in_expires_at_ms)
+        };
 
         let account_kind_db = next_kind.map(|kind| enum_to_db(&kind)).transpose()?;
         let verification_source_db = next_verification_source
@@ -1353,6 +1362,7 @@ mod tests {
             plan_tier: Some("max".to_string()),
             account_email: Some("alice@example.com".to_string()),
             sign_in_expires_at_ms: Some(1_900_000_000_000),
+            clear_sign_in_expires_at: false,
             authenticated_via_method: Some("local_oauth".to_string()),
         };
         let promoted = AgentAuthContextRepository::apply_local_discovery(
@@ -1470,6 +1480,7 @@ mod tests {
             plan_tier: None,
             account_email: None,
             sign_in_expires_at_ms: None,
+            clear_sign_in_expires_at: false,
             authenticated_via_method: Some("local_opencode_auth".to_string()),
         };
 
@@ -1805,5 +1816,69 @@ mod tests {
             AgentAuthContextRepository::referencing_session_ids(&connection, &context.id).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn apply_local_discovery_clears_stale_expiry_only_when_requested() {
+        let connection = migrated_connection();
+        let codex = AgentId::parse("codex").unwrap();
+        let initial = AgentAuthContextRepository::ensure_default(&connection, &codex).unwrap();
+
+        let promoted = AgentAuthContextRepository::apply_local_discovery(
+            &connection,
+            &initial.id,
+            initial.revision,
+            true,
+            &AgentAuthContextMetadataUpdate {
+                account_kind: Some(AgentAccountKind::Subscription),
+                plan_label: Some("ChatGPT Pro".to_string()),
+                sign_in_expires_at_ms: Some(1_700_010_000_000),
+                authenticated_via_method: Some("local_chatgpt_oauth".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("initial promotion should succeed");
+        assert_eq!(promoted.status, AgentAuthContextStatus::Authenticated);
+        assert_eq!(promoted.sign_in_expires_at_ms, Some(1_700_010_000_000));
+
+        // Without clear_sign_in_expires_at, passing None preserves the persisted timestamp.
+        let preserved = AgentAuthContextRepository::apply_local_discovery(
+            &connection,
+            &promoted.id,
+            promoted.revision,
+            false,
+            &AgentAuthContextMetadataUpdate {
+                plan_label: Some("ChatGPT Pro".to_string()),
+                sign_in_expires_at_ms: None,
+                clear_sign_in_expires_at: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("metadata enrichment should succeed");
+        assert_eq!(preserved.sign_in_expires_at_ms, Some(1_700_010_000_000));
+
+        // With clear_sign_in_expires_at = true, stale persisted expiry is cleared to None
+        // while keeping status Authenticated and revision unchanged.
+        let cleared = AgentAuthContextRepository::apply_local_discovery(
+            &connection,
+            &preserved.id,
+            preserved.revision,
+            true,
+            &AgentAuthContextMetadataUpdate {
+                account_kind: Some(AgentAccountKind::Subscription),
+                plan_label: Some("ChatGPT Pro".to_string()),
+                sign_in_expires_at_ms: None,
+                clear_sign_in_expires_at: true,
+                authenticated_via_method: Some("local_chatgpt_oauth".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("refreshable discovery should clear stale expiry");
+        assert_eq!(cleared.status, AgentAuthContextStatus::Authenticated);
+        assert_eq!(cleared.revision, promoted.revision);
+        assert_eq!(cleared.sign_in_expires_at_ms, None);
     }
 }

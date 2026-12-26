@@ -63,6 +63,7 @@ impl LocalAgentAccountDetection {
             plan_tier: self.plan_tier.clone(),
             account_email: self.account_email.clone(),
             sign_in_expires_at_ms: self.sign_in_expires_at_ms,
+            clear_sign_in_expires_at: self.authenticated && self.sign_in_expires_at_ms.is_none(),
             authenticated_via_method: self.authenticated_via_method.clone(),
         }
     }
@@ -487,11 +488,15 @@ fn detect_claude(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAcco
     if let Some(creds) = credentials_json.as_ref()
         && let Some(oauth) = creds.get("claudeAiOauth").and_then(Value::as_object)
     {
-        let has_token = oauth
-            .get("accessToken")
-            .or_else(|| oauth.get("refreshToken"))
+        let has_refresh = oauth
+            .get("refreshToken")
             .and_then(Value::as_str)
             .is_some_and(|v| !v.trim().is_empty());
+        let has_token = has_refresh
+            || oauth
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.trim().is_empty());
         if has_token {
             has_oauth_record = true;
         }
@@ -504,7 +509,11 @@ fn detect_claude(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAcco
                 .filter(|v| !v.is_empty())
                 .map(ToOwned::to_owned);
         }
-        expires_at_ms = oauth.get("expiresAt").and_then(parse_timestamp_ms);
+        // Only treat `expiresAt` as a hard sign-in expiry when no refresh
+        // token is present to silently renew the short-lived access token.
+        expires_at_ms = (!has_refresh)
+            .then(|| oauth.get("expiresAt").and_then(parse_timestamp_ms))
+            .flatten();
     }
 
     if has_oauth_record {
@@ -563,9 +572,14 @@ fn detect_codex(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccou
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|v| !v.is_empty());
+        let has_refresh_token = tokens
+            .and_then(|t| t.get("refresh_token"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
         let has_oauth_token = id_token.is_some()
+            || has_refresh_token
             || tokens
-                .and_then(|t| t.get("access_token").or_else(|| t.get("refresh_token")))
+                .and_then(|t| t.get("access_token"))
                 .and_then(Value::as_str)
                 .is_some_and(|v| !v.trim().is_empty());
 
@@ -577,7 +591,13 @@ fn detect_codex(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccou
             let claims = id_token.and_then(decode_jwt_payload_claims);
             let email = claims.as_ref().and_then(|c| c.email.clone());
             let raw_plan = claims.as_ref().and_then(|c| c.plan_type.clone());
-            let expires_at_ms = claims.as_ref().and_then(|c| c.expires_at_ms);
+            // When `tokens.refresh_token` is present, Codex / `codex-acp` can
+            // silently refresh short-lived `id_token` / `access_token` JWTs
+            // without forcing the user to sign in again. Only expose JWT `exp`
+            // as a hard sign-in expiry for non-refreshable credentials.
+            let expires_at_ms = (!has_refresh_token)
+                .then(|| claims.as_ref().and_then(|c| c.expires_at_ms))
+                .flatten();
             let (plan_label, plan_tier) = normalize_codex_plan(raw_plan.as_deref());
             return LocalAgentAccountDetection {
                 authenticated: true,
@@ -712,11 +732,14 @@ fn detect_gemini(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAcco
             .get("access_token")
             .and_then(Value::as_str)
             .is_some_and(|v| !v.trim().is_empty());
-        expires_at_ms = oauth.get("expiry_date").and_then(parse_timestamp_ms);
-        let access_not_expired = expires_at_ms.is_none_or(|exp| exp > unix_timestamp_ms());
+        let raw_expiry_ms = oauth.get("expiry_date").and_then(parse_timestamp_ms);
+        let access_not_expired = raw_expiry_ms.is_none_or(|exp| exp > unix_timestamp_ms());
         if has_refresh || (has_access && access_not_expired) {
             has_oauth = true;
         }
+        // Only treat `expiry_date` as a hard sign-in expiry when no refresh
+        // token is present to silently renew the short-lived access token.
+        expires_at_ms = (!has_refresh).then_some(raw_expiry_ms).flatten();
         if email.is_none()
             && let Some(id_token) = oauth.get("id_token").and_then(Value::as_str)
             && let Some(claims) = decode_jwt_payload_claims(id_token)
@@ -1013,11 +1036,18 @@ fn detect_qwen(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgentAccoun
             .and_then(Value::as_str)
             .is_some_and(|v| !v.trim().is_empty())
     {
+        let has_refresh = obj
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
+        let expires_at_ms = (!has_refresh)
+            .then(|| obj.get("expiry_date").and_then(parse_timestamp_ms))
+            .flatten();
         return LocalAgentAccountDetection {
             authenticated: true,
             account_kind: Some(AgentAccountKind::Subscription),
             plan_label: Some("Qwen Account".to_string()),
-            sign_in_expires_at_ms: obj.get("expiry_date").and_then(parse_timestamp_ms),
+            sign_in_expires_at_ms: expires_at_ms,
             authenticated_via_method: Some("local_oauth".to_string()),
             ..Default::default()
         };
@@ -2522,6 +2552,130 @@ env_key = "CORP_GATEWAY_TOKEN"
         assert!(q_det.authenticated);
         assert_eq!(q_det.plan_label.as_deref(), Some("DashScope API"));
         assert!(!format!("{q_det:?}").contains("qwen-secret"));
+    }
+
+    #[test]
+    fn refreshable_oauth_credentials_omit_short_lived_expiry_across_agents() {
+        let home = tempfile::tempdir().unwrap();
+
+        // 1. Codex ChatGPT OAuth with refresh_token omits short-lived id_token exp.
+        let codex = AgentId::parse("codex").unwrap();
+        let codex_dir = home.path().join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let jwt = fake_jwt(
+            r#"{"email":"codex@example.com","exp":1700010000,"https://api.openai.com/auth":{"chatgpt_plan_type":"plus"}}"#,
+        );
+        fs::write(
+            codex_dir.join("auth.json"),
+            format!(
+                r#"{{"auth_mode":"chatgpt","tokens":{{"id_token":"{jwt}","refresh_token":"rt-codex-secret"}}}}"#
+            ),
+        )
+        .unwrap();
+        let codex_refreshable = detect_local_agent_account(&codex, home.path(), &env_with(&[]));
+        assert!(codex_refreshable.authenticated);
+        assert_eq!(
+            codex_refreshable.account_email.as_deref(),
+            Some("codex@example.com")
+        );
+        assert_eq!(
+            codex_refreshable.plan_label.as_deref(),
+            Some("ChatGPT Plus")
+        );
+        assert_eq!(codex_refreshable.sign_in_expires_at_ms, None);
+        assert!(
+            codex_refreshable
+                .to_metadata_update()
+                .clear_sign_in_expires_at
+        );
+        assert!(!format!("{codex_refreshable:?}").contains("rt-codex-secret"));
+
+        // Blank refresh_token is NOT refreshable and keeps the JWT expiry.
+        fs::write(
+            codex_dir.join("auth.json"),
+            format!(
+                r#"{{"auth_mode":"chatgpt","tokens":{{"id_token":"{jwt}","refresh_token":"   "}}}}"#
+            ),
+        )
+        .unwrap();
+        let codex_non_refreshable = detect_local_agent_account(&codex, home.path(), &env_with(&[]));
+        assert!(codex_non_refreshable.authenticated);
+        assert_eq!(
+            codex_non_refreshable.sign_in_expires_at_ms,
+            Some(1_700_010_000_000)
+        );
+        assert!(
+            !codex_non_refreshable
+                .to_metadata_update()
+                .clear_sign_in_expires_at
+        );
+
+        // 2. Claude OAuth with refreshToken omits short-lived expiresAt.
+        let claude = AgentId::parse("claude").unwrap();
+        let claude_dir = home.path().join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"at-secret","refreshToken":"rt-claude-secret","expiresAt":1700010000000,"subscriptionType":"pro"}}"#,
+        )
+        .unwrap();
+        let claude_refreshable = detect_local_agent_account(&claude, home.path(), &env_with(&[]));
+        assert!(claude_refreshable.authenticated);
+        assert_eq!(claude_refreshable.sign_in_expires_at_ms, None);
+        assert!(!format!("{claude_refreshable:?}").contains("rt-claude-secret"));
+
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"at-secret","expiresAt":1700010000000,"subscriptionType":"pro"}}"#,
+        )
+        .unwrap();
+        let claude_non_refreshable =
+            detect_local_agent_account(&claude, home.path(), &env_with(&[]));
+        assert!(claude_non_refreshable.authenticated);
+        assert_eq!(
+            claude_non_refreshable.sign_in_expires_at_ms,
+            Some(1_700_010_000_000)
+        );
+
+        // 3. Gemini OAuth with refresh_token omits expired expiry_date.
+        let gemini = AgentId::parse("gemini").unwrap();
+        let gemini_dir = home.path().join(".gemini");
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::write(
+            gemini_dir.join("oauth_creds.json"),
+            r#"{"access_token":"at-secret","refresh_token":"rt-gemini-secret","expiry_date":1700010000000}"#,
+        )
+        .unwrap();
+        let gemini_refreshable = detect_local_agent_account(&gemini, home.path(), &env_with(&[]));
+        assert!(gemini_refreshable.authenticated);
+        assert_eq!(gemini_refreshable.sign_in_expires_at_ms, None);
+        assert!(!format!("{gemini_refreshable:?}").contains("rt-gemini-secret"));
+
+        // 4. Qwen OAuth with refresh_token omits expiry_date; without refresh_token preserves it.
+        let qwen = AgentId::parse("qwen").unwrap();
+        let qwen_dir = home.path().join(".qwen");
+        fs::create_dir_all(&qwen_dir).unwrap();
+        fs::write(
+            qwen_dir.join("oauth_creds.json"),
+            r#"{"access_token":"at-secret","refresh_token":"rt-qwen-secret","expiry_date":1700010000000}"#,
+        )
+        .unwrap();
+        let qwen_refreshable = detect_local_agent_account(&qwen, home.path(), &env_with(&[]));
+        assert!(qwen_refreshable.authenticated);
+        assert_eq!(qwen_refreshable.sign_in_expires_at_ms, None);
+        assert!(!format!("{qwen_refreshable:?}").contains("rt-qwen-secret"));
+
+        fs::write(
+            qwen_dir.join("oauth_creds.json"),
+            r#"{"access_token":"at-secret","expiry_date":1700010000000}"#,
+        )
+        .unwrap();
+        let qwen_non_refreshable = detect_local_agent_account(&qwen, home.path(), &env_with(&[]));
+        assert!(qwen_non_refreshable.authenticated);
+        assert_eq!(
+            qwen_non_refreshable.sign_in_expires_at_ms,
+            Some(1_700_010_000_000)
+        );
     }
 
     #[test]

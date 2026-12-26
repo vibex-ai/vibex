@@ -165,6 +165,7 @@ fn metadata_differs(
         || (update.account_email.is_some() && update.account_email != existing.account_email)
         || (update.sign_in_expires_at_ms.is_some()
             && update.sign_in_expires_at_ms != existing.sign_in_expires_at_ms)
+        || (update.clear_sign_in_expires_at && existing.sign_in_expires_at_ms.is_some())
 }
 
 #[cfg(test)]
@@ -625,5 +626,238 @@ experimental_bearer_token = "tok-1"
                 .iter()
                 .any(|model| model.model_id == "bai/deepseek-v4.1-flash")
         );
+    }
+
+    fn fake_jwt(payload_json: &str) -> String {
+        use base64::Engine as _;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json);
+        format!("{header}.{payload}.signature")
+    }
+
+    #[test]
+    fn keeps_refreshable_codex_claude_and_gemini_authenticated_past_short_lived_exp_and_clears_stale_db_expiry()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("open db");
+        apply_migrations(&mut conn).expect("migrations");
+        drop(conn);
+
+        let home = dir.path().join("home");
+        let codex_dir = home.join(".codex");
+        let claude_dir = home.join(".claude");
+        let gemini_dir = home.join(".gemini");
+        fs::create_dir_all(&codex_dir).expect("codex dir");
+        fs::create_dir_all(&claude_dir).expect("claude dir");
+        fs::create_dir_all(&gemini_dir).expect("gemini dir");
+
+        // All three have short-lived tokens whose exp (1_700_010_000_000) is
+        // already in the past relative to `now_ms`, PLUS a non-empty refresh token.
+        let expired_jwt = fake_jwt(
+            r#"{"email":"codex@example.com","exp":1700010000,"https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}"#,
+        );
+        fs::write(
+            codex_dir.join("auth.json"),
+            format!(
+                r#"{{"auth_mode":"chatgpt","tokens":{{"id_token":"{expired_jwt}","access_token":"at-expired","refresh_token":"rt-codex-valid"}}}}"#
+            ),
+        )
+        .expect("write codex auth");
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"at-expired","refreshToken":"rt-claude-valid","expiresAt":1700010000000,"subscriptionType":"max"}}"#,
+        )
+        .expect("write claude creds");
+        fs::write(
+            gemini_dir.join("google_accounts.json"),
+            r#"{"active":"guser@gmail.com"}"#,
+        )
+        .expect("write gemini accounts");
+        fs::write(
+            gemini_dir.join("oauth_creds.json"),
+            r#"{"access_token":"at-expired","refresh_token":"rt-gemini-valid","expiry_date":1700010000000}"#,
+        )
+        .expect("write gemini oauth");
+
+        let provider_config = ProviderConfigService::new(&db_path);
+        let acp_runtime = Arc::new(AcpRuntimeClient::new(provider_config.clone()));
+        let manager = Arc::new(AgentManager::new(&db_path).expect("manager"));
+        let auth_catalog = Arc::new(AgentAuthCatalogService::new(
+            manager.clone(),
+            provider_config.clone(),
+        ));
+        let auth_contexts = AgentAuthContextService::new(
+            db_path.clone(),
+            manager,
+            acp_runtime,
+            Arc::new(DisabledAcpTerminalHost),
+            auth_catalog,
+            provider_config.clone(),
+        )
+        .expect("auth_contexts");
+
+        let codex = AgentId::parse("codex").expect("codex");
+        let claude = AgentId::parse("claude").expect("claude");
+        let gemini = AgentId::parse("gemini").expect("gemini");
+        for agent_id in [&codex, &claude, &gemini] {
+            provider_config
+                .auto_register_discovered_builtin_agent(agent_id)
+                .expect("register agent");
+        }
+
+        // Simulate existing v0.2.0 SQLite rows that ALREADY persisted the
+        // short-lived `sign_in_expires_at_ms = 1_700_010_000_000` while Authenticated.
+        let conn = open_database(&db_path).expect("open db");
+        for (agent_id, method, plan) in [
+            (&codex, "local_chatgpt_oauth", "ChatGPT Pro"),
+            (&claude, "local_oauth", "Claude Max"),
+            (&gemini, "local_google_oauth", "Google Account"),
+        ] {
+            let ctx = AgentAuthContextRepository::ensure_default(&conn, agent_id).expect("ctx");
+            let seeded = AgentAuthContextRepository::apply_local_discovery(
+                &conn,
+                &ctx.id,
+                ctx.revision,
+                true,
+                &vibex_db::AgentAuthContextMetadataUpdate {
+                    account_kind: Some(vibex_core::AgentAccountKind::Subscription),
+                    plan_label: Some(plan.to_string()),
+                    sign_in_expires_at_ms: Some(1_700_010_000_000),
+                    authenticated_via_method: Some(method.to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("seed v0.2.0 row")
+            .expect("seeded row");
+            assert_eq!(seeded.status, AgentAuthContextStatus::Authenticated);
+            assert_eq!(seeded.sign_in_expires_at_ms, Some(1_700_010_000_000));
+        }
+        drop(conn);
+
+        let env = test_host_env();
+        let after_exp_ms = 1_700_020_000_000;
+        let report = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            after_exp_ms,
+        )
+        .expect("reconcile past short-lived exp");
+
+        assert!(
+            report.expired_agents.is_empty(),
+            "refreshable OAuth logins must not be demoted past short-lived token exp: {:?}",
+            report.expired_agents
+        );
+        for agent_id in [&codex, &claude, &gemini] {
+            assert!(
+                report.metadata_updated_agents.contains(agent_id),
+                "stale v0.2.0 sign_in_expires_at_ms should be cleared for {agent_id}"
+            );
+        }
+
+        let contexts = auth_contexts.list().expect("list contexts");
+        for agent_id in [&codex, &claude, &gemini] {
+            let ctx = contexts
+                .iter()
+                .find(|ctx| ctx.agent_id == *agent_id)
+                .expect("agent context");
+            assert_eq!(ctx.status, AgentAuthContextStatus::Authenticated);
+            assert_eq!(
+                ctx.sign_in_expires_at_ms, None,
+                "stale expiry should be cleared in SQLite for {agent_id}"
+            );
+        }
+
+        // Subsequent self-check passes remain an idempotent no-op.
+        let steady = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            after_exp_ms + 3_600_000,
+        )
+        .expect("steady reconcile");
+        assert!(!steady.has_changes());
+    }
+
+    #[test]
+    fn expires_non_refreshable_codex_id_token_without_refresh_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("open db");
+        apply_migrations(&mut conn).expect("migrations");
+        drop(conn);
+
+        let home = dir.path().join("home");
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).expect("codex dir");
+
+        let jwt = fake_jwt(
+            r#"{"email":"codex@example.com","exp":1700010000,"https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}"#,
+        );
+        fs::write(
+            codex_dir.join("auth.json"),
+            format!(r#"{{"auth_mode":"chatgpt","tokens":{{"id_token":"{jwt}"}}}}"#),
+        )
+        .expect("write non-refreshable codex auth");
+
+        let provider_config = ProviderConfigService::new(&db_path);
+        let acp_runtime = Arc::new(AcpRuntimeClient::new(provider_config.clone()));
+        let manager = Arc::new(AgentManager::new(&db_path).expect("manager"));
+        let auth_catalog = Arc::new(AgentAuthCatalogService::new(
+            manager.clone(),
+            provider_config.clone(),
+        ));
+        let auth_contexts = AgentAuthContextService::new(
+            db_path.clone(),
+            manager,
+            acp_runtime,
+            Arc::new(DisabledAcpTerminalHost),
+            auth_catalog,
+            provider_config.clone(),
+        )
+        .expect("auth_contexts");
+
+        let codex = AgentId::parse("codex").expect("codex");
+        provider_config
+            .auto_register_discovered_builtin_agent(&codex)
+            .expect("register codex");
+        let env = test_host_env();
+
+        let promoted = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_000_000_000,
+        )
+        .expect("promote codex");
+        assert_eq!(promoted.promoted_agents, vec![codex.clone()]);
+        assert!(promoted.expired_agents.is_empty());
+
+        let expired = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_020_000_000,
+        )
+        .expect("expire codex");
+        assert_eq!(expired.expired_agents, vec![codex.clone()]);
+        let ctx = auth_contexts
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|ctx| ctx.agent_id == codex)
+            .expect("codex context");
+        assert_eq!(ctx.status, AgentAuthContextStatus::AuthenticationRequired);
     }
 }

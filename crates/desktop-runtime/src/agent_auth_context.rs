@@ -257,7 +257,8 @@ impl AgentAuthContextService {
             || metadata.plan_label.is_some()
             || metadata.plan_tier.is_some()
             || metadata.account_email.is_some()
-            || metadata.sign_in_expires_at_ms.is_some();
+            || metadata.sign_in_expires_at_ms.is_some()
+            || metadata.clear_sign_in_expires_at;
         if !detection.authenticated && !has_metadata {
             return Ok(None);
         }
