@@ -26,8 +26,8 @@ use crate::{
     i18n,
     plugins::PluginsLocalState,
     shared::{
-        DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, STAGE_HORIZONTAL_PADDING,
-        detail_identity_plate_with_extras, resource_mark_slot,
+        DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, MatrixAgentRow, STAGE_HORIZONTAL_PADDING,
+        agent_enablement_matrix_card, detail_identity_plate_with_extras, resource_mark_slot,
     },
 };
 
@@ -194,6 +194,7 @@ pub fn render_plugin_detail_workbench(
             bridge,
         ),
         PluginDetailTab::Settings => render_settings_tab(
+            snap,
             installed_detail.expect("settings tab requires installed detail"),
             plugins.is_local_authority,
             local,
@@ -217,6 +218,7 @@ pub fn render_plugin_detail_workbench(
             plugins.runtime_diagnostics.as_ref(),
             locale,
             theme,
+            bridge,
         ),
     };
 
@@ -405,6 +407,46 @@ fn render_identity_plate(
                     b_apply.send(ManagementCommand::ApplyPluginTheme {
                         plugin_id: pid_apply.clone(),
                     })
+                },
+            ));
+        }
+        let is_local_dev = matches!(
+            inst.source_kind,
+            vibex_core::PluginSourceKind::LocalDirectory | vibex_core::PluginSourceKind::AiAuthored
+        );
+        if is_local_dev
+            && snap.plugins.is_local_authority
+            && let Some(dir) = inst.source_uri.clone().filter(|d| !d.trim().is_empty())
+        {
+            let dir_reveal = dir.clone();
+            let b_reveal = bridge.clone();
+            header_actions.push(secondary_btn(
+                locale.tr("Reveal folder", "打开目录", "開啟資料夾"),
+                Some(icons::folder()),
+                any_busy,
+                false,
+                30.0,
+                theme,
+                move || {
+                    b_reveal.send(ManagementCommand::RevealLocalPluginFolder {
+                        directory: dir_reveal.clone(),
+                    });
+                },
+            ));
+            let pid_reload = plugin_id_str.clone();
+            let b_reload = bridge.clone();
+            header_actions.push(secondary_btn(
+                locale.tr("Reload now", "立即重载", "立即重載"),
+                Some(icons::refresh()),
+                any_busy,
+                false,
+                30.0,
+                theme,
+                move || {
+                    b_reload.send(ManagementCommand::ReloadLocalPlugin {
+                        plugin_id: pid_reload.clone(),
+                        directory: dir.clone(),
+                    });
                 },
             ));
         }
@@ -1014,6 +1056,63 @@ fn render_overview_tab(
             theme,
         ));
     }
+    if !manifest.publisher.trim().is_empty() && manifest.publisher != "local" {
+        let publisher_filter = manifest.publisher.clone();
+        let b_pub = bridge.clone();
+        link_rows.push(setting_row(
+            locale.tr("Publisher catalog", "发布者作品", "發佈者作品"),
+            Some(format!("@{}", manifest.publisher)),
+            ghost_btn(
+                locale.tr("View more", "查看全部", "檢視全部"),
+                Some(icons::search()),
+                false,
+                false,
+                26.0,
+                theme,
+                move || {
+                    b_pub.send(ManagementCommand::FilterMarketByPublisher {
+                        publisher: publisher_filter.clone(),
+                    });
+                },
+            ),
+            false,
+            false,
+            theme,
+        ));
+    }
+    if market_detail.is_some()
+        || installed_detail
+            .is_some_and(|d| d.plugin.source_kind == vibex_core::PluginSourceKind::Marketplace)
+    {
+        let report_url = format!(
+            "https://github.com/vibex-ai/vibex-plugins/issues/new?title=Report+plugin:+{}",
+            manifest.id.as_str()
+        );
+        link_rows.push(setting_row(
+            locale.tr("Safety & abuse", "安全与举报", "安全與檢舉"),
+            Some(
+                locale
+                    .tr(
+                        "Report a malicious, broken, or infringing marketplace listing",
+                        "向官方安全团队举报可疑、恶意或违规的市场插件",
+                        "向官方安全團隊檢舉可疑、惡意或違規的市集外掛",
+                    )
+                    .to_string(),
+            ),
+            ghost_btn(
+                locale.tr("Report listing", "举报插件", "檢舉外掛"),
+                Some(icons::shield_alert()),
+                false,
+                false,
+                26.0,
+                theme,
+                move || local.external_link_confirm.set(Some(report_url.clone())),
+            ),
+            false,
+            false,
+            theme,
+        ));
+    }
     if !link_rows.is_empty() {
         col = col.child(section_card(
             Some(locale.tr("Links & verification", "链接与溯源", "連結與溯源")),
@@ -1028,6 +1127,7 @@ fn render_overview_tab(
 }
 
 fn render_settings_tab(
+    snap: &ManagementSnapshot,
     detail: &PluginDetailResponse,
     is_local: bool,
     local: PluginsLocalState,
@@ -1530,6 +1630,137 @@ fn render_settings_tab(
         ));
     }
 
+    // Per-Agent enablement matrices for MCP servers & Skills projected by this plugin.
+    let owner_tag = format!("plugin:{}", plugin.plugin_id.as_str());
+    let owned_mcps: Vec<&vibex_core::McpServer> = snap
+        .mcp
+        .servers
+        .iter()
+        .filter(|s| s.tags.iter().any(|t| t == &owner_tag))
+        .collect();
+    let owned_skills: Vec<&vibex_core::Skill> = snap
+        .skills
+        .skills
+        .iter()
+        .filter(|s| s.tags.iter().any(|t| t == &owner_tag))
+        .collect();
+
+    if !owned_mcps.is_empty() || !owned_skills.is_empty() {
+        let added_agents: Vec<&crate::bridge::AgentTargetInfo> =
+            snap.agents.iter().filter(|a| a.added).collect();
+        let mcp_busy = snap.mcp.busy_action.is_some();
+        for server in owned_mcps {
+            let server_id = server.id.as_str().to_string();
+            let matrix_rows: Vec<MatrixAgentRow> = added_agents
+                .iter()
+                .map(|agent| {
+                    let entry = server
+                        .agent_matrix
+                        .iter()
+                        .find(|m| m.agent_id.as_str() == agent.id);
+                    MatrixAgentRow {
+                        agent_id: agent.id.clone(),
+                        display_name: agent.display_name.clone(),
+                        brand_identity: agent.brand_identity.clone(),
+                        enabled: entry.is_some_and(|e| e.enabled),
+                        source_kind: entry.map(|e| e.source_kind),
+                    }
+                })
+                .collect();
+            let id_one = server_id.clone();
+            let b_one = bridge.clone();
+            let id_all = server_id;
+            let b_all = bridge.clone();
+            col = col.child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        text(format!("MCP · {}", server.display_name))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_secondary),
+                    )
+                    .child(agent_enablement_matrix_card(
+                        matrix_rows,
+                        mcp_busy,
+                        locale,
+                        theme,
+                        move |agent_id, enabled| {
+                            b_one.send(ManagementCommand::SetMcpAgentEnabled {
+                                id: id_one.clone(),
+                                agent_id,
+                                enabled,
+                            });
+                        },
+                        move |enabled| {
+                            b_all.send(ManagementCommand::SetMcpAllAgentsEnabled {
+                                id: id_all.clone(),
+                                enabled,
+                            });
+                        },
+                    )),
+            );
+        }
+
+        let skill_busy = snap.skills.busy_action.is_some();
+        for skill in owned_skills {
+            let skill_id = skill.id.as_str().to_string();
+            let matrix_rows: Vec<MatrixAgentRow> = added_agents
+                .iter()
+                .map(|agent| {
+                    let entry = skill
+                        .agent_matrix
+                        .iter()
+                        .find(|m| m.agent_id.as_str() == agent.id);
+                    MatrixAgentRow {
+                        agent_id: agent.id.clone(),
+                        display_name: agent.display_name.clone(),
+                        brand_identity: agent.brand_identity.clone(),
+                        enabled: entry.is_some_and(|e| e.enabled),
+                        source_kind: entry.map(|e| e.source_kind),
+                    }
+                })
+                .collect();
+            let id_one = skill_id.clone();
+            let b_one = bridge.clone();
+            let id_all = skill_id;
+            let b_all = bridge.clone();
+            col = col.child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        text(format!("Skill · {}", skill.display_name))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_secondary),
+                    )
+                    .child(agent_enablement_matrix_card(
+                        matrix_rows,
+                        skill_busy,
+                        locale,
+                        theme,
+                        move |agent_id, enabled| {
+                            b_one.send(ManagementCommand::SetSkillAgentEnabled {
+                                id: id_one.clone(),
+                                agent_id,
+                                enabled,
+                            });
+                        },
+                        move |enabled| {
+                            b_all.send(ManagementCommand::SetSkillAllAgentsEnabled {
+                                id: id_all.clone(),
+                                enabled,
+                            });
+                        },
+                    )),
+            );
+        }
+    }
+
     col.into_element()
 }
 
@@ -1844,13 +2075,100 @@ fn render_versions_tab(
     .into_element()
 }
 
+fn format_plugin_diagnostics_clipboard_text(
+    detail: &PluginDetailResponse,
+    runtime_diagnostics: Option<&PluginRuntimeDiagnosticsView>,
+) -> String {
+    let p = &detail.plugin;
+    let mut lines = vec![
+        format!("plugin_id: {}", p.plugin_id.as_str()),
+        format!("version: {}", p.installed_version),
+        format!("lifecycle_state: {:?}", p.lifecycle_state),
+        format!("source_kind: {:?}", p.source_kind),
+        format!("content_sha256: {}", p.active_content_sha256),
+    ];
+    if let Some(code) = p.last_error_code.as_deref() {
+        lines.push(format!(
+            "last_error: {code}: {}",
+            p.last_error_message.as_deref().unwrap_or_default()
+        ));
+    }
+    if let Some(rt) = runtime_diagnostics {
+        lines.push(format!(
+            "mounts: active={} total={}",
+            rt.active_mounts, rt.total_mounts
+        ));
+        lines.push(format!(
+            "rpc: allowed={} denied={}",
+            rt.rpc_allowed_count, rt.rpc_denied_count
+        ));
+        lines.push(format!(
+            "reloads: {} errors: {}",
+            rt.reload_count, rt.error_count
+        ));
+        if let Some(err) = rt.last_error.as_deref() {
+            lines.push(format!("last_sandbox_error: {err}"));
+        }
+        if !rt.recent_logs.is_empty() {
+            lines.push("--- recent_logs ---".to_owned());
+            for entry in rt.recent_logs.iter().rev().take(30) {
+                lines.push(format!(
+                    "[{}] ({}) {}: {}",
+                    entry.level, entry.source, entry.code, entry.message
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 fn render_diagnostics_tab(
     detail: &PluginDetailResponse,
     runtime_diagnostics: Option<&PluginRuntimeDiagnosticsView>,
     locale: NshLocale,
     theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let p: &InstalledPlugin = &detail.plugin;
+    let pid = p.plugin_id.as_str().to_string();
+    let copy_payload = format_plugin_diagnostics_clipboard_text(detail, runtime_diagnostics);
+    let has_logs = runtime_diagnostics.is_some_and(|rt| !rt.recent_logs.is_empty());
+    let pid_copy = pid.clone();
+    let b_copy = bridge.clone();
+    let pid_clear = pid;
+    let b_clear = bridge;
+    let diag_actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(secondary_btn(
+            locale.tr("Copy diagnostics", "复制诊断信息", "複製診斷資訊"),
+            Some(icons::copy()),
+            false,
+            false,
+            26.0,
+            theme,
+            move || {
+                b_copy.send(ManagementCommand::CopyPluginDiagnostics {
+                    plugin_id: pid_copy.clone(),
+                    payload: copy_payload.clone(),
+                });
+            },
+        ))
+        .child(ghost_btn(
+            locale.tr("Clear logs", "清空日志", "清除日誌"),
+            Some(icons::trash()),
+            false,
+            !has_logs,
+            26.0,
+            theme,
+            move || {
+                b_clear.send(ManagementCommand::ClearPluginDiagnostics {
+                    plugin_id: pid_clear.clone(),
+                });
+            },
+        ))
+        .into_element();
     let mut rows = vec![
         kv_row(
             locale.tr("Lifecycle state", "运行状态", "執行狀態"),
@@ -1954,7 +2272,7 @@ fn render_diagnostics_tab(
     let mut col = view().w_full().flex_col().gap(px(14.0)).child(section_card(
         Some(locale.tr("Runtime diagnostics", "运行时诊断", "執行階段診斷")),
         None,
-        None,
+        Some(diag_actions),
         rows,
         theme,
     ));

@@ -105,6 +105,7 @@ pub struct PluginsLocalState {
     pub external_link_confirm: Signal<Option<String>>,
     pub screenshot_lightbox: Signal<Option<ScreenshotLightboxState>>,
     pub uninstall_confirm: Signal<Option<(String, String)>>,
+    pub withdraw_confirm: Signal<Option<(String, String, String)>>,
     pub secret_drafts: Signal<BTreeMap<String, String>>,
     pub secret_reveals: Signal<BTreeMap<String, Signal<bool>>>,
     pub settings_drafts: Signal<BTreeMap<String, String>>,
@@ -141,6 +142,7 @@ impl PluginsLocalState {
             external_link_confirm: signal(None),
             screenshot_lightbox: signal(None),
             uninstall_confirm: signal(None),
+            withdraw_confirm: signal(None),
             secret_drafts: signal(BTreeMap::new()),
             secret_reveals: signal(BTreeMap::new()),
             settings_drafts: signal(BTreeMap::new()),
@@ -312,6 +314,16 @@ pub fn render_plugins_workbench_live(
             root = root.child(render_uninstall_confirm_modal(
                 plugin_id,
                 display_name,
+                local,
+                locale,
+                theme,
+                b_body.clone(),
+            ));
+        } else if let Some((plugin_id, display_name, version)) = local.withdraw_confirm.get() {
+            root = root.child(render_withdraw_confirm_modal(
+                plugin_id,
+                display_name,
+                version,
                 local,
                 locale,
                 theme,
@@ -506,7 +518,9 @@ fn render_plugins_overview(
         PluginsSubView::Installed => {
             render_installed_view(snap, local, switcher, locale, theme, bridge)
         }
-        PluginsSubView::Published => render_published_view(snap, switcher, locale, theme, bridge),
+        PluginsSubView::Published => {
+            render_published_view(snap, local, switcher, locale, theme, bridge)
+        }
     };
 
     stage_col = stage_col.child(sub_content);
@@ -1858,12 +1872,13 @@ fn render_installed_row(
 
 fn render_published_view(
     snap: &ManagementSnapshot,
+    local: PluginsLocalState,
     switcher: AnyElement,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    publish::render_published_workbench(snap, switcher, locale, theme, bridge)
+    publish::render_published_workbench(snap, local, switcher, locale, theme, bridge)
 }
 
 // ---------------------------------------------------------------------------
@@ -2888,6 +2903,81 @@ fn render_uninstall_confirm_modal(
         Some(footer),
         theme,
         move || local.uninstall_confirm.set(None),
+    )
+}
+
+fn render_withdraw_confirm_modal(
+    plugin_id: String,
+    display_name: String,
+    version: String,
+    local: PluginsLocalState,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let body = text(locale.tr_fmt(
+        "Withdraw \"{name}\" v{version}? This marks the GitHub release as withdrawn so new installations and auto-updates skip it.",
+        "确定撤回“{name}” v{version}？该版本将被标记为已撤回，新安装与自动更新都将跳过该版本。",
+        "確定撤回「{name}」 v{version}？該版本將被標記為已撤回，新安裝與自動更新都將跳過該版本。",
+        &[("name", display_name), ("version", version.clone())],
+    ))
+    .text_size(px(13.0))
+    .text_color(theme.fg_secondary)
+    .into_element();
+
+    let footer = view()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(20.0))
+        .py(px(14.0))
+        .border_t_1()
+        .border_color(theme.divider_border)
+        .bg(theme.footer_bg())
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(ghost_btn(
+            locale.tr("Cancel", "取消", "取消"),
+            None,
+            false,
+            false,
+            30.0,
+            theme,
+            move || local.withdraw_confirm.set(None),
+        ))
+        .child(danger_btn(
+            locale.tr("Withdraw version", "确认撤回", "確認撤回"),
+            None,
+            true,
+            false,
+            30.0,
+            theme,
+            move || {
+                bridge.send(ManagementCommand::WithdrawPublishedPluginVersion {
+                    plugin_id: plugin_id.clone(),
+                    version: version.clone(),
+                });
+                local.withdraw_confirm.set(None);
+            },
+        ))
+        .into_element();
+
+    modal_dialog_custom(
+        text(locale.tr(
+            "Withdraw published version",
+            "撤回已发布版本",
+            "撤回已發佈版本",
+        ))
+        .text_size(px(15.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.fg)
+        .into_element(),
+        460.0,
+        body,
+        Some(footer),
+        theme,
+        move || local.withdraw_confirm.set(None),
     )
 }
 

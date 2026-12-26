@@ -29,6 +29,7 @@ use crate::{
 /// published repositories with visibility controls, and saved publish drafts).
 pub fn render_published_workbench(
     snap: &ManagementSnapshot,
+    local: PluginsLocalState,
     switcher: AnyElement,
     locale: NshLocale,
     theme: NshTheme,
@@ -185,7 +186,35 @@ pub fn render_published_workbench(
     } else if !published_list.is_empty() {
         let rows: Vec<AnyElement> = published_list
             .iter()
-            .map(|item| render_published_row(item, locale, theme, bridge.clone()))
+            .map(|item| {
+                let seed_dir = drafts
+                    .iter()
+                    .find(|d| d.slug == item.slug)
+                    .map(|d| d.source_dir.clone())
+                    .or_else(|| {
+                        snap.plugins
+                            .installed
+                            .iter()
+                            .find(|p| {
+                                p.plugin_id == item.plugin_id
+                                    && matches!(
+                                        p.source_kind,
+                                        vibex_core::PluginSourceKind::LocalDirectory
+                                            | vibex_core::PluginSourceKind::AiAuthored
+                                    )
+                            })
+                            .and_then(|p| p.source_uri.clone())
+                    });
+                render_published_row(
+                    item,
+                    is_local,
+                    seed_dir,
+                    local,
+                    locale,
+                    theme,
+                    bridge.clone(),
+                )
+            })
             .collect();
         body = body.child(section_card(
             Some(locale.tr(
@@ -275,6 +304,9 @@ pub fn render_published_workbench(
 
 fn render_published_row(
     item: &PublishedPluginSummary,
+    is_local: bool,
+    seed_dir: Option<String>,
+    local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
@@ -297,8 +329,11 @@ fn render_published_row(
     };
     let b_vis = bridge.clone();
     let pid_vis = pid.clone();
-    let b_open = bridge;
+    let b_open = bridge.clone();
+    let b_pub_new = bridge;
     let repo_url = item.repository_url.clone();
+    let latest_ver = item.latest_version.clone();
+    let display_name = item.name.clone();
 
     let mut meta_parts = Vec::new();
     if !item.latest_version.is_empty() {
@@ -337,6 +372,77 @@ fn render_published_row(
         ));
     }
 
+    let mut actions = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(ghost_btn(
+            locale.tr("Open repo", "打开仓库", "開啟儲存庫"),
+            Some(icons::external_link()),
+            false,
+            false,
+            26.0,
+            theme,
+            move || {
+                b_open.send(ManagementCommand::OpenExternalUrl {
+                    url: repo_url.clone(),
+                })
+            },
+        ))
+        .child(secondary_btn(
+            locale.tr("Publish new version", "发布新版本", "發佈新版本"),
+            Some(icons::upload()),
+            !is_local,
+            false,
+            26.0,
+            theme,
+            move || {
+                b_pub_new.send(ManagementCommand::OpenPluginPublishModal {
+                    source_dir: seed_dir.clone(),
+                })
+            },
+        ))
+        .child(secondary_btn(
+            toggle_label,
+            None,
+            false,
+            false,
+            26.0,
+            theme,
+            move || {
+                b_vis.send(ManagementCommand::SetPublishedPluginVisibility {
+                    plugin_id: pid_vis.clone(),
+                    visibility: next_vis,
+                })
+            },
+        ));
+    if !latest_ver.is_empty() {
+        let pid_withdraw = pid;
+        let name_withdraw = display_name;
+        let ver_withdraw = latest_ver.clone();
+        actions = actions.child(ghost_btn(
+            locale.tr_fmt(
+                "Withdraw v{v}",
+                "撤回 v{v}",
+                "撤回 v{v}",
+                &[("v", latest_ver)],
+            ),
+            None,
+            false,
+            false,
+            26.0,
+            theme,
+            move || {
+                local.withdraw_confirm.set(Some((
+                    pid_withdraw.clone(),
+                    name_withdraw.clone(),
+                    ver_withdraw.clone(),
+                )));
+            },
+        ));
+    }
+
     view()
         .w_full()
         .px(px(14.0))
@@ -360,39 +466,7 @@ fn render_published_row(
                         .truncate(),
                 ),
         )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(ghost_btn(
-                    locale.tr("Open repo", "打开仓库", "開啟儲存庫"),
-                    Some(icons::external_link()),
-                    false,
-                    false,
-                    26.0,
-                    theme,
-                    move || {
-                        b_open.send(ManagementCommand::OpenExternalUrl {
-                            url: repo_url.clone(),
-                        })
-                    },
-                ))
-                .child(secondary_btn(
-                    toggle_label,
-                    None,
-                    false,
-                    false,
-                    26.0,
-                    theme,
-                    move || {
-                        b_vis.send(ManagementCommand::SetPublishedPluginVisibility {
-                            plugin_id: pid_vis.clone(),
-                            visibility: next_vis,
-                        })
-                    },
-                )),
-        )
+        .child(actions)
         .into_element()
 }
 
@@ -931,6 +1005,41 @@ pub fn render_publish_confirmation_modal(
                     .text_size(px(11.5))
                     .text_color(color),
             );
+        }
+        if !modal.files.is_empty() {
+            let mut file_col = view().w_full().pt(px(4.0)).flex_col().gap(px(2.0)).child(
+                text(locale.tr_fmt(
+                    "Package files ({count})",
+                    "打包文件清单（共 {count} 个）",
+                    "打包檔案清單（共 {count} 個）",
+                    &[("count", report.file_count.to_string())],
+                ))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg_secondary),
+            );
+            for path in modal.files.iter().take(12) {
+                file_col = file_col.child(
+                    text(path.clone())
+                        .text_size(px(11.0))
+                        .font_family(SharedString::from("monospace"))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                );
+            }
+            if report.file_count > 12 {
+                file_col = file_col.child(
+                    text(locale.tr_fmt(
+                        "+ {more} more files",
+                        "+ 其余 {more} 个文件",
+                        "+ 其餘 {more} 個檔案",
+                        &[("more", report.file_count.saturating_sub(12).to_string())],
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted),
+                );
+            }
+            rep_col = rep_col.child(file_col);
         }
         body = body.child(tonal_tile(theme).p(px(12.0)).child(rep_col));
     }

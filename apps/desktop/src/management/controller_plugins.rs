@@ -642,6 +642,77 @@ impl ManagementCenter {
                 self.run_withdraw_published_version(plugin_id, version, cx);
                 None
             }
+            ManagementCommand::RevealLocalPluginFolder { directory } => {
+                let path = PathBuf::from(directory.trim());
+                if path.exists() {
+                    if let Err(err) = crate::platform::reveal_path_in_file_manager(&path) {
+                        self.plugins.error = Some(err.message);
+                    }
+                } else {
+                    self.plugins.error = Some(
+                        management_locale_text(
+                            "Local plugin directory no longer exists",
+                            "本地插件目录已不存在",
+                            "本機外掛資料夾已不存在",
+                        )
+                        .to_owned(),
+                    );
+                }
+                cx.notify();
+                None
+            }
+            ManagementCommand::ReloadLocalPlugin {
+                plugin_id,
+                directory,
+            } => {
+                self.run_reload_local_plugin(plugin_id, directory, cx);
+                None
+            }
+            ManagementCommand::CopyPluginDiagnostics { payload, .. } => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(payload));
+                self.plugins.notice = Some(
+                    management_locale_text(
+                        "Copied plugin diagnostics to clipboard",
+                        "已复制插件诊断信息到剪贴板",
+                        "已複製外掛診斷資訊到剪貼簿",
+                    )
+                    .to_owned(),
+                );
+                cx.notify();
+                None
+            }
+            ManagementCommand::ClearPluginDiagnostics { plugin_id } => {
+                if let (Some(registry), Ok(parsed_id)) = (
+                    self.plugins.diagnostics.as_ref(),
+                    PluginId::parse(plugin_id.clone()),
+                ) {
+                    registry.clear(&parsed_id);
+                    self.plugins.notice = Some(
+                        management_locale_text(
+                            "Cleared plugin diagnostics logs",
+                            "已清空插件诊断日志",
+                            "已清除外掛診斷日誌",
+                        )
+                        .to_owned(),
+                    );
+                }
+                cx.notify();
+                None
+            }
+            ManagementCommand::FilterMarketByPublisher { publisher } => {
+                self.plugins.selected_detail_id = None;
+                self.plugins.installed_detail = None;
+                self.plugins.market_detail = None;
+                self.plugins.detail_loading = false;
+                self.plugins.sub_view = PluginsSubView::Discover;
+                self.plugins.market_query = publisher;
+                self.plugins.market_query_nonce = self.plugins.market_query_nonce.wrapping_add(1);
+                self.plugins.market_category = None;
+                self.plugins.market_official_only = false;
+                self.search_plugin_market(false, cx);
+                cx.notify();
+                None
+            }
             other => Some(other),
         }
     }
@@ -2982,6 +3053,7 @@ impl ManagementCenter {
             release_notes: String::new(),
             submit_registry_pr: true,
             report: None,
+            files: Vec::new(),
             busy: false,
             published_result: None,
         });
@@ -3025,23 +3097,127 @@ impl ManagementCenter {
         .detach();
     }
 
+    fn run_reload_local_plugin(
+        &mut self,
+        plugin_id: String,
+        directory: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        self.set_plugin_busy(
+            "reload",
+            Some(plugin_id.clone()),
+            management_locale_text(
+                "Reloading local plugin...",
+                "正在重载本地插件...",
+                "正在重載本機外掛...",
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                // Preserve already-granted permissions while keeping any newly
+                // added manifest capabilities denied closed until approved.
+                let approved_permissions = backend
+                    .plugin()
+                    .get_plugin_detail(PluginDetailRequest {
+                        plugin_id: parsed_id,
+                    })
+                    .await
+                    .ok()
+                    .map(|detail| {
+                        detail
+                            .permissions
+                            .into_iter()
+                            .filter(|g| g.granted)
+                            .map(|g| g.capability_key)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let installed = backend
+                    .plugin()
+                    .attach_local_plugin(MutationRequest::new(PluginLocalAttachRequest {
+                        directory,
+                        created_by_session_id: None,
+                        approved_permissions,
+                    }))
+                    .await?;
+                let detail = backend
+                    .plugin()
+                    .get_plugin_detail(PluginDetailRequest {
+                        plugin_id: installed.plugin_id.clone(),
+                    })
+                    .await
+                    .ok();
+                Ok::<_, vibex_backend::BackendError>((installed, detail))
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok((installed, detail)) => {
+                        if let Some(existing) = this
+                            .plugins
+                            .installed
+                            .iter_mut()
+                            .find(|p| p.plugin_id == installed.plugin_id)
+                        {
+                            *existing = installed.clone();
+                        }
+                        if this.plugins.selected_detail_id.as_deref()
+                            == Some(installed.plugin_id.as_str())
+                            && let Some(detail) = detail
+                        {
+                            this.plugins.installed_detail = Some(detail);
+                        }
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Reloaded {name} v{version}",
+                                "已重载 {name} v{version}",
+                                "已重載 {name} v{version}",
+                            )
+                            .replace("{name}", &installed.display_name)
+                            .replace("{version}", &installed.installed_version),
+                        );
+                        this.reload_desktop_plugin_themes(None, cx);
+                        cx.emit(ManagementEvent::PluginsCatalogChanged);
+                        this.refresh_plugins_installed(cx);
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn run_check_publish_plugin_folder(&mut self, directory: String, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let dir_for_inventory = directory.clone();
         cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
-                backend
+                let report = backend
                     .plugin()
                     .check_local_plugin(PluginLocalCheckRequest { directory })
-                    .await
+                    .await?;
+                let files =
+                    collect_publish_preview_file_list(std::path::Path::new(&dir_for_inventory));
+                Ok::<_, vibex_backend::BackendError>((report, files))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(report) => {
+                    Ok((report, files)) => {
                         if let Some(modal) = this.plugins.publish_modal.as_mut() {
                             modal.report = Some(report);
+                            modal.files = files;
                         }
                     }
                     Err(err) => this.plugins.error = Some(err.message),
@@ -3203,6 +3379,55 @@ impl ManagementCenter {
             });
         }));
     }
+}
+
+fn collect_publish_preview_file_list(root: &std::path::Path) -> Vec<String> {
+    const MAX_PREVIEW_FILES: usize = 40;
+    const MAX_DEPTH: usize = 10;
+
+    fn walk(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<String>) {
+        if depth > MAX_DEPTH || out.len() >= MAX_PREVIEW_FILES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<std::path::PathBuf> =
+            entries.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for path in children {
+            if out.len() >= MAX_PREVIEW_FILES {
+                break;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            if matches!(
+                name.as_ref(),
+                ".git" | "node_modules" | "target" | ".DS_Store"
+            ) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(root, &path, depth + 1, out);
+            } else if meta.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(root, root, 0, &mut out);
+    out
 }
 
 #[cfg(test)]

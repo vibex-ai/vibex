@@ -348,6 +348,7 @@ pub struct PluginPublishModalState {
     pub release_notes: String,
     pub submit_registry_pr: bool,
     pub report: Option<PluginCheckReport>,
+    pub files: Vec<String>,
     pub busy: bool,
     pub published_result: Option<vibex_core::PublishedPluginVersion>,
 }
@@ -2598,6 +2599,23 @@ pub enum ManagementCommand {
     WithdrawPublishedPluginVersion {
         plugin_id: String,
         version: String,
+    },
+    RevealLocalPluginFolder {
+        directory: String,
+    },
+    ReloadLocalPlugin {
+        plugin_id: String,
+        directory: String,
+    },
+    CopyPluginDiagnostics {
+        plugin_id: String,
+        payload: String,
+    },
+    ClearPluginDiagnostics {
+        plugin_id: String,
+    },
+    FilterMarketByPublisher {
+        publisher: String,
     },
 }
 
