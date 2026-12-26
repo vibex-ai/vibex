@@ -7,11 +7,11 @@
 //! engine thread: they dispatch onto the provided Tokio runtime handle and
 //! resolve/reject [`nsh_engine::HostCall`] asynchronously.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -20,17 +20,21 @@ use nsh_engine::{HostCall, HostChannel, OpenUrlRequest};
 use serde_json::{Map, Value, json};
 use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
-    AgentUsageStatisticsRequest, ChangeRequestListQuery, FileReadRequest, FileTreeRequest,
-    FileWriteRequest, GitCommitRequest, GitDiffRequest, GitHistoryRequest, GitStageRequest,
-    HelperCompletionRequest, HelperTarget, IssueListQuery, PluginCallOwnMcpToolRequest,
-    PluginDetailRequest, PluginId, PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest,
-    PluginKvSetRequest, PluginManifest, PluginOAuthStatus, PluginProxyHttpRequest, PluginSlotKind,
-    WorkspaceId, is_valid_plugin_public_https_url,
+    AgentUsageStatisticsRequest, CURRENT_NSH_RUNTIME_VERSION, ChangeRequestListQuery,
+    FileReadRequest, FileTreeRequest, FileWriteRequest, GitCommitRequest, GitDiffRequest,
+    GitHistoryRequest, GitStageRequest, HelperCompletionRequest, HelperTarget, IssueListQuery,
+    PLUGIN_API_VERSION, PluginApiCapabilitiesV1, PluginApiSessionV1, PluginApiThemeV1,
+    PluginApiWorkspaceV1, PluginCallOwnMcpToolRequest, PluginDetailRequest, PluginId,
+    PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest, PluginKvSetRequest,
+    PluginManifest, PluginOAuthStatus, PluginProxyHttpRequest, PluginSlotKind, WorkspaceId,
+    is_cloud_metadata_host, is_valid_plugin_public_https_url,
 };
 
 use super::agent_tools::PendingAgentToolCalls;
 use super::diagnostics::{PluginDiagnosticLevel, PluginDiagnosticsRegistry};
-use super::http_proxy::{execute_plugin_http_request, is_http_request_allowed};
+use super::http_proxy::{
+    execute_plugin_http_request, is_http_request_allowed, is_private_http_request_allowed,
+};
 use super::oauth::{run_plugin_oauth_connect, run_remote_plugin_oauth_connect};
 use super::sandbox::{
     ALL_VIBEX_HOST_METHODS, EffectivePluginGrants, PLUGIN_WORKSPACE_FILE_MAX_BYTES,
@@ -43,6 +47,12 @@ const MAX_KV_FILE_READ_BYTES: usize = 4 * 1024 * 1024;
 const THEME_PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const AGENT_SEND_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const AGENT_SEND_MAX_CHARS: usize = 8_000;
+const TOAST_BURST_CAPACITY: usize = 3;
+const TOAST_REFILL_INTERVAL: Duration = Duration::from_secs(2);
+const HTTP_MAX_CONCURRENT_PER_PLUGIN: usize = 4;
+const HTTP_MAX_REQUESTS_PER_MINUTE: usize = 60;
+const KV_MAX_WRITES_PER_SECOND: usize = 10;
+const MAX_IN_FLIGHT_ASYNC_RPCS_PER_PLUGIN: usize = 16;
 
 /// Error returned by [`read_regular_file_bounded`].
 #[derive(Debug)]
@@ -595,6 +605,117 @@ impl PluginKvStore {
     }
 }
 
+/// Global per-plugin HostChannel rate & concurrency limiter (P0-2).
+struct PluginRpcRateLimiter {
+    toast_tokens: Mutex<(usize, Instant)>,
+    http_window: Mutex<VecDeque<Instant>>,
+    http_in_flight: Arc<AtomicUsize>,
+    kv_write_window: Mutex<VecDeque<Instant>>,
+    total_in_flight: Arc<AtomicUsize>,
+}
+
+impl Default for PluginRpcRateLimiter {
+    fn default() -> Self {
+        Self {
+            toast_tokens: Mutex::new((TOAST_BURST_CAPACITY, Instant::now())),
+            http_window: Mutex::new(VecDeque::new()),
+            http_in_flight: Arc::new(AtomicUsize::new(0)),
+            kv_write_window: Mutex::new(VecDeque::new()),
+            total_in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+struct CounterGuard(Arc<AtomicUsize>);
+
+impl Drop for CounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl PluginRpcRateLimiter {
+    fn check_toast(&self) -> Result<(), String> {
+        let mut guard = self.toast_tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let elapsed_secs = now.duration_since(guard.1).as_secs();
+        let refill = (elapsed_secs / TOAST_REFILL_INTERVAL.as_secs()) as usize;
+        if refill > 0 {
+            guard.0 = (guard.0 + refill).min(TOAST_BURST_CAPACITY);
+            guard.1 = now;
+        }
+        if guard.0 == 0 {
+            return Err(
+                "permission/plugin_rate_limited: vibex.ui.toast exceeded burst/rate limit"
+                    .to_owned(),
+            );
+        }
+        guard.0 -= 1;
+        Ok(())
+    }
+
+    fn check_kv_write(&self) -> Result<(), String> {
+        let mut guard = self
+            .kv_write_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        while let Some(&front) = guard.front() {
+            if now.duration_since(front) >= Duration::from_secs(1) {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+        if guard.len() >= KV_MAX_WRITES_PER_SECOND {
+            return Err(format!(
+                "permission/plugin_rate_limited: vibex.storage.kv.set is capped at {KV_MAX_WRITES_PER_SECOND}/sec"
+            ));
+        }
+        guard.push_back(now);
+        Ok(())
+    }
+
+    fn acquire_http_slot(&self) -> Result<CounterGuard, String> {
+        {
+            let mut guard = self.http_window.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            while let Some(&front) = guard.front() {
+                if now.duration_since(front) >= Duration::from_secs(60) {
+                    guard.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if guard.len() >= HTTP_MAX_REQUESTS_PER_MINUTE {
+                return Err(format!(
+                    "permission/plugin_rate_limited: vibex.http.request is capped at {HTTP_MAX_REQUESTS_PER_MINUTE}/min"
+                ));
+            }
+            guard.push_back(now);
+        }
+        let prev = self.http_in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev >= HTTP_MAX_CONCURRENT_PER_PLUGIN {
+            self.http_in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err(format!(
+                "permission/plugin_rate_limited: vibex.http.request is capped at {HTTP_MAX_CONCURRENT_PER_PLUGIN} concurrent requests"
+            ));
+        }
+        Ok(CounterGuard(Arc::clone(&self.http_in_flight)))
+    }
+
+    fn acquire_async_rpc_slot(&self) -> Result<CounterGuard, String> {
+        let prev = self.total_in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_IN_FLIGHT_ASYNC_RPCS_PER_PLUGIN {
+            self.total_in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err(format!(
+                "permission/plugin_rate_limited: max {MAX_IN_FLIGHT_ASYNC_RPCS_PER_PLUGIN} concurrent async RPCs exceeded"
+            ));
+        }
+        Ok(CounterGuard(Arc::clone(&self.total_in_flight)))
+    }
+}
+
 /// Execution context bound to one mounted plugin `HostChannel`.
 pub struct PluginHostContext {
     pub plugin_id: PluginId,
@@ -613,6 +734,7 @@ pub struct PluginHostContext {
     pub pending_tool_calls: Option<Arc<PendingAgentToolCalls>>,
     theme_last_preview: Mutex<Option<Instant>>,
     agent_last_send: Mutex<Option<Instant>>,
+    rate_limiter: PluginRpcRateLimiter,
 }
 
 impl PluginHostContext {
@@ -648,6 +770,7 @@ impl PluginHostContext {
             pending_tool_calls: None,
             theme_last_preview: Mutex::new(None),
             agent_last_send: Mutex::new(None),
+            rate_limiter: PluginRpcRateLimiter::default(),
         }
     }
 
@@ -709,6 +832,15 @@ pub fn attach_vibex_host_channel(channel: &HostChannel, ctx: Arc<PluginHostConte
         "slot".to_owned(),
         serde_json::to_value(ctx.slot).unwrap_or(Value::Null),
     );
+    params.insert(
+        "apiVersion".to_owned(),
+        Value::String(PLUGIN_API_VERSION.to_owned()),
+    );
+    params.insert(
+        "nshRuntimeVersion".to_owned(),
+        Value::String(CURRENT_NSH_RUNTIME_VERSION.to_owned()),
+    );
+    params.insert("surface".to_owned(), Value::String("desktop".to_owned()));
     params.insert(
         "grantedCapabilities".to_owned(),
         json!(ctx.grants.granted_keys.iter().collect::<Vec<_>>()),
@@ -799,11 +931,15 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             match ws {
-                Some(ws) => call.resolve(json!({
-                    "workspaceId": ws.workspace_id.as_str(),
-                    "projectName": ws.project_name,
-                    "rootPath": ws.root_path.to_string_lossy(),
-                })),
+                Some(ws) => {
+                    let v1 = PluginApiWorkspaceV1 {
+                        workspace_id: ws.workspace_id.as_str().to_owned(),
+                        project_name: ws.project_name,
+                        root_path: ws.root_path.to_string_lossy().into_owned(),
+                        branch: None,
+                    };
+                    call.resolve(serde_json::to_value(v1).unwrap_or(Value::Null));
+                }
                 None => call.resolve(Value::Null),
             }
         }
@@ -1341,12 +1477,15 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             match session {
-                Some(s) => call.resolve(json!({
-                    "sessionId": s.session_id,
-                    "mode": s.mode,
-                    "title": s.title,
-                    "workspaceId": s.workspace_id,
-                })),
+                Some(s) => {
+                    let v1 = PluginApiSessionV1 {
+                        session_id: s.session_id,
+                        mode: s.mode,
+                        title: s.title,
+                        workspace_id: s.workspace_id,
+                    };
+                    call.resolve(serde_json::to_value(v1).unwrap_or(Value::Null));
+                }
                 None => call.resolve(Value::Null),
             }
         }
@@ -1529,6 +1668,17 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         // vibex.ui.*
         // -------------------------------------------------------------------
         "vibex.ui.toast" => {
+            if let Err(err) = ctx.rate_limiter.check_toast() {
+                ctx.diagnostics.record(
+                    &ctx.plugin_id,
+                    PluginDiagnosticLevel::Warn,
+                    "rate_limit",
+                    "plugin_rate_limited",
+                    &err,
+                );
+                call.reject(err);
+                return;
+            }
             let title = call
                 .data()
                 .get("title")
@@ -1771,14 +1921,17 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             match theme {
-                Some(t) => call.resolve(json!({
-                    "themeId": t.theme_id,
-                    "mode": t.mode,
-                    "isDark": t.is_dark,
-                    "catalogGeneration": t.catalog_generation,
-                    "reducedMotion": t.reduced_motion,
-                    "ambientShaderAllowed": !t.reduced_motion,
-                })),
+                Some(t) => {
+                    let v1 = PluginApiThemeV1 {
+                        theme_id: t.theme_id,
+                        mode: t.mode,
+                        is_dark: t.is_dark,
+                        catalog_generation: t.catalog_generation,
+                        reduced_motion: t.reduced_motion,
+                        ambient_shader_allowed: !t.reduced_motion,
+                    };
+                    call.resolve(serde_json::to_value(v1).unwrap_or(Value::Null));
+                }
                 None => call.resolve(Value::Null),
             }
         }
@@ -1853,6 +2006,17 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
             call.resolve(val);
         }
         "vibex.storage.kv.set" => {
+            if let Err(err) = ctx.rate_limiter.check_kv_write() {
+                ctx.diagnostics.record(
+                    &ctx.plugin_id,
+                    PluginDiagnosticLevel::Warn,
+                    "rate_limit",
+                    "plugin_rate_limited",
+                    &err,
+                );
+                call.reject(err);
+                return;
+            }
             let Some(key) = call
                 .data()
                 .get("key")
@@ -2040,8 +2204,19 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         }
 
         // -------------------------------------------------------------------
-        // vibex.app.* (host locale & plugin's own non-secret settings)
+        // vibex.app.* (capability negotiation, host locale & non-secret settings)
         // -------------------------------------------------------------------
+        "vibex.app.capabilities" => {
+            let caps = PluginApiCapabilitiesV1::desktop_default(
+                env!("CARGO_PKG_VERSION"),
+                ctx.grants.allowed_host_rpcs.iter().cloned().collect(),
+                ctx.grants.granted_keys.iter().cloned().collect(),
+            );
+            match serde_json::to_value(caps) {
+                Ok(val) => call.resolve(val),
+                Err(err) => call.reject(format!("internal/serialize_failed: {err}")),
+            }
+        }
         "vibex.app.locale" => {
             let nsh_locale = crate::nsh_host::current_nsh_locale();
             call.resolve(json!({
@@ -2164,6 +2339,20 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         // vibex.http.request (host-signed, secret-injected HTTP proxy)
         // -------------------------------------------------------------------
         "vibex.http.request" => {
+            let http_guard = match ctx.rate_limiter.acquire_http_slot() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    ctx.diagnostics.record(
+                        &ctx.plugin_id,
+                        PluginDiagnosticLevel::Warn,
+                        "rate_limit",
+                        "plugin_rate_limited",
+                        &err,
+                    );
+                    call.reject(err);
+                    return;
+                }
+            };
             if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
                 let raw_url = match call
                     .data()
@@ -2178,12 +2367,6 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                         return;
                     }
                 };
-                if !is_valid_plugin_public_https_url(&raw_url) {
-                    call.reject(
-                        "permission/plugin_network_denied: `url` must be a public https:// URL without credentials or private/loopback host",
-                    );
-                    return;
-                }
                 let parsed = match url::Url::parse(&raw_url) {
                     Ok(u) => u,
                     Err(err) => {
@@ -2197,6 +2380,12 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     call.reject("validation/invalid_url: URL has no host");
                     return;
                 };
+                if is_cloud_metadata_host(host) {
+                    call.reject(
+                        "permission/plugin_network_denied: cloud instance metadata endpoints are strictly forbidden",
+                    );
+                    return;
+                }
                 let method_str = call
                     .data()
                     .get("method")
@@ -2204,9 +2393,25 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     .unwrap_or("GET")
                     .trim()
                     .to_ascii_uppercase();
-                if !is_http_request_allowed(&ctx.grants, host, &method_str, parsed.path()) {
+                let public_ok = is_valid_plugin_public_https_url(&raw_url)
+                    && is_http_request_allowed(&ctx.grants, host, &method_str, parsed.path());
+                let private_ok = !public_ok
+                    && (is_private_http_request_allowed(
+                        None,
+                        &ctx.plugin_id,
+                        &ctx.grants,
+                        &raw_url,
+                        host,
+                        parsed.port_or_known_default(),
+                        parsed.path(),
+                    ) || ctx
+                        .grants
+                        .allowed_private_hosts
+                        .iter()
+                        .any(|p| p.trim().starts_with("${setting:")));
+                if !public_ok && !private_ok {
                     call.reject(format!(
-                        "permission/plugin_network_denied: `{method_str} {host}{}` is not allowed by approved network capabilities",
+                        "permission/plugin_network_denied: `{method_str} {host}{}` is not allowed by approved public or private network capabilities",
                         parsed.path()
                     ));
                     return;
@@ -2230,6 +2435,7 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     timeout_ms,
                 };
                 spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let _http_guard = http_guard;
                     let res = backend
                         .plugin()
                         .proxy_plugin_http_request(req)
@@ -2243,12 +2449,21 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 call.reject("capability/runtime_unavailable: async runtime handle is unavailable");
                 return;
             };
+            let rpc_guard = match ctx.rate_limiter.acquire_async_rpc_slot() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    call.reject(err);
+                    return;
+                }
+            };
             let home_dir = ctx.home_dir.clone();
             let plugin_id = ctx.plugin_id.clone();
             let grants = ctx.grants.clone();
             let oauth = ctx.manifest.contributes.oauth.clone();
             let params = call.data().clone();
             handle.spawn(async move {
+                let _http_guard = http_guard;
+                let _rpc_guard = rpc_guard;
                 match execute_plugin_http_request(
                     home_dir.as_deref(),
                     &plugin_id,
@@ -2411,7 +2626,22 @@ where
         call.reject("capability/backend_unavailable: host backend is not attached");
         return;
     };
+    let rpc_guard = match ctx.rate_limiter.acquire_async_rpc_slot() {
+        Ok(guard) => guard,
+        Err(err) => {
+            ctx.diagnostics.record(
+                &ctx.plugin_id,
+                PluginDiagnosticLevel::Warn,
+                "rate_limit",
+                "plugin_rate_limited",
+                &err,
+            );
+            call.reject(err);
+            return;
+        }
+    };
     handle.spawn(async move {
+        let _rpc_guard = rpc_guard;
         match f(backend).await {
             Ok(val) => call.resolve(val),
             Err(err) => call.reject(err),

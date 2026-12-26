@@ -14,6 +14,7 @@ mod lark;
 mod limits;
 mod markdown;
 mod outbox;
+mod plugin_bridge;
 mod render;
 mod service;
 mod telegram;
@@ -25,6 +26,7 @@ pub use error::{ImError, ImResult};
 pub use i18n::ImLocale;
 pub use lark::LarkAdapter;
 pub use markdown::to_telegram_html;
+pub use plugin_bridge::{PluginImAdapter, PluginImTransport};
 pub use render::{
     forge_ci_watch_notice, forge_issue_comment_approval_card, forge_pr_merge_approval_card,
 };

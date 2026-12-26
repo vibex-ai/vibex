@@ -18,35 +18,42 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tar::Archive;
 use vibex_core::{
-    CURRENT_NSH_RUNTIME_VERSION, InstalledPlugin, McpServer, McpServerEnvEntry,
-    McpServerHeaderEntry, McpServerId, McpServerScopeKind, McpServerStatus, McpServerTransportKind,
-    PLUGIN_IDLE_SUGGESTION_MS, PLUGIN_MAX_EXTRACTED_BYTES, PLUGIN_MAX_FILES,
-    PLUGIN_MAX_SINGLE_FILE_BYTES, PLUGIN_MAX_THEME_EXTRACTED_BYTES,
+    CURRENT_NSH_RUNTIME_VERSION, InstalledPlugin, McpServer, McpServerAgentMatrix,
+    McpServerEnvEntry, McpServerHeaderEntry, McpServerId, McpServerScopeKind, McpServerStatus,
+    McpServerTransportKind, PLUGIN_IDLE_SUGGESTION_MS, PLUGIN_MAX_EXTRACTED_BYTES,
+    PLUGIN_MAX_FILES, PLUGIN_MAX_SINGLE_FILE_BYTES, PLUGIN_MAX_THEME_EXTRACTED_BYTES,
     PLUGIN_THEME_ALLOWED_ICON_SLOTS, PLUGIN_THEME_MAX_DECORATIONS, PluginActionKind,
     PluginActionStatus, PluginAdvisory, PluginAutoUpdatePolicy, PluginAutoUpdateRequest,
     PluginBatchIdsRequest, PluginBatchResult, PluginCallOwnMcpToolRequest, PluginCategory,
-    PluginCheckFinding, PluginCheckReport, PluginCheckSeverity, PluginDetailResponse,
-    PluginEnabledThemePayload, PluginId, PluginInstalledListResponse, PluginKvDeleteRequest,
-    PluginKvGetRequest, PluginKvListRequest, PluginKvListResponse, PluginKvSetRequest,
-    PluginLifecycleState, PluginLocalAttachRequest, PluginManifest, PluginOAuthCodeExchangeRequest,
-    PluginOAuthConnectParams, PluginOAuthContribution, PluginOAuthStatus,
-    PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginProxyHttpRequest,
-    PluginProxyHttpResponse, PluginResolvedScreenshot, PluginSecretSetRequest, PluginSecretStatus,
-    PluginSetEnabledRequest, PluginSettingsUpdateRequest, PluginSourceKind,
-    PluginThemeContribution, PluginThemePreviewPayload, PluginThemePreviewRequest,
-    PluginToolsExposedRequest, PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest,
-    PluginUninstallRequest, PluginVersionRecord, Prompt, PromptId, PromptKind, PromptScopeKind,
-    PromptStatus, ProviderSecretBackend, ProviderSecretSetupState, PublishedPluginsResponse, Skill,
-    SkillId, SkillScopeKind, SkillSourceKind, SkillStatus, VibexError, VibexResult,
+    PluginCheckFinding, PluginCheckReport, PluginCheckSeverity, PluginCompatibilityReconcileReport,
+    PluginCompatibilityTransition, PluginDetailResponse, PluginEnabledThemePayload, PluginId,
+    PluginInstalledListResponse, PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest,
+    PluginKvListResponse, PluginKvSetRequest, PluginLifecycleState, PluginLocalAttachRequest,
+    PluginManifest, PluginOAuthCodeExchangeRequest, PluginOAuthConnectParams,
+    PluginOAuthContribution, PluginOAuthDeviceAuthStart, PluginOAuthGrantFlow,
+    PluginOAuthRedirectMode, PluginOAuthStatus, PluginPermissionsUpdateRequest,
+    PluginPinVersionRequest, PluginProxyHttpRequest, PluginProxyHttpResponse,
+    PluginPublisherDeviceAuthState, PluginPublisherDeviceAuthStatus, PluginResolvedScreenshot,
+    PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
+    PluginSettingsUpdateRequest, PluginSourceKind, PluginStdioSandboxMode, PluginThemeContribution,
+    PluginThemePreviewPayload, PluginThemePreviewRequest, PluginToolsExposedRequest,
+    PluginTrustTier, PluginUiBundleBytes, PluginUiBundleRequest, PluginUninstallRequest,
+    PluginVersionRecord, Prompt, PromptId, PromptKind, PromptScopeKind, PromptStatus,
+    ProviderSecretBackend, ProviderSecretSetupState, PublishedPluginsResponse,
+    ResourceAgentMatrixSourceKind, SUPPORTED_PLUGIN_MANIFEST_SCHEMAS, Skill, SkillId,
+    SkillScopeKind, SkillSourceKind, SkillStatus, VibexError, VibexResult, is_cloud_metadata_host,
     is_nsh_runtime_version_compatible, is_plugin_segment, is_safe_plugin_relative_path,
-    is_safe_plugin_svg_bytes, is_valid_plugin_public_https_url, is_valid_plugin_semver,
-    plugin_http_host_matches_pattern, unix_timestamp_ms,
+    is_safe_plugin_svg_bytes, is_valid_plugin_private_url, is_valid_plugin_public_https_url,
+    is_valid_plugin_semver, parse_plugin_manifest_compat, plugin_http_host_matches_pattern,
+    plugin_private_host_matches_pattern, unix_timestamp_ms,
 };
 use vibex_db::{
-    DbConnection, McpServerRepository, PluginActionClaim, PluginRepository, PromptRepository,
-    SkillRepository, apply_migrations, database_is_current, open_database,
+    AgentConfigRepository, DbConnection, McpServerRepository, PluginActionClaim, PluginRepository,
+    PromptRepository, SkillRepository, apply_migrations, database_is_current, open_database,
 };
 
+use crate::mcp_delivery::{AgentMcpDelivery, agent_mcp_delivery};
+use crate::plugin_mcp_pool::PluginMcpSessionPool;
 use crate::secrets::{
     delete_provider_secret, provider_secret_write_backend, resolve_provider_secret_reference,
     store_provider_secret,
@@ -736,7 +743,7 @@ impl PluginConfigService {
                 ));
             }
         };
-        let manifest: PluginManifest = match serde_json::from_str(&manifest_raw) {
+        let manifest: PluginManifest = match parse_plugin_manifest_compat(&manifest_raw) {
             Ok(parsed) => parsed,
             Err(err) => {
                 return Ok(PluginCheckReport {
@@ -745,9 +752,9 @@ impl PluginConfigService {
                     file_count: 1,
                     total_bytes: manifest_raw.len() as u64,
                     findings: vec![PluginCheckFinding::error(
-                        "plugin_manifest_invalid",
+                        err.code,
                         Some("vibex-plugin.json"),
-                        format!("invalid manifest JSON: {err}"),
+                        err.message,
                     )],
                 });
             }
@@ -892,6 +899,9 @@ impl PluginConfigService {
         for view in &manifest.contributes.views {
             required_paths.push(("contributes.views", view.entry.as_str()));
         }
+        for editor in &manifest.contributes.custom_editors {
+            required_paths.push(("contributes.customEditors", editor.entry.as_str()));
+        }
         for skill in &manifest.contributes.skills {
             required_paths.push(("contributes.skills", skill.as_str()));
         }
@@ -923,6 +933,41 @@ impl PluginConfigService {
                         format!("declared package file `{rel}` was not found"),
                     ));
                 }
+            }
+        }
+
+        // Static JS bundle validation (forbids unsigned `.nshc`, verifies basic
+        // syntax balance, and warns on undeclared `host.call(...)` capabilities).
+        let mut checked_js_entries = BTreeSet::new();
+        for entry in manifest
+            .contributes
+            .views
+            .iter()
+            .map(|v| v.entry.as_str())
+            .chain(
+                manifest
+                    .contributes
+                    .custom_editors
+                    .iter()
+                    .map(|e| e.entry.as_str()),
+            )
+        {
+            if !checked_js_entries.insert(entry.to_owned()) || !is_safe_plugin_relative_path(entry)
+            {
+                continue;
+            }
+            if entry.to_ascii_lowercase().ends_with(".nshc") {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_bytecode_forbidden",
+                    Some(entry),
+                    "unsigned raw QuickJS bytecode (.nshc) is forbidden; ship a UTF-8 JS source bundle (.js)",
+                ));
+                continue;
+            }
+            if let Ok(source) =
+                read_confined_file_utf8(directory, entry, PLUGIN_MAX_SINGLE_FILE_BYTES as usize)
+            {
+                validate_plugin_js_bundle_static(&manifest, entry, &source, &mut findings);
             }
         }
 
@@ -1075,6 +1120,7 @@ impl PluginConfigService {
     // -----------------------------------------------------------------------
 
     pub fn list_installed_plugins(&self) -> VibexResult<PluginInstalledListResponse> {
+        self.reconcile_installed_compatibility_once();
         let conn = self.open_migrated_db()?;
         let now_ms = unix_timestamp_ms();
         let plugins = PluginRepository::list_plugins(&conn)?;
@@ -1095,6 +1141,127 @@ impl PluginConfigService {
             advisories,
             idle_plugin_ids,
         })
+    }
+
+    fn reconcile_installed_compatibility_once(&self) {
+        type ReconcileCache = Mutex<BTreeSet<(PathBuf, &'static str, &'static str)>>;
+        static RECONCILED: OnceLock<ReconcileCache> = OnceLock::new();
+        let key = (
+            self.db_path.clone(),
+            CURRENT_VIBEX_VERSION,
+            CURRENT_NSH_RUNTIME_VERSION,
+        );
+        let cache = RECONCILED.get_or_init(|| Mutex::new(BTreeSet::new()));
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.insert(key) {
+                return;
+            }
+        }
+        let _ = self.reconcile_installed_compatibility();
+    }
+
+    /// Re-evaluates every installed plugin against the current Vibex host and
+    /// embedded `nsh` runtime versions (P0-3).
+    ///
+    /// - Incompatible `Enabled` plugins transition cleanly to
+    ///   [`PluginLifecycleState::Incompatible`], disable their Layer 1
+    ///   projections, and evict pooled MCP workers while preserving all
+    ///   persisted settings, permissions, and Keychain secrets.
+    /// - Previously `Incompatible` plugins whose compatibility is restored
+    ///   (e.g. after upgrading or rolling back Vibex) recover to `Enabled`.
+    pub fn reconcile_installed_compatibility(
+        &self,
+    ) -> VibexResult<PluginCompatibilityReconcileReport> {
+        self.reconcile_installed_compatibility_for(
+            CURRENT_VIBEX_VERSION,
+            CURRENT_NSH_RUNTIME_VERSION,
+        )
+    }
+
+    pub fn reconcile_installed_compatibility_for(
+        &self,
+        current_vibex_version: &str,
+        current_nsh_version: &str,
+    ) -> VibexResult<PluginCompatibilityReconcileReport> {
+        let conn = self.open_migrated_db()?;
+        let plugins = PluginRepository::list_plugins(&conn)?;
+        let now_ms = unix_timestamp_ms();
+        let mut report = PluginCompatibilityReconcileReport {
+            checked_count: plugins.len(),
+            ..Default::default()
+        };
+
+        for plugin in plugins {
+            let compat_err = check_manifest_compatibility_against(
+                &plugin.manifest,
+                current_vibex_version,
+                current_nsh_version,
+            )
+            .err();
+
+            match (plugin.lifecycle_state, compat_err) {
+                (PluginLifecycleState::Enabled, Some((code, msg))) => {
+                    PluginRepository::set_lifecycle_state(
+                        &conn,
+                        &plugin.plugin_id,
+                        PluginLifecycleState::Incompatible,
+                        Some(&code),
+                        Some(&msg),
+                        now_ms,
+                    )?;
+                    PluginMcpSessionPool::global().evict_plugin(&plugin.plugin_id);
+                    if let Some(updated) = PluginRepository::get_plugin(&conn, &plugin.plugin_id)? {
+                        let _ = sync_plugin_layer1_resources(&conn, &updated, None);
+                    }
+                    report
+                        .marked_incompatible
+                        .push(PluginCompatibilityTransition {
+                            plugin_id: plugin.plugin_id,
+                            installed_version: plugin.installed_version,
+                            previous_state: PluginLifecycleState::Enabled,
+                            next_state: PluginLifecycleState::Incompatible,
+                            error_code: Some(code),
+                            message: Some(msg),
+                        });
+                }
+                (PluginLifecycleState::Incompatible, None)
+                    if assert_not_blocked_by_advisory(
+                        &conn,
+                        &plugin.plugin_id,
+                        &plugin.installed_version,
+                    )
+                    .is_ok() =>
+                {
+                    PluginRepository::set_lifecycle_state(
+                        &conn,
+                        &plugin.plugin_id,
+                        PluginLifecycleState::Enabled,
+                        None,
+                        None,
+                        now_ms,
+                    )?;
+                    if let Some(updated) = PluginRepository::get_plugin(&conn, &plugin.plugin_id)? {
+                        let versions = PluginRepository::list_versions(&conn, &plugin.plugin_id)?;
+                        let active_dir = active_install_dir_for_plugin(&updated, &versions);
+                        let _ =
+                            sync_plugin_layer1_resources(&conn, &updated, active_dir.as_deref());
+                    }
+                    report
+                        .recovered_compatible
+                        .push(PluginCompatibilityTransition {
+                            plugin_id: plugin.plugin_id,
+                            installed_version: plugin.installed_version,
+                            previous_state: PluginLifecycleState::Incompatible,
+                            next_state: PluginLifecycleState::Enabled,
+                            error_code: None,
+                            message: None,
+                        });
+                }
+                _ => {}
+            }
+        }
+        Ok(report)
     }
 
     pub fn get_plugin_detail(&self, plugin_id: &PluginId) -> VibexResult<PluginDetailResponse> {
@@ -1271,7 +1438,10 @@ impl PluginConfigService {
             ));
         }
         if req.enabled {
+            ensure_vibex_compatible(&current.manifest)?;
             assert_not_blocked_by_advisory(&conn, &current.plugin_id, &current.installed_version)?;
+        } else {
+            PluginMcpSessionPool::global().evict_plugin(&req.plugin_id);
         }
         let next_state = if req.enabled {
             PluginLifecycleState::Enabled
@@ -1327,6 +1497,7 @@ impl PluginConfigService {
         })?;
         let versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
         let install_dir = active_install_dir_for_plugin(&plugin, &versions);
+        PluginMcpSessionPool::global().evict_plugin(&req.plugin_id);
         let _ = sync_plugin_layer1_resources(&conn, &plugin, install_dir.as_deref());
         Ok(plugin)
     }
@@ -1381,6 +1552,7 @@ impl PluginConfigService {
                 PluginRepository::delete_secret_ref(&conn, &req.plugin_id, key)?;
                 let versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
                 let install_dir = active_install_dir_for_plugin(&plugin, &versions);
+                PluginMcpSessionPool::global().evict_plugin(&req.plugin_id);
                 let _ = sync_plugin_layer1_resources(&conn, &plugin, install_dir.as_deref());
                 return Ok(PluginSecretStatus {
                     secret_ref_id,
@@ -1398,6 +1570,7 @@ impl PluginConfigService {
         PluginRepository::upsert_secret_ref(&conn, &status)?;
         let versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
         let install_dir = active_install_dir_for_plugin(&plugin, &versions);
+        PluginMcpSessionPool::global().evict_plugin(&req.plugin_id);
         let _ = sync_plugin_layer1_resources(&conn, &plugin, install_dir.as_deref());
         Ok(status)
     }
@@ -1520,6 +1693,7 @@ impl PluginConfigService {
 
         let versions = PluginRepository::list_versions(&conn, plugin_id)?;
         let install_dir = active_install_dir_for_plugin(&plugin, &versions);
+        PluginMcpSessionPool::global().evict_plugin(plugin_id);
         let _ = sync_plugin_layer1_resources(&conn, &plugin, install_dir.as_deref());
         Ok(meta)
     }
@@ -1573,6 +1747,7 @@ impl PluginConfigService {
 
         let versions = PluginRepository::list_versions(&conn, plugin_id)?;
         let install_dir = active_install_dir_for_plugin(&plugin, &versions);
+        PluginMcpSessionPool::global().evict_plugin(plugin_id);
         let _ = sync_plugin_layer1_resources(&conn, &plugin, install_dir.as_deref());
         Ok(cleared)
     }
@@ -1597,13 +1772,34 @@ impl PluginConfigService {
                 format!("plugin `{plugin_id}` does not declare an OAuth contribution"),
             ));
         };
-        if !is_valid_plugin_public_https_url(&oauth.authorize_url)
-            || !is_valid_plugin_public_https_url(&oauth.token_url)
-        {
+        if !is_valid_plugin_public_https_url(&oauth.token_url) {
             return Err(VibexError::validation(
                 "plugin_oauth_url_invalid",
-                "OAuth endpoints must be public https:// URLs",
+                "OAuth tokenUrl must be a public https:// URL",
             ));
+        }
+        match oauth.grant_flow {
+            PluginOAuthGrantFlow::AuthorizationCode => {
+                if !is_valid_plugin_public_https_url(&oauth.authorize_url) {
+                    return Err(VibexError::validation(
+                        "plugin_oauth_url_invalid",
+                        "OAuth authorizeUrl must be a public https:// URL",
+                    ));
+                }
+            }
+            PluginOAuthGrantFlow::DeviceCode => {
+                if oauth
+                    .device_authorize_url
+                    .as_deref()
+                    .is_none_or(|url| !is_valid_plugin_public_https_url(url))
+                {
+                    return Err(VibexError::validation(
+                        "plugin_oauth_url_invalid",
+                        "OAuth deviceAuthorizeUrl must be a public https:// URL",
+                    ));
+                }
+            }
+            PluginOAuthGrantFlow::ClientCredentials => {}
         }
         let client_id = self.resolve_plugin_oauth_client_id(plugin_id, &oauth)?;
         Ok(PluginOAuthConnectParams {
@@ -1627,28 +1823,56 @@ impl PluginConfigService {
                 "OAuth authorization code is required",
             ));
         }
+        let params = self.prepare_plugin_oauth_connect(&req.plugin_id)?;
+        let oauth = &params.oauth;
         let redirect_uri = req.redirect_uri.trim();
         let parsed_redirect = url::Url::parse(redirect_uri).map_err(|_| {
             VibexError::validation(
                 "plugin_oauth_redirect_invalid",
-                "OAuth redirect_uri must be a valid loopback callback URL",
+                "OAuth redirect_uri must be a valid callback URL",
             )
         })?;
-        let is_loopback = parsed_redirect.scheme() == "http"
-            && matches!(
-                parsed_redirect.host_str(),
-                Some("127.0.0.1" | "localhost" | "[::1]")
-            )
-            && parsed_redirect.path() == "/oauth/callback";
-        if !is_loopback {
+        let expected_path = oauth
+            .redirect_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/oauth/callback");
+        let redirect_valid = match oauth.redirect_mode {
+            PluginOAuthRedirectMode::LoopbackEphemeral => {
+                parsed_redirect.scheme() == "http"
+                    && matches!(
+                        parsed_redirect.host_str(),
+                        Some("127.0.0.1" | "localhost" | "[::1]")
+                    )
+                    && parsed_redirect.path() == expected_path
+            }
+            PluginOAuthRedirectMode::LoopbackFixed => {
+                parsed_redirect.scheme() == "http"
+                    && matches!(
+                        parsed_redirect.host_str(),
+                        Some("127.0.0.1" | "localhost" | "[::1]")
+                    )
+                    && parsed_redirect.path() == expected_path
+                    && parsed_redirect
+                        .port()
+                        .is_some_and(|p| oauth.redirect_ports.contains(&p))
+            }
+            PluginOAuthRedirectMode::CustomScheme => {
+                parsed_redirect.scheme() == "vibex"
+                    && parsed_redirect.host_str() == Some("oauth")
+                    && (parsed_redirect.path() == "/callback"
+                        || parsed_redirect.path() == format!("/callback/{}", req.plugin_id.slug()))
+            }
+        };
+        if !redirect_valid {
             return Err(VibexError::validation(
                 "plugin_oauth_redirect_invalid",
-                "OAuth redirect_uri must target a local loopback /oauth/callback endpoint",
+                format!(
+                    "OAuth redirect_uri `{redirect_uri}` does not match plugin's declared redirectMode"
+                ),
             ));
         }
-
-        let params = self.prepare_plugin_oauth_connect(&req.plugin_id)?;
-        let oauth = &params.oauth;
         let client_secret = match oauth.client_secret_setting.as_deref() {
             Some(key) if !key.trim().is_empty() => {
                 self.resolve_plugin_secret_plaintext(&req.plugin_id, key.trim())?
@@ -1879,6 +2103,10 @@ impl PluginConfigService {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
         else {
+            if oauth.grant_flow == PluginOAuthGrantFlow::ClientCredentials {
+                self.connect_plugin_oauth_client_credentials(plugin_id)?;
+                return Ok(true);
+            }
             return Err(VibexError::permission(
                 "auth_token_expired",
                 "OAuth access token expired and no refresh token is available; reconnect the account in plugin settings",
@@ -2042,7 +2270,461 @@ impl PluginConfigService {
             account_label.as_deref(),
             scopes,
         )?;
+        PluginMcpSessionPool::global().evict_plugin(plugin_id);
         Ok(true)
+    }
+
+    /// Acquires or refreshes an OAuth 2.0 access token using the
+    /// `client_credentials` grant flow strictly on the authority host (P0-4).
+    pub fn connect_plugin_oauth_client_credentials(
+        &self,
+        plugin_id: &PluginId,
+    ) -> VibexResult<PluginOAuthStatus> {
+        let params = self.prepare_plugin_oauth_connect(plugin_id)?;
+        let oauth = &params.oauth;
+        if oauth.grant_flow != PluginOAuthGrantFlow::ClientCredentials {
+            return Err(VibexError::validation(
+                "plugin_oauth_grant_mismatch",
+                "plugin OAuth does not declare `client_credentials` grantFlow",
+            ));
+        }
+        let client_secret = match oauth.client_secret_setting.as_deref() {
+            Some(key) if !key.trim().is_empty() => {
+                self.resolve_plugin_secret_plaintext(plugin_id, key.trim())?
+            }
+            _ => None,
+        }
+        .ok_or_else(|| {
+            VibexError::validation(
+                "plugin_oauth_missing_client_secret",
+                "configure OAuth Client Secret in plugin settings before connecting",
+            )
+        })?;
+
+        let http = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .user_agent("Vibex-Plugin-OAuth/0.2")
+            .build()
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_oauth_http_client_failed",
+                    format!("failed to initialize OAuth HTTP client: {err}"),
+                )
+            })?;
+
+        let use_basic = oauth
+            .token_auth_method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("basic"));
+        let mut request = http
+            .post(&oauth.token_url)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if use_basic {
+            let basic = BASE64_STANDARD.encode(format!("{}:{client_secret}", params.client_id));
+            request = request.header(reqwest::header::AUTHORIZATION, format!("Basic {basic}"));
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "grant_type".to_owned(),
+                Value::String("client_credentials".to_owned()),
+            );
+            if !oauth.scopes.is_empty() {
+                body.insert("scope".to_owned(), Value::String(oauth.scopes.join(" ")));
+            }
+            request = request.json(&Value::Object(body));
+        } else {
+            let mut form: Vec<(&str, String)> = vec![
+                ("grant_type", "client_credentials".to_owned()),
+                ("client_id", params.client_id.clone()),
+                ("client_secret", client_secret),
+            ];
+            if !oauth.scopes.is_empty() {
+                form.push(("scope", oauth.scopes.join(" ")));
+            }
+            let encoded = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
+                .finish();
+            request = request
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(encoded);
+        }
+
+        let response = request.send().map_err(|err| {
+            VibexError::provider(
+                "plugin_oauth_token_exchange_failed",
+                format!("OAuth client_credentials exchange failed: {err}"),
+            )
+        })?;
+        if !response.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_oauth_token_exchange_rejected",
+                format!(
+                    "OAuth provider rejected client_credentials grant with HTTP {}",
+                    response.status().as_u16()
+                ),
+            ));
+        }
+        const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
+        let mut raw_body = Vec::new();
+        response
+            .take((MAX_OAUTH_TOKEN_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut raw_body)
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_oauth_token_read_failed",
+                    format!("failed reading OAuth token response: {err}"),
+                )
+            })?;
+        if raw_body.len() > MAX_OAUTH_TOKEN_RESPONSE_BYTES {
+            return Err(VibexError::provider(
+                "plugin_oauth_token_response_too_large",
+                "OAuth token response exceeded maximum allowed size",
+            ));
+        }
+        let token_json: Value = serde_json::from_slice(&raw_body).map_err(|err| {
+            VibexError::provider(
+                "plugin_oauth_token_parse_failed",
+                format!("failed parsing OAuth token response: {err}"),
+            )
+        })?;
+        let access_token = token_json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                VibexError::provider(
+                    "plugin_oauth_token_missing",
+                    "OAuth client_credentials response lacked `access_token`",
+                )
+            })?;
+        let expires_at_ms = token_json
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .filter(|secs| *secs > 0)
+            .map(|secs| unix_timestamp_ms() + secs.saturating_mul(1_000));
+        let account_label = extract_oauth_account_label_from_token(&token_json)
+            .or_else(|| Some(format!("{} (app)", oauth.provider_name)));
+        let scopes = token_json
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(|s| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| oauth.scopes.clone());
+        let status = self.store_plugin_oauth_tokens(
+            plugin_id,
+            access_token,
+            None,
+            expires_at_ms,
+            account_label.as_deref(),
+            scopes,
+        )?;
+        PluginMcpSessionPool::global().evict_plugin(plugin_id);
+        Ok(status)
+    }
+
+    /// Starts an RFC 8628 OAuth 2.0 Device Authorization Grant for a plugin
+    /// declaring `grantFlow: "device_code"` (P0-4).
+    pub fn start_plugin_oauth_device_flow(
+        &self,
+        plugin_id: &PluginId,
+    ) -> VibexResult<PluginOAuthDeviceAuthStart> {
+        let params = self.prepare_plugin_oauth_connect(plugin_id)?;
+        let oauth = &params.oauth;
+        if oauth.grant_flow != PluginOAuthGrantFlow::DeviceCode {
+            return Err(VibexError::validation(
+                "plugin_oauth_grant_mismatch",
+                "plugin OAuth does not declare `device_code` grantFlow",
+            ));
+        }
+        let device_url = oauth.device_authorize_url.as_deref().ok_or_else(|| {
+            VibexError::validation(
+                "plugin_oauth_url_invalid",
+                "OAuth deviceAuthorizeUrl is required for device_code grantFlow",
+            )
+        })?;
+        let http = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .user_agent("Vibex-Plugin-OAuth/0.2")
+            .build()
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_oauth_http_client_failed",
+                    format!("failed to initialize OAuth HTTP client: {err}"),
+                )
+            })?;
+        let mut form: Vec<(&str, String)> = vec![("client_id", params.client_id.clone())];
+        if !oauth.scopes.is_empty() {
+            form.push(("scope", oauth.scopes.join(" ")));
+        }
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
+            .finish();
+        let response = http
+            .post(device_url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(encoded)
+            .send()
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_oauth_device_start_failed",
+                    format!("device authorization request failed: {err}"),
+                )
+            })?;
+        if !response.status().is_success() {
+            return Err(VibexError::provider(
+                "plugin_oauth_device_start_rejected",
+                format!(
+                    "device authorization endpoint returned HTTP {}",
+                    response.status().as_u16()
+                ),
+            ));
+        }
+        let body: Value = response.json().map_err(|err| {
+            VibexError::provider(
+                "plugin_oauth_device_parse_failed",
+                format!("failed parsing device authorization response: {err}"),
+            )
+        })?;
+        let device_code = body
+            .get("device_code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                VibexError::provider(
+                    "plugin_oauth_device_missing_code",
+                    "device authorization response lacked `device_code`",
+                )
+            })?
+            .to_owned();
+        let user_code = body
+            .get("user_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let verification_uri = body
+            .get("verification_uri")
+            .or_else(|| body.get("verification_url"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let verification_uri_complete = body
+            .get("verification_uri_complete")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let interval_secs = body
+            .get("interval")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .max(1);
+        let expires_in = body
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .unwrap_or(900)
+            .clamp(60, 3600);
+        let expires_at_ms = unix_timestamp_ms() + expires_in * 1_000;
+        static DEVICE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = DEVICE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let device_code_id = format!(
+            "pdev_{}",
+            &sha256_hex(format!("{}:{}:{seq}", plugin_id.as_str(), unix_timestamp_ms()).as_bytes())
+                [..24]
+        );
+        plugin_oauth_device_sessions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                device_code_id.clone(),
+                PendingPluginOAuthDevice {
+                    plugin_id: plugin_id.clone(),
+                    device_code,
+                    expires_at_ms,
+                },
+            );
+        Ok(PluginOAuthDeviceAuthStart {
+            plugin_id: plugin_id.clone(),
+            device_code_id,
+            user_code,
+            verification_uri,
+            verification_uri_complete,
+            interval_secs,
+            expires_at_ms,
+        })
+    }
+
+    /// Polls an in-progress RFC 8628 device authorization challenge and persists
+    /// exchanged tokens strictly in the host Keychain upon approval.
+    pub fn poll_plugin_oauth_device_flow(
+        &self,
+        device_code_id: &str,
+    ) -> VibexResult<PluginPublisherDeviceAuthStatus> {
+        let entry = {
+            let guard = plugin_oauth_device_sessions()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(device_code_id).cloned()
+        }
+        .ok_or_else(|| {
+            VibexError::validation(
+                "plugin_oauth_device_not_found",
+                "device authorization session was not found or expired",
+            )
+        })?;
+        if unix_timestamp_ms() >= entry.expires_at_ms {
+            plugin_oauth_device_sessions()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(device_code_id);
+            return Ok(PluginPublisherDeviceAuthStatus {
+                state: PluginPublisherDeviceAuthState::Expired,
+                account: None,
+                message: Some("device authorization expired".to_owned()),
+            });
+        }
+        let params = self.prepare_plugin_oauth_connect(&entry.plugin_id)?;
+        let oauth = &params.oauth;
+        let client_secret = match oauth.client_secret_setting.as_deref() {
+            Some(key) if !key.trim().is_empty() => {
+                self.resolve_plugin_secret_plaintext(&entry.plugin_id, key.trim())?
+            }
+            _ => None,
+        };
+        let http = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .user_agent("Vibex-Plugin-OAuth/0.2")
+            .build()
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_oauth_http_client_failed",
+                    format!("failed to initialize OAuth HTTP client: {err}"),
+                )
+            })?;
+        let mut form: Vec<(&str, String)> = vec![
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:device_code".to_owned(),
+            ),
+            ("device_code", entry.device_code.clone()),
+            ("client_id", params.client_id.clone()),
+        ];
+        if let Some(secret) = client_secret {
+            form.push(("client_secret", secret));
+        }
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
+            .finish();
+        let response = http
+            .post(&oauth.token_url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(encoded)
+            .send()
+            .map_err(|err| {
+                VibexError::provider(
+                    "plugin_oauth_device_poll_failed",
+                    format!("device token poll failed: {err}"),
+                )
+            })?;
+        let payload: Value = response.json().map_err(|err| {
+            VibexError::provider(
+                "plugin_oauth_token_parse_failed",
+                format!("failed parsing device token poll response: {err}"),
+            )
+        })?;
+        if let Some(err_code) = payload.get("error").and_then(Value::as_str) {
+            let state = match err_code {
+                "authorization_pending" => PluginPublisherDeviceAuthState::Pending,
+                "slow_down" => PluginPublisherDeviceAuthState::SlowDown,
+                "expired_token" => {
+                    plugin_oauth_device_sessions()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(device_code_id);
+                    PluginPublisherDeviceAuthState::Expired
+                }
+                _ => {
+                    plugin_oauth_device_sessions()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(device_code_id);
+                    PluginPublisherDeviceAuthState::Denied
+                }
+            };
+            return Ok(PluginPublisherDeviceAuthStatus {
+                state,
+                account: None,
+                message: payload
+                    .get("error_description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            });
+        }
+        let access_token = payload
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                VibexError::provider(
+                    "plugin_oauth_token_missing",
+                    "device token response lacked `access_token`",
+                )
+            })?;
+        let refresh_token = payload
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expires_at_ms = payload
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .filter(|secs| *secs > 0)
+            .map(|secs| unix_timestamp_ms() + secs.saturating_mul(1_000));
+        let account_label = extract_oauth_account_label_from_token(&payload);
+        let scopes = payload
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(|s| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| oauth.scopes.clone());
+        self.store_plugin_oauth_tokens(
+            &entry.plugin_id,
+            access_token,
+            refresh_token,
+            expires_at_ms,
+            account_label.as_deref(),
+            scopes,
+        )?;
+        plugin_oauth_device_sessions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(device_code_id);
+        PluginMcpSessionPool::global().evict_plugin(&entry.plugin_id);
+        Ok(PluginPublisherDeviceAuthStatus {
+            state: PluginPublisherDeviceAuthState::Authorized,
+            account: None,
+            message: account_label,
+        })
     }
 
     /// Executes a capability-gated, secret-injected HTTP request on behalf of an
@@ -2072,10 +2754,10 @@ impl PluginConfigService {
         }
 
         let raw_url = req.url.trim();
-        if raw_url.is_empty() || !is_valid_plugin_public_https_url(raw_url) {
+        if raw_url.is_empty() {
             return Err(VibexError::permission(
                 "plugin_network_denied",
-                "`url` must be a public https:// URL without credentials or private/loopback host",
+                "`url` must be a non-empty URL",
             ));
         }
         let parsed = url::Url::parse(raw_url).map_err(|err| {
@@ -2084,6 +2766,12 @@ impl PluginConfigService {
         let host = parsed
             .host_str()
             .ok_or_else(|| VibexError::validation("plugin_url_invalid", "URL has no host"))?;
+        if is_cloud_metadata_host(host) {
+            return Err(VibexError::permission(
+                "plugin_network_denied",
+                "cloud instance metadata endpoints are strictly forbidden",
+            ));
+        }
         let method_str = req
             .method
             .as_deref()
@@ -2102,11 +2790,24 @@ impl PluginConfigService {
                 .into_iter()
                 .map(|g| (g.capability_key, g.granted))
                 .collect();
-        if !is_plugin_http_request_granted(&plugin, &grants, host, &method_str, parsed.path()) {
+        let is_public_https = is_valid_plugin_public_https_url(raw_url);
+        let allowed_public = is_public_https
+            && is_plugin_http_request_granted(&plugin, &grants, host, &method_str, parsed.path());
+        let allowed_private = !allowed_public
+            && is_plugin_private_http_request_granted(
+                &conn,
+                &plugin,
+                &grants,
+                raw_url,
+                host,
+                parsed.port_or_known_default(),
+                parsed.path(),
+            );
+        if !allowed_public && !allowed_private {
             return Err(VibexError::permission(
                 "plugin_network_denied",
                 format!(
-                    "`{method_str} {host}{}` is not allowed by approved network capabilities",
+                    "`{method_str} {host}{}` is not allowed by approved public or private network capabilities",
                     parsed.path()
                 ),
             ));
@@ -2547,22 +3248,30 @@ impl PluginConfigService {
                     let val = resolve_checked(k, tmpl)?;
                     env_pairs.push((k.clone(), val));
                 }
-                call_mcp_stdio_tool(
-                    command,
-                    &server.args,
-                    &env_pairs,
-                    tool_name,
-                    arguments,
-                    MCP_CALL_TIMEOUT,
-                    MAX_MCP_RESPONSE_BYTES,
-                )
-                .map_err(|err| {
-                    VibexError::new(
-                        err.category,
-                        err.code,
-                        scrub(err.message, &resolved_secrets),
+                let versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
+                let install_dir = active_install_dir_for_plugin(&plugin, &versions);
+                PluginMcpSessionPool::global()
+                    .call_tool(
+                        &self.home_dir,
+                        &req.plugin_id,
+                        &server.id,
+                        install_dir.as_deref(),
+                        command,
+                        &server.args,
+                        &env_pairs,
+                        PluginStdioSandboxMode::Auto,
+                        tool_name,
+                        arguments,
+                        MCP_CALL_TIMEOUT,
+                        MAX_MCP_RESPONSE_BYTES,
                     )
-                })
+                    .map_err(|err| {
+                        VibexError::new(
+                            err.category,
+                            err.code,
+                            scrub(err.message, &resolved_secrets),
+                        )
+                    })
             }
             other => Err(VibexError::validation(
                 "plugin_mcp_transport_unsupported",
@@ -2572,6 +3281,116 @@ impl PluginConfigService {
 
         let _ = self.record_last_used_on_conn(&conn, &req.plugin_id, false);
         Ok(result)
+    }
+
+    /// Resolves a plugin-contributed HTTP/SSE MCP server's live upstream URL
+    /// and freshly-authenticated headers (refreshing OAuth tokens and resolving
+    /// `${secret:...}` / `${setting:...}` strictly in memory on the authority).
+    pub fn resolve_plugin_mcp_http_target(
+        &self,
+        plugin_id: &PluginId,
+        server_id: &str,
+    ) -> VibexResult<(String, Vec<(String, String)>)> {
+        let conn = self.open_migrated_db()?;
+        let plugin = PluginRepository::get_plugin(&conn, plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_not_found",
+                format!("plugin `{plugin_id}` is not installed"),
+            )
+        })?;
+        if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+            return Err(VibexError::permission(
+                "plugin_not_enabled",
+                format!("plugin `{plugin_id}` is not enabled"),
+            ));
+        }
+        let server = plugin
+            .manifest
+            .contributes
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| {
+                VibexError::permission(
+                    "plugin_mcp_server_not_found",
+                    format!("MCP server `{server_id}` is not declared by plugin `{plugin_id}`"),
+                )
+            })?;
+        let url = server
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_mcp_url_missing",
+                    format!("MCP server `{server_id}` lacks a URL"),
+                )
+            })?
+            .to_owned();
+        if server.headers.values().any(|v| v.contains("${oauth:"))
+            && let Some(oauth_cfg) = plugin.manifest.contributes.oauth.as_ref()
+        {
+            self.ensure_fresh_plugin_oauth_access_token_sync(plugin_id, oauth_cfg)?;
+        }
+        let mut headers = Vec::with_capacity(server.headers.len());
+        for (k, tmpl) in &server.headers {
+            let expanded = resolve_plugin_template_on_conn(&conn, plugin_id, tmpl);
+            if tmpl.contains("${") && expanded.trim().is_empty() {
+                continue;
+            }
+            headers.push((k.clone(), expanded));
+        }
+        Ok((url, headers))
+    }
+
+    /// Resolves a plugin-contributed `stdio` MCP server's environment variables
+    /// dynamically in memory right before process spawn (refreshing OAuth tokens
+    /// when needed), ensuring secrets never rest in plaintext in SQLite.
+    pub fn resolve_plugin_mcp_stdio_env(
+        &self,
+        plugin_id: &PluginId,
+        server_id: &str,
+    ) -> VibexResult<Vec<(String, String)>> {
+        let conn = self.open_migrated_db()?;
+        let plugin = PluginRepository::get_plugin(&conn, plugin_id)?.ok_or_else(|| {
+            VibexError::storage(
+                "plugin_not_found",
+                format!("plugin `{plugin_id}` is not installed"),
+            )
+        })?;
+        if plugin.lifecycle_state != PluginLifecycleState::Enabled {
+            return Err(VibexError::permission(
+                "plugin_not_enabled",
+                format!("plugin `{plugin_id}` is not enabled"),
+            ));
+        }
+        let server = plugin
+            .manifest
+            .contributes
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| {
+                VibexError::permission(
+                    "plugin_mcp_server_not_found",
+                    format!("MCP server `{server_id}` is not declared by plugin `{plugin_id}`"),
+                )
+            })?;
+        if server.env.values().any(|v| v.contains("${oauth:"))
+            && let Some(oauth_cfg) = plugin.manifest.contributes.oauth.as_ref()
+        {
+            self.ensure_fresh_plugin_oauth_access_token_sync(plugin_id, oauth_cfg)?;
+        }
+        let mut env_pairs = Vec::with_capacity(server.env.len());
+        for (k, tmpl) in &server.env {
+            let expanded = resolve_plugin_template_on_conn(&conn, plugin_id, tmpl);
+            if tmpl.contains("${") && expanded.trim().is_empty() {
+                continue;
+            }
+            env_pairs.push((k.clone(), expanded));
+        }
+        Ok(env_pairs)
     }
 
     fn assert_plugin_storage_granted(&self, plugin_id: &PluginId) -> VibexResult<()> {
@@ -2837,6 +3656,7 @@ impl PluginConfigService {
         })?;
         let now_ms = unix_timestamp_ms();
         PluginRepository::soft_delete_plugin(&conn, &req.plugin_id, now_ms)?;
+        PluginMcpSessionPool::global().evict_plugin(&req.plugin_id);
         remove_plugin_layer1_resources(&conn, &req.plugin_id)?;
         if req.purge_settings {
             PluginRepository::delete_settings(&conn, &req.plugin_id)?;
@@ -3467,29 +4287,60 @@ const PLUGIN_OAUTH_ACCESS_TOKEN_KEY: &str = "__oauth_access_token";
 const PLUGIN_OAUTH_REFRESH_TOKEN_KEY: &str = "__oauth_refresh_token";
 const PLUGIN_OAUTH_META_SETTING_KEY: &str = "__oauth_meta";
 
-pub(crate) fn ensure_vibex_compatible(manifest: &PluginManifest) -> VibexResult<()> {
-    if !is_version_compatible_with_vibex(&manifest.min_vibex_version) {
-        return Err(VibexError::capability(
-            "plugin_incompatible",
+pub(crate) fn check_manifest_compatibility_against(
+    manifest: &PluginManifest,
+    current_vibex_version: &str,
+    current_nsh_version: &str,
+) -> Result<(), (String, String)> {
+    if !SUPPORTED_PLUGIN_MANIFEST_SCHEMAS.contains(&manifest.schema_version.as_str()) {
+        return Err((
+            "plugin_manifest_schema_unsupported".to_owned(),
+            format!(
+                "plugin `{}` uses unsupported manifest schema `{}`",
+                manifest.id, manifest.schema_version
+            ),
+        ));
+    }
+    let vibex_ok = Version::parse(&manifest.min_vibex_version)
+        .ok()
+        .is_some_and(|required| {
+            Version::parse(current_vibex_version)
+                .ok()
+                .is_none_or(|current| current >= required)
+        });
+    if !vibex_ok {
+        return Err((
+            "plugin_incompatible".to_owned(),
             format!(
                 "plugin `{}` requires Vibex >= {} (current host is {})",
-                manifest.id, manifest.min_vibex_version, CURRENT_VIBEX_VERSION
+                manifest.id, manifest.min_vibex_version, current_vibex_version
             ),
         ));
     }
     if !is_nsh_runtime_version_compatible(
         manifest.nsh_runtime_version.as_deref(),
-        CURRENT_NSH_RUNTIME_VERSION,
+        current_nsh_version,
     ) {
-        return Err(VibexError::capability(
-            "plugin_nsh_incompatible",
+        return Err((
+            "plugin_nsh_incompatible".to_owned(),
             format!(
                 "plugin `{}` requires nsh runtime {} (current host embeds {})",
                 manifest.id,
                 manifest.nsh_runtime_version.as_deref().unwrap_or("unknown"),
-                CURRENT_NSH_RUNTIME_VERSION
+                current_nsh_version
             ),
         ));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_vibex_compatible(manifest: &PluginManifest) -> VibexResult<()> {
+    if let Err((code, msg)) = check_manifest_compatibility_against(
+        manifest,
+        CURRENT_VIBEX_VERSION,
+        CURRENT_NSH_RUNTIME_VERSION,
+    ) {
+        return Err(VibexError::capability(code, msg));
     }
     Ok(())
 }
@@ -3837,6 +4688,269 @@ fn is_plugin_http_request_granted(
     false
 }
 
+fn is_plugin_private_http_request_granted(
+    conn: &DbConnection,
+    plugin: &InstalledPlugin,
+    grants: &BTreeMap<String, bool>,
+    raw_url: &str,
+    host: &str,
+    port: Option<u16>,
+    path: &str,
+) -> bool {
+    if !is_safe_plugin_http_request_path(path) || is_cloud_metadata_host(host) {
+        return false;
+    }
+    let allow_insecure_http = plugin.manifest.capabilities.network.allow_insecure_http
+        && grants
+            .get("network.private_http_insecure")
+            .copied()
+            .unwrap_or(false);
+    if !is_valid_plugin_private_url(raw_url, allow_insecure_http) {
+        return false;
+    }
+    for raw_pat in &plugin.manifest.capabilities.network.private_hosts {
+        let trimmed = raw_pat.trim().to_ascii_lowercase();
+        let grant_key = format!("network.private_host:{trimmed}");
+        if !grants.get(&grant_key).copied().unwrap_or(false) {
+            continue;
+        }
+        let resolved_pat = if raw_pat.trim().starts_with("${setting:") {
+            let expanded = resolve_plugin_template_on_conn(conn, &plugin.plugin_id, raw_pat.trim());
+            // Allow setting value to be either a bare host/host:port or a full URL.
+            if let Ok(u) = url::Url::parse(expanded.trim())
+                && let Some(h) = u.host_str()
+            {
+                match u.port() {
+                    Some(p) => format!("{h}:{p}"),
+                    None => h.to_owned(),
+                }
+            } else {
+                expanded.trim().to_owned()
+            }
+        } else {
+            raw_pat.trim().to_owned()
+        };
+        if plugin_private_host_matches_pattern(&resolved_pat, host, port) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
+struct PendingPluginOAuthDevice {
+    plugin_id: PluginId,
+    device_code: String,
+    expires_at_ms: i64,
+}
+
+fn plugin_oauth_device_sessions() -> &'static Mutex<HashMap<String, PendingPluginOAuthDevice>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, PendingPluginOAuthDevice>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Static JS bundle validator invoked during `plugin_check` (P1-1):
+/// - Verifies balanced brackets/braces/parens (ignoring comments & strings);
+/// - Warns on dynamic code evaluation (`eval(`, `new Function(`);
+/// - Extracts static `host.call("vibex.<method>")` invocations and warns when
+///   a required capability is missing from `manifest.capabilities`.
+fn validate_plugin_js_bundle_static(
+    manifest: &PluginManifest,
+    rel_path: &str,
+    source: &str,
+    findings: &mut Vec<PluginCheckFinding>,
+) {
+    // 1. Lightweight delimiter & string balance check.
+    let mut stack: Vec<char> = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_template = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        let next = bytes.get(i + 1).copied().map(char::from);
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if ch == '*' && next == Some('/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if ch == '\\' {
+                i += 2;
+                continue;
+            }
+            if ch == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_template {
+            if ch == '\\' {
+                i += 2;
+                continue;
+            }
+            if ch == '`' {
+                in_template = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '/' && next == Some('/') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if ch == '/' && next == Some('*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '`' => in_template = true,
+            '(' | '[' | '{' => stack.push(ch),
+            ')' | ']' | '}' => {
+                let expected = match ch {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                if stack.pop() != Some(expected) {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_js_syntax_error",
+                        Some(rel_path),
+                        format!("JS bundle `{rel_path}` has unmatched closing `{ch}`"),
+                    ));
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_single || in_double || in_template || in_block_comment || !stack.is_empty() {
+        findings.push(PluginCheckFinding::error(
+            "plugin_js_syntax_error",
+            Some(rel_path),
+            format!("JS bundle `{rel_path}` has unterminated string, comment, or delimiter block"),
+        ));
+    }
+
+    // 2. Warn on dynamic code evaluation patterns.
+    if source.contains("eval(") || source.contains("new Function(") {
+        findings.push(PluginCheckFinding::warning(
+            "plugin_js_dynamic_eval",
+            Some(rel_path),
+            format!("JS bundle `{rel_path}` uses `eval()` or `new Function()`, which is discouraged in sandboxed plugins"),
+        ));
+    }
+
+    // 3. Static `host.call("vibex.*")` capability declaration audit.
+    let declared = manifest.capabilities.canonical_keys();
+    let has_network = declared.iter().any(|k| {
+        k.starts_with("network.host:")
+            || k.starts_with("network.http:")
+            || k.starts_with("network.private_host:")
+    });
+    let mut cursor = source;
+    let mut warned_methods = BTreeSet::new();
+    while let Some(pos) = cursor.find("host.call(") {
+        let after = cursor[pos + "host.call(".len()..].trim_start();
+        cursor = &cursor[pos + "host.call(".len()..];
+        let quote = after.as_bytes().first().copied().map(char::from);
+        if !matches!(quote, Some('"' | '\'')) {
+            continue;
+        }
+        let q = quote.unwrap();
+        let rest = &after[1..];
+        let Some(end) = rest.find(q) else {
+            continue;
+        };
+        let method = &rest[..end];
+        if !method.starts_with("vibex.") || !warned_methods.insert(method.to_owned()) {
+            continue;
+        }
+        let required: Option<&str> = match method {
+            "vibex.workspace.listWorkspaces"
+            | "vibex.workspace.activeWorkspace"
+            | "vibex.workspace.listFiles"
+            | "vibex.workspace.readFile"
+            | "vibex.workspace.openFileAt" => Some("workspace.read"),
+            "vibex.workspace.writeFile" => Some("workspace.write"),
+            "vibex.git.status" | "vibex.git.diff" | "vibex.git.branches" | "vibex.git.log" => {
+                Some("git.read")
+            }
+            "vibex.git.stage" | "vibex.git.commit" => Some("git.write"),
+            "vibex.git.forge.summary" => Some("forge.read"),
+            "vibex.agent.activeSession"
+            | "vibex.agent.usageSnapshot"
+            | "vibex.agent.subscribeTimeline"
+            | "vibex.bot.activeSession"
+            | "vibex.bot.usageSnapshot"
+            | "vibex.bot.subscribeTimeline" => Some("agent.read"),
+            "vibex.agent.sendMessage"
+            | "vibex.agent.postCard"
+            | "vibex.bot.sendMessage"
+            | "vibex.bot.postCard" => Some("agent.send"),
+            "vibex.agent.helperAi.complete" | "vibex.bot.helperAi.complete" => {
+                Some("agent.helper_ai")
+            }
+            "vibex.storage.kv.get"
+            | "vibex.storage.kv.set"
+            | "vibex.storage.kv.delete"
+            | "vibex.storage.kv.list" => Some("storage"),
+            "vibex.ui.toast" | "vibex.ui.setStatusBadge" => Some("notifications"),
+            "vibex.http.request" => {
+                if !has_network {
+                    findings.push(PluginCheckFinding::warning(
+                        "plugin_js_undeclared_capability",
+                        Some(rel_path),
+                        "JS calls `vibex.http.request` but manifest declares no network hosts/rules/privateHosts",
+                    ));
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(cap) = required
+            && !declared.contains(cap)
+        {
+            findings.push(PluginCheckFinding::warning(
+                "plugin_js_undeclared_capability",
+                Some(rel_path),
+                format!("JS calls `{method}` but `capabilities` does not declare `{cap}`"),
+            ));
+        }
+    }
+}
+
 fn decode_mcp_json_rpc_payload(body: &str, expected_id: u64) -> VibexResult<Value> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -4034,171 +5148,6 @@ fn call_mcp_http_tool(
     decode_mcp_json_rpc_payload(&String::from_utf8_lossy(&call_bytes), 2)
 }
 
-fn call_mcp_stdio_tool(
-    command: &str,
-    args: &[String],
-    env_pairs: &[(String, String)],
-    tool_name: &str,
-    arguments: Value,
-    timeout: Duration,
-    max_response_bytes: usize,
-) -> VibexResult<Value> {
-    use std::io::BufRead as _;
-    use std::process::{Command, Stdio};
-
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    let mut cmd = Command::new(command);
-    cmd.args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    for (k, v) in env_pairs {
-        cmd.env(k, v);
-    }
-    let mut child = ChildGuard(cmd.spawn().map_err(|err| {
-        VibexError::process(
-            "plugin_mcp_spawn_failed",
-            format!("failed to start plugin MCP server `{command}`: {err}"),
-        )
-    })?);
-
-    let mut stdin = child.0.stdin.take().ok_or_else(|| {
-        VibexError::process("plugin_mcp_stdio_failed", "MCP child stdin unavailable")
-    })?;
-    let stdout = child.0.stdout.take().ok_or_else(|| {
-        VibexError::process("plugin_mcp_stdio_failed", "MCP child stdout unavailable")
-    })?;
-
-    let (line_tx, line_rx) = std::sync::mpsc::channel::<Result<String, String>>();
-    std::thread::spawn(move || {
-        let mut reader = std::io::BufReader::new(stdout);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if buf.len() > max_response_bytes {
-                        let _ =
-                            line_tx.send(Err("MCP stdout line exceeded size ceiling".to_owned()));
-                        break;
-                    }
-                    let line = String::from_utf8_lossy(&buf).into_owned();
-                    if line_tx.send(Ok(line)).is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let _ = line_tx.send(Err(err.to_string()));
-                    break;
-                }
-            }
-        }
-    });
-
-    let write_msg = |stdin: &mut std::process::ChildStdin, msg: &Value| -> VibexResult<()> {
-        let mut line = serde_json::to_string(msg)
-            .map_err(|err| VibexError::storage("plugin_mcp_serialize_failed", err.to_string()))?;
-        line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.flush())
-            .map_err(|err| {
-                VibexError::process(
-                    "plugin_mcp_write_failed",
-                    format!("MCP stdin write failed: {err}"),
-                )
-            })
-    };
-
-    let deadline = Instant::now() + timeout;
-    let recv_for_id = |expected_id: u64| -> VibexResult<Value> {
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(VibexError::process(
-                    "plugin_mcp_timeout",
-                    "plugin MCP server timed out waiting for JSON-RPC response",
-                ));
-            }
-            let raw = line_rx
-                .recv_timeout(remaining)
-                .map_err(|_| {
-                    VibexError::process(
-                        "plugin_mcp_timeout",
-                        "plugin MCP server closed or timed out before responding",
-                    )
-                })?
-                .map_err(|err| VibexError::process("plugin_mcp_read_failed", err))?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
-                if let Some(err) = msg.get("error") {
-                    let message = err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("MCP server returned an error");
-                    return Err(VibexError::process("plugin_mcp_rpc_error", message));
-                }
-                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
-            }
-        }
-    };
-
-    write_msg(
-        &mut stdin,
-        &serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "vibex-plugin",
-                    "version": CURRENT_VIBEX_VERSION,
-                }
-            }
-        }),
-    )?;
-    let _ = recv_for_id(1)?;
-
-    write_msg(
-        &mut stdin,
-        &serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized",
-            "params": {}
-        }),
-    )?;
-
-    write_msg(
-        &mut stdin,
-        &serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": arguments,
-            }
-        }),
-    )?;
-    recv_for_id(2)
-}
-
 pub(crate) fn advisory_matches_version(advisory: &PluginAdvisory, version: &str) -> bool {
     let Ok(ver) = Version::parse(version) else {
         return false;
@@ -4348,10 +5297,20 @@ pub(crate) fn sync_plugin_layer1_resources(
             _ => McpServerTransportKind::Stdio,
         };
         let tags = vec![owner_tag.clone(), item_key.clone()];
-        let resolved_env: Vec<McpServerEnvEntry> = contrib
+        // P0-1: Never persist resolved `${secret:...}` or `${oauth:...}` values
+        // in plaintext inside SQLite `mcp_servers`. Preserve literal templates
+        // so `AgentManager` and the loopback MCP auth proxy resolve secrets and
+        // refresh OAuth tokens fresh in memory at request/spawn time.
+        let stored_env: Vec<McpServerEnvEntry> = contrib
             .env
             .iter()
             .filter_map(|(k, tmpl)| {
+                if tmpl.contains("${secret:") || tmpl.contains("${oauth:") {
+                    return Some(McpServerEnvEntry {
+                        name: k.clone(),
+                        value: tmpl.clone(),
+                    });
+                }
                 let value = resolve_plugin_template_on_conn(conn, &plugin.plugin_id, tmpl);
                 if tmpl.contains("${") && value.trim().is_empty() {
                     return None;
@@ -4362,10 +5321,16 @@ pub(crate) fn sync_plugin_layer1_resources(
                 })
             })
             .collect();
-        let resolved_headers: Vec<McpServerHeaderEntry> = contrib
+        let stored_headers: Vec<McpServerHeaderEntry> = contrib
             .headers
             .iter()
             .filter_map(|(k, tmpl)| {
+                if tmpl.contains("${secret:") || tmpl.contains("${oauth:") {
+                    return Some(McpServerHeaderEntry {
+                        name: k.clone(),
+                        value: tmpl.clone(),
+                    });
+                }
                 let value = resolve_plugin_template_on_conn(conn, &plugin.plugin_id, tmpl);
                 if tmpl.contains("${") && value.trim().is_empty() {
                     return None;
@@ -4382,15 +5347,35 @@ pub(crate) fn sync_plugin_layer1_resources(
             existing.status = mcp_status;
             existing.command = contrib.command.clone();
             existing.args = contrib.args.clone();
-            existing.env = resolved_env;
+            existing.env = stored_env;
             existing.url = contrib.url.clone();
-            existing.headers = resolved_headers;
+            existing.headers = stored_headers;
             existing.tags = tags;
             existing.updated_at_ms = now_ms;
             McpServerRepository::update(conn, &existing)?;
         } else {
+            let default_agent_matrix = if contrib.expose_to_agents_by_default {
+                AgentConfigRepository::list(conn)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|cfg| {
+                        cfg.enabled
+                            && agent_mcp_delivery(cfg.agent_id.as_str())
+                                != AgentMcpDelivery::Unsupported
+                    })
+                    .map(|cfg| McpServerAgentMatrix {
+                        agent_id: cfg.agent_id,
+                        enabled: true,
+                        source_kind: ResourceAgentMatrixSourceKind::Manual,
+                        updated_at_ms: now_ms,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let server_id = McpServerId::new();
             let server = McpServer {
-                id: McpServerId::new(),
+                id: server_id.clone(),
                 display_name: contrib.display_name.clone(),
                 transport_kind,
                 status: mcp_status,
@@ -4399,19 +5384,22 @@ pub(crate) fn sync_plugin_layer1_resources(
                 workspace_id: None,
                 command: contrib.command.clone(),
                 args: contrib.args.clone(),
-                env: resolved_env,
+                env: stored_env,
                 url: contrib.url.clone(),
-                headers: resolved_headers,
+                headers: stored_headers,
                 description: Some(format!("Provided by plugin {}", plugin.display_name)),
                 tags,
                 secret_references: Vec::new(),
                 provider_matrix: Vec::new(),
-                agent_matrix: Vec::new(),
+                agent_matrix: default_agent_matrix.clone(),
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
                 deleted_at_ms: None,
             };
             McpServerRepository::insert(conn, &server)?;
+            if !default_agent_matrix.is_empty() {
+                McpServerRepository::replace_agent_matrix(conn, &server_id, &default_agent_matrix)?;
+            }
         }
     }
     for (_, stale) in owned_mcps {
@@ -6973,5 +7961,182 @@ mod ui_bundle_tests {
                 Some("stdio-ok:tok-42")
             );
         }
+    }
+
+    #[test]
+    fn layer1_mcp_sync_never_persists_plaintext_secrets_and_compat_reconcile_preserves_settings() {
+        let secret_dir = tempfile::tempdir().expect("secret dir");
+        crate::secrets::configure_provider_secret_store(
+            crate::secrets::ProviderSecretStoreConfig::host_file(secret_dir.path()),
+        );
+        let dir = tempfile::tempdir().expect("compat tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let db_path = home.join("vibex.db");
+        let svc = PluginConfigService::new(&home, &db_path);
+
+        let plugin_dir = dir.path().join("saas-connector");
+        fs::create_dir_all(plugin_dir.join("ui")).expect("ui");
+        fs::write(plugin_dir.join("README.md"), "# Connector\n").expect("readme");
+        fs::write(
+            plugin_dir.join("ui/bundle.js"),
+            r#"import { host } from "nsh";
+export default function App() {
+  host.call("vibex.storage.kv.get", { key: "k" });
+}"#,
+        )
+        .expect("bundle.js");
+        fs::write(
+            plugin_dir.join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&json!({
+                "schemaVersion": "vibex-plugin.v1",
+                "id": "acme.saas-connector",
+                "slug": "saas-connector",
+                "name": "SaaS Connector",
+                "version": "1.0.0",
+                "minVibexVersion": "0.2.0",
+                "nshRuntimeVersion": "0.11.0",
+                "publisher": "acme",
+                "license": "MIT",
+                "description": "Connector test",
+                "category": "development",
+                "contributes": {
+                    "views": [{
+                        "id": "panel",
+                        "title": "Panel",
+                        "slot": "right_rail",
+                        "entry": "ui/bundle.js"
+                    }],
+                    "mcpServers": [{
+                        "id": "remote",
+                        "displayName": "SaaS MCP",
+                        "transport": "http",
+                        "url": "https://api.example.com/mcp",
+                        "headers": {
+                            "Authorization": "Bearer ${secret:api_key}",
+                            "X-Tenant": "${setting:tenant}"
+                        },
+                        "exposeToAgentsByDefault": true
+                    }],
+                    "settingsSchema": {
+                        "type": "object",
+                        "properties": {
+                            "tenant": { "type": "string" },
+                            "api_key": { "type": "string", "format": "secret" }
+                        }
+                    }
+                },
+                "capabilities": {}
+            }))
+            .expect("manifest json"),
+        )
+        .expect("write manifest");
+
+        // P1-1: Static JS checker warns that `vibex.storage.kv.get` lacks `storage` capability.
+        let check = svc.check_local_plugin(&plugin_dir).expect("check");
+        assert!(check.valid);
+        assert!(
+            check
+                .findings
+                .iter()
+                .any(|f| f.code == "plugin_js_undeclared_capability"),
+            "expected undeclared capability warning, got {:?}",
+            check.findings
+        );
+
+        let attached = svc
+            .attach_local_plugin(PluginLocalAttachRequest {
+                directory: plugin_dir.to_string_lossy().into_owned(),
+                created_by_session_id: None,
+                approved_permissions: Vec::new(),
+            })
+            .expect("attach");
+        let pid = attached.plugin_id;
+
+        svc.set_plugin_settings(PluginSettingsUpdateRequest {
+            plugin_id: pid.clone(),
+            values: BTreeMap::from([("tenant".to_owned(), json!("acme-corp"))]),
+        })
+        .expect("set tenant");
+        svc.set_plugin_secret(PluginSecretSetRequest {
+            plugin_id: pid.clone(),
+            setting_key: "api_key".to_owned(),
+            plaintext_value: Some("super-secret-token-999".to_owned()),
+        })
+        .expect("set secret");
+
+        // P0-1: SQLite `mcp_servers` row MUST keep literal `${secret:api_key}` template,
+        // NEVER the plaintext secret, while runtime resolution resolves it fresh in memory!
+        let conn = svc.open_migrated_db().expect("db");
+        let mcps = McpServerRepository::list(&conn).expect("list mcps");
+        let synced = mcps
+            .iter()
+            .find(|m| m.display_name == "SaaS MCP")
+            .expect("synced plugin MCP");
+        let auth_header = synced
+            .headers
+            .iter()
+            .find(|h| h.name == "Authorization")
+            .expect("auth header");
+        assert_eq!(auth_header.value, "Bearer ${secret:api_key}");
+        assert!(!auth_header.value.contains("super-secret-token-999"));
+        let tenant_header = synced
+            .headers
+            .iter()
+            .find(|h| h.name == "X-Tenant")
+            .expect("tenant header");
+        assert_eq!(tenant_header.value, "acme-corp");
+        drop(conn);
+
+        let (live_url, live_headers) = svc
+            .resolve_plugin_mcp_http_target(&pid, "remote")
+            .expect("resolve live target");
+        assert_eq!(live_url, "https://api.example.com/mcp");
+        assert!(
+            live_headers
+                .iter()
+                .any(|(k, v)| { k == "Authorization" && v == "Bearer super-secret-token-999" })
+        );
+
+        // P0-3: Simulating host upgrade to nsh 0.12.0 marks plugin Incompatible
+        // and disables its MCP server while preserving settings and secrets.
+        let report_incompat = svc
+            .reconcile_installed_compatibility_for("0.2.0", "0.12.0")
+            .expect("reconcile 0.12");
+        assert_eq!(report_incompat.marked_incompatible.len(), 1);
+        let detail = svc.get_plugin_detail(&pid).expect("detail after incompat");
+        assert_eq!(
+            detail.plugin.lifecycle_state,
+            PluginLifecycleState::Incompatible
+        );
+        assert_eq!(
+            detail.plugin.last_error_code.as_deref(),
+            Some("plugin_nsh_incompatible")
+        );
+        assert!(
+            detail
+                .settings
+                .iter()
+                .any(|s| s.setting_key == "tenant" && s.value == json!("acme-corp")),
+            "user settings must be preserved across Incompatible state"
+        );
+        assert!(
+            detail
+                .secrets
+                .iter()
+                .any(|s| s.setting_key == "api_key" && s.setup_state == "configured"),
+            "keychain secret refs must be preserved across Incompatible state"
+        );
+
+        // Rolling back to nsh 0.11.0 recovers the plugin back to Enabled.
+        let report_recover = svc
+            .reconcile_installed_compatibility_for("0.2.0", "0.11.0")
+            .expect("reconcile 0.11");
+        assert_eq!(report_recover.recovered_compatible.len(), 1);
+        let recovered = svc.get_plugin_detail(&pid).expect("detail after recover");
+        assert_eq!(
+            recovered.plugin.lifecycle_state,
+            PluginLifecycleState::Enabled
+        );
     }
 }

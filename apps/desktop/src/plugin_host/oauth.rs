@@ -22,8 +22,8 @@ use url::Url;
 use uuid::Uuid;
 use vibex_config_switch::PluginConfigService;
 use vibex_core::{
-    PluginId, PluginOAuthContribution, PluginOAuthStatus, is_valid_plugin_public_https_url,
-    unix_timestamp_ms,
+    PluginId, PluginOAuthContribution, PluginOAuthGrantFlow, PluginOAuthRedirectMode,
+    PluginOAuthStatus, is_valid_plugin_public_https_url, unix_timestamp_ms,
 };
 
 use super::http_proxy::{BoundedBodyError, read_bounded_response_text};
@@ -36,6 +36,167 @@ const OAUTH_MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const OAUTH_MAX_HTTP_REQUEST_BYTES: usize = 8 * 1024;
 const OAUTH_REFRESH_SKEW_MS: i64 = 60_000;
 const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
+
+type CustomSchemeWaiterMap =
+    StdMutex<HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>>;
+
+/// Process-wide waiter registry for `vibex://oauth/callback/<slug>` custom URL
+/// scheme callbacks (P0-4).
+fn custom_scheme_waiters() -> &'static CustomSchemeWaiterMap {
+    static WAITERS: OnceLock<CustomSchemeWaiterMap> = OnceLock::new();
+    WAITERS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn custom_scheme_inbox_path(home_dir: &Path, state: &str) -> PathBuf {
+    home_dir
+        .join("plugins")
+        .join("tmp")
+        .join("oauth-callback")
+        .join(format!("{state}.url"))
+}
+
+/// Persists a `vibex://oauth/callback/...` deep-link URL passed via CLI to a
+/// second instance so the primary running desktop process receives it cleanly.
+pub fn write_plugin_oauth_deep_link_inbox(home_dir: &Path, raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "vibex" || parsed.host_str() != Some("oauth") {
+        return false;
+    }
+    let state = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let Some(state) = state else {
+        return false;
+    };
+    let path = custom_scheme_inbox_path(home_dir, &state);
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    std::fs::write(path, raw_url.trim().as_bytes()).is_ok()
+}
+
+/// Delivers an in-process `vibex://oauth/callback/...` deep link directly to
+/// an awaiting OAuth flow (used by macOS `on_open_urls` or tests).
+pub fn deliver_plugin_oauth_deep_link(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "vibex" || parsed.host_str() != Some("oauth") {
+        return false;
+    }
+    let params: BTreeMap<String, String> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let Some(state) = params.get("state").filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let outcome = if let Some(err) = params.get("error") {
+        Err(format!("auth/oauth_denied: provider returned `{err}`"))
+    } else if let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()) {
+        Ok(code.clone())
+    } else {
+        Err("auth/missing_code: callback lacked authorization code".to_owned())
+    };
+    let tx = custom_scheme_waiters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(state);
+    if let Some(sender) = tx {
+        let _ = sender.send(outcome);
+        true
+    } else {
+        false
+    }
+}
+
+async fn bind_oauth_loopback_listener(
+    oauth: &PluginOAuthContribution,
+) -> Result<(TcpListener, String, String), String> {
+    let callback_path = oauth
+        .redirect_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.starts_with('/'))
+        .unwrap_or("/oauth/callback")
+        .to_owned();
+    match oauth.redirect_mode {
+        PluginOAuthRedirectMode::LoopbackFixed => {
+            for &port in &oauth.redirect_ports {
+                if port < 1024 {
+                    continue;
+                }
+                if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+                    let uri = format!("http://127.0.0.1:{port}{callback_path}");
+                    return Ok((listener, uri, callback_path));
+                }
+            }
+            Err(format!(
+                "auth/fixed_port_unavailable: none of the declared OAuth loopback ports {:?} are available",
+                oauth.redirect_ports
+            ))
+        }
+        PluginOAuthRedirectMode::LoopbackEphemeral | PluginOAuthRedirectMode::CustomScheme => {
+            let listener = TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .map_err(|err| format!("auth/loopback_bind_failed: {err}"))?;
+            let port = listener
+                .local_addr()
+                .map_err(|err| format!("auth/loopback_addr_failed: {err}"))?
+                .port();
+            let uri = format!("http://127.0.0.1:{port}{callback_path}");
+            Ok((listener, uri, callback_path))
+        }
+    }
+}
+
+async fn await_custom_scheme_callback(
+    home_dir: Option<&Path>,
+    expected_state: &str,
+) -> Result<String, String> {
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    custom_scheme_waiters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(expected_state.to_owned(), tx);
+
+    let inbox_path = home_dir.map(|dir| custom_scheme_inbox_path(dir, expected_state));
+    let deadline = tokio::time::Instant::now() + OAUTH_CALLBACK_TIMEOUT;
+    let res = loop {
+        if tokio::time::Instant::now() >= deadline {
+            break Err(
+                "auth/oauth_timeout: custom-scheme OAuth callback timed out after 3 minutes"
+                    .to_owned(),
+            );
+        }
+        if let Some(ref path) = inbox_path
+            && let Ok(raw) = std::fs::read_to_string(path)
+        {
+            let _ = std::fs::remove_file(path);
+            let _ = deliver_plugin_oauth_deep_link(&raw);
+        }
+        tokio::select! {
+            received = &mut rx => {
+                break match received {
+                    Ok(inner) => inner,
+                    Err(_) => Err("auth/oauth_cancelled: callback channel closed".to_owned()),
+                };
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+    };
+    custom_scheme_waiters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(expected_state);
+    res
+}
 
 fn shared_oauth_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
@@ -149,6 +310,18 @@ async fn ensure_fresh_plugin_oauth_access_token_inner(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
     else {
+        if oauth.grant_flow == PluginOAuthGrantFlow::ClientCredentials {
+            let pid = plugin_id.clone();
+            let dir = home_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let svc = PluginConfigService::new(&dir, dir.join("vibex.db"));
+                svc.connect_plugin_oauth_client_credentials(&pid)
+            })
+            .await
+            .map_err(|err| format!("auth/refresh_join_failed: {err}"))?
+            .map_err(|err| format!("{}: {}", err.code, err.message))?;
+            return Ok(true);
+        }
         return Err(
             "auth/token_expired: OAuth access token expired and no refresh token is available; reconnect the account in plugin settings"
                 .to_owned(),
@@ -282,13 +455,27 @@ async fn ensure_fresh_plugin_oauth_access_token_inner(
     Ok(true)
 }
 
-/// Runs a full browser OAuth 2.0 / PKCE authorization flow for a connector
-/// plugin and stores the exchanged tokens strictly in the host Keychain.
+/// Runs a full OAuth 2.0 flow (`authorization_code` with ephemeral loopback,
+/// fixed loopback ports, or `vibex://` custom URL scheme; or
+/// `client_credentials`) for a connector plugin and stores exchanged tokens
+/// strictly in the host Keychain.
 pub async fn run_plugin_oauth_connect(
     home_dir: &Path,
     plugin_id: &PluginId,
     oauth: &PluginOAuthContribution,
 ) -> Result<PluginOAuthStatus, String> {
+    if oauth.grant_flow == PluginOAuthGrantFlow::ClientCredentials {
+        let dir = home_dir.to_path_buf();
+        let pid = plugin_id.clone();
+        return tokio::task::spawn_blocking(move || {
+            let svc = PluginConfigService::new(&dir, dir.join("vibex.db"));
+            svc.connect_plugin_oauth_client_credentials(&pid)
+        })
+        .await
+        .map_err(|err| format!("auth/join_failed: {err}"))?
+        .map_err(|err| format!("{}: {}", err.code, err.message));
+    }
+
     if !is_valid_plugin_public_https_url(&oauth.authorize_url)
         || !is_valid_plugin_public_https_url(&oauth.token_url)
     {
@@ -308,14 +495,17 @@ pub async fn run_plugin_oauth_connect(
         _ => None,
     };
 
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|err| format!("auth/loopback_bind_failed: {err}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|err| format!("auth/loopback_addr_failed: {err}"))?
-        .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
+    let (listener_opt, redirect_uri, callback_path) = match oauth.redirect_mode {
+        PluginOAuthRedirectMode::CustomScheme => (
+            None,
+            format!("vibex://oauth/callback/{}", plugin_id.slug()),
+            "/oauth/callback".to_owned(),
+        ),
+        PluginOAuthRedirectMode::LoopbackEphemeral | PluginOAuthRedirectMode::LoopbackFixed => {
+            let (listener, uri, path) = bind_oauth_loopback_listener(oauth).await?;
+            (Some(listener), uri, path)
+        }
+    };
 
     let state = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let pkce_verifier = oauth
@@ -351,7 +541,13 @@ pub async fn run_plugin_oauth_connect(
     crate::platform::open_external_url(auth_url.as_str())
         .map_err(|err| format!("auth/browser_open_failed: {err}"))?;
 
-    let code = await_loopback_callback(listener, &state, &oauth.provider_name).await?;
+    let code = match listener_opt {
+        Some(listener) => {
+            await_loopback_callback_on_path(listener, &state, &oauth.provider_name, &callback_path)
+                .await?
+        }
+        None => await_custom_scheme_callback(Some(home_dir), &state).await?,
+    };
 
     // Exchange authorization code for access/refresh tokens.
     let client = shared_oauth_http_client()?;
@@ -479,14 +675,17 @@ pub async fn run_remote_plugin_oauth_connect(
         );
     }
 
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|err| format!("auth/loopback_bind_failed: {err}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|err| format!("auth/loopback_addr_failed: {err}"))?
-        .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
+    let (listener_opt, redirect_uri, callback_path) = match oauth.redirect_mode {
+        PluginOAuthRedirectMode::CustomScheme => (
+            None,
+            format!("vibex://oauth/callback/{}", params.plugin_id.slug()),
+            "/oauth/callback".to_owned(),
+        ),
+        PluginOAuthRedirectMode::LoopbackEphemeral | PluginOAuthRedirectMode::LoopbackFixed => {
+            let (listener, uri, path) = bind_oauth_loopback_listener(oauth).await?;
+            (Some(listener), uri, path)
+        }
+    };
 
     let state = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let pkce_verifier = oauth
@@ -522,7 +721,13 @@ pub async fn run_remote_plugin_oauth_connect(
     crate::platform::open_external_url(auth_url.as_str())
         .map_err(|err| format!("auth/browser_open_failed: {err}"))?;
 
-    let code = await_loopback_callback(listener, &state, &oauth.provider_name).await?;
+    let code = match listener_opt {
+        Some(listener) => {
+            await_loopback_callback_on_path(listener, &state, &oauth.provider_name, &callback_path)
+                .await?
+        }
+        None => await_custom_scheme_callback(None, &state).await?,
+    };
     Ok(vibex_core::PluginOAuthCodeExchangeRequest {
         plugin_id: params.plugin_id,
         code,
@@ -639,6 +844,7 @@ async fn handle_loopback_connection(
     mut stream: tokio::net::TcpStream,
     expected_state: &str,
     provider_name: &str,
+    expected_path: &str,
     conn_read_timeout: Duration,
 ) -> LoopbackConnectionOutcome {
     let Some(req_text) = read_loopback_http_request(&mut stream, conn_read_timeout).await else {
@@ -646,7 +852,7 @@ async fn handle_loopback_connection(
     };
     let first_line = req_text.lines().next().unwrap_or_default();
     let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-    if !path.starts_with("/oauth/callback") {
+    if !path.starts_with(expected_path) {
         let _ = tokio::time::timeout(
             conn_read_timeout,
             write_http_html(
@@ -729,25 +935,28 @@ async fn handle_loopback_connection(
     LoopbackConnectionOutcome::Done(Ok(code))
 }
 
-async fn await_loopback_callback(
+async fn await_loopback_callback_on_path(
     listener: TcpListener,
     expected_state: &str,
     provider_name: &str,
+    expected_path: &str,
 ) -> Result<String, String> {
-    await_loopback_callback_with_timeouts(
+    await_loopback_callback_with_timeouts_on_path(
         listener,
         expected_state,
         provider_name,
+        expected_path,
         OAUTH_CALLBACK_TIMEOUT,
         OAUTH_CALLBACK_CONN_READ_TIMEOUT,
     )
     .await
 }
 
-async fn await_loopback_callback_with_timeouts(
+async fn await_loopback_callback_with_timeouts_on_path(
     listener: TcpListener,
     expected_state: &str,
     provider_name: &str,
+    expected_path: &str,
     total_timeout: Duration,
     conn_read_timeout: Duration,
 ) -> Result<String, String> {
@@ -768,8 +977,9 @@ async fn await_loopback_callback_with_timeouts(
                         .map_err(|err| format!("auth/callback_accept_failed: {err}"))?;
                     let state = expected_state.to_owned();
                     let provider = provider_name.to_owned();
+                    let path = expected_path.to_owned();
                     tasks.spawn(async move {
-                        handle_loopback_connection(stream, &state, &provider, conn_read_timeout)
+                        handle_loopback_connection(stream, &state, &provider, &path, conn_read_timeout)
                             .await
                     });
                 }
@@ -1048,6 +1258,11 @@ mod tests {
             provider_name: "TestOAuth".to_owned(),
             authorize_url: "https://auth.example.com/authorize".to_owned(),
             token_url: format!("http://{addr}/oauth/token"),
+            device_authorize_url: None,
+            grant_flow: PluginOAuthGrantFlow::AuthorizationCode,
+            redirect_mode: PluginOAuthRedirectMode::LoopbackEphemeral,
+            redirect_ports: Vec::new(),
+            redirect_path: None,
             scopes: vec!["read".to_owned()],
             pkce: true,
             client_id_setting: None,
@@ -1181,6 +1396,11 @@ mod tests {
             provider_name: "TestOAuth".to_owned(),
             authorize_url: "https://auth.example.com/authorize".to_owned(),
             token_url: format!("http://{addr}/oauth/token"),
+            device_authorize_url: None,
+            grant_flow: PluginOAuthGrantFlow::AuthorizationCode,
+            redirect_mode: PluginOAuthRedirectMode::LoopbackEphemeral,
+            redirect_ports: Vec::new(),
+            redirect_path: None,
             scopes: vec!["read".to_owned()],
             pkce: true,
             client_id_setting: None,
@@ -1224,7 +1444,13 @@ mod tests {
         let addr = listener.local_addr().expect("listener addr");
 
         let server = tokio::spawn(async move {
-            await_loopback_callback(listener, "expected-state-123", "TestProvider").await
+            await_loopback_callback_on_path(
+                listener,
+                "expected-state-123",
+                "TestProvider",
+                "/oauth/callback",
+            )
+            .await
         });
 
         // 1. Browser speculative idle preconnect socket held open without sending any bytes.
@@ -1281,7 +1507,13 @@ mod tests {
         let addr = listener.local_addr().expect("listener addr");
 
         let server = tokio::spawn(async move {
-            await_loopback_callback(listener, "split-state-456", "SplitProvider").await
+            await_loopback_callback_on_path(
+                listener,
+                "split-state-456",
+                "SplitProvider",
+                "/oauth/callback",
+            )
+            .await
         });
 
         let mut stream = tokio::net::TcpStream::connect(addr)
@@ -1350,5 +1582,55 @@ mod tests {
             std::ptr::eq(first, second),
             "OAuth token exchange and refresh flows must share one pooled OnceLock reqwest::Client"
         );
+    }
+
+    #[tokio::test]
+    async fn custom_scheme_deep_link_and_fixed_port_listener_deliver_code() {
+        let dir = tempfile::tempdir().expect("oauth deep link dir");
+        let state = "fixedStateToken987654";
+        let home = dir.path().to_path_buf();
+        let waiter =
+            tokio::spawn(async move { await_custom_scheme_callback(Some(&home), state).await });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let deep_link = format!("vibex://oauth/callback/slack?code=deep-code-42&state={state}");
+        assert!(write_plugin_oauth_deep_link_inbox(dir.path(), &deep_link));
+
+        let received = tokio::time::timeout(Duration::from_secs(3), waiter)
+            .await
+            .expect("custom scheme callback timed out")
+            .expect("join waiter")
+            .expect("callback code");
+        assert_eq!(received, "deep-code-42");
+
+        // Verify LoopbackFixed binds a configured port and custom path.
+        let probe = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("allocate free port");
+        let free_port = probe.local_addr().expect("addr").port();
+        drop(probe);
+        let fixed_oauth = PluginOAuthContribution {
+            provider_name: "FixedPortProvider".to_owned(),
+            authorize_url: "https://auth.example.com/authorize".to_owned(),
+            token_url: "https://auth.example.com/token".to_owned(),
+            device_authorize_url: None,
+            grant_flow: PluginOAuthGrantFlow::AuthorizationCode,
+            redirect_mode: PluginOAuthRedirectMode::LoopbackFixed,
+            redirect_ports: vec![free_port],
+            redirect_path: Some("/custom/cb".to_owned()),
+            scopes: vec!["read".to_owned()],
+            pkce: true,
+            client_id_setting: None,
+            client_secret_setting: None,
+            default_client_id: Some("cid".to_owned()),
+            token_auth_method: None,
+            extra_authorize_params: BTreeMap::new(),
+        };
+        let (listener, uri, path) = bind_oauth_loopback_listener(&fixed_oauth)
+            .await
+            .expect("bind fixed loopback port");
+        assert_eq!(uri, format!("http://127.0.0.1:{free_port}/custom/cb"));
+        assert_eq!(path, "/custom/cb");
+        drop(listener);
     }
 }

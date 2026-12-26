@@ -90,6 +90,7 @@ mod native_surface;
 pub mod plugin;
 pub mod plugin_authoring;
 mod plugin_market;
+pub mod plugin_mcp_pool;
 pub mod plugin_publish;
 pub mod program_resolution;
 mod provider_projection;
@@ -104,6 +105,10 @@ pub use plugin_authoring::{
     is_plugin_authoring_tool, plugin_authoring_tool_definitions, validate_agent_tool_arguments,
 };
 pub use plugin_market::{PluginAdvisoryPollResult, PluginAutoUpdatePollResult};
+pub use plugin_mcp_pool::{
+    PluginMcpSessionPool, StdioSandboxBackend, build_hardened_stdio_command,
+    detect_stdio_sandbox_backend,
+};
 pub use plugin_publish::{
     DEFAULT_GITHUB_OAUTH_CLIENT_ID, DeterministicPluginArchive, PLUGIN_PUBLISHER_SECRET_KEY,
     build_deterministic_vbxpkg,

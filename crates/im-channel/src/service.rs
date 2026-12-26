@@ -266,6 +266,7 @@ struct Inner {
     /// Deduplication keys (`"{binding_id}:{dedup_key}"`) for outbound Forge
     /// approval/cleanup cards so repeated offer updates never double-send.
     sent_forge_cards: Mutex<approvals::BoundedDedupRing>,
+    plugin_transport: std::sync::OnceLock<Arc<dyn crate::PluginImTransport>>,
 }
 
 struct ChannelRuntime {
@@ -318,6 +319,7 @@ impl ImChannelService {
                 lag_recovery: LagRecovery::default(),
                 noop_sessions: Mutex::new(BoundedSessionSet::default()),
                 sent_forge_cards: Mutex::new(approvals::BoundedDedupRing::default()),
+                plugin_transport: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -727,6 +729,23 @@ impl ImChannelService {
         self.summary_for(&conn, &updated, status)
     }
 
+    /// Attaches the plugin IM connector transport used by
+    /// `ImChannelConfig::Plugin` channels.
+    pub fn attach_plugin_transport(&self, transport: Arc<dyn crate::PluginImTransport>) {
+        let _ = self.inner.plugin_transport.set(transport);
+    }
+
+    /// Feeds a verified inbound chat event produced by a plugin webhook or
+    /// polling schedule directly into the standard IM router pipeline.
+    pub async fn ingest_plugin_inbound(&self, event: ImInboundEvent) -> VibexResult<()> {
+        self.inner.inbound_tx.send(event).await.map_err(|_| {
+            VibexError::process(
+                "im_channel_inbound_closed",
+                "IM inbound event router is closed",
+            )
+        })
+    }
+
     pub async fn test_channel(&self, channel_id: &ImChannelId) -> VibexResult<ImChannelTestReport> {
         let conn = self.open()?;
         let record = ImChannelRepository::get(&conn, channel_id)?.ok_or_else(|| {
@@ -783,6 +802,18 @@ impl ImChannelService {
                 .probe()
                 .await
                 .map_err(im_error_to_vibex)
+            }
+            ImChannelConfig::Plugin(config) => {
+                let transport = self.inner.plugin_transport.get().cloned().ok_or_else(|| {
+                    VibexError::capability(
+                        "im_plugin_transport_unavailable",
+                        "plugin IM transport bridge is not attached on this runtime",
+                    )
+                })?;
+                crate::PluginImAdapter::new(record.channel_id.clone(), config, transport, status)
+                    .probe()
+                    .await
+                    .map_err(im_error_to_vibex)
             }
         }
     }
@@ -1061,6 +1092,34 @@ impl ImChannelService {
                     self.inner.inbound_tx.clone(),
                     self.inner.shutdown.subscribe(),
                 );
+                (adapter, task)
+            }
+            ImChannelConfig::Plugin(config) => {
+                let transport = self.inner.plugin_transport.get().cloned().ok_or_else(|| {
+                    VibexError::capability(
+                        "im_plugin_transport_unavailable",
+                        "plugin IM transport bridge is not attached on this runtime",
+                    )
+                })?;
+                let adapter: Arc<dyn ImAdapter> = Arc::new(crate::PluginImAdapter::new(
+                    record.channel_id.clone(),
+                    config,
+                    transport,
+                    Arc::clone(&status),
+                ));
+                let mut shutdown_rx = self.inner.shutdown.subscribe();
+                {
+                    let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                    st.state = ImChannelState::Connected;
+                    st.since_ms = unix_timestamp_ms();
+                }
+                let task = tokio::spawn(async move {
+                    while !*shutdown_rx.borrow() {
+                        if shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
                 (adapter, task)
             }
         };

@@ -1978,6 +1978,7 @@ impl ImChannelsController {
                 let kind_label = match ch.kind {
                     ImChannelKind::Telegram => "Telegram".to_string(),
                     ImChannelKind::Lark => "Lark".to_string(),
+                    ImChannelKind::Plugin => "Plugin".to_string(),
                 };
                 let connected = ch.status.state == ImChannelState::Connected;
                 let status_detail = ch

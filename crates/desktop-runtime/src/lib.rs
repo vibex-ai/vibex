@@ -44,6 +44,8 @@ pub mod network_proxy;
 mod operator;
 pub mod peer_pool;
 mod phone;
+pub mod plugin_connectors;
+pub mod plugin_mcp_proxy;
 mod rc_import;
 mod relay;
 mod relay_pacer;
@@ -5234,6 +5236,7 @@ pub struct DesktopRuntime {
     timeline_display_settings: Arc<TimelineDisplaySettingsBridge>,
     composer_drafts: Arc<ComposerDraftsBridge>,
     mcp_app_bridge: Arc<McpAppBridgeService>,
+    plugin_mcp_proxy: Mutex<Option<plugin_mcp_proxy::PluginMcpProxyHandle>>,
     polling: DesktopPollingPolicy,
     events: broadcast::Sender<DesktopEvent>,
     plugin_governance_events: broadcast::Sender<PluginGovernancePollEvent>,
@@ -5964,6 +5967,7 @@ impl DesktopRuntime {
             timeline_display_settings,
             composer_drafts,
             mcp_app_bridge,
+            plugin_mcp_proxy: Mutex::new(None),
             polling: DesktopPollingPolicy::default(),
             browser: browser.clone(),
             computer: computer.clone(),
@@ -6360,8 +6364,62 @@ impl DesktopRuntime {
                     "failed to seed built-in vibex-plugin-dev skill"
                 );
             }
+            match svc.reconcile_installed_compatibility() {
+                Ok(report)
+                    if !report.marked_incompatible.is_empty()
+                        || !report.recovered_compatible.is_empty() =>
+                {
+                    tracing::info!(
+                        target: "vibex_plugins",
+                        checked = report.checked_count,
+                        marked_incompatible = report.marked_incompatible.len(),
+                        recovered_compatible = report.recovered_compatible.len(),
+                        "reconciled installed plugin compatibility on startup"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target: "vibex_plugins",
+                        code = %error.code,
+                        message = %error.message,
+                        "startup plugin compatibility reconciliation failed"
+                    );
+                }
+            }
+            runtime.im_channels.attach_plugin_transport(
+                plugin_connectors::RuntimePluginImTransport::new(
+                    runtime.config.home_dir.clone(),
+                    runtime.providers.service().database_path().to_path_buf(),
+                    Arc::clone(&runtime.vibex_use),
+                ),
+            );
             Ok(())
         })?;
+        match plugin_mcp_proxy::spawn_plugin_mcp_auth_proxy(
+            runtime.config.home_dir.clone(),
+            runtime.providers.service().database_path().to_path_buf(),
+        )
+        .await
+        {
+            Ok(handle) => {
+                runtime
+                    .agent
+                    .manager()
+                    .set_plugin_mcp_proxy(handle.config());
+                if let Ok(mut guard) = runtime.plugin_mcp_proxy.lock() {
+                    *guard = Some(handle);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "vibex_plugins",
+                    code = %error.code,
+                    message = %error.message,
+                    "failed to start plugin MCP loopback auth proxy"
+                );
+            }
+        }
         startup_stage("plugin_governance_refresh_spawn", || {
             runtime.spawn_plugin_governance_loop()
         })?;
@@ -6931,6 +6989,9 @@ impl DesktopRuntime {
         let manager = Arc::downgrade(&self.agent.manager);
         let bots = self.bots.clone();
         let forge = self.forge.clone();
+        let plugin_home_dir = self.config.home_dir.clone();
+        let plugin_db_path = self.providers.service().database_path().to_path_buf();
+        let plugin_vibex_use = Arc::clone(&self.vibex_use);
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -6939,6 +7000,8 @@ impl DesktopRuntime {
                 std::collections::HashMap::new();
             let mut triage_backoff_until_ms: i64 = 0;
             let mut steward_backoff_until_ms: i64 = 0;
+            let mut plugin_schedule_state =
+                plugin_connectors::PluginScheduleRuntimeState::default();
             loop {
                 interval.tick().await;
                 let Some(manager) = manager.upgrade() else {
@@ -7034,6 +7097,38 @@ impl DesktopRuntime {
                                 target: "vibex_forge",
                                 error_code = %error.code,
                                 "repo steward watcher tick failed"
+                            );
+                        }
+                    }
+                }
+
+                // Event-driven connector polling schedules (`contributes.schedules`, P2-1).
+                if let Some(tool_runtime) = plugin_vibex_use.plugin_tool_runtime() {
+                    match plugin_connectors::poll_plugin_schedules_once(
+                        &plugin_home_dir,
+                        &plugin_db_path,
+                        &tool_runtime,
+                        &mut plugin_schedule_state,
+                        now_ms,
+                    )
+                    .await
+                    {
+                        Ok(report) if report.dispatched > 0 => {
+                            tracing::debug!(
+                                target: "vibex_plugins",
+                                evaluated = report.evaluated,
+                                dispatched = report.dispatched,
+                                succeeded = report.succeeded,
+                                failed = report.failed,
+                                "plugin connector schedule tick completed"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::debug!(
+                                target: "vibex_plugins",
+                                error_code = %error.code,
+                                "plugin connector schedule tick failed"
                             );
                         }
                     }
@@ -8438,6 +8533,39 @@ impl DesktopRuntime {
         Arc::clone(&self.browser)
     }
 
+    /// Verifies and dispatches an inbound plugin webhook delivery
+    /// (`POST /webhooks/plugins/<slug>/<hook_id>`, P2-1).
+    pub async fn ingest_plugin_webhook(
+        &self,
+        req: vibex_core::PluginWebhookIngestRequest,
+    ) -> VibexResult<vibex_core::PluginWebhookIngestResponse> {
+        plugin_connectors::ingest_plugin_webhook(
+            &self.config.home_dir,
+            self.providers.service().database_path(),
+            &self.vibex_use,
+            req,
+        )
+        .await
+    }
+
+    /// Evaluates authority-side declarative plugin hooks for a runtime
+    /// lifecycle event (`agent.turn.completed`, `workspace.file.saved`,
+    /// `git.committed`, etc., P2-2).
+    pub async fn dispatch_plugin_lifecycle_hook(
+        &self,
+        event_name: &str,
+        payload: serde_json::Value,
+    ) -> usize {
+        plugin_connectors::dispatch_runtime_plugin_hooks(
+            &self.config.home_dir,
+            self.providers.service().database_path(),
+            &self.vibex_use,
+            event_name,
+            payload,
+        )
+        .await
+    }
+
     /// Host-side MCP Apps (SEP-1865) bridge proxy service.
     pub fn mcp_app_bridge(&self) -> Arc<McpAppBridgeService> {
         Arc::clone(&self.mcp_app_bridge)
@@ -9211,6 +9339,14 @@ impl DesktopRuntime {
         self.peer_pool.shutdown();
         self.operator.stop().await;
         self.im_channels.stop().await;
+        let plugin_mcp_proxy = self
+            .plugin_mcp_proxy
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(proxy) = plugin_mcp_proxy {
+            proxy.shutdown().await;
+        }
         if let Err(error) = self.relay.stop().await {
             record_shutdown_error(&mut first_error, error);
         }

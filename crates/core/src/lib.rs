@@ -44,6 +44,7 @@ pub mod peer;
 pub mod permission;
 pub mod phone;
 pub mod plugin;
+pub mod plugin_api_v1;
 #[cfg(not(target_family = "wasm"))]
 pub mod process_environment;
 pub mod project_port;
@@ -824,6 +825,7 @@ pub use path_rewrite::{
     MAX_PATH_REWRITE_PAIRS, PathRewriteMap, PathRewritePair, PathRewriter, PathStyle,
 };
 pub use plugin::*;
+pub use plugin_api_v1::*;
 pub use session_clone::*;
 pub use team::*;
 pub use timeline::{

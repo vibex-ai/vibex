@@ -183,6 +183,17 @@ impl TimelineCompactionPass {
 /// so it is asked rarely and answered generously.
 const TIMELINE_COMPACTION_SESSION_BATCH: u32 = 64;
 
+/// Loopback authentication proxy configuration for plugin-contributed HTTP/SSE
+/// MCP servers. When installed on [`AgentManager`], plugin HTTP/SSE MCP entries
+/// rewrite their upstream URL to this loopback proxy so OAuth tokens refresh
+/// and Keychain secrets inject dynamically on every request without ever
+/// storing plaintext credentials in SQLite or CLI config files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginMcpProxyConfig {
+    pub base_url: String,
+    pub bearer_token: String,
+}
+
 pub struct AgentManager {
     db_path: PathBuf,
     observability: Arc<RuntimeObservability>,
@@ -223,6 +234,9 @@ pub struct AgentManager {
     computer_mcp_tool: StdMutex<Option<ComputerMcpToolConfig>>,
     /// The installed Android virtual-screen phone MCP launch configuration.
     phone_mcp_tool: StdMutex<Option<PhoneMcpToolConfig>>,
+    /// Loopback auth proxy rewriting plugin-owned HTTP/SSE MCP servers so
+    /// OAuth tokens refresh dynamically and secrets never persist in SQLite.
+    plugin_mcp_proxy: OnceLock<PluginMcpProxyConfig>,
     /// Where the sweep over histories written before the timeline folded its
     /// update runs on disk has got to.
     ///
@@ -877,6 +891,7 @@ impl AgentManager {
             browser_mcp_tool: OnceLock::new(),
             computer_mcp_tool: StdMutex::new(None),
             phone_mcp_tool: StdMutex::new(None),
+            plugin_mcp_proxy: OnceLock::new(),
             timeline_compaction_sweep: StdMutex::new(TimelineCompactionSweep::default()),
             agent_tool_preferences: StdMutex::new(persisted_tool_preferences),
             message_reactions_enabled: AtomicBool::new(true),
@@ -904,6 +919,12 @@ impl AgentManager {
         };
         manager.recover_interrupted_sessions(&mut conn)?;
         Ok(manager)
+    }
+
+    /// Installs the loopback authentication proxy endpoint for plugin-owned
+    /// HTTP/SSE MCP servers.
+    pub fn set_plugin_mcp_proxy(&self, config: PluginMcpProxyConfig) {
+        let _ = self.plugin_mcp_proxy.set(config);
     }
 
     /// Registers an online runtime under an explicit route. Duplicate routes
@@ -6803,7 +6824,7 @@ impl AgentManager {
         let mcp_servers =
             McpServerRepository::list_enabled_for_agent(&conn, agent_id, provider_kind)?
                 .into_iter()
-                .filter_map(runtime_mcp_server_from_record)
+                .filter_map(|server| self.resolve_runtime_mcp_server(server))
                 .collect();
         let skills = SkillRepository::list_enabled_for_agent(&conn, agent_id, provider_kind)?
             .into_iter()
@@ -6819,6 +6840,50 @@ impl AgentManager {
             mcp_servers,
             skills,
         })
+    }
+
+    fn resolve_runtime_mcp_server(&self, server: McpServer) -> Option<ProviderRuntimeMcpServer> {
+        let plugin_mcp_pair = extract_plugin_mcp_tags(&server.tags);
+        let mut resolved = runtime_mcp_server_from_record(server)?;
+        let Some((plugin_id, plugin_server_id)) = plugin_mcp_pair else {
+            return Some(resolved);
+        };
+        let home_dir = self
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let svc = vibex_config_switch::PluginConfigService::new(home_dir, &self.db_path);
+
+        match resolved.transport {
+            ProviderRuntimeMcpTransport::Http | ProviderRuntimeMcpTransport::Sse => {
+                if let Some(proxy) = self.plugin_mcp_proxy.get() {
+                    let base = proxy.base_url.trim_end_matches('/');
+                    resolved.url = Some(format!(
+                        "{base}/mcp/plugin/{}/{}",
+                        plugin_id.as_str(),
+                        plugin_server_id
+                    ));
+                    resolved.headers = vec![(
+                        "Authorization".to_owned(),
+                        format!("Bearer {}", proxy.bearer_token),
+                    )];
+                } else if let Ok((url, headers)) =
+                    svc.resolve_plugin_mcp_http_target(&plugin_id, &plugin_server_id)
+                {
+                    resolved.url = Some(url);
+                    resolved.headers = headers;
+                }
+            }
+            ProviderRuntimeMcpTransport::Stdio => {
+                if let Ok(env_pairs) =
+                    svc.resolve_plugin_mcp_stdio_env(&plugin_id, &plugin_server_id)
+                {
+                    resolved.env = env_pairs;
+                }
+            }
+        }
+        Some(resolved)
     }
 
     /// Answers a permission request against the runtime the session is
@@ -10726,6 +10791,19 @@ fn disabled_agent_error(
         error = error.with_diagnostic("updatedAtMs", config.updated_at_ms.to_string());
     }
     error
+}
+
+fn extract_plugin_mcp_tags(tags: &[String]) -> Option<(vibex_core::PluginId, String)> {
+    for tag in tags {
+        if let Some(rest) = tag.strip_prefix("plugin-mcp:")
+            && let Some((pid_raw, server_id)) = rest.split_once(':')
+            && !server_id.is_empty()
+            && let Ok(plugin_id) = vibex_core::PluginId::parse(pid_raw)
+        {
+            return Some((plugin_id, server_id.to_owned()));
+        }
+    }
+    None
 }
 
 fn runtime_mcp_server_from_record(server: McpServer) -> Option<ProviderRuntimeMcpServer> {

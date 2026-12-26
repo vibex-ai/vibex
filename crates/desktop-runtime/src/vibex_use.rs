@@ -194,6 +194,10 @@ impl VibexUseService {
         let _ = self.plugin_tools.set(runtime);
     }
 
+    pub fn plugin_tool_runtime(&self) -> Option<Arc<dyn PluginAgentToolRuntime>> {
+        self.plugin_tools.get().cloned()
+    }
+
     pub fn set_home_dir(&self, home_dir: PathBuf) {
         let _ = self.home_dir.set(home_dir);
     }

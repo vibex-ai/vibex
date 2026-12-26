@@ -82,7 +82,30 @@ declare module "nsh" {
     json?: unknown;
   }
 
+  export interface VibexApiCapabilities {
+    apiVersion: string;
+    manifestSchemaVersion: string;
+    vibexVersion: string;
+    nshRuntimeVersion: string;
+    surface: "desktop" | "server" | "mobile" | "tui";
+    supportedSlots: string[];
+    supportedMethods: string[];
+    grantedCapabilities: string[];
+    features: {
+      oauthFixedLoopback: boolean;
+      oauthCustomScheme: boolean;
+      oauthClientCredentials: boolean;
+      oauthDeviceCode: boolean;
+      privateNetworkProxy: boolean;
+      webhooks: boolean;
+      schedules: boolean;
+      imChannelBridge: boolean;
+      compactMobileUi: boolean;
+    };
+  }
+
   export interface VibexRpcMethodMap {
+    "vibex.app.capabilities": { req: Record<string, never>; res: VibexApiCapabilities };
     "vibex.app.locale": { req: Record<string, never>; res: { locale: string; bcp47: string } };
     "vibex.app.settings": { req: Record<string, never>; res: { values: Record<string, unknown> } };
 
@@ -161,6 +184,9 @@ declare module "nsh" {
     "command.invoked": { commandId: string; payload?: unknown };
     "agent.tool.invoke": { callId: string; toolName: string; prefixedName: string; arguments: Record<string, unknown> };
     "agent.timeline.event": unknown;
+    "hook.triggered": { event: string; commandId?: string; viewId?: string; payload?: unknown };
+    "webhook.received": { hookId: string; deliveryId?: string | null; eventType?: string | null; headers: Record<string, string>; bodyText: string; json?: unknown; receivedAtMs: number };
+    "schedule.tick": { scheduleId: string; triggeredAtMs: number; arguments?: unknown };
   }
 
   export const host: {

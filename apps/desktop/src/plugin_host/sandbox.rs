@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use url::Url;
 use vibex_core::{
     PluginHttpRule, PluginId, PluginManifest, PluginSourceKind, VibexError, VibexResult,
-    is_safe_plugin_relative_path,
+    is_cloud_metadata_host, is_safe_plugin_relative_path, is_valid_plugin_private_host_pattern,
 };
 
 /// Default per-instance QuickJS heap ceiling (64 MiB).
@@ -41,7 +41,8 @@ pub const PLUGIN_WORKSPACE_FILE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Canonical list of all `@vibex/api` `HostChannel` RPC method names.
 pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
-    // Host environment & own settings (always-allowed read-only)
+    // Host environment, capability negotiation & own settings (always-allowed read-only)
+    "vibex.app.capabilities",
     "vibex.app.locale",
     "vibex.app.settings",
     // Workspace
@@ -154,6 +155,8 @@ pub struct EffectivePluginGrants {
     pub allowed_host_rpcs: BTreeSet<String>,
     pub allowed_http_hosts: Vec<String>,
     pub allowed_http_rules: Vec<PluginHttpRule>,
+    pub allowed_private_hosts: Vec<String>,
+    pub allow_insecure_private_http: bool,
     pub allowed_sockets: Vec<String>,
     pub allowed_open_url_schemes: Vec<String>,
     pub max_windows: u8,
@@ -209,9 +212,10 @@ impl EffectivePluginGrants {
         let has_key = |k: &str| granted_keys.contains(k);
 
         let mut allowed_host_rpcs = BTreeSet::new();
-        // Zero-privilege host environment metadata and the plugin's own
-        // non-secret settings are always readable so every UI plugin can
-        // localize cleanly and honor its declared settingsSchema.
+        // Zero-privilege host environment metadata, capability negotiation, and
+        // the plugin's own non-secret settings are always readable so every UI
+        // plugin can feature-detect, localize cleanly, and honor settingsSchema.
+        allowed_host_rpcs.insert("vibex.app.capabilities".to_owned());
         allowed_host_rpcs.insert("vibex.app.locale".to_owned());
         allowed_host_rpcs.insert("vibex.app.settings".to_owned());
         if has_key("workspace.read") {
@@ -377,7 +381,27 @@ impl EffectivePluginGrants {
                 });
             }
         }
-        if !allowed_http_hosts.is_empty() || !allowed_http_rules.is_empty() {
+        let mut allowed_private_hosts = Vec::new();
+        for private_pat in &manifest.capabilities.network.private_hosts {
+            let trimmed = private_pat.trim();
+            let key = format!("network.private_host:{}", trimmed.to_ascii_lowercase());
+            if has_key(&key)
+                && is_valid_plugin_private_host_pattern(trimmed)
+                && !is_cloud_metadata_host(trimmed)
+            {
+                allowed_private_hosts.push(trimmed.to_owned());
+            }
+        }
+        allowed_private_hosts.sort();
+        allowed_private_hosts.dedup();
+        let allow_insecure_private_http = manifest.capabilities.network.allow_insecure_http
+            && !allowed_private_hosts.is_empty()
+            && has_key("network.private_http_insecure");
+
+        if !allowed_http_hosts.is_empty()
+            || !allowed_http_rules.is_empty()
+            || !allowed_private_hosts.is_empty()
+        {
             allowed_host_rpcs.insert("vibex.http.request".to_owned());
         }
 
@@ -415,6 +439,8 @@ impl EffectivePluginGrants {
             allowed_host_rpcs,
             allowed_http_hosts,
             allowed_http_rules,
+            allowed_private_hosts,
+            allow_insecure_private_http,
             allowed_sockets,
             allowed_open_url_schemes,
             has_own_mcp_servers,
@@ -531,12 +557,22 @@ pub fn build_sandboxed_bundle(
             "unsigned raw QuickJS bytecode (.nshc) is refused; ship a JS bundle (.js)",
         ));
     }
-    let source = String::from_utf8(bundle_bytes.to_vec()).map_err(|err| {
+    let raw_source = String::from_utf8(bundle_bytes.to_vec()).map_err(|err| {
         VibexError::validation(
             "plugin_bundle_invalid_utf8",
             format!("plugin JS bundle `{entry_path}` is not valid UTF-8: {err}"),
         )
     })?;
+    let source = raw_source
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&raw_source)
+        .to_owned();
+    if source.trim().is_empty() {
+        return Err(VibexError::validation(
+            "plugin_bundle_empty",
+            format!("plugin JS bundle `{entry_path}` is empty"),
+        ));
+    }
     let caps = grants.to_nsh_capabilities()?;
     let mut policy = if harden {
         Policy::default()

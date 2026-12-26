@@ -21,7 +21,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use url::Url;
 use vibex_config_switch::PluginConfigService;
-use vibex_core::{PluginId, PluginOAuthContribution, is_valid_plugin_public_https_url};
+use vibex_core::{
+    PluginId, PluginOAuthContribution, is_cloud_metadata_host, is_valid_plugin_private_url,
+    is_valid_plugin_public_https_url, plugin_private_host_matches_pattern,
+};
 
 use super::sandbox::EffectivePluginGrants;
 
@@ -310,6 +313,56 @@ pub fn is_http_request_allowed(
     false
 }
 
+/// Checks whether `(raw_url, host, port, path)` matches an explicitly granted
+/// enterprise/private host rule (`capabilities.network.privateHosts`), while
+/// unconditionally blocking cloud instance metadata endpoints.
+pub fn is_private_http_request_allowed(
+    home_dir: Option<&Path>,
+    plugin_id: &PluginId,
+    grants: &EffectivePluginGrants,
+    raw_url: &str,
+    host: &str,
+    port: Option<u16>,
+    path: &str,
+) -> bool {
+    if grants.allowed_private_hosts.is_empty()
+        || !is_safe_http_request_path(path)
+        || is_cloud_metadata_host(host)
+    {
+        return false;
+    }
+    if !is_valid_plugin_private_url(raw_url, grants.allow_insecure_private_http) {
+        return false;
+    }
+    let service = home_dir.map(|dir| PluginConfigService::new(dir, dir.join("vibex.db")));
+    for pattern in &grants.allowed_private_hosts {
+        let resolved_pat = if pattern.trim().starts_with("${setting:") {
+            let Some(svc) = &service else {
+                continue;
+            };
+            let expanded = svc
+                .resolve_plugin_template_string(plugin_id, pattern.trim())
+                .unwrap_or_default();
+            if let Ok(u) = Url::parse(expanded.trim())
+                && let Some(h) = u.host_str()
+            {
+                match u.port() {
+                    Some(p) => format!("{h}:{p}"),
+                    None => h.to_owned(),
+                }
+            } else {
+                expanded.trim().to_owned()
+            }
+        } else {
+            pattern.trim().to_owned()
+        };
+        if plugin_private_host_matches_pattern(&resolved_pat, host, port) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Executes a capability-gated, secret-injected HTTP request on behalf of a
 /// plugin and returns a structured `{ status, ok, headers, body, json }` JSON
 /// object.
@@ -327,18 +380,17 @@ pub async fn execute_plugin_http_request(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "validation/missing_url: `url` string is required".to_owned())?;
 
-    if !is_valid_plugin_public_https_url(raw_url) {
-        return Err(
-            "permission/plugin_network_denied: `url` must be a public https:// URL without credentials or private/loopback host"
-                .to_owned(),
-        );
-    }
-
     let parsed = Url::parse(raw_url)
         .map_err(|err| format!("validation/invalid_url: failed to parse url: {err}"))?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "validation/invalid_url: URL has no host".to_owned())?;
+    if is_cloud_metadata_host(host) {
+        return Err(
+            "permission/plugin_network_denied: cloud instance metadata endpoints are strictly forbidden"
+                .to_owned(),
+        );
+    }
     let method_str = params
         .get("method")
         .and_then(Value::as_str)
@@ -349,9 +401,21 @@ pub async fn execute_plugin_http_request(
         format!("validation/invalid_method: unsupported HTTP method `{method_str}`")
     })?;
 
-    if !is_http_request_allowed(grants, host, &method_str, parsed.path()) {
+    let allowed_public = is_valid_plugin_public_https_url(raw_url)
+        && is_http_request_allowed(grants, host, &method_str, parsed.path());
+    let allowed_private = !allowed_public
+        && is_private_http_request_allowed(
+            home_dir,
+            plugin_id,
+            grants,
+            raw_url,
+            host,
+            parsed.port_or_known_default(),
+            parsed.path(),
+        );
+    if !allowed_public && !allowed_private {
         return Err(format!(
-            "permission/plugin_network_denied: `{method_str} {host}{}` is not allowed by approved network capabilities",
+            "permission/plugin_network_denied: `{method_str} {host}{}` is not allowed by approved public or private network capabilities",
             parsed.path()
         ));
     }
@@ -539,6 +603,8 @@ mod tests {
                 methods: vec!["GET".to_owned(), "POST".to_owned()],
                 path_prefixes: vec!["/repos/".to_owned()],
             }],
+            allowed_private_hosts: Vec::new(),
+            allow_insecure_private_http: false,
             allowed_sockets: Vec::new(),
             allowed_open_url_schemes: Vec::new(),
             has_own_mcp_servers: false,
@@ -602,6 +668,8 @@ mod tests {
                     path_prefixes: vec!["/".to_owned()],
                 },
             ],
+            allowed_private_hosts: Vec::new(),
+            allow_insecure_private_http: false,
             allowed_sockets: Vec::new(),
             allowed_open_url_schemes: Vec::new(),
             has_own_mcp_servers: false,

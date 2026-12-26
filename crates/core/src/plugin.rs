@@ -8,10 +8,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use url::Url;
@@ -21,6 +21,18 @@ use crate::ids::VibexSessionId;
 
 /// Canonical manifest schema marker for `vibex-plugin.json`.
 pub const PLUGIN_MANIFEST_SCHEMA_VERSION: &str = "vibex-plugin.v1";
+
+/// Supported manifest schema versions accepted by [`parse_plugin_manifest_compat`].
+pub const SUPPORTED_PLUGIN_MANIFEST_SCHEMAS: &[&str] = &[PLUGIN_MANIFEST_SCHEMA_VERSION];
+
+/// Current stable `@vibex/api` HostChannel contract version.
+pub const PLUGIN_API_VERSION: &str = "1.0.0";
+
+/// Minimum permitted interval for plugin scheduled polling connectors (60s).
+pub const PLUGIN_MIN_SCHEDULE_INTERVAL_SECS: u64 = 60;
+
+/// Hard body limit (2 MiB) for inbound plugin webhooks.
+pub const PLUGIN_WEBHOOK_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Canonical static marketplace catalog schema marker (`catalog.v1.json`).
 pub const PLUGIN_CATALOG_SCHEMA_VERSION: &str = "vibex-plugin-catalog.v1";
@@ -59,10 +71,15 @@ pub const CURRENT_NSH_RUNTIME_VERSION: &str = "0.11.0";
 /// Returns `true` when a plugin's optional `nshRuntimeVersion` declaration is
 /// compatible with `current_nsh_version`.
 ///
-/// For `0.y.z` runtimes, the minor series (`y`) must match exactly and the
-/// required patch must not exceed the host's patch (`0.11.x` only accepts
-/// `0.11.<=x`), preventing silent breakage across `0.11 -> 0.12` upgrades.
-/// For `>= 1.0.0`, the major version must match and `required <= current`.
+/// Accepts both bare SemVer strings (`"0.11.0"`) and SemVer requirements
+/// (`"^0.11.0"`, `">=0.11.0, <0.13.0"`):
+/// - For bare `0.y.z` versions, the minor series (`y`) must match exactly and
+///   the required patch must not exceed the host's patch (`0.11.x` only accepts
+///   `0.11.<=x`), preventing silent breakage across `0.11 -> 0.12` upgrades.
+/// - For bare `>= 1.0.0`, the major version must match and `required <= current`.
+/// - For explicit SemVer requirement ranges (containing comparator operators
+///   such as `^`, `~`, `>=`, `<`, `,`, or `*`), evaluates via `semver::VersionReq`
+///   so plugins can explicitly declare multi-minor compatibility windows.
 pub fn is_nsh_runtime_version_compatible(
     required: Option<&str>,
     current_nsh_version: &str,
@@ -70,17 +87,53 @@ pub fn is_nsh_runtime_version_compatible(
     let Some(raw) = required.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    let Ok(req) = Version::parse(raw) else {
-        return false;
-    };
     let Ok(cur) = Version::parse(current_nsh_version.trim()) else {
         return true;
     };
-    if cur.major == 0 {
-        req.major == 0 && req.minor == cur.minor && req.patch <= cur.patch
-    } else {
-        req.major == cur.major && req <= cur
+    if let Ok(req) = Version::parse(raw) {
+        return if cur.major == 0 {
+            req.major == 0 && req.minor == cur.minor && req.patch <= cur.patch
+        } else {
+            req.major == cur.major && req <= cur
+        };
     }
+    if let Ok(req_range) = VersionReq::parse(raw) {
+        return req_range.matches(&cur);
+    }
+    false
+}
+
+/// Parses a `vibex-plugin.json` document through the version-dispatched
+/// compatibility adapter. Today `vibex-plugin.v1` maps directly; future
+/// schema revisions (`v2+`) will upgrade `v1` manifests into the canonical
+/// in-memory [`PluginManifest`] model here without breaking installed plugins.
+pub fn parse_plugin_manifest_compat(raw_json: &str) -> VibexResult<PluginManifest> {
+    let raw_value: Value = serde_json::from_str(raw_json).map_err(|err| {
+        VibexError::validation(
+            "plugin_manifest_invalid",
+            format!("invalid vibex-plugin.json syntax: {err}"),
+        )
+    })?;
+    let schema = raw_value
+        .get("schemaVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if !SUPPORTED_PLUGIN_MANIFEST_SCHEMAS.contains(&schema.as_str()) {
+        return Err(VibexError::validation(
+            "plugin_manifest_schema_unsupported",
+            format!(
+                "unsupported schemaVersion `{schema}`; supported schemas: {}",
+                SUPPORTED_PLUGIN_MANIFEST_SCHEMAS.join(", ")
+            ),
+        ));
+    }
+    serde_json::from_value(raw_value).map_err(|err| {
+        VibexError::validation(
+            "plugin_manifest_invalid",
+            format!("failed to decode `{schema}` manifest: {err}"),
+        )
+    })
 }
 
 /// Whitelisted desktop UI icon slots that theme plugins may override with
@@ -281,6 +334,196 @@ pub fn is_valid_plugin_public_https_url(raw: &str) -> bool {
         return false;
     };
     !is_non_public_host(host)
+}
+
+/// Returns `true` when `host` targets a cloud instance metadata endpoint or
+/// link-local metadata address that must ALWAYS be blocked for SSRF safety,
+/// even when a plugin holds approved `network.privateHosts` grants.
+pub fn is_cloud_metadata_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+            | "metadata.azure.com"
+            | "metadata.tencentyun.com"
+    ) {
+        return true;
+    }
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                // AWS/GCP/Azure IMDS (169.254.169.254), link-local 169.254.0.0/16,
+                // Alibaba Cloud IMDS (100.100.100.200), unspecified 0.0.0.0.
+                v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || v4 == Ipv4Addr::new(100, 100, 100, 200)
+            }
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4 == Ipv4Addr::new(100, 100, 100, 200);
+                }
+                let segs = v6.segments();
+                v6.is_unspecified()
+                    || v6.is_multicast()
+                    || v6.is_unicast_link_local()
+                    // AWS IPv6 IMDS fd00:ec2::254
+                    || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
+            }
+        };
+    }
+    false
+}
+
+/// Validates a URL suitable for an explicitly approved enterprise/private
+/// connector host (`https://`, or `http://` only when `allow_insecure_http`
+/// is explicitly granted). Always rejects embedded userinfo, control chars,
+/// and cloud metadata endpoints.
+pub fn is_valid_plugin_private_url(raw: &str, allow_insecure_http: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    let scheme_ok = match parsed.scheme() {
+        "https" => true,
+        "http" => allow_insecure_http,
+        _ => false,
+    };
+    if !scheme_ok || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    !is_cloud_metadata_host(host)
+}
+
+/// Validates a declared `capabilities.network.privateHosts` pattern:
+/// exact host, `host:port`, safe leading wildcard (`*.corp.local`), IPv4 CIDR
+/// (`10.0.0.0/8`, `192.168.1.0/24`), or `${setting:<key>}` binding.
+/// Rejects `*`, TLD wildcards, and cloud metadata targets.
+pub fn is_valid_plugin_private_host_pattern(pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() || pat == "*" || pat.chars().any(char::is_control) {
+        return false;
+    }
+    if let Some(rest) = pat.strip_prefix("${setting:")
+        && let Some(key) = rest.strip_suffix('}')
+    {
+        let k = key.trim();
+        return !k.is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    }
+    if let Some((ip_str, prefix_str)) = pat.split_once('/') {
+        let Ok(ip) = ip_str.parse::<Ipv4Addr>() else {
+            return false;
+        };
+        let Ok(prefix) = prefix_str.parse::<u8>() else {
+            return false;
+        };
+        if !(8..=32).contains(&prefix) || ip.is_link_local() || ip.is_unspecified() {
+            return false;
+        }
+        return !is_cloud_metadata_host(ip_str);
+    }
+    let (host_part, port_part) = split_host_and_optional_port(pat);
+    if let Some(port_str) = port_part
+        && port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+    {
+        return false;
+    }
+    let host_lc = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc.is_empty() || is_cloud_metadata_host(&host_lc) {
+        return false;
+    }
+    if let Some(suffix) = host_lc.strip_prefix("*.") {
+        return !suffix.is_empty() && suffix.contains('.') && !suffix.contains('*');
+    }
+    !host_lc.contains('*')
+}
+
+/// Matches a concrete `(host, port)` against a resolved private-host pattern
+/// (exact host, optional `:port`, safe wildcard `*.corp.local`, or IPv4 CIDR).
+/// Always returns `false` for cloud metadata targets.
+pub fn plugin_private_host_matches_pattern(pattern: &str, host: &str, port: Option<u16>) -> bool {
+    let pat = pattern.trim();
+    let target_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if pat.is_empty() || target_host.is_empty() || is_cloud_metadata_host(&target_host) {
+        return false;
+    }
+    if let Some((net_str, prefix_str)) = pat.split_once('/') {
+        let (Ok(net_ip), Ok(prefix), Ok(target_ip)) = (
+            net_str.parse::<Ipv4Addr>(),
+            prefix_str.parse::<u8>(),
+            target_host.parse::<Ipv4Addr>(),
+        ) else {
+            return false;
+        };
+        if !(8..=32).contains(&prefix) {
+            return false;
+        }
+        let mask = if prefix == 0 {
+            0u32
+        } else {
+            !0u32 << (32 - prefix)
+        };
+        return (u32::from(net_ip) & mask) == (u32::from(target_ip) & mask);
+    }
+    let (pat_host, pat_port) = split_host_and_optional_port(pat);
+    if let Some(port_str) = pat_port {
+        let Ok(expected_port) = port_str.parse::<u16>() else {
+            return false;
+        };
+        if port != Some(expected_port) {
+            return false;
+        }
+    }
+    let pat_host_lc = pat_host.trim_end_matches('.').to_ascii_lowercase();
+    let pat_unbracketed = pat_host_lc
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&pat_host_lc);
+    let target_unbracketed = target_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&target_host);
+    if pat_unbracketed.starts_with("*.") {
+        plugin_http_host_matches_pattern(pat_unbracketed, target_unbracketed)
+    } else {
+        !pat_unbracketed.contains('*') && pat_unbracketed == target_unbracketed
+    }
+}
+
+fn split_host_and_optional_port(raw: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = raw.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let host = &raw[..=end + 1];
+        let after = &rest[end + 1..];
+        let port = after.strip_prefix(':');
+        return (host, port);
+    }
+    if let Some((h, p)) = raw.rsplit_once(':')
+        && !h.contains(':')
+    {
+        return (h, Some(p));
+    }
+    (raw, None)
 }
 
 fn is_non_public_host(host: &str) -> bool {
@@ -677,6 +920,34 @@ pub struct PluginMcpServerContribution {
     pub expose_to_agents_by_default: bool,
 }
 
+/// Redirect callback mode used by plugin-level OAuth 2.0 authorization flows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginOAuthRedirectMode {
+    /// Bind an ephemeral port (`http://127.0.0.1:<random>/oauth/callback`).
+    #[default]
+    LoopbackEphemeral,
+    /// Try binding declared `redirectPorts` in order on `127.0.0.1` so providers
+    /// requiring pre-registered exact loopback redirect URIs work seamlessly.
+    LoopbackFixed,
+    /// Route callback via OS custom URL scheme (`vibex://oauth/callback/<slug>`).
+    CustomScheme,
+}
+
+/// OAuth 2.0 grant flow supported by a connector plugin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginOAuthGrantFlow {
+    /// Browser-assisted OAuth 2.0 Authorization Code (+ optional PKCE).
+    #[default]
+    AuthorizationCode,
+    /// RFC 8628 Device Authorization Grant (`deviceAuthorizeUrl` + `tokenUrl`).
+    DeviceCode,
+    /// Machine-to-machine OAuth 2.0 Client Credentials (`tokenUrl` only; ideal
+    /// for enterprise apps like Feishu/Lark or DingTalk tenant tokens).
+    ClientCredentials,
+}
+
 /// Declarative OAuth 2.0 / PKCE authorization metadata for connector plugins.
 ///
 /// Tokens are exchanged and stored strictly inside the host Keychain and are
@@ -687,8 +958,19 @@ pub struct PluginMcpServerContribution {
 #[serde(rename_all = "camelCase")]
 pub struct PluginOAuthContribution {
     pub provider_name: String,
+    #[serde(default)]
     pub authorize_url: String,
     pub token_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authorize_url: Option<String>,
+    #[serde(default)]
+    pub grant_flow: PluginOAuthGrantFlow,
+    #[serde(default)]
+    pub redirect_mode: PluginOAuthRedirectMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id_setting: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -709,6 +991,82 @@ pub struct PluginOAuthContribution {
     pub extra_authorize_params: BTreeMap<String, String>,
 }
 
+/// Verification strategy for an inbound plugin webhook endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginWebhookAuthKind {
+    /// Hex HMAC-SHA256 signature header (accepts optional `sha256=` prefix).
+    #[default]
+    HmacSha256,
+    /// `Authorization: Bearer <secret>` header comparison (constant-time).
+    BearerToken,
+    /// Custom static secret header comparison (constant-time).
+    StaticHeader,
+}
+
+/// Declarative inbound webhook endpoint exposed on `vibex-server`'s isolated
+/// webhook listener at `POST /webhooks/plugins/<slug>/<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWebhookContribution {
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub auth_kind: PluginWebhookAuthKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_header: Option<String>,
+    /// `format: "secret"` setting key holding the webhook signing secret.
+    pub secret_setting: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_type_header: Option<String>,
+    /// Optional plugin `agentTool` name invoked inside a bounded headless
+    /// QuickJS worker when a verified webhook arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_tool: Option<String>,
+}
+
+/// Declarative scheduled polling task driven by `DesktopRuntime`'s
+/// `ScheduledTaskRunner` inside a bounded headless QuickJS worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginScheduleContribution {
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    /// Polling cadence in seconds (minimum [`PLUGIN_MIN_SCHEDULE_INTERVAL_SECS`]).
+    pub interval_secs: u64,
+    /// Plugin `agentTool` name invoked on each schedule tick.
+    pub tool_name: String,
+    #[serde(default)]
+    pub arguments: Value,
+    #[serde(default)]
+    pub enabled_by_default: bool,
+}
+
+/// Declarative IM chat channel bridge contributed by a connector plugin
+/// (allowing Slack, Discord, WeCom, DingTalk, etc. without editing core enums).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginImChannelContribution {
+    pub id: String,
+    pub display_name: String,
+    /// Plugin `agentTool` invoked to deliver outbound messages/cards.
+    pub outbound_tool: String,
+    /// Optional plugin `agentTool` invoked to probe channel credentials/health.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_tool: Option<String>,
+    /// Optional `contributes.webhooks[].id` receiving inbound chat events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_id: Option<String>,
+    #[serde(default)]
+    pub supports_markdown: bool,
+    #[serde(default)]
+    pub supports_threads: bool,
+}
+
 /// Non-secret OAuth connection summary exposed to Config Center and
 /// `vibex.auth.status` (never contains plaintext access or refresh tokens).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -726,7 +1084,10 @@ pub struct PluginOAuthStatus {
 
 /// One declarative hook rule loaded from a plugin's `contributes.hooks` JSON
 /// descriptor (`hooks/*.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Supported runtime events include `workspace.changed`, `session.changed`,
+/// `agent.turn.completed`, `workspace.file.saved`, and `git.committed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginHookRule {
     pub event: String,
@@ -736,6 +1097,13 @@ pub struct PluginHookRule {
     pub view_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toast_message: Option<String>,
+    /// Optional plugin `agentTool` invoked on the authority runtime when this
+    /// lifecycle event fires (works both on Desktop and headless `vibex-server`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Optional shallow key/value match filter applied to the event payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Value>,
 }
 
 fn default_true() -> bool {
@@ -776,6 +1144,12 @@ pub struct PluginContributes {
     pub agent_tools: Vec<PluginAgentToolContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<PluginOAuthContribution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webhooks: Vec<PluginWebhookContribution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<PluginScheduleContribution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub im_channels: Vec<PluginImChannelContribution>,
     #[serde(default)]
     pub settings_schema: Option<Value>,
 }
@@ -799,6 +1173,15 @@ pub struct PluginNetworkCapabilities {
     pub http: Vec<PluginHttpRule>,
     #[serde(default)]
     pub sockets: Vec<String>,
+    /// Explicitly approved enterprise/LAN/self-hosted targets (exact host,
+    /// `host:port`, `*.corp.local`, IPv4 CIDR `10.0.0.0/8`, or `${setting:<key>}`).
+    /// Never matches `*` or cloud metadata endpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_hosts: Vec<String>,
+    /// Permits plain `http://` exclusively for approved `private_hosts`.
+    /// Requires explicit user high-risk permission approval.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -892,6 +1275,15 @@ impl PluginCapabilities {
                 "network.socket:{}",
                 socket.trim().to_ascii_lowercase()
             ));
+        }
+        for private_host in &self.network.private_hosts {
+            keys.insert(format!(
+                "network.private_host:{}",
+                private_host.trim().to_ascii_lowercase()
+            ));
+        }
+        if self.network.allow_insecure_http && !self.network.private_hosts.is_empty() {
+            keys.insert("network.private_http_insecure".to_owned());
         }
         if self.storage {
             keys.insert("storage".to_owned());
@@ -1110,11 +1502,12 @@ impl PluginManifest {
         }
         if let Some(nsh_ver) = &self.nsh_runtime_version
             && Version::parse(nsh_ver).is_err()
+            && VersionReq::parse(nsh_ver).is_err()
         {
             findings.push(PluginCheckFinding::error(
                 "plugin_manifest_nsh_version_invalid",
                 Some("nshRuntimeVersion"),
-                format!("nshRuntimeVersion `{nsh_ver}` is not valid SemVer"),
+                format!("nshRuntimeVersion `{nsh_ver}` is not valid SemVer or SemVer range"),
             ));
         }
         if self.license.trim().is_empty() {
@@ -1337,13 +1730,62 @@ impl PluginManifest {
                     "contributes.oauth.providerName must be non-empty",
                 ));
             }
-            if !is_valid_plugin_public_https_url(&oauth.authorize_url)
-                || !is_valid_plugin_public_https_url(&oauth.token_url)
-            {
+            if !is_valid_plugin_public_https_url(&oauth.token_url) {
                 findings.push(PluginCheckFinding::error(
                     "plugin_url_rejected",
                     Some("contributes.oauth"),
-                    "contributes.oauth authorizeUrl and tokenUrl must be public https:// URLs",
+                    "contributes.oauth.tokenUrl must be a public https:// URL",
+                ));
+            }
+            match oauth.grant_flow {
+                PluginOAuthGrantFlow::AuthorizationCode => {
+                    if !is_valid_plugin_public_https_url(&oauth.authorize_url) {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_url_rejected",
+                            Some("contributes.oauth"),
+                            "contributes.oauth.authorizeUrl must be a public https:// URL for authorization_code flow",
+                        ));
+                    }
+                }
+                PluginOAuthGrantFlow::DeviceCode => {
+                    if oauth
+                        .device_authorize_url
+                        .as_deref()
+                        .is_none_or(|url| !is_valid_plugin_public_https_url(url))
+                    {
+                        findings.push(PluginCheckFinding::error(
+                            "plugin_url_rejected",
+                            Some("contributes.oauth"),
+                            "contributes.oauth.deviceAuthorizeUrl must be a public https:// URL for device_code flow",
+                        ));
+                    }
+                }
+                PluginOAuthGrantFlow::ClientCredentials => {}
+            }
+            if oauth.redirect_mode == PluginOAuthRedirectMode::LoopbackFixed {
+                if oauth.redirect_ports.is_empty() || oauth.redirect_ports.len() > 8 {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_oauth_invalid",
+                        Some("contributes.oauth.redirectPorts"),
+                        "loopback_fixed redirect mode requires 1..=8 non-privileged ports",
+                    ));
+                } else if oauth.redirect_ports.iter().any(|&p| p < 1024) {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_oauth_invalid",
+                        Some("contributes.oauth.redirectPorts"),
+                        "contributes.oauth.redirectPorts must use non-privileged ports (>= 1024)",
+                    ));
+                }
+            }
+            if let Some(path) = oauth.redirect_path.as_deref()
+                && (!path.starts_with('/')
+                    || path.contains("..")
+                    || path.chars().any(char::is_control))
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_oauth_invalid",
+                    Some("contributes.oauth.redirectPath"),
+                    format!("invalid contributes.oauth.redirectPath `{path}`"),
                 ));
             }
             if let Some(method) = oauth.token_auth_method.as_deref()
@@ -1354,6 +1796,99 @@ impl PluginManifest {
                     Some("contributes.oauth"),
                     format!(
                         "unsupported contributes.oauth.tokenAuthMethod `{method}` (expected `body` or `basic`)"
+                    ),
+                ));
+            }
+        }
+        for private_host in &self.capabilities.network.private_hosts {
+            if !is_valid_plugin_private_host_pattern(private_host) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_network_private_host_invalid",
+                    Some("capabilities.network.privateHosts"),
+                    format!(
+                        "private host pattern `{private_host}` is invalid or targets a forbidden metadata endpoint"
+                    ),
+                ));
+            }
+        }
+        let mut declared_webhooks = BTreeSet::new();
+        for webhook in &self.contributes.webhooks {
+            if !is_plugin_segment(&webhook.id, 48) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_webhook_invalid",
+                    Some("contributes.webhooks"),
+                    format!("webhook id `{}` must be lowercase kebab-case", webhook.id),
+                ));
+            } else {
+                declared_webhooks.insert(webhook.id.clone());
+            }
+            if webhook.secret_setting.trim().is_empty() {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_webhook_invalid",
+                    Some("contributes.webhooks"),
+                    format!(
+                        "webhook `{}` must declare a `secretSetting` key",
+                        webhook.id
+                    ),
+                ));
+            }
+        }
+        for schedule in &self.contributes.schedules {
+            if !is_plugin_segment(&schedule.id, 48) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_schedule_invalid",
+                    Some("contributes.schedules"),
+                    format!("schedule id `{}` must be lowercase kebab-case", schedule.id),
+                ));
+            }
+            if schedule.interval_secs < PLUGIN_MIN_SCHEDULE_INTERVAL_SECS {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_schedule_invalid",
+                    Some("contributes.schedules"),
+                    format!(
+                        "schedule `{}` intervalSecs ({}) must be >= {PLUGIN_MIN_SCHEDULE_INTERVAL_SECS}",
+                        schedule.id, schedule.interval_secs
+                    ),
+                ));
+            }
+            if schedule.tool_name.trim().is_empty() {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_schedule_invalid",
+                    Some("contributes.schedules"),
+                    format!(
+                        "schedule `{}` must specify a non-empty toolName",
+                        schedule.id
+                    ),
+                ));
+            }
+        }
+        for channel in &self.contributes.im_channels {
+            if !is_plugin_segment(&channel.id, 48) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_im_channel_invalid",
+                    Some("contributes.imChannels"),
+                    format!("imChannel id `{}` must be lowercase kebab-case", channel.id),
+                ));
+            }
+            if channel.display_name.trim().is_empty() || channel.outbound_tool.trim().is_empty() {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_im_channel_invalid",
+                    Some("contributes.imChannels"),
+                    format!(
+                        "imChannel `{}` requires non-empty displayName and outboundTool",
+                        channel.id
+                    ),
+                ));
+            }
+            if let Some(wh) = channel.webhook_id.as_deref()
+                && !declared_webhooks.contains(wh)
+            {
+                findings.push(PluginCheckFinding::warning(
+                    "plugin_manifest_im_channel_webhook_unknown",
+                    Some("contributes.imChannels"),
+                    format!(
+                        "imChannel `{}` references undeclared webhook `{wh}`",
+                        channel.id
                     ),
                 ));
             }
@@ -1428,6 +1963,18 @@ pub struct PluginUpdateDelta {
     pub removed_themes: Vec<String>,
     pub added_settings: Vec<String>,
     pub removed_settings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_webhooks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_webhooks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_schedules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_schedules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_im_channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_im_channels: Vec<String>,
     pub has_escalated_permissions: bool,
 }
 
@@ -1507,9 +2054,42 @@ pub fn compute_plugin_update_delta(
     let (added_settings, removed_settings) =
         diff_sets(&settings_set(current), &settings_set(candidate));
 
+    let webhook_set = |m: &PluginManifest| -> BTreeSet<String> {
+        m.contributes
+            .webhooks
+            .iter()
+            .map(|w| w.id.clone())
+            .collect()
+    };
+    let (added_webhooks, removed_webhooks) =
+        diff_sets(&webhook_set(current), &webhook_set(candidate));
+
+    let schedule_set = |m: &PluginManifest| -> BTreeSet<String> {
+        m.contributes
+            .schedules
+            .iter()
+            .map(|s| format!("{}:{}:{}", s.id, s.tool_name, s.interval_secs))
+            .collect()
+    };
+    let (added_schedules, removed_schedules) =
+        diff_sets(&schedule_set(current), &schedule_set(candidate));
+
+    let im_channel_set = |m: &PluginManifest| -> BTreeSet<String> {
+        m.contributes
+            .im_channels
+            .iter()
+            .map(|c| format!("{}:{}", c.id, c.outbound_tool))
+            .collect()
+    };
+    let (added_im_channels, removed_im_channels) =
+        diff_sets(&im_channel_set(current), &im_channel_set(candidate));
+
     let has_escalated_permissions = !added_permissions.is_empty()
         || !added_mcp_servers.is_empty()
-        || !added_agent_tools.is_empty();
+        || !added_agent_tools.is_empty()
+        || !added_webhooks.is_empty()
+        || !added_schedules.is_empty()
+        || !added_im_channels.is_empty();
 
     PluginUpdateDelta {
         from_version: current.version.clone(),
@@ -1528,6 +2108,12 @@ pub fn compute_plugin_update_delta(
         removed_themes,
         added_settings,
         removed_settings,
+        added_webhooks,
+        removed_webhooks,
+        added_schedules,
+        removed_schedules,
+        added_im_channels,
+        removed_im_channels,
         has_escalated_permissions,
     }
 }
@@ -2465,6 +3051,84 @@ pub struct PluginKvListResponse {
     pub keys: Vec<String>,
 }
 
+/// One installed plugin whose lifecycle state changed during startup
+/// compatibility reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCompatibilityTransition {
+    pub plugin_id: PluginId,
+    pub installed_version: String,
+    pub previous_state: PluginLifecycleState,
+    pub next_state: PluginLifecycleState,
+    pub error_code: Option<String>,
+    pub message: Option<String>,
+}
+
+/// Summary returned by startup compatibility reconciliation across all
+/// installed plugins.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCompatibilityReconcileReport {
+    pub checked_count: usize,
+    pub marked_incompatible: Vec<PluginCompatibilityTransition>,
+    pub recovered_compatible: Vec<PluginCompatibilityTransition>,
+}
+
+/// Execution isolation mode applied to plugin-contributed `stdio` MCP servers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginStdioSandboxMode {
+    /// Automatically apply OS-level sandbox (`sandbox-exec` on macOS, `bwrap`
+    /// on Linux) when available, always scrubbing sensitive host env vars.
+    #[default]
+    Auto,
+    /// Require OS-level sandbox; fail closed if the host lacks a supported backend.
+    Required,
+    /// Scrub sensitive host env vars only (for explicitly trusted plugins).
+    EnvScrubOnly,
+}
+
+/// Device-code OAuth 2.0 challenge returned when a connector plugin uses
+/// `grantFlow: "device_code"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginOAuthDeviceAuthStart {
+    pub plugin_id: PluginId,
+    pub device_code_id: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_uri_complete: Option<String>,
+    pub interval_secs: u64,
+    pub expires_at_ms: i64,
+}
+
+/// Inbound HTTP webhook request routed to a plugin's declared
+/// `contributes.webhooks` endpoint (`POST /webhooks/plugins/<slug>/<hook_id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWebhookIngestRequest {
+    pub plugin_slug: String,
+    pub hook_id: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// Structured outcome returned after verifying and dispatching an inbound
+/// plugin webhook delivery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWebhookIngestResponse {
+    pub accepted: bool,
+    pub duplicate: bool,
+    pub plugin_id: PluginId,
+    pub hook_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_result: Option<Value>,
+}
+
 /// Authority-executed MCP `tools/call` invocation scoped strictly to one of a
 /// plugin's own declared `contributes.mcpServers` entries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3018,5 +3682,150 @@ mod tests {
         let mut caps = PluginCapabilities::default();
         caps.forge.push("read".to_owned());
         assert!(caps.canonical_keys().contains("forge.read"));
+    }
+
+    #[test]
+    fn nsh_runtime_version_supports_exact_and_semver_ranges() {
+        assert!(is_nsh_runtime_version_compatible(Some("0.11.0"), "0.11.0"));
+        assert!(is_nsh_runtime_version_compatible(Some("0.11.0"), "0.11.2"));
+        assert!(!is_nsh_runtime_version_compatible(Some("0.11.0"), "0.12.0"));
+        assert!(is_nsh_runtime_version_compatible(
+            Some(">=0.11.0, <0.13.0"),
+            "0.12.0"
+        ));
+        assert!(!is_nsh_runtime_version_compatible(
+            Some(">=0.11.0, <0.12.0"),
+            "0.12.0"
+        ));
+    }
+
+    #[test]
+    fn private_host_rules_allow_lan_and_block_cloud_metadata_ssrf() {
+        assert!(is_cloud_metadata_host("169.254.169.254"));
+        assert!(is_cloud_metadata_host("100.100.100.200"));
+        assert!(is_cloud_metadata_host("metadata.google.internal"));
+        assert!(is_cloud_metadata_host("[fd00:ec2::254]"));
+        assert!(!is_cloud_metadata_host("10.0.1.20"));
+        assert!(!is_cloud_metadata_host("jira.corp.internal"));
+
+        assert!(is_valid_plugin_private_host_pattern("jira.corp.internal"));
+        assert!(is_valid_plugin_private_host_pattern("10.0.0.0/8"));
+        assert!(is_valid_plugin_private_host_pattern("127.0.0.1:11434"));
+        assert!(is_valid_plugin_private_host_pattern("${setting:base_url}"));
+        assert!(!is_valid_plugin_private_host_pattern("*"));
+        assert!(!is_valid_plugin_private_host_pattern("169.254.169.254"));
+        assert!(!is_valid_plugin_private_host_pattern("169.254.0.0/16"));
+
+        assert!(plugin_private_host_matches_pattern(
+            "10.0.0.0/8",
+            "10.24.3.5",
+            Some(8080)
+        ));
+        assert!(plugin_private_host_matches_pattern(
+            "127.0.0.1:11434",
+            "127.0.0.1",
+            Some(11434)
+        ));
+        assert!(!plugin_private_host_matches_pattern(
+            "127.0.0.1:11434",
+            "127.0.0.1",
+            Some(8080)
+        ));
+        assert!(!plugin_private_host_matches_pattern(
+            "169.254.169.254",
+            "169.254.169.254",
+            Some(80)
+        ));
+        assert!(is_valid_plugin_private_url(
+            "http://10.0.0.5:8080/api",
+            true
+        ));
+        assert!(!is_valid_plugin_private_url(
+            "http://10.0.0.5:8080/api",
+            false
+        ));
+        assert!(!is_valid_plugin_private_url(
+            "http://169.254.169.254/latest/meta-data/",
+            true
+        ));
+    }
+
+    #[test]
+    fn manifest_validates_oauth_modes_webhooks_schedules_and_im_channels() {
+        let mut manifest = sample_manifest();
+        manifest.contributes.oauth = Some(PluginOAuthContribution {
+            provider_name: "Notion".to_owned(),
+            authorize_url: "https://api.notion.com/v1/oauth/authorize".to_owned(),
+            token_url: "https://api.notion.com/v1/oauth/token".to_owned(),
+            redirect_mode: PluginOAuthRedirectMode::LoopbackFixed,
+            redirect_ports: vec![39120, 39121],
+            redirect_path: Some("/oauth/callback".to_owned()),
+            token_auth_method: Some("basic".to_owned()),
+            ..Default::default()
+        });
+        manifest
+            .contributes
+            .webhooks
+            .push(PluginWebhookContribution {
+                id: "issue-events".to_owned(),
+                description: "Linear webhook".to_owned(),
+                auth_kind: PluginWebhookAuthKind::HmacSha256,
+                signature_header: Some("linear-signature".to_owned()),
+                secret_setting: "webhook_secret".to_owned(),
+                delivery_id_header: Some("linear-delivery".to_owned()),
+                event_type_header: Some("linear-event".to_owned()),
+                handler_tool: Some("handle_webhook".to_owned()),
+            });
+        manifest
+            .contributes
+            .schedules
+            .push(PluginScheduleContribution {
+                id: "sync-issues".to_owned(),
+                description: "Poll every 5 minutes".to_owned(),
+                interval_secs: 300,
+                tool_name: "sync_issues".to_owned(),
+                arguments: json!({}),
+                enabled_by_default: false,
+            });
+        manifest
+            .contributes
+            .im_channels
+            .push(PluginImChannelContribution {
+                id: "slack".to_owned(),
+                display_name: "Slack".to_owned(),
+                outbound_tool: "slack_send".to_owned(),
+                probe_tool: Some("slack_probe".to_owned()),
+                webhook_id: Some("issue-events".to_owned()),
+                supports_markdown: true,
+                supports_threads: true,
+            });
+        manifest
+            .capabilities
+            .network
+            .private_hosts
+            .push("jira.corp.internal".to_owned());
+        manifest.capabilities.network.allow_insecure_http = true;
+
+        let errors: Vec<_> = manifest
+            .validate()
+            .into_iter()
+            .filter(|f| f.severity == PluginCheckSeverity::Error)
+            .collect();
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+
+        let keys = manifest.capabilities.canonical_keys();
+        assert!(keys.contains("network.private_host:jira.corp.internal"));
+        assert!(keys.contains("network.private_http_insecure"));
+
+        let base = sample_manifest();
+        let delta = compute_plugin_update_delta(&base, &manifest);
+        assert!(delta.has_escalated_permissions);
+        assert_eq!(delta.added_webhooks, vec!["issue-events"]);
+        assert_eq!(delta.added_schedules.len(), 1);
+        assert_eq!(delta.added_im_channels.len(), 1);
+
+        let raw = serde_json::to_string(&manifest).expect("serialize");
+        let parsed = parse_plugin_manifest_compat(&raw).expect("compat parse");
+        assert_eq!(parsed.id, manifest.id);
     }
 }

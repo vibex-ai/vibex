@@ -1772,7 +1772,16 @@ fn render_permissions_tab(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let keys = manifest.capabilities.canonical_keys();
-    if keys.is_empty() {
+    let has_stdio_mcp = manifest
+        .contributes
+        .mcp_servers
+        .iter()
+        .any(|s| s.transport.eq_ignore_ascii_case("stdio"));
+    let has_private_network = !manifest.capabilities.network.private_hosts.is_empty();
+    let has_event_triggers = !manifest.contributes.webhooks.is_empty()
+        || !manifest.contributes.schedules.is_empty()
+        || !manifest.contributes.im_channels.is_empty();
+    if keys.is_empty() && !has_stdio_mcp && !has_event_triggers {
         return empty_state(
             icons::shield_check(),
             locale.tr("No special permissions required", "无需特殊权限", "無需特殊權限"),
@@ -1829,6 +1838,36 @@ fn render_permissions_tab(
     }
 
     let mut col = view().w_full().flex_col().gap(px(14.0));
+    if has_stdio_mcp {
+        col = col.child(callout_banner(
+            icons::shield_alert(),
+            locale
+                .tr(
+                    "Local stdio MCP process: executes outside the QuickJS sandbox with scrubbed environment variables and OS sandboxing when available. Only enable trusted plugins.",
+                    "本地 stdio MCP 子进程：运行在 QuickJS 沙箱之外（宿主会剥离敏感环境变量并在支持平台上启用系统沙箱）。请仅对可信插件启用。",
+                    "本地 stdio MCP 子程序：執行於 QuickJS 沙盒之外（宿主會剝離敏感環境變數並在支援平台上啟用系統沙盒）。請僅對可信外掛啟用。",
+                )
+                .to_string(),
+            theme.warning,
+            None,
+            theme,
+        ));
+    }
+    if has_private_network {
+        col = col.child(callout_banner(
+            icons::shield_alert(),
+            locale
+                .tr(
+                    "Private / LAN network access: this plugin requests access to self-hosted or internal hosts. Cloud instance metadata endpoints remain blocked.",
+                    "内网 / 自托管网络访问：该插件申请访问内网或自托管主机。云元数据高危地址仍将被强制拦截。",
+                    "內網 / 自託管網路存取：該外掛申請存取內網或自託管主機。雲端中繼資料高危位址仍將被強制攔截。",
+                )
+                .to_string(),
+            theme.warning,
+            None,
+            theme,
+        ));
+    }
     if !read_rows.is_empty() {
         col = col.child(section_card(
             Some(locale.tr("Read", "只读权限", "唯讀權限")),

@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -133,6 +133,10 @@ pub fn build_webhook_router(runtime: Arc<DesktopRuntime>, secrets: ForgeWebhookS
         .route("/webhooks/github", post(handle_github_webhook))
         .route("/webhooks/gitlab", post(handle_gitlab_webhook))
         .route("/webhooks/forgejo", post(handle_forgejo_webhook))
+        .route(
+            "/webhooks/plugins/{slug}/{hook_id}",
+            post(handle_plugin_webhook),
+        )
         .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES))
         .with_state(state)
 }
@@ -254,6 +258,50 @@ async fn handle_forgejo_webhook(
         body: body.to_vec(),
     };
     dispatch_http_webhook(&state, req).await
+}
+
+async fn handle_plugin_webhook(
+    State(state): State<WebhookAppState>,
+    AxumPath((slug, hook_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut header_map = std::collections::BTreeMap::new();
+    for (name, value) in &headers {
+        if let Ok(val_str) = value.to_str() {
+            header_map.insert(name.as_str().to_ascii_lowercase(), val_str.to_owned());
+        }
+    }
+    let req = vibex_core::PluginWebhookIngestRequest {
+        plugin_slug: slug,
+        hook_id,
+        headers: header_map,
+        body: body.to_vec(),
+    };
+    match state.runtime.ingest_plugin_webhook(req).await {
+        Ok(outcome) => {
+            let body =
+                serde_json::to_value(&outcome).unwrap_or_else(|_| json!({ "accepted": true }));
+            (StatusCode::OK, Json(body))
+        }
+        Err(err) => {
+            let status = match err.code.as_str() {
+                "plugin_webhook_not_found" => StatusCode::NOT_FOUND,
+                "plugin_webhook_secret_missing" => StatusCode::SERVICE_UNAVAILABLE,
+                "plugin_webhook_signature_missing" | "plugin_webhook_signature_invalid" => {
+                    StatusCode::UNAUTHORIZED
+                }
+                "plugin_webhook_payload_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let body = serde_json::to_value(WebhookErrorBody {
+                error_code: err.code,
+                message: err.message,
+            })
+            .unwrap_or_else(|_| json!({ "errorCode": "internal_error" }));
+            (status, Json(body))
+        }
+    }
 }
 
 async fn dispatch_http_webhook(

@@ -1,8 +1,9 @@
 [Desktop Entry]
 Name=Vibex Preview
 Comment=Vibex preview release
-Exec=vibex-desktop
+Exec=vibex-desktop %u
 Icon=vibex-desktop
+MimeType=x-scheme-handler/vibex;
 NoDisplay=true
 Categories=Development;
 StartupWMClass=dev.vibex.desktop.preview

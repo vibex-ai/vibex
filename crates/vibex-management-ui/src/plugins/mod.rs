@@ -1431,6 +1431,60 @@ fn render_installed_view(
         ));
     }
 
+    // Version incompatibility banners surfaced by startup compatibility reconciliation (P0-3).
+    let incompatible_plugins: Vec<_> = plugins
+        .installed
+        .iter()
+        .filter(|p| p.lifecycle_state == PluginLifecycleState::Incompatible)
+        .collect();
+    if !incompatible_plugins.is_empty() {
+        let names = incompatible_plugins
+            .iter()
+            .map(|p| format!("{} v{}", p.display_name, p.installed_version))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail_hint = incompatible_plugins
+            .first()
+            .and_then(|p| p.last_error_message.as_deref())
+            .unwrap_or_default();
+        let msg = if detail_hint.is_empty() {
+            format!(
+                "{}: {names}",
+                locale.tr(
+                    "Paused due to host version incompatibility (settings preserved)",
+                    "因与当前 Vibex / nsh 版本不兼容已暂停（配置与密钥已保留）",
+                    "因與目前 Vibex / nsh 版本不相容已暫停（設定與金鑰已保留）",
+                )
+            )
+        } else {
+            format!(
+                "{}: {names} — {detail_hint}",
+                locale.tr(
+                    "Paused due to host version incompatibility (settings preserved)",
+                    "因与当前 Vibex / nsh 版本不兼容已暂停（配置与密钥已保留）",
+                    "因與目前 Vibex / nsh 版本不相容已暫停（設定與金鑰已保留）",
+                )
+            )
+        };
+        let b_check = bridge.clone();
+        let check_action = secondary_btn(
+            locale.tr("Check compatible updates", "检查适配更新", "檢查適配更新"),
+            Some(icons::refresh()),
+            false,
+            false,
+            26.0,
+            theme,
+            move || b_check.send(ManagementCommand::CheckPluginUpdates),
+        );
+        body = body.child(callout_banner(
+            icons::alert_triangle(),
+            msg,
+            theme.warning,
+            Some(check_action.into_element()),
+            theme,
+        ));
+    }
+
     // Conditional 30-day idle cleanup banner.
     if !plugins.idle_plugin_ids.is_empty() {
         let idle_count = plugins.idle_plugin_ids.len();

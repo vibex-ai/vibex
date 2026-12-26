@@ -2594,6 +2594,16 @@ impl VibexWorkbench {
                 if rule.event != event_name {
                     continue;
                 }
+                if let Some(serde_json::Value::Object(filter_map)) = rule.filter.as_ref() {
+                    let matched = payload.as_object().is_some_and(|obj| {
+                        filter_map
+                            .iter()
+                            .all(|(k, expected)| obj.get(k) == Some(expected))
+                    });
+                    if !matched {
+                        continue;
+                    }
+                }
                 if let Some(msg) = rule.toast_message.as_deref()
                     && !msg.trim().is_empty()
                 {
@@ -2603,6 +2613,27 @@ impl VibexWorkbench {
                     && !cmd_id.trim().is_empty()
                 {
                     to_run_commands.push((plugin_id.clone(), cmd_id.to_owned()));
+                }
+                if let Some(tool_name) = rule
+                    .tool_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(handle) = self.plugin_tokio_handle(cx)
+                {
+                    let bridge = self.plugin_slots.host.tool_bridge.clone();
+                    let full_tool_name = vibex_config_switch::canonical_plugin_tool_name(
+                        plugin_id.slug(),
+                        tool_name,
+                    );
+                    let hook_payload = json!({
+                        "event": event_name,
+                        "payload": payload,
+                    });
+                    handle.spawn(async move {
+                        use vibex_desktop_runtime::PluginAgentToolRuntime as _;
+                        let _ = bridge.invoke_tool(&full_tool_name, hook_payload).await;
+                    });
                 }
                 for (key, mount) in &self.plugin_slots.mounts {
                     if key.plugin_id != plugin_id {

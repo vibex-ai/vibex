@@ -1,8 +1,9 @@
 [Desktop Entry]
 Name=Vibex RC
 Comment=Vibex opt-in release candidate
-Exec=vibex-desktop
+Exec=vibex-desktop %u
 Icon=vibex-desktop
+MimeType=x-scheme-handler/vibex;
 NoDisplay=true
 Categories=Development;
 StartupWMClass=dev.vibex.desktop.rc

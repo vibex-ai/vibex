@@ -50,6 +50,7 @@ const AGENT_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const HEADLESS_BOOT_SETTLE_MS: u64 = 180;
 
 const HEADLESS_HOST_METHODS: &[&str] = &[
+    "vibex.app.capabilities",
     "vibex.app.locale",
     "vibex.app.settings",
     "vibex.agent.tools.respond",
@@ -99,6 +100,7 @@ impl HeadlessPluginGrants {
         }
         let has_key = |k: &str| granted_keys.contains(k);
         let mut allowed_host_rpcs = BTreeSet::new();
+        allowed_host_rpcs.insert("vibex.app.capabilities".to_owned());
         allowed_host_rpcs.insert("vibex.app.locale".to_owned());
         allowed_host_rpcs.insert("vibex.app.settings".to_owned());
         if !manifest.contributes.agent_tools.is_empty() {
@@ -126,9 +128,11 @@ impl HeadlessPluginGrants {
             allowed_host_rpcs.insert("vibex.mcp.listOwnTools".to_owned());
             allowed_host_rpcs.insert("vibex.mcp.callOwnTool".to_owned());
         }
-        let has_network_grant = granted_keys
-            .iter()
-            .any(|k| k.starts_with("network.host:") || k.starts_with("network.http:"));
+        let has_network_grant = granted_keys.iter().any(|k| {
+            k.starts_with("network.host:")
+                || k.starts_with("network.http:")
+                || k.starts_with("network.private_host:")
+        });
         if has_network_grant {
             allowed_host_rpcs.insert("vibex.http.request".to_owned());
         }
@@ -198,6 +202,17 @@ fn dispatch_headless_rpc(ctx: &Arc<HeadlessRpcContext>, method: &'static str, ca
     }
 
     match method {
+        "vibex.app.capabilities" => {
+            let caps = vibex_core::PluginApiCapabilitiesV1::server_headless(
+                env!("CARGO_PKG_VERSION"),
+                ctx.grants.allowed_host_rpcs.iter().cloned().collect(),
+                ctx.grants.granted_keys.iter().cloned().collect(),
+            );
+            match serde_json::to_value(caps) {
+                Ok(val) => call.resolve(val),
+                Err(err) => call.reject(format!("internal/serialize_failed: {err}")),
+            }
+        }
         "vibex.app.locale" => {
             call.resolve(json!({ "locale": "en", "bcp47": "en-US" }));
         }

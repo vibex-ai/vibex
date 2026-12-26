@@ -20,6 +20,9 @@ use crate::workspace::WorkspaceMode;
 pub enum ImChannelKind {
     Telegram,
     Lark,
+    /// Connector plugin implementing an external chat platform (Slack, Discord,
+    /// WeCom, DingTalk, etc.) via `contributes.imChannels`.
+    Plugin,
 }
 
 impl ImChannelKind {
@@ -27,6 +30,7 @@ impl ImChannelKind {
         match self {
             Self::Telegram => "telegram",
             Self::Lark => "lark",
+            Self::Plugin => "plugin",
         }
     }
 
@@ -34,6 +38,7 @@ impl ImChannelKind {
         match value {
             "telegram" => Some(Self::Telegram),
             "lark" => Some(Self::Lark),
+            "plugin" => Some(Self::Plugin),
             _ => None,
         }
     }
@@ -45,6 +50,7 @@ impl ImChannelKind {
 pub enum ImChannelConfig {
     Telegram(ImTelegramConfig),
     Lark(ImLarkConfig),
+    Plugin(ImPluginChannelConfig),
 }
 
 impl ImChannelConfig {
@@ -52,8 +58,24 @@ impl ImChannelConfig {
         match self {
             Self::Telegram(_) => ImChannelKind::Telegram,
             Self::Lark(_) => ImChannelKind::Lark,
+            Self::Plugin(_) => ImChannelKind::Plugin,
         }
     }
+}
+
+/// Configuration binding an IM channel to a connector plugin's
+/// `contributes.imChannels` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImPluginChannelConfig {
+    pub plugin_id: String,
+    pub channel_id: String,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub require_mention_in_groups: bool,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
