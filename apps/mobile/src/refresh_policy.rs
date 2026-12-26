@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use vibex_backend::{BackendError, BackendEventStream, BackendProjection, BackendRefetch};
 
 /// Quiet period after the last invalidation before the catalog is read again.
-pub(crate) const SIDEBAR_REFRESH_DEBOUNCE: Duration = Duration::from_millis(750);
+pub(crate) const SIDEBAR_REFRESH_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Longest an invalidation waits while more keep arriving. Without it a
 /// runtime that invalidates every 250 ms would starve the trailing edge.

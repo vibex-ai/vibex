@@ -426,7 +426,7 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
     let runtime_for_bot_summary = runtime_summary;
     let on_open_runtime_bot = runtime.on_open.clone();
 
-    view()
+    crate::motion::bind_subpage_enter(view())
         .flex_1()
         .min_h(px(0.0))
         .flex_col()

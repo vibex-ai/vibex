@@ -111,7 +111,7 @@ public final class MainActivity extends Activity {
             } else if (awake == 0) {
                 getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
-            handler.postDelayed(this, 80);
+            handler.postDelayed(this, 32);
         }
     };
 
@@ -239,10 +239,14 @@ public final class MainActivity extends Activity {
                         activeValidated = validated;
                     } else {
                         boolean transportChanged = mask != activeTransportMask;
-                        boolean becameValidated = validated && !activeValidated;
                         activeTransportMask = mask;
                         activeValidated = validated;
-                        notify = transportChanged || becameValidated;
+                        // Only notify when the underlying transport medium
+                        // actually changed on the same network handle (e.g. VPN
+                        // layered/unlayered). Doze/unlock validation flaps on an
+                        // unchanged active network must not trigger spurious
+                        // socket resets; `onResume` already wakes liveness probes.
+                        notify = transportChanged;
                     }
                 }
                 if (notify) {
@@ -252,17 +256,12 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onLost(Network network) {
-                boolean notify = false;
                 synchronized (networkLock) {
                     if (network.equals(activeNetwork)) {
                         activeNetwork = null;
                         activeTransportMask = -1;
                         activeValidated = false;
-                        notify = true;
                     }
-                }
-                if (notify) {
-                    NativeHost.nativeNetworkChanged();
                 }
             }
         };
@@ -891,6 +890,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         ConnectionService.ensureRunningIfDesired(this);
+        NativeHost.nativeConnectionWake();
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.onActivityResumed();
     }

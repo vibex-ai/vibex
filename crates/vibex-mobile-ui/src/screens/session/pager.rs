@@ -15,7 +15,7 @@
 
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
-use nsh_core::{element::Timing, prelude::*};
+use nsh_core::{TouchEvent, TouchPhase, element::Timing, prelude::*};
 
 use crate::{
     layout::{self, LayoutClass},
@@ -145,6 +145,26 @@ pub fn track_text_selection() -> TextSelectionGuard {
 /// pager panning and never triggers a page switch.
 pub fn track_horizontal_scroll() -> TextSelectionGuard {
     track_text_selection()
+}
+
+/// Attaches touch and drag locks to a horizontal [`Scroll`] container so
+/// sideways scrolling inside code blocks, diffs, tab strips, or terminal key
+/// rows never fights the outer workspace [`Pager`] swipe gesture.
+pub fn guard_horizontal_scroll(scroller: Scroll) -> Scroll {
+    let touch_lock = track_horizontal_scroll();
+    let scroll_lock = track_horizontal_scroll();
+    scroller
+        .on_touch(move |event: &TouchEvent| match event.phase {
+            TouchPhase::Start => touch_lock.set_active(true),
+            TouchPhase::End | TouchPhase::Cancel => touch_lock.set_active(false),
+            TouchPhase::Move => {}
+        })
+        .on_scroll_drag_start(move |_: &Point<Points>| {
+            scroll_lock.set_active(true);
+        })
+        .on_scroll_drag_end(move |_: &Point<Points>| {
+            scroll_lock.set_active(false);
+        })
 }
 
 impl Pager {
@@ -284,10 +304,22 @@ impl Pager {
         }
     }
 
-    /// Whether the right Workbench surface is visible on screen (reactive).
+    /// Whether the right Workbench surface is settled/open on screen (reactive).
     pub fn workbench_visible(self) -> bool {
         if self.is_compact() {
             self.page() == ShellPage::Workbench
+        } else {
+            self.workbench_enabled.get() && self.workbench_open.get()
+        }
+    }
+
+    /// Whether the right Workbench surface is currently visible or being dragged
+    /// into view (reactive). Used to mount and prime Files/Git as soon as a
+    /// left-swipe begins instead of showing a blank page until release.
+    pub fn workbench_showing(self) -> bool {
+        if self.is_compact() {
+            self.workbench_enabled.get()
+                && (self.workbench_shown.get() || self.page() == ShellPage::Workbench)
         } else {
             self.workbench_enabled.get() && self.workbench_open.get()
         }
@@ -797,11 +829,11 @@ impl Pager {
         let run = self.run.get().wrapping_add(1);
         self.run.replace(run);
         self.drag_page.replace(None);
-        dismiss_keyboard();
         if target != ShellPage::Home {
             self.arm(target);
         }
         if self.page.get_untracked() != target {
+            dismiss_keyboard();
             self.page.set(target);
             self.sync_text_selecting();
         }
@@ -845,8 +877,10 @@ impl Pager {
     /// A drag began: decide which side page it may reveal.
     fn pan_started(self, event: &PanEvent) {
         // The finger takes the pages from any animation that was moving them.
+        // Do not dismiss the keyboard until the gesture actually commits to
+        // changing pages, so an accidental diagonal thumb brush that bounces
+        // back to Home never tears down the user's open keyboard.
         self.run.replace(self.run.get().wrapping_add(1));
-        dismiss_keyboard();
         let from = self.page_untracked();
         let delta = if event.translation.x.0 != 0.0 {
             event.translation.x.0
@@ -974,19 +1008,20 @@ fn release_opens(reveal: f32, toward: f32, across: f32, was_open: bool) -> bool 
     // A frame of travel at the release, as the platform's velocity reports it.
     const COMMIT_SPEED: f32 = 120.0;
     const REVERSE_SPEED: f32 = 1680.0;
+    let mostly_horizontal = toward.abs() >= across.abs();
     let flick = toward.abs() >= theme::DRAWER_SWIPE_VELOCITY
         && toward.abs() > across.abs() * theme::DRAWER_SWIPE_STRAIGHTNESS;
     let flick_toward = flick && toward > 0.0;
     let flick_away = flick && toward < 0.0;
     if was_open {
-        if flick_away || toward < -COMMIT_SPEED {
+        if flick_away || (toward < -COMMIT_SPEED && mostly_horizontal) {
             false
         } else if toward > REVERSE_SPEED {
             true
         } else {
             reveal > 1.0 - theme::DRAWER_SNAP_TRAVEL_RATIO
         }
-    } else if flick_toward || toward > COMMIT_SPEED {
+    } else if flick_toward || (toward > COMMIT_SPEED && mostly_horizontal) {
         true
     } else if flick_away || toward < -REVERSE_SPEED {
         false

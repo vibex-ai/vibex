@@ -78,14 +78,16 @@ pub(super) fn workbench(
     effect({
         let host = host.clone();
         move || {
-            let open = pager.workbench_visible() && host.active.get().is_some();
+            let active = host.active.get().is_some();
+            let settled_open = pager.workbench_visible() && active;
+            let showing = pager.workbench_showing() && active;
             let selected = tab.get();
-            terminal_visible.set(open && selected == WorkbenchTab::Terminal);
-            if open {
+            terminal_visible.set(settled_open && selected == WorkbenchTab::Terminal);
+            if showing {
                 untracked(|| selected.ensure_loaded(&host));
                 // The Changes tab carries the branch's pull/push counts, so
-                // they are read as the workbench opens rather than when the
-                // tab is finally pressed.
+                // they are read as soon as the workbench begins sliding into
+                // view rather than waiting until finger release.
                 untracked(|| (host.on_prime_git)());
             }
         }

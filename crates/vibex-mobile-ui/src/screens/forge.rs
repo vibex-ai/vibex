@@ -1184,7 +1184,11 @@ fn failed_log_viewer_sheet(
                                     ),
                             )
                             .child(
-                                scroll().horizontal().w_full().child(
+                                crate::screens::session::pager::guard_horizontal_scroll(
+                                    scroll().horizontal(),
+                                )
+                                .w_full()
+                                .child(
                                     view()
                                         .p(px(theme::SPACING_SM))
                                         .rounded(px(theme::RADIUS_CONTROL))
@@ -3512,12 +3516,10 @@ fn render_patch_lines_block(lines: Vec<git_diff::DiffLine>) -> impl IntoElement 
         .border_color(theme::hairline)
         .bg(theme::block_inset)
         .child(
-            scroll().horizontal().w_full().child(
-                view()
-                    .flex_col()
-                    .flex_shrink_0()
-                    .py(px(4.0))
-                    .children(lines.into_iter().map(move |line| {
+            crate::screens::session::pager::guard_horizontal_scroll(scroll().horizontal())
+                .w_full()
+                .child(view().flex_col().flex_shrink_0().py(px(4.0)).children(
+                    lines.into_iter().map(move |line| {
                         if line.kind == git_diff::DiffLineKind::Hunk {
                             return view()
                                 .w_full()
@@ -3617,8 +3619,8 @@ fn render_patch_lines_block(lines: Vec<git_diff::DiffLine>) -> impl IntoElement 
                                 .text_color(row_style.fg),
                         )
                         .into_element()
-                    })),
-            ),
+                    }),
+                )),
         )
 }
 

@@ -1699,6 +1699,11 @@ pub trait RemoteTransport: BackendBound {
     fn is_relay_route(&self) -> bool {
         false
     }
+    /// Non-disruptively checks whether an active Relay connection can upgrade
+    /// to a faster Direct (LAN / Tailnet) route without touching the live socket.
+    fn can_upgrade_to_direct(&self) -> BackendFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
     /// The RPC concurrency gate of this connection, shared by every backend
     /// built over this transport or a clone of it. `None` lets each backend
     /// keep its own gate.
@@ -7992,6 +7997,23 @@ impl RemoteTransport for AutoRemoteTransport {
                 return Ok(false);
             };
             Ok(transport.probe().await.is_ok())
+        })
+    }
+
+    fn can_upgrade_to_direct(&self) -> BackendFuture<'_, bool> {
+        Box::pin(async move {
+            if self.active_route() != ActiveRemoteRoute::Relay
+                || self.config.direct_candidates.is_empty()
+            {
+                return Ok(false);
+            }
+            let Ok(probe) = DirectWebSocketTransport::new(self.config.remote.clone()) else {
+                return Ok(false);
+            };
+            Ok(probe
+                .probe_direct_candidates(self.config.direct_candidates.clone())
+                .await
+                .is_ok())
         })
     }
 

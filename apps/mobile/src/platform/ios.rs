@@ -247,6 +247,18 @@ pub extern "C" fn vibex_mobile_new_session() {
     host::request_new_session();
 }
 
+/// Reports that the phone's default network path changed (Wi-Fi <-> cellular, VPN, or recovery).
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_network_changed() {
+    host::note_network_changed();
+}
+
+/// Reports that the app returned to the foreground and should probe transport liveness promptly.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_connection_wake() {
+    host::note_connection_wake();
+}
+
 /// The next thing the app asks the shell to do: 0 none, 1 scan, 2 start
 /// discovery, 3 stop discovery, 4 camera, 5 app settings. Poll it from the
 /// shell's own timer.

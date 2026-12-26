@@ -1232,9 +1232,26 @@ pub fn scan_inline_tokens(
     if text.is_empty() {
         return Vec::new();
     }
+    let bytes = text.as_bytes();
+    let has_syntax_trigger = bytes
+        .iter()
+        .any(|&b| matches!(b, b'[' | b'@' | b'$') || (allow_slash_commands && b == b'/'))
+        || text.contains("vibex://");
+    let present_bots: Vec<&KnownInlineEntity> = known
+        .iter()
+        .filter(|entity| {
+            entity.kind == InlineTokenKind::Bot && {
+                let name = entity.name.trim();
+                name.chars().count() >= 2 && text.contains(name)
+            }
+        })
+        .collect();
+    if !has_syntax_trigger && present_bots.is_empty() {
+        return Vec::new();
+    }
+
     let mut spans = Vec::new();
     let mut offset = 0usize;
-    let bytes = text.as_bytes();
 
     while offset < bytes.len() {
         let rest = &text[offset..];
@@ -1306,8 +1323,8 @@ pub fn scan_inline_tokens(
             continue;
         }
 
-        if !known.is_empty()
-            && let Some((end, token)) = match_bare_known_bot(text, offset, known)
+        if !present_bots.is_empty()
+            && let Some((end, token)) = match_bare_known_bot(text, offset, &present_bots)
             && !(streaming && end == text.len())
         {
             spans.push(InlineTokenSpan {
@@ -1327,7 +1344,7 @@ pub fn scan_inline_tokens(
 fn match_bare_known_bot(
     text: &str,
     start: usize,
-    known: &[KnownInlineEntity],
+    bot_entities: &[&KnownInlineEntity],
 ) -> Option<(usize, InlineToken)> {
     let prev = text[..start].chars().next_back();
     if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@') {
@@ -1335,14 +1352,8 @@ fn match_bare_known_bot(
     }
     let rest = &text[start..];
     let mut best: Option<(usize, &KnownInlineEntity)> = None;
-    for entity in known {
-        if entity.kind != InlineTokenKind::Bot {
-            continue;
-        }
+    for &entity in bot_entities {
         let name = entity.name.trim();
-        if name.chars().count() < 2 {
-            continue;
-        }
         if !rest.starts_with(name) {
             continue;
         }

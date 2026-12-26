@@ -745,8 +745,7 @@ fn terminal_tabs(
     confirm: Signal<Option<String>>,
     select: TerminalAction,
 ) -> impl IntoElement {
-    scroll()
-        .horizontal()
+    crate::screens::session::pager::guard_horizontal_scroll(scroll().horizontal())
         .scrollbar(false)
         .keyboard_taps(KeyboardTaps::Always)
         .flex_1()
@@ -871,8 +870,7 @@ fn terminal_keys(
     let paste_modes = modes.clone();
     let arrows: [(&'static str, char); 4] = [("↑", 'A'), ("↓", 'B'), ("←", 'D'), ("→", 'C')];
 
-    scroll()
-        .horizontal()
+    crate::screens::session::pager::guard_horizontal_scroll(scroll().horizontal())
         .scrollbar(false)
         // Keep the software keyboard open when tapping Esc/Ctrl/Tab/arrows.
         .keyboard_taps(KeyboardTaps::Always)

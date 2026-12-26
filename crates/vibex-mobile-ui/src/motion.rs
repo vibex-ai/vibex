@@ -17,12 +17,11 @@ thread_local! {
     static HAPTICS: Cell<bool> = const { Cell::new(true) };
 }
 
-/// Pacing tick interval for streaming Markdown prose on mobile (~30 Hz).
+/// Pacing tick interval for streaming Markdown prose on mobile (~55 Hz).
 ///
-/// Matches the mobile session service's 33 ms live-delta coalescing cadence so
-/// incremental Markdown parsing and text layout stay smooth without burning
-/// battery at 120 Hz.
-pub const STREAMING_PACER_TICK_MS: u64 = 33;
+/// Flushes ordinary token deltas immediately while smoothing larger coalesced
+/// network bursts over 1-2 short ticks without adding perceptible lag.
+pub const STREAMING_PACER_TICK_MS: u64 = 18;
 
 /// If a streaming row is first observed already longer than this many bytes
 /// (session switch, cached resume, or virtual-list cell reuse), seed it at its
@@ -34,6 +33,12 @@ pub const LIVE_ROW_ENTRANCE_MS: f32 = 160.0;
 
 /// Vertical rise distance (points) for newly arriving live rows.
 pub const LIVE_ROW_ENTRANCE_OFFSET_PT: f32 = 6.0;
+
+/// One-shot native compositor entrance duration for subpages and detail views.
+pub const SUBPAGE_ENTRANCE_MS: f32 = 165.0;
+
+/// Horizontal slide offset (points) for subpages and detail views.
+pub const SUBPAGE_ENTRANCE_OFFSET_PT: f32 = 14.0;
 
 /// One-shot native compositor entrance duration for the floating jump button.
 pub const JUMP_BUTTON_REVEAL_MS: f32 = 150.0;
@@ -78,6 +83,20 @@ pub fn bind_fade_rise(target: View, duration_ms: f32, offset_pt: f32) -> View {
     let _ = reveal.timing(1.0, duration_ms, Easing::EaseOut);
     let rise = reveal.interpolate(&[0.0, 1.0], &[offset_pt, 0.0]);
     target.bind_opacity(&reveal).bind_translate_y(&rise)
+}
+
+/// Binds a one-shot native horizontal push-in + fade entrance (`+14pt -> 0`)
+/// for mobile subpages and detail views (Settings drill-down, New Session,
+/// File Viewer, Diff Viewer, auxiliary hubs). Zero layout cost on the GPU
+/// compositor and skipped automatically under Reduce Motion.
+pub fn bind_subpage_enter(target: View) -> View {
+    if reduce_motion() {
+        return target;
+    }
+    let reveal = animated_value(0.0);
+    let _ = reveal.timing(1.0, SUBPAGE_ENTRANCE_MS, Easing::EaseOut);
+    let slide = reveal.interpolate(&[0.0, 1.0], &[SUBPAGE_ENTRANCE_OFFSET_PT, 0.0]);
+    target.bind_opacity(&reveal).bind_translate_x(&slide)
 }
 
 fn floor_char_boundary(text: &str, index: usize) -> usize {
@@ -134,14 +153,13 @@ pub fn next_paced_boundary(text: &str, current_bytes: usize) -> usize {
     }
     let current = floor_char_boundary(text, current_bytes);
     let backlog = text.len() - current;
-    if backlog <= 12 {
+    if backlog <= 24 {
         return text.len();
     }
 
     let step = match backlog {
-        13..=64 => backlog.div_ceil(4).max(12),
-        65..=256 => backlog.div_ceil(3),
-        _ => backlog.div_ceil(2),
+        25..=96 => backlog.div_ceil(2).max(20),
+        _ => (backlog * 2).div_ceil(3),
     };
     let mut candidate = ceil_char_boundary(text, (current + step).min(text.len()));
 

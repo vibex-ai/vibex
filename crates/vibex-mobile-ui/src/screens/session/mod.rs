@@ -1480,9 +1480,19 @@ pub fn classify_voice_gesture(up_dy: f32) -> VoiceGestureZone {
 /// A connection that is not up yet (or came back down) shows the connecting
 /// page while there is no transcript to hold on to; once a transcript exists,
 /// the shell stays and a banner says the connection is being restored.
+/// Grace window before showing the yellow "Reconnecting..." strip over an
+/// already-rendered workspace shell, keeping fast sub-second cold-start
+/// handshakes and foreground/network reconnects visually seamless without
+/// shifting the transcript layout.
+const CONNECTING_BANNER_GRACE_MS: u64 = 1_200;
+
 pub fn session(host: SessionHost) -> impl IntoElement {
     let connection = host.connection;
     let timeline = host.timeline;
+    let sessions = host.sessions;
+    let sidebar_bots = host.bot.sidebar_bots;
+    let sidebar_rooms = host.bot.sidebar_rooms;
+    let bot_active_room = host.bot.room.active_room;
     let error = host.connection_error;
     let on_retry = host.on_retry.clone();
     let on_switch_runtime = host.on_switch_runtime.clone();
@@ -1495,12 +1505,21 @@ pub fn session(host: SessionHost) -> impl IntoElement {
             established.set(true);
         }
     });
+    let has_cached_shell = computed(move || {
+        !sessions.with(Vec::is_empty)
+            || !sidebar_bots.with(Vec::is_empty)
+            || !sidebar_rooms.with(Vec::is_empty)
+            || bot_active_room.with(Option::is_some)
+    });
     view().flex_1().bg(theme::block_page_adaptive()).child(
         when(
             move || {
+                let state = connection.get();
                 !established.get()
-                    && connection.get() != ConnectionState::Online
-                    && timeline.with(|timeline| timeline.is_empty())
+                    && state != ConnectionState::Online
+                    && timeline.with(Vec::is_empty)
+                    && bot_active_room.with(Option::is_none)
+                    && (state == ConnectionState::Offline || !has_cached_shell.get())
             },
             move || {
                 connecting_screen::connecting(connecting_screen::ConnectingHost {
@@ -2095,13 +2114,49 @@ fn shell(
     let runtime_panel = signal(RuntimePanel::Model);
     let smart_card_sheet_model = signal(None::<crate::ui::smart_card::SmartCardModel>);
     let creating = host.new_session_open;
+    let connection_banner_visible = signal(connection.get_untracked() == ConnectionState::Offline);
+    {
+        let banner_gen = Rc::new(Cell::new(0u64));
+        let prev_conn = Rc::new(Cell::new(connection.get_untracked()));
+        effect(move || {
+            let state = connection.get();
+            let prev = prev_conn.replace(state);
+            let next_gen = banner_gen.get().wrapping_add(1);
+            banner_gen.set(next_gen);
+            match state {
+                ConnectionState::Online => {
+                    connection_banner_visible.set(false);
+                }
+                ConnectionState::Offline => {
+                    connection_banner_visible.set(true);
+                }
+                ConnectionState::Connecting => {
+                    if prev == ConnectionState::Offline {
+                        // Explicit Retry from an Offline banner keeps immediate feedback.
+                        connection_banner_visible.set(true);
+                    } else {
+                        let banner_gen = banner_gen.clone();
+                        set_timeout(
+                            std::time::Duration::from_millis(CONNECTING_BANNER_GRACE_MS),
+                            move || {
+                                if banner_gen.get() == next_gen
+                                    && connection.get_untracked() == ConnectionState::Connecting
+                                {
+                                    connection_banner_visible.set(true);
+                                }
+                            },
+                        );
+                    }
+                }
+            }
+        });
+    }
     // Whether the group tabs take the bar's room above the transcript: the
     // connection strip below them uses the same answer, so the two never both
     // inset for the bar.
     let tabs_above_for_banner = group_tabs_visible(&host);
-    let sibling_strip_above = computed(move || {
-        tabs_above_for_banner.get() || connection.get() != ConnectionState::Online
-    });
+    let sibling_strip_above =
+        computed(move || tabs_above_for_banner.get() || connection_banner_visible.get());
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let phone_control_above = {
         let state = host.phone_control.as_ref().map(|pc| pc.state);
@@ -2246,15 +2301,25 @@ fn shell(
         ))
         .child(when(
             move || repo_hub_open.get(),
-            move || crate::screens::forge::repo_hub_page(forge_host.clone()),
+            move || {
+                crate::motion::bind_subpage_enter(view().flex_1().min_h(px(0.0)))
+                    .child(crate::screens::forge::repo_hub_page(forge_host.clone()))
+            },
         ))
         .child(when(
             move || !repo_hub_open.get() && management_open.get(),
-            move || crate::screens::management::management_page(management_host.clone()),
+            move || {
+                crate::motion::bind_subpage_enter(view().flex_1().min_h(px(0.0))).child(
+                    crate::screens::management::management_page(management_host.clone()),
+                )
+            },
         ))
         .child(when(
             move || !repo_hub_open.get() && !management_open.get() && usage_open.get(),
-            move || crate::screens::usage::usage_page(usage_host.clone()),
+            move || {
+                crate::motion::bind_subpage_enter(view().flex_1().min_h(px(0.0)))
+                    .child(crate::screens::usage::usage_page(usage_host.clone()))
+            },
         ))
         .child(when(
             move || {
@@ -2310,7 +2375,7 @@ fn shell(
                 // there, and a strip in that band drew over them. In flow here,
                 // it is pushed below the bar by the same inset the tabs use,
                 // and it sits above the glass so the blur never touches it.
-                .child(when(move || connection.get() != ConnectionState::Online, {
+                .child(when(move || connection_banner_visible.get(), {
                     let tabs_above = tabs_above_for_banner;
                     move || {
                         view()
@@ -2421,6 +2486,7 @@ fn shell(
                                         tab,
                                         smart_card_sheet_model,
                                         phone_control_above,
+                                        connection_banner_visible,
                                     )
                                 }
                             }),
@@ -3199,8 +3265,7 @@ fn group_tabs(host: &SessionHost) -> impl IntoElement {
         move || visible.get(),
         move || {
             let on_select = on_select.clone();
-            scroll()
-                .horizontal()
+            pager::guard_horizontal_scroll(scroll().horizontal())
                 .scrollbar(false)
                 .flex_shrink_0()
                 .w_full()
@@ -3500,6 +3565,7 @@ fn phone_control_banner(
 }
 
 /// The transcript: a row per entry, or what to do when there is none.
+#[allow(clippy::too_many_arguments)]
 fn timeline_view(
     host: SessionHost,
     jump_to_message: Signal<Option<i64>>,
@@ -3508,16 +3574,16 @@ fn timeline_view(
     tab: Signal<WorkbenchTab>,
     smart_card_sheet_model: Signal<Option<crate::ui::smart_card::SmartCardModel>>,
     phone_control_above: Memo<bool>,
+    connection_banner_visible: Signal<bool>,
 ) -> impl IntoElement {
     // The strips above take the bar's room when one of them is shown; the list
     // takes it only when none is (see its `content_padding_top`).
     let tabs_above = group_tabs_visible(&host);
-    let connection = host.connection;
     let find_open = host.find_open;
     let bot_banner = host.bot.chat.banner;
     let bot_chat_active = computed(move || bot_banner.with(Option::is_some));
     let banner_above = computed(move || {
-        connection.get() != ConnectionState::Online
+        connection_banner_visible.get()
             || bot_banner.with(crate::screens::bot_chat::has_bot_chat_strip)
             || phone_control_above.get()
     });
@@ -3552,6 +3618,27 @@ fn timeline_view(
             } else {
                 visible_timeline(entries)
             }
+        })
+    });
+    let row_structure = computed(move || {
+        visible.with(|indices| {
+            source.with(|entries| {
+                indices
+                    .iter()
+                    .map(|&index| {
+                        entries.get(index).map_or((EntryKind::Notice, false), |e| {
+                            (e.kind, e.parent_id.is_some() && !starts_prose(e))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    let any_streaming = computed(move || {
+        source.with(|entries| {
+            entries.iter().any(|entry| {
+                entry.streaming && matches!(entry.kind, EntryKind::Agent | EntryKind::Reasoning)
+            })
         })
     });
     let position_for = move |predicate: &dyn Fn(&TimelineEntry) -> bool| {
@@ -3658,6 +3745,7 @@ fn timeline_view(
         jump: jump_to_message,
         entries: source,
         visible,
+        row_structure,
         tick: seconds_tick,
         reveal: reveal_row.clone(),
         clock: crate::ui::activity::ActivityClock::start(),
@@ -4323,14 +4411,16 @@ fn timeline_view(
                                             })
                                         })
                                     })
-                                    .estimated_item_size(px(72.0))
+                                    .estimated_item_size(px(108.0))
                                     .element_ref(&list_ref)
                                     .test_id("transcript")
                                     .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
                                     .alignment(ListAlignment::Bottom)
                                     .follow_end(px(120.0))
                                     .follow_end_animated(move || {
-                                        !crate::motion::reduce_motion() && !opening_settle.get()
+                                        !crate::motion::reduce_motion()
+                                            && !opening_settle.get()
+                                            && !any_streaming.get()
                                     })
                                     .load_more_at_start_threshold(0.35)
                                     .on_load_more_at_start(move || {
@@ -5131,6 +5221,7 @@ struct TranscriptActions {
     jump: Signal<Option<i64>>,
     entries: Signal<Vec<TimelineEntry>>,
     visible: Memo<Vec<usize>>,
+    row_structure: Memo<Vec<(EntryKind, bool)>>,
     reveal: RevealRow,
     open_file: Rc<dyn Fn(&str)>,
     /// The clock every working mark in the transcript turns by.
@@ -5495,6 +5586,7 @@ struct BotBubbleGroup {
 fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
     let entries = actions.entries;
     let visible = actions.visible;
+    let row_structure = actions.row_structure;
     let entry = computed(move || {
         let row = at.index();
         visible.with(|indices| {
@@ -5504,19 +5596,11 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
         })
     });
     // The rail ties a run of calls together, and only that: it is drawn
-    // between two rows of the same fold that are both calls. A line into a
-    // paragraph — or out of one — says the paragraph is part of the call's run,
-    // which it is not.
+    // between two rows of the same fold that are both calls. Reading from
+    // `row_structure` (which dedupes by `PartialEq`) ensures streaming text
+    // deltas never wake historical rows' rail or bubble-grouping memos.
     let step_row = move |index: usize| {
-        visible.with(|indices| {
-            indices.get(index).is_some_and(|&index| {
-                entries.with(|entries| {
-                    entries
-                        .get(index)
-                        .is_some_and(|entry| entry.parent_id.is_some() && !starts_prose(entry))
-                })
-            })
-        })
+        row_structure.with(|items| items.get(index).is_some_and(|&(_, is_step)| is_step))
     };
     let rail = Rail {
         above: computed(move || {
@@ -5528,13 +5612,8 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
             step_row(row) && step_row(row + 1)
         }),
     };
-    let kind_at = move |index: usize| {
-        visible.with(|indices| {
-            indices.get(index).and_then(|&entry_idx| {
-                entries.with(|entries| entries.get(entry_idx).map(|e| e.kind))
-            })
-        })
-    };
+    let kind_at =
+        move |index: usize| row_structure.with(|items| items.get(index).map(|&(kind, _)| kind));
     let bot_group = BotBubbleGroup {
         same_as_prev: computed(move || {
             let row = at.index();
@@ -5659,8 +5738,11 @@ fn entry_element(
     let expanded = computed(move || entry.with(|e| e.as_ref().is_some_and(|e| e.expanded)));
     let sequence = computed(move || entry.with(|e| e.as_ref().map_or(0, |e| e.last_sequence)));
     let prompt = computed(move || {
+        if !conclusion.get() || streaming.get() {
+            return None;
+        }
         let turn = turn_id.get();
-        entries.with(|entries| {
+        entries.with_untracked(|entries| {
             entries
                 .iter()
                 .find(|entry| entry.kind == EntryKind::User && entry.turn_id == turn)
@@ -8947,7 +9029,6 @@ fn composer(
                 if text.is_empty() && target.attachment_count == 0 {
                     return;
                 }
-                dismiss_keyboard();
                 on_edit_queued(target.id, text.to_owned());
                 editing_queued_in_composer.set(None);
                 draft.set(String::new());
@@ -8958,11 +9039,12 @@ fn composer(
             if text.is_empty() && attachments.with(|items| items.is_empty()) {
                 return;
             }
-            // Dismissing the keyboard ends any active IME composition before the
-            // service clears the draft so native inputs apply the empty value at
-            // once, and reveals the optimistic turn at the bottom of the list.
-            dismiss_keyboard();
+            // Keep the software keyboard up so follow-up prompts, Bot chats,
+            // and queued instructions can be typed continuously without
+            // collapsing and bouncing the viewport; scrolling the interactive
+            // transcript dismisses the keyboard naturally whenever desired.
             if editing.get_untracked() {
+                dismiss_keyboard();
                 on_replace_message(text);
             } else {
                 send(text);
@@ -10945,22 +11027,32 @@ pub(crate) fn runtime_sheet(
         })
     });
     let filtered = computed(move || {
-        let search = query.get().trim().to_lowercase();
+        let raw_query = query.get();
+        let trimmed = raw_query.trim();
         let agent = active_agent.get();
+        if trimmed.is_empty() {
+            return options.with(|options| {
+                options
+                    .iter()
+                    .filter(|option| agent.as_ref() == Some(&option.agent_id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+        }
+        let search = trimmed.to_lowercase();
         options.with(|options| {
             options
                 .iter()
                 .filter(|option| {
                     agent.as_ref() == Some(&option.agent_id)
-                        && (search.is_empty()
-                            || [
-                                &option.model,
-                                &option.model_id,
-                                &option.source_label,
-                                &option.detail,
-                            ]
-                            .iter()
-                            .any(|text| text.to_lowercase().contains(&search)))
+                        && [
+                            &option.model,
+                            &option.model_id,
+                            &option.source_label,
+                            &option.detail,
+                        ]
+                        .iter()
+                        .any(|text| text.to_lowercase().contains(&search))
                 })
                 .cloned()
                 .collect::<Vec<_>>()
@@ -11092,8 +11184,7 @@ pub(crate) fn runtime_sheet(
                         .gap(px(theme::SPACING_SM))
                         .pb(px(theme::SPACING_SM))
                         .child(
-                            scroll()
-                                .horizontal()
+                            pager::guard_horizontal_scroll(scroll().horizontal())
                                 .scrollbar(false)
                                 .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
                                 .w_full()

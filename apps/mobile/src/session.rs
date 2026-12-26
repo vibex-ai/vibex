@@ -203,6 +203,41 @@ fn remove_regular_staged_file(path: &std::path::Path) {
     }
 }
 
+/// Encodes picked files into `data:<mime>;base64,...` URIs on the background
+/// blocking pool so multi-MB photos or attachments never stall the UI thread.
+async fn encode_picked_files_off_thread(
+    files: Vec<nsh_core::picker::PickedFile>,
+) -> (Vec<(String, String, String)>, Option<String>) {
+    let mut raw_items = Vec::with_capacity(files.len());
+    let mut too_large = None;
+    for file in files {
+        if file.status == PickedStatus::TooLarge {
+            too_large = Some(file.name);
+            continue;
+        }
+        raw_items.push((file.name, file.mime, file.data.bytes().to_vec()));
+    }
+    if raw_items.is_empty() {
+        return (Vec::new(), too_large);
+    }
+    let encoded = crate::runtime::handle()
+        .spawn_blocking(move || {
+            raw_items
+                .into_iter()
+                .map(|(name, mime, bytes)| {
+                    let uri = format!(
+                        "data:{mime};base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    );
+                    (name, mime, uri)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+    (encoded, too_large)
+}
+
 /// How many whole turns one mobile timeline page asks for.
 ///
 /// Matches desktop's turn-windowed reads so a running or tool-heavy turn does
@@ -301,9 +336,9 @@ fn save_last_active_target(host_id: &str, target: &LastActiveTarget) {
 /// How long the open transcript's live growth waits before it is kept on disk.
 const LIVE_TIMELINE_SAVE_DELAY: Duration = Duration::from_secs(5);
 /// Coalescing window for pure streaming timeline deltas (`AgentMessageDelta`
-/// and non-final `Reasoning`), capping full-timeline re-projections at ~30 Hz
+/// and non-final `Reasoning`), capping full-timeline re-projections at ~42 Hz
 /// while keeping the leading delta and all structural events immediate.
-const STREAMING_PUBLISH_COALESCE_DELAY: Duration = Duration::from_millis(33);
+const STREAMING_PUBLISH_COALESCE_DELAY: Duration = Duration::from_millis(24);
 
 /// Maximum sessions kept warm in memory across session switches.
 const SESSION_MEMORY_CACHE_LIMIT: usize = 32;
@@ -407,6 +442,13 @@ struct CachedWorkspaceState {
     git_history_stale: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct RestoredSessionCache {
+    from_memory: bool,
+    timeline_fresh: bool,
+    runtime_fresh: bool,
+}
+
 #[derive(Clone)]
 struct CachedFilePreview {
     touched_at_ms: i64,
@@ -478,7 +520,17 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// Periodic idle heartbeats keep the transport's 45s budget so they never tear
 /// down a link behind a slow RPC, whereas an explicit resume probe checks
 /// whether a backgrounded TCP mapping silently died and must fail over fast.
-const RESUME_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const RESUME_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Tight liveness-probe timeout used when the OS reports a network-path change
+/// while the connection appears online, failing over quickly if the old path died
+/// without tearing down connections that survived the handoff.
+const NETWORK_CHANGE_PROBE_TIMEOUT: Duration = Duration::from_millis(1_200);
+
+/// Minimum spacing between consecutive network-change-driven reconnect resets
+/// while already `Connecting`, preventing rapid OS handoff bursts from
+/// repeatedly aborting an in-flight handshake on the new interface.
+const NETWORK_RETRY_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// Backoff before retrying a reconciliation read after a transient RPC timeout
 /// or concurrency limit on an otherwise open WebSocket. (Catalog reads use the
@@ -1082,6 +1134,11 @@ pub struct SessionService {
     retry_now: Rc<Cell<bool>>,
     /// An immediate liveness probe requested on foreground resume while Online.
     probe_now: Rc<Cell<bool>>,
+    /// Requests a non-disruptive Direct-route upgrade check when on Relay after
+    /// a network change (for example returning home onto Wi-Fi).
+    check_direct_upgrade: Rc<Cell<bool>>,
+    /// Timestamp of the last network-change-triggered retry while `Connecting`.
+    last_network_retry_at: Rc<Cell<Option<std::time::Instant>>>,
     /// Wakes `connection_loop` promptly on manual retry, foreground resume, or shutdown.
     connection_wake: Arc<Notify>,
     /// Single-flight, debounced, paced catalog reads (`refresh()` and
@@ -1599,6 +1656,8 @@ impl SessionService {
             alive,
             retry_now: Rc::new(Cell::new(false)),
             probe_now: Rc::new(Cell::new(false)),
+            check_direct_upgrade: Rc::new(Cell::new(false)),
+            last_network_retry_at: Rc::new(Cell::new(None)),
             connection_wake: Arc::new(Notify::new()),
             refresh: Rc::new(RefCell::new(RefreshScheduler::default())),
             refresh_wake: Arc::new(Notify::new()),
@@ -1839,13 +1898,40 @@ impl SessionService {
         self.connection_wake.notify_one();
     }
 
-    /// Tears down any socket bound to a previous network interface and retries
-    /// immediately on the currently active network.
+    /// Handles an OS network-interface transition without tearing down healthy
+    /// connections unnecessarily.
+    ///
+    /// - When `Online`: schedules an immediate tight liveness probe plus a
+    ///   non-disruptive Relay -> Direct upgrade check so surviving links never
+    ///   flash a reconnect banner and dead Wi-Fi sockets fail over in ~1.2 s.
+    /// - When `Connecting`: debounces rapid OS callback bursts so an already
+    ///   restarted handshake on the new interface is not repeatedly aborted.
+    /// - When `Offline`: wakes the connection loop immediately for a fresh retry.
     pub fn network_changed(&self) {
         if !self.alive.get() {
             return;
         }
-        self.retry();
+        let now = std::time::Instant::now();
+        match self.connection.get_untracked() {
+            ConnectionState::Online => {
+                self.probe_now.set(true);
+                self.check_direct_upgrade.set(true);
+                self.connection_wake.notify_one();
+            }
+            ConnectionState::Connecting => {
+                if self.last_network_retry_at.get().is_some_and(|prev| {
+                    now.saturating_duration_since(prev) < NETWORK_RETRY_DEBOUNCE
+                }) {
+                    return;
+                }
+                self.last_network_retry_at.set(Some(now));
+                self.retry();
+            }
+            ConnectionState::Offline => {
+                self.last_network_retry_at.set(Some(now));
+                self.retry();
+            }
+        }
     }
 
     /// The shell's bindings and callbacks.
@@ -3112,13 +3198,19 @@ impl SessionService {
     async fn connection_loop(&self) {
         let mut delay = RECONNECT_MIN_MS;
         let mut refusal_strikes = 0u32;
+        let mut silent_route_upgrade = false;
         while self.alive.get() {
             if self.retry_now.replace(false) {
                 delay = RECONNECT_MIN_MS;
                 refusal_strikes = 0;
+                silent_route_upgrade = false;
             }
             self.probe_now.set(false);
-            self.connection.set(ConnectionState::Connecting);
+            self.check_direct_upgrade.set(false);
+            if !silent_route_upgrade {
+                self.connection.set(ConnectionState::Connecting);
+            }
+            silent_route_upgrade = false;
             // Name where the open transcript stopped, so a runtime that
             // replays (`event_replay_v1`) sends what it missed with the
             // handshake instead of answering with a resync.
@@ -3376,6 +3468,7 @@ impl SessionService {
             let mut got_event = false;
             let mut force_disconnect = false;
             let mut immediate_reconnect = false;
+            let mut idle_heartbeat_ticks = 0u32;
             let mut subscription = subscription;
             // A socket that goes quiet is not a socket that is gone: a carrier
             // NAT, a router, or a tunnel in between can drop the mapping while
@@ -3450,18 +3543,25 @@ impl SessionService {
                 let Some(heartbeat_mode) = heartbeat_mode else {
                     continue;
                 };
-                // Due a ping (either periodic or an immediate foreground resume
-                // probe). Foreground resume probes use a tight budget so a
-                // silently dead TCP socket fails over in seconds instead of
-                // blocking behind the 45s periodic heartbeat timeout.
+                if heartbeat_mode == HeartbeatMode::Periodic {
+                    idle_heartbeat_ticks = idle_heartbeat_ticks.wrapping_add(1);
+                }
+                let network_probe = self.check_direct_upgrade.get();
+                // Due a ping (either periodic or an immediate foreground/network
+                // probe). Foreground and network-change probes use a tight budget
+                // so a silently dead TCP socket fails over in ~1.2-1.5s instead
+                // of blocking behind the 45s periodic heartbeat timeout.
                 let web = self.web.clone();
                 let mut beat_task = crate::runtime::handle().spawn(async move {
                     match heartbeat_mode {
                         HeartbeatMode::Periodic => web.transport().heartbeat().await,
                         HeartbeatMode::ResumeProbe => {
-                            web.transport()
-                                .heartbeat_with_timeout(RESUME_PROBE_TIMEOUT)
-                                .await
+                            let budget = if network_probe {
+                                NETWORK_CHANGE_PROBE_TIMEOUT
+                            } else {
+                                RESUME_PROBE_TIMEOUT
+                            };
+                            web.transport().heartbeat_with_timeout(budget).await
                         }
                     }
                 });
@@ -3486,6 +3586,7 @@ impl SessionService {
                     Some(Ok(Err(error))) => {
                         log::warn!("heartbeat failed: {} ({})", error.code, error.message);
                         if heartbeat_mode == HeartbeatMode::ResumeProbe {
+                            force_disconnect = true;
                             immediate_reconnect = true;
                         }
                         break;
@@ -3493,6 +3594,7 @@ impl SessionService {
                     Some(Err(error)) => {
                         log::warn!("heartbeat task failed: {error}");
                         if heartbeat_mode == HeartbeatMode::ResumeProbe {
+                            force_disconnect = true;
                             immediate_reconnect = true;
                         }
                         break;
@@ -3506,6 +3608,39 @@ impl SessionService {
                         // A scope update that failed earlier is tried again
                         // on a live socket, on its retry schedule.
                         self.redrive_live_subscription(std::time::Instant::now());
+
+                        // Non-disruptive Relay -> Direct LAN upgrade check: when
+                        // the phone returns to a local network (or every ~60s of
+                        // foreground idle heartbeats while pinned on Relay),
+                        // probe Direct candidates without touching the live Relay
+                        // socket, and seamlessly hand off only after a Direct
+                        // candidate answers and no mutation is in flight.
+                        let check_upgrade = self.check_direct_upgrade.replace(false)
+                            || (heartbeat_mode == HeartbeatMode::Periodic
+                                && self.foreground.get()
+                                && idle_heartbeat_ticks.is_multiple_of(4));
+                        if check_upgrade && !self.web.has_active_disconnect_guards() {
+                            let web = self.web.clone();
+                            let can_upgrade = crate::runtime::handle()
+                                .spawn(async move { web.transport().can_upgrade_to_direct().await })
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .unwrap_or(false);
+                            if can_upgrade
+                                && self.alive.get()
+                                && !self.retry_now.get()
+                                && !self.web.has_active_disconnect_guards()
+                            {
+                                log::info!(
+                                    "direct route became reachable while on Relay; upgrading seamlessly"
+                                );
+                                force_disconnect = true;
+                                immediate_reconnect = true;
+                                silent_route_upgrade = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 heartbeat = timer(HEARTBEAT_INTERVAL);
@@ -3521,7 +3656,9 @@ impl SessionService {
                     .spawn(async move { web.transport().disconnect().await })
                     .await;
             }
-            self.connection.set(ConnectionState::Connecting);
+            if !silent_route_upgrade {
+                self.connection.set(ConnectionState::Connecting);
+            }
             if self.retry_now.get() || immediate_reconnect {
                 delay = RECONNECT_MIN_MS;
                 continue;
@@ -3787,7 +3924,7 @@ impl SessionService {
                 }
                 if let Some(token) = catalog_commit {
                     self.backend.commit_session_catalog(token);
-                    self.persist_catalog();
+                    self.persist_catalog().await;
                 }
                 self.note_catalog_read_succeeded();
                 // A catalogue restored from disk can sync without a change
@@ -3883,7 +4020,9 @@ impl SessionService {
             if let Some(active) = service.active.get_untracked()
                 && let Ok(session_id) = VibexSessionId::parse(active)
             {
-                service.save_cached_timeline(&session_id, service.has_older.get_untracked());
+                service
+                    .save_cached_timeline_async(&session_id, service.has_older.get_untracked())
+                    .await;
             }
         });
     }
@@ -3901,9 +4040,9 @@ impl SessionService {
     /// Keeps the committed catalogue for the next cold start, with the
     /// workspace list and sidebar organisation installed beside it. Called
     /// only after a commit: the revision on disk never runs ahead of what this
-    /// phone installed.
-    fn persist_catalog(&self) {
-        let Some(cache) = self.remote_cache.as_ref() else {
+    /// phone installed. Runs serialization and `fsync` off the UI thread.
+    async fn persist_catalog(&self) {
+        let Some(cache) = self.remote_cache.clone() else {
             return;
         };
         let Some(catalog) = self.backend.committed_session_catalog() else {
@@ -3914,7 +4053,10 @@ impl SessionService {
             self.workspace_records.get_untracked(),
             self.sidebar_snapshot.borrow().clone(),
         );
-        if let Err(error) = cache.save_catalog(&persisted) {
+        let written = crate::runtime::handle()
+            .spawn_blocking(move || cache.save_catalog(&persisted))
+            .await;
+        if let Ok(Err(error)) = written {
             log::warn!("the session catalogue could not be kept: {error}");
         }
     }
@@ -4002,13 +4144,15 @@ impl SessionService {
             return;
         }
         let restored = self.restore_cached_session(&session_id);
-        self.conversation
-            .set(if self.model.borrow().items.is_empty() {
-                ConversationState::Loading
-            } else {
-                ConversationState::Ready
-            });
-        if !restored {
+        let empty = self.model.borrow().items.is_empty();
+        self.conversation.set(if empty {
+            ConversationState::Loading
+        } else {
+            ConversationState::Ready
+        });
+        // `restore_cached_session` and `load_cached_timeline` both publish
+        // whenever items were loaded; only publish here when neither had any.
+        if !restored.from_memory && empty {
             self.publish();
         }
         self.opened_from_cache.set(true);
@@ -5073,12 +5217,16 @@ impl SessionService {
         {
             self.publish();
         }
-        // Queue the transcript read first so it does not sit behind metadata
-        // RPCs on the single Relay WebSocket stream.
-        self.reload(&session_id);
-        self.refresh_runtime(&session_id);
+        // Skip redundant remote RPCs when switching to a warm, settled session
+        // whose authoritative `updated_at_ms` has not moved since its last sync.
+        if !restored.timeline_fresh {
+            self.reload(&session_id);
+        }
+        if !restored.runtime_fresh {
+            self.refresh_runtime(&session_id);
+        }
         self.refresh_composer_draft(&session_id);
-        if !restored
+        if !restored.from_memory
             && self.token_usage.get_untracked().is_none()
             && !self.is_bot_session(session_id.as_str())
         {
@@ -8277,8 +8425,10 @@ impl SessionService {
     }
 
     /// Restores `session_id` from the in-memory LRU cache (preferred) or disk
-    /// cache. Returns `true` when restored from the in-memory session cache.
-    fn restore_cached_session(&self, session_id: &VibexSessionId) -> bool {
+    /// Restores `session_id` from the in-memory session cache or on-disk
+    /// timeline cache, reporting whether the transcript and runtime selection
+    /// are already authoritative and fresh enough to skip immediate refetch RPCs.
+    fn restore_cached_session(&self, session_id: &VibexSessionId) -> RestoredSessionCache {
         let cached = self
             .session_cache
             .borrow_mut()
@@ -8288,6 +8438,24 @@ impl SessionService {
                 entry.clone()
             });
         if let Some(cached) = cached {
+            let (session_agent_id, session_settled_ts) =
+                self.session_records.with_untracked(|sessions| {
+                    let record = sessions.iter().find(|session| session.id == *session_id);
+                    let agent = record.map(|session| session.agent_id.clone());
+                    let settled_ts = record.and_then(|session| {
+                        let is_live = matches!(
+                            session.state,
+                            AgentSessionState::Running | AgentSessionState::Initializing
+                        );
+                        (!is_live).then_some(session.updated_at_ms)
+                    });
+                    (agent, settled_ts)
+                });
+            let timeline_fresh = !cached.items.is_empty()
+                && !cached.needs_authoritative_refetch
+                && !cached.has_live_gap
+                && session_settled_ts.is_some()
+                && cached.synced_updated_at_ms == session_settled_ts;
             self.has_older.set(cached.has_older);
             self.active_has_live_gap.set(cached.has_live_gap);
             {
@@ -8305,18 +8473,14 @@ impl SessionService {
             *self.expanded_rows.borrow_mut() = cached.expanded_rows;
             *self.turn_disclosures.borrow_mut() = cached.turn_disclosures;
             self.token_usage.set(cached.token_usage);
-            let session_agent_id = self.session_records.with_untracked(|sessions| {
-                sessions
-                    .iter()
-                    .find(|session| session.id == *session_id)
-                    .map(|session| session.agent_id.clone())
-            });
+            let mut runtime_fresh = false;
             if let Some(runtime_state) = cached.runtime_state
                 && !cached.runtime_stale
                 && session_agent_id
                     .as_ref()
                     .is_none_or(|agent| *agent == runtime_state.desired.agent_id)
             {
+                runtime_fresh = true;
                 self.runtime_state.replace(Some(runtime_state.clone()));
                 if let Some(catalog) = self.runtime_catalog.get_untracked() {
                     self.rebuild_runtime_views(&runtime_state.desired, &catalog);
@@ -8325,10 +8489,14 @@ impl SessionService {
                 }
             }
             self.publish();
-            return true;
+            return RestoredSessionCache {
+                from_memory: true,
+                timeline_fresh,
+                runtime_fresh,
+            };
         }
         self.load_cached_timeline(session_id);
-        false
+        RestoredSessionCache::default()
     }
 
     fn apply_live_to_cached_session(&self, live: vibex_core::TimelineLiveEvent) {
@@ -8607,6 +8775,16 @@ impl SessionService {
     }
 
     fn save_cached_timeline(&self, session_id: &VibexSessionId, has_older: bool) {
+        let service = self.clone();
+        let session_id = session_id.clone();
+        detach(async move {
+            service
+                .save_cached_timeline_async(&session_id, has_older)
+                .await;
+        });
+    }
+
+    async fn save_cached_timeline_async(&self, session_id: &VibexSessionId, has_older: bool) {
         if self.active.get_untracked().as_deref() != Some(session_id.as_str()) {
             return;
         }
@@ -8622,21 +8800,25 @@ impl SessionService {
         if self.disk_timeline_fingerprints.borrow().get(&key).copied() == Some(fingerprint) {
             return;
         }
-        let Some(cache) = self.remote_cache.as_ref() else {
+        let Some(cache) = self.remote_cache.clone() else {
             return;
         };
-        let saved = cache.save_timeline(
-            session_id.as_str(),
-            &CachedTimeline {
-                saved_at_ms: unix_timestamp_ms(),
-                has_older,
-                leading_turn_start,
-                items,
-            },
-        );
-        let Ok(evicted) = saved else {
+        let sid_str = session_id.as_str().to_owned();
+        let payload = CachedTimeline {
+            saved_at_ms: unix_timestamp_ms(),
+            has_older,
+            leading_turn_start,
+            items,
+        };
+        let saved = crate::runtime::handle()
+            .spawn_blocking(move || cache.save_timeline(&sid_str, &payload))
+            .await;
+        let Ok(Ok(evicted)) = saved else {
             return;
         };
+        if !self.alive.get() {
+            return;
+        }
         let mut fingerprints = self.disk_timeline_fingerprints.borrow_mut();
         for evicted in evicted {
             if let Ok(evicted) = VibexSessionId::parse(evicted) {
@@ -11278,8 +11460,9 @@ impl SessionService {
             let mut request = PickRequest::new(true, 4);
             request.max_dimension = Some(nsh_core::geometry::DevicePixels(1600));
             let files = pick_images(request).await;
+            let encoded = encode_picked_files_off_thread(files).await;
             if service.alive.get() && service.active.get_untracked() == active {
-                service.accept_attachments(files);
+                service.accept_encoded_attachments(encoded, false);
             }
         });
     }
@@ -11291,7 +11474,10 @@ impl SessionService {
             let mut request = PickRequest::new(true, 4);
             request.max_dimension = Some(nsh_core::geometry::DevicePixels(1600));
             let files = pick_images(request).await;
-            service.accept_new_attachments(files);
+            let encoded = encode_picked_files_off_thread(files).await;
+            if service.alive.get() {
+                service.accept_encoded_attachments(encoded, true);
+            }
         });
     }
 
@@ -11302,48 +11488,11 @@ impl SessionService {
             let mut request = FilePickRequest::new(true, 4);
             request.max_size = Some(8 * 1024 * 1024);
             let files = pick_files(request).await;
-            service.accept_new_attachments(files);
-        });
-    }
-
-    fn accept_new_attachments(&self, files: Vec<nsh_core::picker::PickedFile>) {
-        let mut too_large = None;
-        for file in files {
-            if file.status == PickedStatus::TooLarge {
-                too_large = Some(file.name);
-                continue;
+            let encoded = encode_picked_files_off_thread(files).await;
+            if service.alive.get() {
+                service.accept_encoded_attachments(encoded, true);
             }
-            let seq = self.attachment_seq.get().wrapping_add(1);
-            self.attachment_seq.set(seq);
-            let mime_type = file.mime.clone();
-            let uri = format!(
-                "data:{};base64,{}",
-                mime_type,
-                base64::engine::general_purpose::STANDARD.encode(file.data.bytes())
-            );
-            self.new_attachments.update(|items| {
-                items.push(AttachmentItem {
-                    id: format!("new-attachment-{seq}"),
-                    label: file.name,
-                    mime_type,
-                    uri,
-                    thumbnail_uri: None,
-                });
-            });
-        }
-        if let Some(name) = too_large {
-            self.new_error.set(Some(
-                format!(
-                    "{name}: {}",
-                    copy::text(
-                        "too large to attach",
-                        "文件太大，无法附加",
-                        "檔案太大，無法附加",
-                    )
-                )
-                .into(),
-            ));
-        }
+        });
     }
 
     /// Picks documents and keeps them as attachments for the next message.
@@ -11355,33 +11504,37 @@ impl SessionService {
             let mut request = FilePickRequest::new(true, 4);
             request.max_size = Some(8 * 1024 * 1024);
             let files = pick_files(request).await;
+            let encoded = encode_picked_files_off_thread(files).await;
             if service.alive.get() && service.active.get_untracked() == active {
-                service.accept_attachments(files);
+                service.accept_encoded_attachments(encoded, false);
             }
         });
     }
 
-    /// Encodes what the picker returned as the `data:` URLs the runtime
-    /// materializes.
-    fn accept_attachments(&self, files: Vec<nsh_core::picker::PickedFile>) {
-        let mut too_large = None;
-        for file in files {
-            if file.status == PickedStatus::TooLarge {
-                too_large = Some(file.name);
-                continue;
-            }
+    /// Commits off-thread base64-encoded picked attachments into the target composer.
+    fn accept_encoded_attachments(
+        &self,
+        encoded: (Vec<(String, String, String)>, Option<String>),
+        for_new_session: bool,
+    ) {
+        let (items_to_add, too_large) = encoded;
+        for (name, mime_type, uri) in items_to_add {
             let seq = self.attachment_seq.get().wrapping_add(1);
             self.attachment_seq.set(seq);
-            let mime_type = file.mime.clone();
-            let uri = format!(
-                "data:{};base64,{}",
-                mime_type,
-                base64::engine::general_purpose::STANDARD.encode(file.data.bytes())
-            );
-            self.attachments.update(|items| {
+            let prefix = if for_new_session {
+                "new-attachment"
+            } else {
+                "attachment"
+            };
+            let target = if for_new_session {
+                self.new_attachments
+            } else {
+                self.attachments
+            };
+            target.update(|items| {
                 items.push(AttachmentItem {
-                    id: format!("attachment-{seq}"),
-                    label: file.name,
+                    id: format!("{prefix}-{seq}"),
+                    label: name,
                     mime_type,
                     uri,
                     thumbnail_uri: None,
@@ -11389,17 +11542,20 @@ impl SessionService {
             });
         }
         if let Some(name) = too_large {
-            self.error.set(Some(
-                format!(
-                    "{name}: {}",
-                    copy::text(
-                        "too large to attach",
-                        "文件太大，无法附加",
-                        "檔案太大，無法附加",
-                    )
+            let msg: SharedString = format!(
+                "{name}: {}",
+                copy::text(
+                    "too large to attach",
+                    "文件太大，无法附加",
+                    "檔案太大，無法附加",
                 )
-                .into(),
-            ));
+            )
+            .into();
+            if for_new_session {
+                self.new_error.set(Some(msg));
+            } else {
+                self.error.set(Some(msg));
+            }
         }
     }
 
@@ -17234,15 +17390,27 @@ impl SessionService {
         });
     }
 
-    /// Stages or unstages one path and applies the status that comes back.
+    /// Stages or unstages one path with immediate optimistic feedback, then
+    /// reconciles against the authoritative status returned by the runtime.
     fn stage_path(&self, path: &str, stage: bool) {
         let generation = self.workbench_generation.get();
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.git_changes.update(|rows| {
+            if let Some(row) = rows
+                .iter_mut()
+                .find(|row| !row.directory && row.path == path)
+            {
+                row.staged = stage;
+                row.unstaged = !stage;
+            }
+        });
         let service = self.clone();
         let git = self.git_backend.clone();
         let agent = self.backend.clone();
         let path = path.to_owned();
         detach(async move {
             let Some(workspace) = service.workspace(&agent).await else {
+                service.publish_git_changes();
                 return;
             };
             if !service.workbench_is_current(generation) {
@@ -17266,10 +17434,16 @@ impl SessionService {
             }
             match result {
                 Ok(Ok(status)) => service.apply_git_status(status),
-                Ok(Err(error)) => service.git_error.set(Some(error_text(&error))),
-                Err(error) => service.git_error.set(Some(
-                    format!("staging the path did not finish: {error}").into(),
-                )),
+                Ok(Err(error)) => {
+                    service.publish_git_changes();
+                    service.git_error.set(Some(error_text(&error)));
+                }
+                Err(error) => {
+                    service.publish_git_changes();
+                    service.git_error.set(Some(
+                        format!("staging the path did not finish: {error}").into(),
+                    ));
+                }
             }
         });
     }

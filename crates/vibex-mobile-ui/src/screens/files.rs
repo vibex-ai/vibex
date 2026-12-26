@@ -436,14 +436,27 @@ fn file_search_list(
     options: Signal<SearchOptions>,
     highlight: Signal<Option<FileSearchHighlight>>,
 ) -> impl IntoElement {
-    scroll()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(view().w_full().child(each(
-            move || rows.get(),
-            |row| (row.path.clone(), row.line),
-            move |row, _| {
+    list(
+        move || rows.with(Vec::len),
+        move |at: Position| {
+            let row = computed(move || rows.with(|items| items.get(at.index()).cloned()));
+            let open = open.clone();
+            dynamic(move || {
+                let Some(row) = row.get() else {
+                    return view().into_element();
+                };
                 let open = open.clone();
+                let path = row.path.clone();
+                let line = row.line;
+                let title = match row.line {
+                    Some(line) => format!("{}:{line}", row.name),
+                    None => row.name.clone(),
+                };
+                let subtitle = if row.snippet.trim().is_empty() {
+                    row.path
+                } else {
+                    row.snippet.trim().to_owned()
+                };
                 button()
                     .min_h(px(theme::ROW_HEIGHT))
                     .mx(px(theme::SPACING_SM))
@@ -455,7 +468,6 @@ fn file_search_list(
                     .rounded(px(theme::RADIUS_CHIP))
                     .active(|style| style.bg(theme::row_pressed_bg()))
                     .on_press(move || {
-                        let row = row.get_untracked();
                         let opts = options.get_untracked();
                         let needle = query.get_untracked().trim().to_owned();
                         if opts.contents && !needle.is_empty() {
@@ -469,7 +481,7 @@ fn file_search_list(
                             highlight.set(None);
                         }
                         dismiss_keyboard();
-                        open(&row.path, row.line);
+                        open(&path, line);
                     })
                     .child(surface::tile(icon!("file-text")))
                     .child(
@@ -477,33 +489,34 @@ fn file_search_list(
                             .flex_1()
                             .min_w(px(0.0))
                             .child(
-                                text(move || {
-                                    row.with(|row| match row.line {
-                                        Some(line) => format!("{}:{line}", row.name),
-                                        None => row.name.clone(),
-                                    })
-                                })
-                                .truncate()
-                                .text_size(px(theme::font_detail()))
-                                .text_color(theme::foreground),
+                                text(title)
+                                    .truncate()
+                                    .text_size(px(theme::font_detail()))
+                                    .text_color(theme::foreground),
                             )
                             .child(
-                                text(move || {
-                                    row.with(|row| {
-                                        if row.snippet.trim().is_empty() {
-                                            row.path.clone()
-                                        } else {
-                                            row.snippet.trim().to_owned()
-                                        }
-                                    })
-                                })
-                                .truncate()
-                                .text_size(px(theme::font_micro()))
-                                .text_color(theme::text_muted),
+                                text(subtitle)
+                                    .truncate()
+                                    .text_size(px(theme::font_micro()))
+                                    .text_color(theme::text_muted),
                             ),
                     )
-            },
-        )))
+                    .into_element()
+            })
+        },
+    )
+    .keys(move || {
+        rows.with(|items| {
+            items
+                .iter()
+                .enumerate()
+                .map(|(idx, row)| format!("{}:{}:{idx}", row.path, row.line.unwrap_or(0)))
+                .collect::<Vec<_>>()
+        })
+    })
+    .estimated_item_size(px(theme::ROW_HEIGHT))
+    .flex_1()
+    .min_h(px(0.0))
 }
 
 fn file_row(
@@ -894,7 +907,7 @@ fn file_viewer(
         }
     };
 
-    view()
+    crate::motion::bind_subpage_enter(view())
         .flex_1()
         .min_h(px(0.0))
         .pb_keyboard()
@@ -1078,22 +1091,21 @@ fn file_viewer(
         ))
         .child(dynamic(move || {
             let Some(preview) = file.get() else {
-                return view()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .px(px(theme::SPACING_XL))
-                    .child(
-                        text(move || {
-                            error.get().unwrap_or_else(|| {
-                                copy::text("Loading file…", "正在加载文件…", "正在載入檔案…").into()
-                            })
-                        })
-                        .text_center()
-                        .text_size(px(theme::font_detail()))
-                        .text_color(theme::text_muted),
-                    )
-                    .into_element();
+                if let Some(err) = error.get() {
+                    return view()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .px(px(theme::SPACING_XL))
+                        .child(
+                            text(err)
+                                .text_center()
+                                .text_size(px(theme::font_detail()))
+                                .text_color(theme::accent_red),
+                        )
+                        .into_element();
+                }
+                return file_loading_skeleton().into_element();
             };
             let force_source = find.get() || jump.get() || preview.line.is_some();
             let body = match preview.kind {
@@ -1190,6 +1202,73 @@ fn file_viewer(
                 }))
                 .into_element()
         }))
+}
+
+fn file_loading_skeleton() -> View {
+    use nsh_core::element::{Animation, Timing};
+
+    let moving = !crate::motion::reduce_motion();
+    let phase = animated_value(0.0);
+    if moving {
+        Animation::timing(&phase, 1.0, Timing::new(1350.0, Easing::Linear))
+            .looped(None)
+            .start();
+    }
+    let stops: Vec<f32> = (0..=16).map(|i| i as f32 / 16.0).collect();
+    let bar = move |width: f32, offset: f32| -> View {
+        let base = view()
+            .w(px(width))
+            .max_w_full()
+            .h(px(11.0))
+            .rounded_full()
+            .bg(theme::fill);
+        if moving {
+            let levels: Vec<f32> = stops
+                .iter()
+                .map(|&s| {
+                    let p = (s - offset).rem_euclid(1.0);
+                    0.35 + 0.45 * (0.5 + 0.5 * (p * std::f32::consts::TAU).cos())
+                })
+                .collect();
+            base.bind_opacity(&phase.interpolate(&stops, &levels))
+        } else {
+            base.opacity(0.55)
+        }
+    };
+
+    view()
+        .flex_1()
+        .w_full()
+        .border_t_1()
+        .border_color(theme::hairline)
+        .px(px(theme::SPACING_LG))
+        .py(px(theme::SPACING_LG))
+        .flex_col()
+        .gap(px(10.0))
+        .child(bar(148.0, 0.00))
+        .child(bar(240.0, 0.12))
+        .child(bar(196.0, 0.24))
+        .child(bar(284.0, 0.36))
+        .child(bar(112.0, 0.48))
+        .child(bar(224.0, 0.60))
+        .child(bar(172.0, 0.72))
+        .child(
+            view()
+                .pt(px(theme::SPACING_SM))
+                .flex_row()
+                .items_center()
+                .gap(px(theme::SPACING_SM))
+                .child(crate::ui::activity::spinner(13.0, theme::text_muted))
+                .child(
+                    text(copy::text(
+                        "Loading file…",
+                        "正在加载文件…",
+                        "正在載入檔案…",
+                    ))
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted),
+                ),
+        )
 }
 
 /// Strictly read-only source code viewer built on native `SelectableView`.
@@ -1329,36 +1408,39 @@ fn read_only_code_viewer(
                 )
                 .child({
                     let selection = session::track_text_selection();
-                    scroll().horizontal().flex_1().min_w(px(0.0)).child(
-                        view()
-                            .test_id("file-content")
-                            .selectable(true)
-                            .on_text_selection_change(move |event: &TextSelectionEvent| {
-                                selection.set_active(!event.text.is_empty());
-                            })
-                            .relative()
-                            .min_w(relative(1.0))
-                            .w(px(content_width))
-                            .h(px(total_height))
-                            .child(each(
-                                visible_lines,
-                                |index: &usize| *index,
-                                move |index, _| {
-                                    let line_index = index.get_untracked();
-                                    let content =
-                                        lines.get(line_index).cloned().unwrap_or_default();
-                                    let top = CODE_PAD_Y + line_index as f32 * CODE_LINE_HEIGHT;
-                                    code_content_row(
-                                        line_index,
-                                        top,
-                                        content,
-                                        active_line,
-                                        search_matches,
-                                        current_match,
-                                    )
-                                },
-                            )),
-                    )
+                    session::pager::guard_horizontal_scroll(scroll().horizontal())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            view()
+                                .test_id("file-content")
+                                .selectable(true)
+                                .on_text_selection_change(move |event: &TextSelectionEvent| {
+                                    selection.set_active(!event.text.is_empty());
+                                })
+                                .relative()
+                                .min_w(relative(1.0))
+                                .w(px(content_width))
+                                .h(px(total_height))
+                                .child(each(
+                                    visible_lines,
+                                    |index: &usize| *index,
+                                    move |index, _| {
+                                        let line_index = index.get_untracked();
+                                        let content =
+                                            lines.get(line_index).cloned().unwrap_or_default();
+                                        let top = CODE_PAD_Y + line_index as f32 * CODE_LINE_HEIGHT;
+                                        code_content_row(
+                                            line_index,
+                                            top,
+                                            content,
+                                            active_line,
+                                            search_matches,
+                                            current_match,
+                                        )
+                                    },
+                                )),
+                        )
                 }),
         )
 }

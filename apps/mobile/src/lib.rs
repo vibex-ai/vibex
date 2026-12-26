@@ -676,7 +676,7 @@ fn start_host_poller(
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         let mut last_capsule_status = session::CapsuleStatusSnapshot::idle();
         loop {
-            timer(Duration::from_millis(100)).await;
+            timer(Duration::from_millis(32)).await;
             #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             {
                 let rev = phone_control::revision();

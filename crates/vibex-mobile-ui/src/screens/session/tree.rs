@@ -20,9 +20,9 @@ use crate::{
 const DRAG_EDGE: f32 = 56.0;
 
 /// How far a held row must travel before it takes the touches for a drag:
-/// past the hand's own tremor, under the list's scroll slop, so carrying a
-/// row wins the gesture against scrolling.
-const DRAG_SLOP: f32 = 3.0;
+/// past natural thumb-pad tremor while holding a context menu, under the list's
+/// scroll slop, so carrying a row wins the gesture against scrolling.
+const DRAG_SLOP: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SidebarRowKind {

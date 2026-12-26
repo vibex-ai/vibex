@@ -242,7 +242,7 @@ pub fn git(host: GitHost) -> impl IntoElement {
         .child(when(details, move || {
             let back = detail_host.on_back.clone();
             let revert = detail_host.on_revert.clone();
-            view()
+            crate::motion::bind_subpage_enter(view())
                 .flex_1()
                 .min_h(px(0.0))
                 .child(

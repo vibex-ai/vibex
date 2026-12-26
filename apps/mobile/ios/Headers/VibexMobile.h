@@ -88,6 +88,12 @@ void vibex_mobile_voice_ended(void);
 /// A quick action asked for a new session.
 void vibex_mobile_new_session(void);
 
+/// Signals that the phone's default network interface changed (Wi-Fi <-> cellular, VPN, or recovery).
+void vibex_mobile_network_changed(void);
+
+/// Signals that the app returned to the foreground and should verify connection liveness.
+void vibex_mobile_connection_wake(void);
+
 /// The next thing the app asks the shell to do: 0 none, 1 scan, 2 start
 /// discovery, 3 stop discovery, 4 camera, 5 app settings, 6 voice start,
 /// 7 voice stop, 8 voice cancel.

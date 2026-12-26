@@ -135,8 +135,10 @@ pub(crate) struct RemoteCache {
     root: PathBuf,
     max_sessions: usize,
     max_bytes: u64,
-    /// Serialises the index's read-modify-write.
-    index: Mutex<()>,
+    /// Serialises index mutations and caches the loaded index in memory so
+    /// cold-start `load_timeline` reads update LRU order without synchronous
+    /// disk writes / `fsync` on the UI thread.
+    index: Mutex<Option<BTreeMap<String, TimelineIndexEntry>>>,
 }
 
 impl RemoteCache {
@@ -155,7 +157,7 @@ impl RemoteCache {
             root,
             max_sessions: max_sessions.max(1),
             max_bytes,
-            index: Mutex::new(()),
+            index: Mutex::new(None),
         }
     }
 
@@ -179,15 +181,15 @@ impl RemoteCache {
         write_json(&self.root.join(BOT_OVERVIEW_FILE), overview)
     }
 
-    /// One session's window, marking it recently used.
+    /// One session's window, marking it recently used in memory without
+    /// blocking the reader on an index `fsync`.
     pub(crate) fn load_timeline<T: DeserializeOwned>(&self, session_id: &str) -> Option<T> {
         let value = read_json(&self.timeline_path(session_id))?;
-        let _guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
-        let mut index = self.read_index();
-        let tick = next_use(&index);
+        let mut guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
+        let index = guard.get_or_insert_with(|| self.read_index());
+        let tick = next_use(index);
         if let Some(entry) = index.get_mut(session_id) {
             entry.used = tick;
-            let _ = self.write_index(&index);
         }
         Some(value)
     }
@@ -200,11 +202,14 @@ impl RemoteCache {
         value: &T,
     ) -> io::Result<Vec<String>> {
         let text = serde_json::to_vec(value).map_err(io::Error::other)?;
-        let _guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
-        let mut index = self.read_index();
+        let mut guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
+        let mut index = guard.take().unwrap_or_else(|| self.read_index());
         ensure_private_dir(&self.root)?;
         ensure_private_dir(&self.root.join(TIMELINE_DIR))?;
-        write_atomic(&self.timeline_path(session_id), &text)?;
+        if let Err(err) = write_atomic(&self.timeline_path(session_id), &text) {
+            *guard = Some(index);
+            return Err(err);
+        }
         let used = next_use(&index);
         index.insert(
             session_id.to_owned(),
@@ -231,7 +236,9 @@ impl RemoteCache {
             let _ = std::fs::remove_file(self.timeline_path(&oldest));
             evicted.push(oldest);
         }
-        self.write_index(&index)?;
+        let write_res = self.write_index(&index);
+        *guard = Some(index);
+        write_res?;
         Ok(evicted)
     }
 
@@ -250,7 +257,8 @@ impl RemoteCache {
     }
 
     pub(crate) fn remove_all(&self) {
-        let _guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
+        *guard = None;
         let _ = std::fs::remove_dir_all(&self.root);
     }
 
@@ -258,8 +266,8 @@ impl RemoteCache {
     /// longer lists a session (deleted while this phone was away) keeps no
     /// transcript of it.
     pub(crate) fn retain_timelines(&self, keep: impl Fn(&str) -> bool) {
-        let _guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
-        let mut index = self.read_index();
+        let mut guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
+        let index = guard.get_or_insert_with(|| self.read_index());
         let dropped = index
             .keys()
             .filter(|session_id| !keep(session_id))
@@ -272,14 +280,14 @@ impl RemoteCache {
             index.remove(session_id);
             let _ = std::fs::remove_file(self.timeline_path(session_id));
         }
-        let _ = self.write_index(&index);
+        let _ = self.write_index(index);
     }
 
     pub(crate) fn remove_timeline(&self, session_id: &str) {
-        let _guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
-        let mut index = self.read_index();
+        let mut guard = self.index.lock().unwrap_or_else(|error| error.into_inner());
+        let index = guard.get_or_insert_with(|| self.read_index());
         if index.remove(session_id).is_some() {
-            let _ = self.write_index(&index);
+            let _ = self.write_index(index);
         }
         let _ = std::fs::remove_file(self.timeline_path(session_id));
     }

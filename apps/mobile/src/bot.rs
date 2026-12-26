@@ -599,7 +599,7 @@ impl BotController {
     }
 
     fn persist_overview(&self) {
-        let Some(remote_cache) = self.remote_cache.as_ref() else {
+        let Some(remote_cache) = self.remote_cache.clone() else {
             return;
         };
         let overview = {
@@ -612,9 +612,11 @@ impl BotController {
                 cache.session_to_bot.clone(),
             )
         };
-        if let Err(error) = remote_cache.save_bot_overview(&overview) {
-            log::warn!("the Bot overview cache could not be kept: {error}");
-        }
+        drop(crate::runtime::handle().spawn_blocking(move || {
+            if let Err(error) = remote_cache.save_bot_overview(&overview) {
+                log::warn!("the Bot overview cache could not be kept: {error}");
+            }
+        }));
     }
 
     /// Reopens a cached Bot group room synchronously on cold start without

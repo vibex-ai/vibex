@@ -361,22 +361,30 @@ pub fn pairing(host: PairingHost) -> impl IntoElement {
     let switcher = host.switcher;
     let activity_phase = signal(0u32);
     let clock = signal(now_ms());
+    let busy_for_timer = host.busy;
+    let phase_for_timer = host.nearby_phase;
     if !crate::motion::reduce_motion() {
         spawn(async move {
             let mut frame = 0;
             loop {
                 nsh_core::element::timer(std::time::Duration::from_millis(100)).await;
-                frame = (frame + 1) % 8;
-                activity_phase.set(frame);
+                if busy_for_timer.get_untracked() || nearby_open.get_untracked() {
+                    frame = (frame + 1) % 8;
+                    activity_phase.set(frame);
+                }
             }
         });
     }
-    // The verification code's countdown is read from here; a second is the
-    // only resolution the line shows.
+    // The verification code's countdown is read from here; only update while
+    // a verification countdown is actually displayed.
     spawn(async move {
         loop {
             nsh_core::element::timer(std::time::Duration::from_secs(1)).await;
-            clock.set(now_ms());
+            if nearby_open.get_untracked()
+                && phase_for_timer.with_untracked(|p| matches!(p, NearbyPhase::Waiting { .. }))
+            {
+                clock.set(now_ms());
+            }
         }
     });
     let draft = signal(String::new());

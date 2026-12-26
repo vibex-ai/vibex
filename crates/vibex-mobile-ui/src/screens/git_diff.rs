@@ -9,11 +9,11 @@ use nsh_core::{element::TextSelectionEvent, prelude::*};
 use crate::{copy, screens::session, theme, ui::surface};
 
 /// Maximum diff lines drawn inline before showing an expand button.
-const MAX_INLINE_FILE_DIFF_LINES: usize = 300;
+const MAX_INLINE_FILE_DIFF_LINES: usize = 240;
 /// Maximum diff lines drawn inline per file inside a multi-file commit view.
-const MAX_INLINE_COMMIT_FILE_LINES: usize = 200;
+const MAX_INLINE_COMMIT_FILE_LINES: usize = 120;
 /// Auto-expand all files in a commit when at most this many files changed.
-const AUTO_EXPAND_MAX_FILES: usize = 5;
+const AUTO_EXPAND_MAX_FILES: usize = 2;
 
 /// One changed file inside a commit detail view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -743,25 +743,29 @@ fn diff_code_block(
     view()
         .w_full()
         .flex_col()
-        .child(scroll().horizontal().w_full().child(dynamic(move || {
-            let visible = if show_all.get() || total <= inline_limit {
-                total
-            } else {
-                inline_limit
-            };
-            view()
-                .flex_col()
-                .flex_shrink_0()
-                .py(px(4.0))
-                .children(
-                    lines
-                        .iter()
-                        .take(visible)
-                        .cloned()
-                        .map(move |line| diff_code_row(line, gutter_width)),
-                )
-                .into_element()
-        })))
+        .child(
+            session::pager::guard_horizontal_scroll(scroll().horizontal())
+                .w_full()
+                .child(dynamic(move || {
+                    let visible = if show_all.get() || total <= inline_limit {
+                        total
+                    } else {
+                        inline_limit
+                    };
+                    view()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .py(px(4.0))
+                        .children(
+                            lines
+                                .iter()
+                                .take(visible)
+                                .cloned()
+                                .map(move |line| diff_code_row(line, gutter_width)),
+                        )
+                        .into_element()
+                })),
+        )
         .child(when(
             move || total > inline_limit && !show_all.get(),
             move || {

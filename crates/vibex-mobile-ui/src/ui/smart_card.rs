@@ -551,8 +551,7 @@ pub fn pinned_smart_cards_strip(
         .border_b(px(1.0))
         .border_color(theme::border_default)
         .child(
-            scroll()
-                .horizontal()
+            crate::screens::session::pager::guard_horizontal_scroll(scroll().horizontal())
                 .scrollbar(false)
                 .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
                 .w_full()
@@ -2423,7 +2422,11 @@ fn render_node(
                     ),
                 );
             }
-            card = card.child(scroll().horizontal().w_full().child(diff_lines));
+            card = card.child(
+                crate::screens::session::pager::guard_horizontal_scroll(scroll().horizontal())
+                    .w_full()
+                    .child(diff_lines),
+            );
             card.into_element()
         }
         SmartCardNode::Callout {

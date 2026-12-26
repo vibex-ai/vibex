@@ -607,7 +607,7 @@ fn page_shell(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
     let confirm_clear = signal(false);
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let confirm_reset_policies = signal(false);
-    let shell = view()
+    let shell = crate::motion::bind_subpage_enter(view())
         .absolute()
         .inset(px(0.0))
         .z_index(30)

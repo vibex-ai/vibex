@@ -810,6 +810,14 @@ impl WebRemoteBackend {
         }
     }
 
+    pub fn has_active_disconnect_guards(&self) -> bool {
+        self.disconnect_drain
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+            > 0
+    }
+
     pub async fn disconnect(&self) -> BackendResult<()> {
         let waiter = {
             let mut state = self
