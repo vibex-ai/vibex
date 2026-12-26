@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -50,6 +50,57 @@ pub(crate) fn ensure_private_runtime_file(path: &Path) -> VibexResult<()> {
         ));
     }
     set_private_file_permissions(path)
+}
+
+pub(crate) fn read_private_regular_file_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    #[cfg(not(unix))]
+    {
+        let lstat = fs::symlink_metadata(path)?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path must be a regular file",
+            ));
+        }
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must be a regular file",
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte limit"),
+        ));
+    }
+
+    let initial_cap = usize::try_from(meta.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte limit"),
+        ));
+    }
+    Ok(bytes)
 }
 
 pub fn write_private_runtime_file_atomic(path: &Path, bytes: &[u8]) -> VibexResult<()> {
@@ -166,10 +217,73 @@ fn private_fs_error(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn read_private_regular_file_nofollow_bounded_enforces_limits_and_regular_files() {
+        let temp = TempDir::new().unwrap();
+
+        let missing = temp.path().join("missing.json");
+        assert_eq!(
+            read_private_regular_file_nofollow_bounded(&missing, 64)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let exact = temp.path().join("exact.bin");
+        fs::write(&exact, vec![b'a'; 64]).unwrap();
+        assert_eq!(
+            read_private_regular_file_nofollow_bounded(&exact, 64).unwrap(),
+            vec![b'a'; 64]
+        );
+
+        let oversize = temp.path().join("oversize.bin");
+        fs::write(&oversize, vec![b'b'; 65]).unwrap();
+        assert_eq!(
+            read_private_regular_file_nofollow_bounded(&oversize, 64)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let subdir = temp.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        assert_eq!(
+            read_private_regular_file_nofollow_bounded(&subdir, 64)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let link = temp.path().join("link.bin");
+            symlink(&exact, &link).unwrap();
+            assert!(read_private_regular_file_nofollow_bounded(&link, 64).is_err());
+
+            let dangling = temp.path().join("dangling.bin");
+            symlink(&missing, &dangling).unwrap();
+            assert!(read_private_regular_file_nofollow_bounded(&dangling, 64).is_err());
+
+            let fifo = temp.path().join("pipe.fifo");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert_eq!(
+                read_private_regular_file_nofollow_bounded(&fifo, 64)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]

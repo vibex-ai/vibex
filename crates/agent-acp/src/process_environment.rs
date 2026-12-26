@@ -388,14 +388,30 @@ pub(crate) fn resolve_windows_node_options_value(
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+const MAX_WINDOWS_NODE_PRELOAD_HOOK_BYTES: usize = 256 * 1024;
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn ensure_windows_node_preload_hook_in(dir: &Path) -> Option<PathBuf> {
     let hook_path = dir.join(WINDOWS_NODE_CHILD_PROCESS_HOOK_NAME);
     let expected = WINDOWS_NODE_CHILD_PROCESS_HOOK_SOURCE.as_bytes();
-    if std::fs::read(&hook_path).ok().as_deref() == Some(expected) {
+    if crate::private_fs::read_private_regular_file_nofollow_bounded(
+        &hook_path,
+        MAX_WINDOWS_NODE_PRELOAD_HOOK_BYTES,
+    )
+    .ok()
+    .as_deref()
+        == Some(expected)
+    {
         return Some(hook_path);
     }
     if crate::private_fs::write_private_runtime_file_atomic(&hook_path, expected).is_err()
-        && std::fs::read(&hook_path).ok().as_deref() != Some(expected)
+        && crate::private_fs::read_private_regular_file_nofollow_bounded(
+            &hook_path,
+            MAX_WINDOWS_NODE_PRELOAD_HOOK_BYTES,
+        )
+        .ok()
+        .as_deref()
+            != Some(expected)
     {
         return None;
     }
@@ -1041,5 +1057,65 @@ Promise.all([p1, p2]).then(([r1, r2]) => {
             all_exited,
             "ACP grandchildren {grandchild_pids:?} survived SIGKILL of their parent process"
         );
+    }
+
+    #[test]
+    fn windows_node_preload_hook_rejects_directories_symlinks_fifos_and_replaces_oversized_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let hook_path = temp.path().join(WINDOWS_NODE_CHILD_PROCESS_HOOK_NAME);
+
+        // 1. Oversized regular file (> 256 KiB) is not read into memory and is atomically replaced.
+        std::fs::File::create(&hook_path)
+            .unwrap()
+            .set_len(MAX_WINDOWS_NODE_PRELOAD_HOOK_BYTES as u64 + 1)
+            .unwrap();
+        let materialized = ensure_windows_node_preload_hook_in(temp.path())
+            .expect("oversized regular hook file should be atomically replaced");
+        assert_eq!(materialized, hook_path);
+        assert_eq!(
+            std::fs::read_to_string(&hook_path).unwrap(),
+            WINDOWS_NODE_CHILD_PROCESS_HOOK_SOURCE
+        );
+        std::fs::remove_file(&hook_path).unwrap();
+
+        // 2. Directory at hook_path is rejected cleanly.
+        std::fs::create_dir(&hook_path).unwrap();
+        assert_eq!(ensure_windows_node_preload_hook_in(temp.path()), None);
+        assert!(hook_path.is_dir());
+        std::fs::remove_dir(&hook_path).unwrap();
+
+        // 3. On Unix, symlinks (even targeting matching hook contents) and FIFOs are rejected
+        //    without following or blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let matching_target = temp.path().join("external-matching-hook.cjs");
+            std::fs::write(&matching_target, WINDOWS_NODE_CHILD_PROCESS_HOOK_SOURCE).unwrap();
+            symlink(&matching_target, &hook_path).unwrap();
+            assert_eq!(
+                ensure_windows_node_preload_hook_in(temp.path()),
+                None,
+                "symlinked preload hook must be rejected even if target matches"
+            );
+            std::fs::remove_file(&hook_path).unwrap();
+
+            let sentinel_target = temp.path().join("external-sentinel.cjs");
+            std::fs::write(&sentinel_target, b"untouched").unwrap();
+            symlink(&sentinel_target, &hook_path).unwrap();
+            assert_eq!(ensure_windows_node_preload_hook_in(temp.path()), None);
+            assert_eq!(std::fs::read(&sentinel_target).unwrap(), b"untouched");
+            std::fs::remove_file(&hook_path).unwrap();
+
+            let c_fifo = CString::new(hook_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert_eq!(
+                ensure_windows_node_preload_hook_in(temp.path()),
+                None,
+                "FIFO preload hook must be rejected without blocking"
+            );
+        }
     }
 }

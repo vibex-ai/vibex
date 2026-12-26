@@ -38,6 +38,7 @@ const MAX_GEMINI_PROJECT_ROOT_BYTES: usize = 16 * 1024;
 const MAX_KIMI_LOG_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_KIMI_LOG_LINE_BYTES: usize = 64 * 1024;
 const MAX_DEEPSEEK_EVENTS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DEEPSEEK_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 const DEEPSEEK_ZSTD_WINDOW_LOG_MAX: u32 = 25;
 
 #[derive(Debug, Clone)]
@@ -770,7 +771,7 @@ fn for_each_jsonl_bounded<R: BufRead>(
 }
 
 fn json_file(path: &Path) -> Result<Value, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    let bytes = read_regular_file_bytes_bounded(path, MAX_JSON_DOCUMENT_BYTES, false)?;
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
@@ -935,11 +936,11 @@ fn open_regular_file_nonblocking(
     Ok((file, opened_meta))
 }
 
-fn read_regular_file_to_string_bounded(
+fn read_regular_file_bytes_bounded(
     path: &Path,
     max_bytes: usize,
     follow_symlinks: bool,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let (file, meta) = open_regular_file_nonblocking(path, follow_symlinks)?;
     if meta.len() > max_bytes as u64 {
         return Err(format!(
@@ -956,6 +957,15 @@ fn read_regular_file_to_string_bounded(
             "file exceeds maximum allowed size of {max_bytes} bytes"
         ));
     }
+    Ok(bytes)
+}
+
+fn read_regular_file_to_string_bounded(
+    path: &Path,
+    max_bytes: usize,
+    follow_symlinks: bool,
+) -> Result<String, String> {
+    let bytes = read_regular_file_bytes_bounded(path, max_bytes, follow_symlinks)?;
     String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
@@ -4367,11 +4377,9 @@ fn deepseek_image_attachment(
         .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         let object = root.join("objects").join(&hex[..2]).join(hex);
-        if let Ok(metadata) = fs::metadata(&object)
-            && metadata.len() > 0
-            && metadata.len() <= 8 * 1024 * 1024
-            && let Ok(bytes) = fs::read(object)
-            && bytes.len() <= 8 * 1024 * 1024
+        if let Ok(bytes) =
+            read_regular_file_bytes_bounded(&object, MAX_DEEPSEEK_ATTACHMENT_BYTES, false)
+            && !bytes.is_empty()
         {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
             uri = Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
@@ -9534,6 +9542,113 @@ mod tests {
                 .is_ok_and(|status| status.success())
             {
                 assert_eq!(gemini_workspace(root.path(), &alias_dir), None);
+            }
+        }
+    }
+
+    #[test]
+    fn json_file_and_deepseek_attachment_reject_oversize_directories_symlinks_and_fifos() {
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. read_regular_file_bytes_bounded exact-limit check.
+        let exact = root.path().join("exact.bin");
+        fs::write(&exact, vec![b'k'; 32]).unwrap();
+        assert_eq!(
+            read_regular_file_bytes_bounded(&exact, 32, false).unwrap(),
+            vec![b'k'; 32]
+        );
+        assert!(read_regular_file_bytes_bounded(&exact, 31, false).is_err());
+
+        // 2. json_file: valid regular file, oversized (> 32 MiB), directory, symlink, FIFO.
+        let valid_json = root.path().join("valid.json");
+        fs::write(&valid_json, br#"{"ok":true,"count":7}"#).unwrap();
+        let parsed = json_file(&valid_json).expect("valid json_file");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["count"], 7);
+
+        let oversized_json = root.path().join("oversized.json");
+        fs::File::create(&oversized_json)
+            .unwrap()
+            .set_len(MAX_JSON_DOCUMENT_BYTES as u64 + 1)
+            .unwrap();
+        assert!(json_file(&oversized_json).is_err());
+
+        let dir_json = root.path().join("dir.json");
+        fs::create_dir(&dir_json).unwrap();
+        assert!(json_file(&dir_json).is_err());
+
+        // 3. DeepSeek attachment object reader: valid, empty, oversized (> 8 MiB), dir, symlink, FIFO.
+        let attachments_root = root.path().join("attachments");
+        let hex = "a".repeat(64);
+        let object_dir = attachments_root.join("objects").join(&hex[..2]);
+        fs::create_dir_all(&object_dir).unwrap();
+        let object_path = object_dir.join(&hex);
+        let item = serde_json::json!({
+            "type": "image",
+            "attachment": {
+                "attachmentId": format!("sha256:{hex}"),
+                "mediaType": "image/png",
+                "name": "shot.png"
+            }
+        });
+
+        fs::write(&object_path, b"png-bytes").unwrap();
+        let loaded = deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+        assert_eq!(
+            loaded.uri.as_deref(),
+            Some("data:image/png;base64,cG5nLWJ5dGVz")
+        );
+
+        fs::write(&object_path, b"").unwrap();
+        let empty = deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+        assert_eq!(empty.uri, None);
+
+        fs::File::create(&object_path)
+            .unwrap()
+            .set_len(MAX_DEEPSEEK_ATTACHMENT_BYTES as u64 + 1)
+            .unwrap();
+        let oversized = deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+        assert_eq!(oversized.uri, None);
+        fs::remove_file(&object_path).unwrap();
+
+        fs::create_dir(&object_path).unwrap();
+        let dir_attachment = deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+        assert_eq!(dir_attachment.uri, None);
+        fs::remove_dir(&object_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let linked_json = root.path().join("link.json");
+            symlink(&valid_json, &linked_json).unwrap();
+            assert!(json_file(&linked_json).is_err());
+
+            let outside_object = root.path().join("outside.png");
+            fs::write(&outside_object, b"secret-png").unwrap();
+            symlink(&outside_object, &object_path).unwrap();
+            let linked_attachment =
+                deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+            assert_eq!(linked_attachment.uri, None);
+            fs::remove_file(&object_path).unwrap();
+
+            let fifo_json = root.path().join("fifo.json");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo_json)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert!(json_file(&fifo_json).is_err());
+            }
+
+            if std::process::Command::new("mkfifo")
+                .arg(&object_path)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                let fifo_attachment =
+                    deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+                assert_eq!(fifo_attachment.uri, None);
             }
         }
     }

@@ -5957,6 +5957,8 @@ fn validate_canonical_npm_tarball_source(
     Ok(expected)
 }
 
+const MAX_NPM_PACKAGE_LOCK_FILE_BYTES: usize = 32 * 1024 * 1024;
+
 fn verify_npm_lock(
     root: &Path,
     package: &str,
@@ -5964,7 +5966,11 @@ fn verify_npm_lock(
     integrity: &str,
     resolved: &str,
 ) -> VibexResult<()> {
-    let lock_bytes = fs::read(root.join("package-lock.json")).map_err(|error| {
+    let lock_bytes = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &root.join("package-lock.json"),
+        MAX_NPM_PACKAGE_LOCK_FILE_BYTES,
+    )
+    .map_err(|error| {
         storage_error(
             "agent_npm_lock_missing",
             "npm did not produce a package lock",
@@ -10543,6 +10549,94 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                 "FIFO vibex-install.json must be rejected without blocking"
             );
             fs::remove_file(&manifest_path).unwrap();
+        }
+    }
+
+    #[test]
+    fn verify_npm_lock_rejects_missing_oversize_directories_symlinks_and_fifos() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("npm-root");
+        fs::create_dir_all(&root).unwrap();
+        let lock_path = root.join("package-lock.json");
+
+        let package = "@scope/agent";
+        let version = "1.2.3";
+        let integrity = "sha512-fixture";
+        let resolved = canonical_npm_tarball_url(package, version).unwrap();
+        let valid_lock = serde_json::json!({
+            "packages": {
+                "node_modules/@scope/agent": {
+                    "version": version,
+                    "integrity": integrity,
+                    "resolved": resolved,
+                }
+            }
+        });
+        let valid_lock_json = serde_json::to_string(&valid_lock).unwrap();
+
+        // 1. Missing package-lock.json maps to agent_npm_lock_missing.
+        assert_eq!(
+            verify_npm_lock(&root, package, version, integrity, &resolved)
+                .unwrap_err()
+                .code,
+            "agent_npm_lock_missing"
+        );
+
+        // 2. Valid regular package-lock.json succeeds.
+        fs::write(&lock_path, &valid_lock_json).unwrap();
+        verify_npm_lock(&root, package, version, integrity, &resolved).unwrap();
+        fs::remove_file(&lock_path).unwrap();
+
+        // 3. Oversized (> 32 MiB) package-lock.json maps to agent_npm_lock_missing.
+        File::create(&lock_path)
+            .unwrap()
+            .set_len(MAX_NPM_PACKAGE_LOCK_FILE_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            verify_npm_lock(&root, package, version, integrity, &resolved)
+                .unwrap_err()
+                .code,
+            "agent_npm_lock_missing"
+        );
+        fs::remove_file(&lock_path).unwrap();
+
+        // 4. Directory at package-lock.json maps to agent_npm_lock_missing.
+        fs::create_dir(&lock_path).unwrap();
+        assert_eq!(
+            verify_npm_lock(&root, package, version, integrity, &resolved)
+                .unwrap_err()
+                .code,
+            "agent_npm_lock_missing"
+        );
+        fs::remove_dir(&lock_path).unwrap();
+
+        // 5. On Unix, symlinks and FIFOs are rejected via O_NOFOLLOW | O_NONBLOCK without blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let external = temp.path().join("external-package-lock.json");
+            fs::write(&external, &valid_lock_json).unwrap();
+            symlink(&external, &lock_path).unwrap();
+            assert_eq!(
+                verify_npm_lock(&root, package, version, integrity, &resolved)
+                    .unwrap_err()
+                    .code,
+                "agent_npm_lock_missing"
+            );
+            fs::remove_file(&lock_path).unwrap();
+
+            let c_fifo = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert_eq!(
+                verify_npm_lock(&root, package, version, integrity, &resolved)
+                    .unwrap_err()
+                    .code,
+                "agent_npm_lock_missing"
+            );
+            fs::remove_file(&lock_path).unwrap();
         }
     }
 }

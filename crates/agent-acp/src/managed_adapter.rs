@@ -38,6 +38,8 @@ const DEFAULT_INSTALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const DIAGNOSTIC_LIMIT_BYTES: usize = 2 * 1024;
 const MAX_INITIALIZE_RESPONSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PACKAGE_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PACKAGE_LOCK_BYTES: usize = 32 * 1024 * 1024;
 const BOUNDED_OUTPUT_STDOUT_LIMIT_BYTES: usize = 256 * 1024;
 const INSTALL_STDOUT_LIMIT_BYTES: usize = 1024 * 1024;
 const TRUNCATED_SUFFIX: &str = "...[truncated]";
@@ -969,7 +971,11 @@ struct LockedPackage {
 
 fn read_package_manifest(package_dir: &Path) -> VibexResult<PackageManifest> {
     let path = package_dir.join("package.json");
-    let bytes = fs::read(&path).map_err(|error| {
+    let bytes = crate::private_fs::read_private_regular_file_nofollow_bounded(
+        &path,
+        MAX_PACKAGE_MANIFEST_BYTES,
+    )
+    .map_err(|error| {
         managed_storage_error(
             "acp_managed_package_manifest_read_failed",
             "Managed ACP package manifest could not be read",
@@ -986,7 +992,11 @@ fn read_package_manifest(package_dir: &Path) -> VibexResult<PackageManifest> {
 }
 
 fn read_package_lock(install_root: &Path) -> VibexResult<PackageLock> {
-    let bytes = fs::read(install_root.join("package-lock.json")).map_err(|error| {
+    let bytes = crate::private_fs::read_private_regular_file_nofollow_bounded(
+        &install_root.join("package-lock.json"),
+        MAX_PACKAGE_LOCK_BYTES,
+    )
+    .map_err(|error| {
         managed_storage_error(
             "acp_managed_package_lock_read_failed",
             "Managed ACP package lock could not be read",
@@ -2187,5 +2197,101 @@ rl.once('line', (line) => {{
 
         let grandchild_pid = wait_for_pid_file(&pid_file).await;
         assert_pid_terminated(grandchild_pid).await;
+    }
+
+    #[test]
+    fn package_manifest_and_lock_readers_reject_oversize_directories_symlinks_and_fifos() {
+        let temp = TempDir::new().unwrap();
+        let pkg_dir = temp.path().join("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        let valid_manifest = r#"{"name":"demo-adapter","version":"1.2.3","bin":"index.js"}"#;
+        let valid_lock = r#"{"packages":{"node_modules/demo-adapter":{"version":"1.2.3"}}}"#;
+
+        let manifest_path = pkg_dir.join("package.json");
+        let lock_path = pkg_dir.join("package-lock.json");
+
+        // 1. Valid regular files succeed.
+        fs::write(&manifest_path, valid_manifest).unwrap();
+        fs::write(&lock_path, valid_lock).unwrap();
+        let manifest = read_package_manifest(&pkg_dir).unwrap();
+        assert_eq!(manifest.name, "demo-adapter");
+        assert_eq!(manifest.version, Version::parse("1.2.3").unwrap());
+        let lock = read_package_lock(&pkg_dir).unwrap();
+        assert!(lock.packages.contains_key("node_modules/demo-adapter"));
+
+        // 2. Oversized files are rejected with their storage error codes.
+        fs::File::create(&manifest_path)
+            .unwrap()
+            .set_len(MAX_PACKAGE_MANIFEST_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            read_package_manifest(&pkg_dir).unwrap_err().code,
+            "acp_managed_package_manifest_read_failed"
+        );
+        fs::remove_file(&manifest_path).unwrap();
+
+        fs::File::create(&lock_path)
+            .unwrap()
+            .set_len(MAX_PACKAGE_LOCK_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            read_package_lock(&pkg_dir).unwrap_err().code,
+            "acp_managed_package_lock_read_failed"
+        );
+        fs::remove_file(&lock_path).unwrap();
+
+        // 3. Directories at package.json / package-lock.json are rejected.
+        fs::create_dir(&manifest_path).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+        assert_eq!(
+            read_package_manifest(&pkg_dir).unwrap_err().code,
+            "acp_managed_package_manifest_read_failed"
+        );
+        assert_eq!(
+            read_package_lock(&pkg_dir).unwrap_err().code,
+            "acp_managed_package_lock_read_failed"
+        );
+        fs::remove_dir(&manifest_path).unwrap();
+        fs::remove_dir(&lock_path).unwrap();
+
+        // 4. On Unix, symlinks and FIFOs are rejected without following or blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let outside_manifest = temp.path().join("outside-package.json");
+            let outside_lock = temp.path().join("outside-package-lock.json");
+            fs::write(&outside_manifest, valid_manifest).unwrap();
+            fs::write(&outside_lock, valid_lock).unwrap();
+
+            symlink(&outside_manifest, &manifest_path).unwrap();
+            symlink(&outside_lock, &lock_path).unwrap();
+            assert_eq!(
+                read_package_manifest(&pkg_dir).unwrap_err().code,
+                "acp_managed_package_manifest_read_failed"
+            );
+            assert_eq!(
+                read_package_lock(&pkg_dir).unwrap_err().code,
+                "acp_managed_package_lock_read_failed"
+            );
+            fs::remove_file(&manifest_path).unwrap();
+            fs::remove_file(&lock_path).unwrap();
+
+            let c_manifest_fifo = CString::new(manifest_path.as_os_str().as_bytes()).unwrap();
+            let c_lock_fifo = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_manifest_fifo.as_ptr(), 0o600) }, 0);
+            assert_eq!(unsafe { libc::mkfifo(c_lock_fifo.as_ptr(), 0o600) }, 0);
+            assert_eq!(
+                read_package_manifest(&pkg_dir).unwrap_err().code,
+                "acp_managed_package_manifest_read_failed"
+            );
+            assert_eq!(
+                read_package_lock(&pkg_dir).unwrap_err().code,
+                "acp_managed_package_lock_read_failed"
+            );
+        }
     }
 }
