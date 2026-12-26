@@ -2572,6 +2572,9 @@ impl VibexWorkbench {
             BotSpaceCommand::GenerateColleagueInvite => {
                 self.generate_colleague_invite_from_nsh(cx);
             }
+            BotSpaceCommand::SelectColleagueInviteMethod { method } => {
+                self.select_colleague_invite_method_from_nsh(method, cx);
+            }
             BotSpaceCommand::ConnectColleagueByCode {
                 code,
                 default_preset,
@@ -5723,14 +5726,104 @@ impl VibexWorkbench {
         cx.notify();
         self.refresh_lan_nearby_colleagues_from_nsh(cx);
         self.start_peer_lan_window_poller_from_nsh(cx);
+        self.refresh_colleague_remote_methods_and_invite_from_nsh(cx);
+    }
+
+    fn refresh_colleague_remote_methods_and_invite_from_nsh(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            match backend.device().remote_connectivity_snapshot().await {
+                Ok(snapshot) => build_colleague_remote_methods_from_snapshot(&snapshot),
+                Err(_) => match backend.device().pairing_publications().await {
+                    Ok(publications) => {
+                        build_colleague_remote_methods_from_publications(&publications)
+                    }
+                    Err(_) => default_colleague_remote_methods(),
+                },
+            }
+        });
+        self.bot_shell.colleague_link_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(methods) = runner.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if !this.bot_shell.colleague_link_dialog.open {
+                    return;
+                }
+                let selected = preferred_colleague_invite_method(
+                    this.bot_shell.colleague_link_dialog.selected_invite_method,
+                    &methods,
+                );
+                this.bot_shell.colleague_link_dialog.remote_methods = methods;
+                this.bot_shell.colleague_link_dialog.selected_invite_method = selected;
+                this.sync_colleague_invite_for_selected_method(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn select_colleague_invite_method_from_nsh(
+        &mut self,
+        method: vibex_bot_ui::bridge::BotLinkRemoteMethod,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_shell.colleague_link_dialog.selected_invite_method = method;
+        self.bot_shell.colleague_link_dialog.invite_error = None;
+        if method == vibex_bot_ui::bridge::BotLinkRemoteMethod::LocalNetwork {
+            if !self.bot_shell.colleague_link_dialog.lan_window_active {
+                self.start_peer_lan_window_poller_from_nsh(cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.sync_colleague_invite_for_selected_method(cx);
+        cx.notify();
+    }
+
+    fn sync_colleague_invite_for_selected_method(&mut self, cx: &mut Context<Self>) {
+        let selected = self.bot_shell.colleague_link_dialog.selected_invite_method;
+        if selected == vibex_bot_ui::bridge::BotLinkRemoteMethod::LocalNetwork {
+            self.bot_shell.colleague_link_dialog.invite_error = None;
+            return;
+        }
+        let is_online = self
+            .bot_shell
+            .colleague_link_dialog
+            .remote_methods
+            .iter()
+            .find(|item| item.method == selected)
+            .is_some_and(|item| item.status == vibex_bot_ui::bridge::BotLinkMethodStatus::Online);
+        if !is_online {
+            self.bot_shell.colleague_link_dialog.invite_code = None;
+            self.bot_shell.colleague_link_dialog.invite_error = None;
+            return;
+        }
         let now_ms = unix_timestamp_ms();
-        let needs_fresh_invite = self.bot_shell.colleague_link_dialog.invite_code.is_none()
-            || self
+        let has_fresh_matching_fragment = self
+            .bot_shell
+            .colleague_link_dialog
+            .invite_expires_at_ms
+            .is_some_and(|exp| exp > now_ms + 30_000)
+            && self
                 .bot_shell
                 .colleague_link_dialog
-                .invite_expires_at_ms
-                .is_some_and(|exp| exp <= now_ms + 30_000);
-        if needs_fresh_invite && !self.bot_shell.colleague_link_dialog.invite_busy {
+                .invite_offer_methods
+                .contains(&selected);
+        if has_fresh_matching_fragment
+            && let Some(fragment) = self
+                .bot_shell
+                .colleague_link_dialog
+                .invite_launch_fragment
+                .as_deref()
+            && let Some(link) = format_colleague_invite_link(selected, fragment)
+        {
+            self.bot_shell.colleague_link_dialog.invite_code = Some(link);
+            self.bot_shell.colleague_link_dialog.invite_error = None;
+            return;
+        }
+        if !self.bot_shell.colleague_link_dialog.invite_busy {
             self.generate_colleague_invite_from_nsh(cx);
         }
     }
@@ -5739,6 +5832,7 @@ impl VibexWorkbench {
         self.bot_shell.colleague_link_dialog.open = false;
         self.bot_shell.colleague_link_dialog.connect_error = None;
         self.bot_shell.colleague_link_dialog.invite_error = None;
+        self.bot_shell.colleague_link_dialog.lan_window_active = false;
         self.bot_shell.colleague_link_dialog.active_lan_peer_name = None;
         self.bot_shell
             .colleague_link_dialog
@@ -5796,16 +5890,21 @@ impl VibexWorkbench {
             let _ = start_task.await;
             loop {
                 let poll_backend = backend.clone();
-                let requests: Vec<vibex_bot_ui::bridge::BotIncomingLanLinkRequest> = tokio
+                let (window_active, requests): (
+                    bool,
+                    Vec<vibex_bot_ui::bridge::BotIncomingLanLinkRequest>,
+                ) = tokio
                     .spawn(async move {
-                        poll_backend
+                        match poll_backend
                             .device()
                             .lan_pairing_window()
                             .await
                             .ok()
                             .flatten()
-                            .map(|win| {
-                                win.pending_requests
+                        {
+                            Some(win) => {
+                                let pending = win
+                                    .pending_requests
                                     .into_iter()
                                     .filter(|r| {
                                         r.state == vibex_core::RemoteLanPairingRequestState::Pending
@@ -5816,19 +5915,29 @@ impl VibexWorkbench {
                                         verification_code: r.verification_code,
                                         expires_at_ms: r.expires_at_ms,
                                     })
-                                    .collect()
-                            })
-                            .unwrap_or_default()
+                                    .collect();
+                                (true, pending)
+                            }
+                            None => (false, Vec::new()),
+                        }
                     })
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or_else(|_| (false, Vec::new()));
                 let keep_polling = this
                     .update(cx, |this, cx| {
                         if !this.bot_shell.colleague_link_dialog.open {
                             return false;
                         }
+                        let mut changed = false;
+                        if this.bot_shell.colleague_link_dialog.lan_window_active != window_active {
+                            this.bot_shell.colleague_link_dialog.lan_window_active = window_active;
+                            changed = true;
+                        }
                         if this.bot_shell.colleague_link_dialog.incoming_lan_requests != requests {
                             this.bot_shell.colleague_link_dialog.incoming_lan_requests = requests;
+                            changed = true;
+                        }
+                        if changed {
                             cx.notify();
                         }
                         true
@@ -5949,7 +6058,7 @@ impl VibexWorkbench {
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| instance_id.clone());
             let endpoint_json = build_peer_endpoint_json(&credential, is_remote_authority);
-            let _ = backend
+            backend
                 .bot()
                 .upsert_peer_instance(vibex_core::UpsertPeerInstanceRequest {
                     instance_id: instance_id.clone(),
@@ -5963,7 +6072,7 @@ impl VibexWorkbench {
                     confirm_before_autonomous_ask: true,
                     enabled: true,
                 })
-                .await;
+                .await?;
             Ok::<_, vibex_backend::BackendError>(credential)
         });
 
@@ -5990,15 +6099,19 @@ impl VibexWorkbench {
                 this.bot_shell.colleague_link_dialog.active_lan_peer_name = None;
                 match outcome {
                     Ok(Ok(credential)) => {
-                        let now_ms = unix_timestamp_ms();
-                        let runtime_id = this.runtime_registry.upsert_colleague(
-                            credential,
-                            default_preset,
-                            now_ms,
-                        );
-                        this.persist_runtime_registry(cx);
-                        if let Some(runtime) = this.runtime_registry.remote(&runtime_id).cloned() {
-                            this.connect_pooled_runtime_in_background(runtime, cx);
+                        if !is_remote_authority {
+                            let now_ms = unix_timestamp_ms();
+                            let runtime_id = this.runtime_registry.upsert_colleague(
+                                credential,
+                                default_preset,
+                                now_ms,
+                            );
+                            this.persist_runtime_registry(cx);
+                            if let Some(runtime) =
+                                this.runtime_registry.remote(&runtime_id).cloned()
+                            {
+                                this.connect_pooled_runtime_in_background(runtime, cx);
+                            }
                         }
                         this.close_colleague_link_dialog_from_nsh(cx);
                         this.refresh_peer_catalog(cx);
@@ -6085,6 +6198,7 @@ impl VibexWorkbench {
             cx.notify();
             return;
         };
+        let requested_method = self.bot_shell.colleague_link_dialog.selected_invite_method;
         self.bot_shell.colleague_link_dialog.invite_busy = true;
         self.bot_shell.colleague_link_dialog.invite_error = None;
         cx.notify();
@@ -6100,41 +6214,42 @@ impl VibexWorkbench {
                     },
                 ))
                 .await?;
-            let transport_segment = response
-                .offer
-                .summary
-                .direct_candidates
-                .first()
-                .map(|c| match c.transport {
-                    vibex_core::RemotePairingTransport::Tailnet => "tailnet",
-                    vibex_core::RemotePairingTransport::Direct => "direct",
-                    _ => "self_hosted_relay",
-                })
-                .unwrap_or("self_hosted_relay");
+            let offer_methods = colleague_offer_methods(&response.offer.summary);
+            let effective_method = if offer_methods.contains(&requested_method) {
+                requested_method
+            } else {
+                [
+                    vibex_bot_ui::bridge::BotLinkRemoteMethod::OfficialRelay,
+                    vibex_bot_ui::bridge::BotLinkRemoteMethod::SelfHostedRelay,
+                    vibex_bot_ui::bridge::BotLinkRemoteMethod::TailscaleServe,
+                    vibex_bot_ui::bridge::BotLinkRemoteMethod::DirectHttps,
+                ]
+                .into_iter()
+                .find(|m| offer_methods.contains(m))
+                .ok_or_else(|| {
+                    vibex_backend::BackendError::unsupported(
+                        "remote_pairing_routes_unavailable",
+                        "No online remote route is available to generate a pairing link.",
+                    )
+                })?
+            };
             let fragment = response
                 .launch_fragment
                 .strip_prefix('#')
-                .unwrap_or(response.launch_fragment.as_str());
-            let invite_link = format!("vibex://open/{transport_segment}#{fragment}");
-            let qr_rows = qrcode::QrCode::with_error_correction_level(
-                invite_link.as_bytes(),
-                qrcode::EcLevel::L,
-            )
-            .ok()
-            .map(|code| {
-                let w = code.width();
-                (0..w)
-                    .map(|y| {
-                        (0..w)
-                            .map(|x| code[(x, y)] == qrcode::Color::Dark)
-                            .collect()
-                    })
-                    .collect::<Vec<Vec<bool>>>()
-            })
-            .unwrap_or_default();
+                .unwrap_or(response.launch_fragment.as_str())
+                .to_string();
+            let invite_link = format_colleague_invite_link(effective_method, &fragment)
+                .ok_or_else(|| {
+                    vibex_backend::BackendError::failed(
+                        "remote_pairing_routes_unavailable",
+                        "Selected method does not support pairing links.",
+                    )
+                })?;
             Ok::<_, vibex_backend::BackendError>((
                 invite_link,
-                qr_rows,
+                fragment,
+                offer_methods,
+                effective_method,
                 response.offer.summary.expires_at_ms,
             ))
         });
@@ -6143,9 +6258,13 @@ impl VibexWorkbench {
             let _ = this.update(cx, |this, cx| {
                 this.bot_shell.colleague_link_dialog.invite_busy = false;
                 match outcome {
-                    Ok(Ok((code, qr_rows, expires_at_ms))) => {
+                    Ok(Ok((code, fragment, offer_methods, effective_method, expires_at_ms))) => {
                         this.bot_shell.colleague_link_dialog.invite_code = Some(code);
-                        this.bot_shell.colleague_link_dialog.invite_qr_rows = qr_rows;
+                        this.bot_shell.colleague_link_dialog.invite_launch_fragment =
+                            Some(fragment);
+                        this.bot_shell.colleague_link_dialog.invite_offer_methods = offer_methods;
+                        this.bot_shell.colleague_link_dialog.selected_invite_method =
+                            effective_method;
                         this.bot_shell.colleague_link_dialog.invite_expires_at_ms =
                             Some(expires_at_ms);
                         this.bot_shell.colleague_link_dialog.invite_error = None;
@@ -6156,9 +6275,9 @@ impl VibexWorkbench {
                     Err(_) => {
                         this.bot_shell.colleague_link_dialog.invite_error = Some(
                             text(
-                                "Failed to generate Bot Link invite code.",
-                                "生成 Bot 互联邀请码失败，请重试。",
-                                "產生 Bot 互聯邀請碼失敗，請重試。",
+                                "Failed to generate Bot Link pairing link.",
+                                "生成 Bot 互联配对链接失败，请重试。",
+                                "產生 Bot 互聯配對連結失敗，請重試。",
                             )
                             .to_string(),
                         );
@@ -6211,7 +6330,7 @@ impl VibexWorkbench {
                 vibex_core::PeerTransportKind::Direct
             };
             let endpoint_json = build_peer_endpoint_json(&credential, is_remote_authority);
-            let _ = backend
+            backend
                 .bot()
                 .upsert_peer_instance(vibex_core::UpsertPeerInstanceRequest {
                     instance_id: instance_id.clone(),
@@ -6225,7 +6344,7 @@ impl VibexWorkbench {
                     confirm_before_autonomous_ask: true,
                     enabled: true,
                 })
-                .await;
+                .await?;
             Ok::<_, vibex_backend::BackendError>(credential)
         });
         self.bot_shell.colleague_link_task = Some(cx.spawn(async move |this, cx| {
@@ -6234,15 +6353,19 @@ impl VibexWorkbench {
                 this.bot_shell.colleague_link_dialog.connect_busy = false;
                 match outcome {
                     Ok(Ok(credential)) => {
-                        let now_ms = unix_timestamp_ms();
-                        let runtime_id = this.runtime_registry.upsert_colleague(
-                            credential,
-                            default_preset,
-                            now_ms,
-                        );
-                        this.persist_runtime_registry(cx);
-                        if let Some(runtime) = this.runtime_registry.remote(&runtime_id).cloned() {
-                            this.connect_pooled_runtime_in_background(runtime, cx);
+                        if !is_remote_authority {
+                            let now_ms = unix_timestamp_ms();
+                            let runtime_id = this.runtime_registry.upsert_colleague(
+                                credential,
+                                default_preset,
+                                now_ms,
+                            );
+                            this.persist_runtime_registry(cx);
+                            if let Some(runtime) =
+                                this.runtime_registry.remote(&runtime_id).cloned()
+                            {
+                                this.connect_pooled_runtime_in_background(runtime, cx);
+                            }
                         }
                         this.bot_shell.colleague_link_dialog.open = false;
                         this.bot_shell.colleague_link_dialog.connect_error = None;
@@ -7105,6 +7228,245 @@ fn resolve_bot_local_path(raw: &str, search_roots: &[PathBuf]) -> Option<PathBuf
         .first()
         .map(|root| root.join(&candidate))
         .or(Some(candidate))
+}
+
+fn default_colleague_remote_methods() -> Vec<vibex_bot_ui::bridge::BotLinkRemoteMethodOption> {
+    use vibex_bot_ui::bridge::{
+        BotLinkMethodStatus, BotLinkRemoteMethod, BotLinkRemoteMethodOption,
+    };
+    BotLinkRemoteMethod::ALL
+        .into_iter()
+        .map(|method| BotLinkRemoteMethodOption {
+            method,
+            status: if method == BotLinkRemoteMethod::LocalNetwork {
+                BotLinkMethodStatus::OnDemand
+            } else {
+                BotLinkMethodStatus::Disabled
+            },
+            origin: None,
+        })
+        .collect()
+}
+
+fn map_remote_method_state(
+    snapshot: &vibex_core::RemoteMethodSnapshot,
+) -> vibex_bot_ui::bridge::BotLinkMethodStatus {
+    use vibex_bot_ui::bridge::BotLinkMethodStatus;
+    use vibex_core::RemoteMethodState;
+    match snapshot.state {
+        RemoteMethodState::Online if snapshot.candidate_available => BotLinkMethodStatus::Online,
+        RemoteMethodState::Online
+        | RemoteMethodState::Checking
+        | RemoteMethodState::Enabling
+        | RemoteMethodState::Degraded
+        | RemoteMethodState::Stopping => BotLinkMethodStatus::Connecting,
+        RemoteMethodState::Error
+        | RemoteMethodState::Conflict
+        | RemoteMethodState::RepairRequired
+        | RemoteMethodState::ConfirmationNeeded => BotLinkMethodStatus::Error,
+        RemoteMethodState::Disabled => BotLinkMethodStatus::Disabled,
+    }
+}
+
+fn build_colleague_remote_methods_from_snapshot(
+    snapshot: &vibex_core::RemoteConnectivitySnapshot,
+) -> Vec<vibex_bot_ui::bridge::BotLinkRemoteMethodOption> {
+    use vibex_bot_ui::bridge::{
+        BotLinkMethodStatus, BotLinkRemoteMethod, BotLinkRemoteMethodOption,
+    };
+    use vibex_core::RemoteConnectivityMethod;
+
+    let relay_snap = snapshot.method(RemoteConnectivityMethod::SelfHostedRelay);
+    let relay_is_official = relay_snap
+        .and_then(|s| s.origin.as_deref())
+        .is_some_and(vibex_core::is_official_relay_origin);
+    let relay_is_custom = relay_snap
+        .and_then(|s| s.origin.as_deref())
+        .is_some_and(|o| !o.trim().is_empty() && !vibex_core::is_official_relay_origin(o));
+
+    let official_relay = if relay_is_official {
+        let s = relay_snap.unwrap();
+        BotLinkRemoteMethodOption {
+            method: BotLinkRemoteMethod::OfficialRelay,
+            status: map_remote_method_state(s),
+            origin: s.origin.clone(),
+        }
+    } else {
+        BotLinkRemoteMethodOption {
+            method: BotLinkRemoteMethod::OfficialRelay,
+            status: BotLinkMethodStatus::Disabled,
+            origin: None,
+        }
+    };
+
+    let local_network = BotLinkRemoteMethodOption {
+        method: BotLinkRemoteMethod::LocalNetwork,
+        status: BotLinkMethodStatus::OnDemand,
+        origin: None,
+    };
+
+    let tailscale = match snapshot.method(RemoteConnectivityMethod::TailscaleServe) {
+        Some(s) => BotLinkRemoteMethodOption {
+            method: BotLinkRemoteMethod::TailscaleServe,
+            status: map_remote_method_state(s),
+            origin: s.origin.clone(),
+        },
+        None => BotLinkRemoteMethodOption {
+            method: BotLinkRemoteMethod::TailscaleServe,
+            status: BotLinkMethodStatus::Disabled,
+            origin: None,
+        },
+    };
+
+    let direct_https = match snapshot.method(RemoteConnectivityMethod::Direct) {
+        Some(s) => BotLinkRemoteMethodOption {
+            method: BotLinkRemoteMethod::DirectHttps,
+            status: map_remote_method_state(s),
+            origin: s.origin.clone(),
+        },
+        None => BotLinkRemoteMethodOption {
+            method: BotLinkRemoteMethod::DirectHttps,
+            status: BotLinkMethodStatus::Disabled,
+            origin: None,
+        },
+    };
+
+    let self_hosted_relay = if relay_is_custom {
+        let s = relay_snap.unwrap();
+        BotLinkRemoteMethodOption {
+            method: BotLinkRemoteMethod::SelfHostedRelay,
+            status: map_remote_method_state(s),
+            origin: s.origin.clone(),
+        }
+    } else {
+        BotLinkRemoteMethodOption {
+            method: BotLinkRemoteMethod::SelfHostedRelay,
+            status: BotLinkMethodStatus::Disabled,
+            origin: None,
+        }
+    };
+
+    vec![
+        official_relay,
+        local_network,
+        tailscale,
+        direct_https,
+        self_hosted_relay,
+    ]
+}
+
+fn build_colleague_remote_methods_from_publications(
+    publications: &[vibex_core::RemotePairingPublicationSummary],
+) -> Vec<vibex_bot_ui::bridge::BotLinkRemoteMethodOption> {
+    use vibex_bot_ui::bridge::{BotLinkMethodStatus, BotLinkRemoteMethod};
+    use vibex_core::{RemotePairingPublicationMethod, RemotePairingPublicationState};
+
+    let mut options = default_colleague_remote_methods();
+    for pub_item in publications {
+        let target = match pub_item.method {
+            RemotePairingPublicationMethod::TailscaleServe => {
+                Some(BotLinkRemoteMethod::TailscaleServe)
+            }
+            RemotePairingPublicationMethod::Direct => Some(BotLinkRemoteMethod::DirectHttps),
+            RemotePairingPublicationMethod::SelfHostedRelay => match pub_item.origin.as_deref() {
+                Some(origin) if vibex_core::is_official_relay_origin(origin) => {
+                    Some(BotLinkRemoteMethod::OfficialRelay)
+                }
+                Some(origin) if !origin.trim().is_empty() => {
+                    Some(BotLinkRemoteMethod::SelfHostedRelay)
+                }
+                _ => None,
+            },
+            RemotePairingPublicationMethod::Unknown => None,
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        let status = match pub_item.state {
+            RemotePairingPublicationState::Online => BotLinkMethodStatus::Online,
+            RemotePairingPublicationState::Checking
+            | RemotePairingPublicationState::Enabling
+            | RemotePairingPublicationState::Degraded
+            | RemotePairingPublicationState::Stopping
+            | RemotePairingPublicationState::Unknown => BotLinkMethodStatus::Connecting,
+            RemotePairingPublicationState::Error
+            | RemotePairingPublicationState::Conflict
+            | RemotePairingPublicationState::RepairRequired
+            | RemotePairingPublicationState::ConfirmationNeeded => BotLinkMethodStatus::Error,
+            RemotePairingPublicationState::Disabled => BotLinkMethodStatus::Disabled,
+        };
+        if let Some(slot) = options.iter_mut().find(|item| item.method == target) {
+            slot.status = status;
+            slot.origin = pub_item.origin.clone();
+        }
+    }
+    options
+}
+
+fn preferred_colleague_invite_method(
+    current: vibex_bot_ui::bridge::BotLinkRemoteMethod,
+    methods: &[vibex_bot_ui::bridge::BotLinkRemoteMethodOption],
+) -> vibex_bot_ui::bridge::BotLinkRemoteMethod {
+    use vibex_bot_ui::bridge::{BotLinkMethodStatus, BotLinkRemoteMethod};
+    let is_online = |m: BotLinkRemoteMethod| {
+        methods
+            .iter()
+            .find(|item| item.method == m)
+            .is_some_and(|item| item.status == BotLinkMethodStatus::Online)
+    };
+    if current != BotLinkRemoteMethod::LocalNetwork && is_online(current) {
+        return current;
+    }
+    for candidate in [
+        BotLinkRemoteMethod::OfficialRelay,
+        BotLinkRemoteMethod::SelfHostedRelay,
+        BotLinkRemoteMethod::TailscaleServe,
+        BotLinkRemoteMethod::DirectHttps,
+    ] {
+        if is_online(candidate) {
+            return candidate;
+        }
+    }
+    BotLinkRemoteMethod::LocalNetwork
+}
+
+fn colleague_offer_methods(
+    summary: &vibex_core::RemotePairingOfferSummary,
+) -> Vec<vibex_bot_ui::bridge::BotLinkRemoteMethod> {
+    use vibex_bot_ui::bridge::BotLinkRemoteMethod;
+    let mut out = Vec::new();
+    if let Some(relay) = summary.relay_candidate.as_ref() {
+        let method = if vibex_core::is_official_relay_origin(&relay.url) {
+            BotLinkRemoteMethod::OfficialRelay
+        } else {
+            BotLinkRemoteMethod::SelfHostedRelay
+        };
+        out.push(method);
+    }
+    for candidate in &summary.direct_candidates {
+        let method = match candidate.transport {
+            vibex_core::RemotePairingTransport::Tailnet => {
+                Some(BotLinkRemoteMethod::TailscaleServe)
+            }
+            vibex_core::RemotePairingTransport::Direct => Some(BotLinkRemoteMethod::DirectHttps),
+            _ => None,
+        };
+        if let Some(m) = method
+            && !out.contains(&m)
+        {
+            out.push(m);
+        }
+    }
+    out
+}
+
+fn format_colleague_invite_link(
+    method: vibex_bot_ui::bridge::BotLinkRemoteMethod,
+    launch_fragment: &str,
+) -> Option<String> {
+    let segment = method.invite_transport_segment()?;
+    let fragment = launch_fragment.strip_prefix('#').unwrap_or(launch_fragment);
+    Some(format!("vibex://open/{segment}#{fragment}"))
 }
 
 fn build_peer_endpoint_json(

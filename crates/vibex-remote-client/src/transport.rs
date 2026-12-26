@@ -646,6 +646,10 @@ pub(crate) fn is_proxy_bypassed_remote_url(url: &Url) -> bool {
                 || host
                     .strip_suffix(".local")
                     .is_some_and(|prefix| !prefix.is_empty())
+                || host == "ts.net"
+                || host
+                    .strip_suffix(".ts.net")
+                    .is_some_and(|prefix| !prefix.is_empty())
         }
         None => false,
     }
@@ -11281,6 +11285,36 @@ mod tests {
             cached_len <= MAX_PINNED_HTTP_CLIENT_CACHE,
             "pinned client cache must remain bounded, got {cached_len}"
         );
+    }
+
+    #[test]
+    fn is_proxy_bypassed_remote_url_bypasses_tailscale_magic_dns_and_local_hosts() {
+        for bypassed in [
+            "https://dev-home.tail525c5d.ts.net:8444/api/v2/pairing/claim",
+            "https://ts.net/api/v2/info",
+            "https://DEV-HOME.TAIL525C5D.TS.NET./api/v2/info",
+            "https://100.78.36.59:8444/api/v2/info",
+            "https://vibex-lan.local:1429/api/v2/info",
+            "http://127.0.0.1:1428/api/v2/info",
+            "https://localhost:8443/api/v2/info",
+        ] {
+            let url = Url::parse(bypassed).unwrap();
+            assert!(
+                is_proxy_bypassed_remote_url(&url),
+                "expected proxy bypass for {bypassed}"
+            );
+        }
+        for proxied in [
+            "https://relay.vibex-ai.dev/api/rooms/r1/pair",
+            "https://example.ts.net.invalid/api/v2/info",
+            "https://notts.net/api/v2/info",
+        ] {
+            let url = Url::parse(proxied).unwrap();
+            assert!(
+                !is_proxy_bypassed_remote_url(&url),
+                "expected system proxy eligibility for {proxied}"
+            );
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]

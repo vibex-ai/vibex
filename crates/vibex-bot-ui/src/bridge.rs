@@ -864,15 +864,79 @@ pub struct BotIncomingLanLinkRequest {
     pub expires_at_ms: i64,
 }
 
+/// Remote transport method selectable when creating a Bot Link invite.
+///
+/// Mirrors the 5 connection entries in Remote Access settings (`官方中继服务`,
+/// `局域网配对`, `Tailscale Serve`, `自管 Direct HTTPS`, `自建 Relay`) and
+/// inherits their configured runtime status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BotLinkRemoteMethod {
+    #[default]
+    OfficialRelay,
+    LocalNetwork,
+    TailscaleServe,
+    DirectHttps,
+    SelfHostedRelay,
+}
+
+impl BotLinkRemoteMethod {
+    pub const ALL: [Self; 5] = [
+        Self::OfficialRelay,
+        Self::LocalNetwork,
+        Self::TailscaleServe,
+        Self::DirectHttps,
+        Self::SelfHostedRelay,
+    ];
+
+    /// Transport path segment used inside `vibex://open/<segment>#<fragment>`.
+    /// Returns `None` for `LocalNetwork`, which uses on-demand LAN discovery.
+    pub const fn invite_transport_segment(self) -> Option<&'static str> {
+        match self {
+            Self::OfficialRelay | Self::SelfHostedRelay => Some("self_hosted_relay"),
+            Self::TailscaleServe => Some("tailnet"),
+            Self::DirectHttps => Some("direct"),
+            Self::LocalNetwork => None,
+        }
+    }
+}
+
+/// Inherited runtime availability status for one [`BotLinkRemoteMethod`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotLinkMethodStatus {
+    /// Route is online and ready to generate pairing links.
+    Online,
+    /// Local-network pairing is available on demand via mDNS discovery.
+    OnDemand,
+    /// Route is currently starting, checking, or degraded.
+    Connecting,
+    /// Route is configured but currently in error/conflict/repair state.
+    Error,
+    /// Route has not been enabled in Remote Access settings.
+    #[default]
+    Disabled,
+}
+
+/// One selectable remote method row in the Bot Link invite tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotLinkRemoteMethodOption {
+    pub method: BotLinkRemoteMethod,
+    pub status: BotLinkMethodStatus,
+    pub origin: Option<String>,
+}
+
 /// Snapshot for the compact 1-step `Bot 互联` (`Link Bot`) dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BotColleagueLinkDialogState {
     pub open: bool,
     pub invite_code: Option<String>,
-    pub invite_qr_rows: Vec<Vec<bool>>,
+    pub invite_launch_fragment: Option<String>,
+    pub invite_offer_methods: Vec<BotLinkRemoteMethod>,
     pub invite_expires_at_ms: Option<i64>,
     pub invite_busy: bool,
     pub invite_error: Option<String>,
+    pub remote_methods: Vec<BotLinkRemoteMethodOption>,
+    pub selected_invite_method: BotLinkRemoteMethod,
+    pub lan_window_active: bool,
     pub connect_busy: bool,
     pub connect_error: Option<String>,
     pub active_lan_peer_name: Option<String>,
@@ -1708,8 +1772,12 @@ pub enum BotSpaceCommand {
     CloseColleagueLinkDialog,
     /// Scans the office LAN via mDNS for colleagues advertising pairing.
     RefreshLanNearbyColleagues,
-    /// Generates a fresh 10-minute `PeerBotOnly` colleague pairing code + QR.
+    /// Generates a fresh 10-minute `PeerBotOnly` colleague pairing link.
     GenerateColleagueInvite,
+    /// Selects which configured remote method to use for the Bot Link invite.
+    SelectColleagueInviteMethod {
+        method: BotLinkRemoteMethod,
+    },
     /// Pairs with a peer using their pairing code/link and assigns the
     /// selected default `BotPeerLinkPreset`.
     ConnectColleagueByCode {

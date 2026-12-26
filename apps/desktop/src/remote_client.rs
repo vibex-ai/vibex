@@ -465,13 +465,35 @@ pub async fn claim_desktop_pairing_offer(
     )?;
     let (server_url, response) = match route {
         PairingClaimRoute::Direct { claim_base_url, .. } => {
-            let response = claim_pairing_offer(
+            match claim_pairing_offer(
                 claim_base_url.clone(),
                 request.clone(),
                 allow_insecure_local_dev,
             )
-            .await?;
-            (claim_base_url, response)
+            .await
+            {
+                Ok(response) => (claim_base_url, response),
+                Err(direct_err)
+                    if direct_err.kind == vibex_backend::BackendErrorKind::Offline
+                        && relay.is_some() =>
+                {
+                    let relay_ref = relay.as_ref().ok_or_else(invalid_relay_offer)?;
+                    let response = claim_pairing_offer_via_relay(
+                        relay_ref.url.clone(),
+                        relay_ref.room_id.clone(),
+                        RelayPeerId::new(),
+                        relay_ref.pc_peer_id.clone(),
+                        relay_ref.pc_public_key.clone(),
+                        request.clone(),
+                        identity.clone(),
+                        allow_insecure_local_dev,
+                    )
+                    .await
+                    .map_err(|_| direct_err)?;
+                    (relay_ref.url.clone(), response)
+                }
+                Err(direct_err) => return Err(direct_err),
+            }
         }
         PairingClaimRoute::Relay(_) => {
             let relay = relay.as_ref().ok_or_else(invalid_relay_offer)?;

@@ -4,11 +4,14 @@
 use std::sync::Arc;
 
 use nsh_base::{button, input};
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{BotPeerLinkPreset, PeerCollaborationPhase, PeerNeedsYouActionKind};
 
 use crate::{
-    bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
+    bridge::{
+        BotLinkMethodStatus, BotLinkRemoteMethod, BotLinkRemoteMethodOption, BotSpaceBridge,
+        BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
+    },
     controls::{badge_pill, choice_pill, icon_btn, pill_button, segmented_tabs},
     icons,
     theme::{SpaceTheme, with_alpha},
@@ -256,6 +259,58 @@ pub fn phase_tone_colors(tone: PeerPhaseTone, theme: SpaceTheme) -> (Hsla, Hsla)
         PeerPhaseTone::Warning => (with_alpha(theme.warning, 0.15), theme.warning),
         PeerPhaseTone::Success => (with_alpha(theme.success, 0.14), theme.success),
         PeerPhaseTone::Danger => (with_alpha(theme.danger, 0.14), theme.danger),
+    }
+}
+
+/// Localized label for each selectable remote method in Bot Link invite.
+pub fn remote_method_label(method: BotLinkRemoteMethod, locale: BotSpaceLocale) -> &'static str {
+    match method {
+        BotLinkRemoteMethod::OfficialRelay => {
+            locale.tr("Official relay", "官方中继服务", "官方中繼服務")
+        }
+        BotLinkRemoteMethod::LocalNetwork => {
+            locale.tr("Local network pairing", "局域网配对", "區域網路配對")
+        }
+        BotLinkRemoteMethod::TailscaleServe => "Tailscale Serve",
+        BotLinkRemoteMethod::DirectHttps => {
+            locale.tr("Direct HTTPS", "自管 Direct HTTPS", "自管 Direct HTTPS")
+        }
+        BotLinkRemoteMethod::SelfHostedRelay => {
+            locale.tr("Self-hosted Relay", "自建 Relay", "自建 Relay")
+        }
+    }
+}
+
+/// Localized status label inherited from Remote Access configuration.
+pub fn remote_method_status_label(
+    status: BotLinkMethodStatus,
+    locale: BotSpaceLocale,
+) -> &'static str {
+    match status {
+        BotLinkMethodStatus::Online => locale.tr("Online", "在线", "在線"),
+        BotLinkMethodStatus::OnDemand => locale.tr("On demand", "按需开启", "按需開啟"),
+        BotLinkMethodStatus::Connecting => locale.tr("Connecting", "连接中", "連線中"),
+        BotLinkMethodStatus::Error => locale.tr("Needs attention", "异常", "異常"),
+        BotLinkMethodStatus::Disabled => locale.tr("Not enabled", "未启用", "未啟用"),
+    }
+}
+
+fn remote_method_icon(method: BotLinkRemoteMethod) -> ImageSrc {
+    match method {
+        BotLinkRemoteMethod::OfficialRelay => icons::cloud(),
+        BotLinkRemoteMethod::LocalNetwork => icons::wifi(),
+        BotLinkRemoteMethod::TailscaleServe => icons::shield(),
+        BotLinkRemoteMethod::DirectHttps => icons::globe(),
+        BotLinkRemoteMethod::SelfHostedRelay => icons::server(),
+    }
+}
+
+fn remote_method_status_color(status: BotLinkMethodStatus, theme: SpaceTheme) -> Hsla {
+    match status {
+        BotLinkMethodStatus::Online => theme.success,
+        BotLinkMethodStatus::Connecting => theme.warning,
+        BotLinkMethodStatus::Error => theme.danger,
+        BotLinkMethodStatus::OnDemand | BotLinkMethodStatus::Disabled => theme.fg_muted,
     }
 }
 
@@ -689,193 +744,428 @@ pub fn render_colleague_link_dialog(
     } else {
         let b_regen = bridge.clone();
         let invite_busy = dlg.invite_busy;
+        let selected_method = dlg.selected_invite_method;
+        let methods: Vec<BotLinkRemoteMethodOption> = if dlg.remote_methods.is_empty() {
+            BotLinkRemoteMethod::ALL
+                .into_iter()
+                .map(|method| BotLinkRemoteMethodOption {
+                    method,
+                    status: if method == BotLinkRemoteMethod::LocalNetwork {
+                        BotLinkMethodStatus::OnDemand
+                    } else {
+                        BotLinkMethodStatus::Disabled
+                    },
+                    origin: None,
+                })
+                .collect()
+        } else {
+            dlg.remote_methods.clone()
+        };
+        let selected_status = methods
+            .iter()
+            .find(|item| item.method == selected_method)
+            .map(|item| item.status)
+            .unwrap_or(BotLinkMethodStatus::Disabled);
+
         let mut invite_col = view().w_full().gap(px(12.0));
 
-        if let Some(err) = dlg.invite_error.as_deref() {
-            invite_col = invite_col.child(
-                view()
+        // Remote transport selector inheriting configured Remote Access statuses
+        let mut method_list = view().w_full().gap(px(4.0));
+        for option in &methods {
+            let method = option.method;
+            let is_selected = method == selected_method;
+            let status_color = remote_method_status_color(option.status, theme);
+            let b_select = bridge.clone();
+
+            let mut title_row = view().flex_row().items_center().gap(px(6.0)).child(
+                text(remote_method_label(method, locale))
+                    .text_size(px(12.5))
+                    .font_weight(if is_selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_selected {
+                        theme.fg
+                    } else {
+                        theme.fg_secondary
+                    }),
+            );
+            if method == BotLinkRemoteMethod::OfficialRelay {
+                title_row = title_row.child(badge_pill(
+                    locale.tr("Recommended", "推荐", "推薦"),
+                    with_alpha(theme.primary, 0.14),
+                    theme.primary,
+                ));
+            }
+
+            let status_text =
+                if method == BotLinkRemoteMethod::LocalNetwork && dlg.lan_window_active {
+                    locale.tr("Ready on LAN", "已开启 · 等待发现", "已開啟 · 等待發現")
+                } else {
+                    remote_method_status_label(option.status, locale)
+                };
+            let dot_color = if method == BotLinkRemoteMethod::LocalNetwork && dlg.lan_window_active
+            {
+                theme.success
+            } else {
+                status_color
+            };
+
+            let mut status_row = view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(view().size(px(6.0)).rounded(px(99.0)).bg(dot_color))
+                .child(text(status_text).text_size(px(11.0)).text_color(dot_color));
+            if let Some(origin) = option.origin.as_deref().filter(|o| !o.is_empty())
+                && option.status == BotLinkMethodStatus::Online
+            {
+                status_row = status_row.child(
+                    text(format!("· {origin}"))
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                );
+            }
+
+            let row_bg = if is_selected {
+                theme.surface_card
+            } else {
+                Hsla::transparent_black()
+            };
+            let row_border = if is_selected {
+                with_alpha(theme.primary, 0.36)
+            } else {
+                Hsla::transparent_black()
+            };
+
+            method_list = method_list.child(
+                button()
                     .w_full()
-                    .p(px(10.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
                     .rounded(px(10.0))
-                    .bg(with_alpha(theme.danger, 0.11))
+                    .bg(row_bg)
                     .border_1()
-                    .border_color(with_alpha(theme.danger, 0.28))
+                    .border_color(row_border)
+                    .hover(move |s| {
+                        s.bg(if is_selected {
+                            theme.surface_card
+                        } else {
+                            theme.surface_hover
+                        })
+                    })
+                    .on_press(move || {
+                        b_select.send(BotSpaceCommand::SelectColleagueInviteMethod { method });
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
                     .child(
-                        text(err.to_string())
-                            .text_size(px(11.5))
-                            .text_color(theme.danger),
+                        svg(remote_method_icon(method))
+                            .size(px(15.0))
+                            .flex_shrink_0()
+                            .text_color(if is_selected {
+                                theme.primary
+                            } else {
+                                theme.fg_muted
+                            }),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(title_row)
+                            .child(status_row),
                     ),
             );
         }
 
-        if let Some(code) = dlg.invite_code.as_ref() {
-            let b_copy = bridge.clone();
-            let code_copy = code.clone();
-
-            let mut preview_row = view()
+        invite_col = invite_col.child(
+            view()
                 .w_full()
-                .p(px(12.0))
+                .p(px(6.0))
                 .rounded(px(12.0))
                 .bg(theme.surface_subtle)
                 .border_1()
                 .border_color(theme.border_subtle)
-                .flex_row()
-                .items_center()
-                .gap(px(14.0));
-
-            if !dlg.invite_qr_rows.is_empty() {
-                let modules = dlg.invite_qr_rows.len().max(1);
-                let cell_px = (112.0 / modules as f32).clamp(2.0, 5.0);
-                let mut qr_grid = view()
-                    .p(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(theme.surface_card)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .flex_shrink_0();
-                for row in &dlg.invite_qr_rows {
-                    let mut row_el = view().flex_row();
-                    for &dark in row {
-                        row_el = row_el.child(view().size(px(cell_px)).bg(if dark {
-                            theme.fg
-                        } else {
-                            theme.surface_card
-                        }));
-                    }
-                    qr_grid = qr_grid.child(row_el);
-                }
-                preview_row = preview_row.child(qr_grid);
-            }
-
-            let short_code = if code.chars().count() > 56 {
-                let prefix: String = code.chars().take(52).collect();
-                format!("{prefix}...")
-            } else {
-                code.clone()
-            };
-
-            preview_row = preview_row.child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap(px(8.0))
-                    .child(
+                .gap(px(6.0))
+                .child(
+                    view().px(px(6.0)).pt(px(2.0)).child(
                         text(locale.tr(
-                            "One-time Bot Link invite (valid 10 min)",
-                            "一次性 Bot 互联邀请码（10 分钟内有效）",
-                            "一次性 Bot 互聯邀請碼（10 分鐘內有效）",
+                            "Connection method (inherited from Remote Access)",
+                            "配对方式（继承已配置的远程访问状态）",
+                            "配對方式（繼承已設定的遠端存取狀態）",
                         ))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
-                            .bg(theme.surface_card)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .child(
-                                text(short_code)
-                                    .text_size(px(11.0))
-                                    .text_color(theme.fg_secondary)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                button()
-                                    .on_press(move || {
-                                        b_copy.send(BotSpaceCommand::CopyText(code_copy.clone()));
-                                    })
-                                    .h(px(30.0))
-                                    .px(px(12.0))
-                                    .rounded(px(8.0))
-                                    .bg(theme.primary)
-                                    .hover(move |s| s.bg(theme.primary_hover))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(
-                                        svg(icons::copy())
-                                            .size(px(12.0))
-                                            .text_color(theme.primary_fg),
-                                    )
-                                    .child(
-                                        text(locale.tr("Copy code", "复制配对码", "複製配對碼"))
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.primary_fg),
-                                    ),
-                            )
-                            .child(pill_button(
-                                locale.tr("Regenerate", "重新生成", "重新產生"),
-                                Some(icons::refresh_cw()),
-                                theme.surface_card,
-                                theme.surface_hover,
-                                theme.fg_secondary,
-                                None,
-                                move || {
-                                    if !invite_busy {
-                                        b_regen.send(BotSpaceCommand::GenerateColleagueInvite);
-                                    }
-                                },
-                            )),
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_muted),
                     ),
-            );
-            invite_col = invite_col.child(preview_row);
-        } else {
+                )
+                .child(method_list),
+        );
+
+        if selected_method == BotLinkRemoteMethod::LocalNetwork {
             invite_col = invite_col.child(
                 view()
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(12.0))
                     .rounded(px(12.0))
                     .bg(theme.surface_subtle)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .gap(px(6.0))
                     .child(
-                        text(if invite_busy {
-                            locale.tr(
-                                "Generating one-time Bot Link invite code.",
-                                "正在生成一次性 Bot 互联邀请码。",
-                                "正在產生一次性 Bot 互聯邀請碼。",
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                text(locale.tr(
+                                    "Local network discovery",
+                                    "局域网直接发现配对",
+                                    "區域網路直接探索配對",
+                                ))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
                             )
-                        } else {
-                            locale.tr(
-                                "Generate a 10-minute invite code to pair with another Bot.",
-                                "生成一个 10 分钟有效的互联邀请码分享给对方。",
-                                "產生一個 10 分鐘有效的互聯邀請碼分享給對方。",
-                            )
-                        })
-                        .flex_1()
-                        .min_w(px(0.0))
+                            .child(badge_pill(
+                                if dlg.lan_window_active {
+                                    locale.tr("Advertising", "广播中", "廣播中")
+                                } else {
+                                    locale.tr("On demand", "按需开启", "按需開啟")
+                                },
+                                if dlg.lan_window_active {
+                                    with_alpha(theme.success, 0.14)
+                                } else {
+                                    theme.surface_card
+                                },
+                                if dlg.lan_window_active {
+                                    theme.success
+                                } else {
+                                    theme.fg_muted
+                                },
+                            )),
+                    )
+                    .child(
+                        text(locale.tr(
+                            "No pairing link needed on the same LAN. Ask the other person to open Bot Link and click Link now next to this device, then approve the 6-digit code here.",
+                            "同一局域网下无需复制配对链接。让对方打开「Bot 互联」窗口，在「发现局域网设备」中点击本设备旁的「发起互联」，随后在此窗口核对 6 位码并同意即可。",
+                            "同一區域網路下無需複製配對連結。讓對方開啟「Bot 互聯」視窗，在「發現區域網裝置」中點擊本裝置旁的「發起互聯」，隨後在此視窗核對 6 位碼並同意即可。",
+                        ))
                         .text_size(px(11.5))
                         .text_color(theme.fg_muted),
-                    )
-                    .child(pill_button(
-                        locale.tr("Generate code", "生成邀请码", "產生邀請碼"),
-                        Some(icons::link_chain()),
-                        theme.primary,
-                        theme.primary_hover,
-                        theme.primary_fg,
-                        None,
-                        move || {
-                            if !invite_busy {
-                                b_regen.send(BotSpaceCommand::GenerateColleagueInvite);
-                            }
-                        },
-                    )),
+                    ),
             );
+        } else if selected_status != BotLinkMethodStatus::Online {
+            let method_name = remote_method_label(selected_method, locale).to_string();
+            let notice = match selected_status {
+                BotLinkMethodStatus::Connecting => locale.tr_fmt(
+                    "{name} is still connecting. Wait until it is online or select another online method above.",
+                    "「{name}」正在连接中，待状态变为在线后即可生成配对链接，或先选择上方其他已在线方式。",
+                    "「{name}」正在連線中，待狀態變為在線後即可產生配對連結，或先選擇上方其他已在線方式。",
+                    &[("name", method_name)],
+                ),
+                BotLinkMethodStatus::Error => locale.tr_fmt(
+                    "{name} needs attention in Remote Access settings. Check it there or pick another online method above.",
+                    "「{name}」当前状态异常，请先在「远程访问」设置中排查，或选择上方其他已在线方式。",
+                    "「{name}」目前狀態異常，請先在「遠端存取」設定中排查，或選擇上方其他已在線方式。",
+                    &[("name", method_name)],
+                ),
+                _ => locale.tr_fmt(
+                    "{name} is not enabled yet. Turn it on in Remote Access settings first, or choose an online method above.",
+                    "「{name}」尚未启用，请先在「远程访问」设置中开启，或选择上方已在线的方式。",
+                    "「{name}」尚未啟用，請先在「遠端存取」設定中開啟，或選擇上方已在線的方式。",
+                    &[("name", method_name)],
+                ),
+            };
+            invite_col = invite_col.child(
+                view()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_subtle)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(text(notice).text_size(px(11.5)).text_color(theme.fg_muted)),
+            );
+        } else {
+            if let Some(err) = dlg.invite_error.as_deref() {
+                invite_col = invite_col.child(
+                    view()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(with_alpha(theme.danger, 0.11))
+                        .border_1()
+                        .border_color(with_alpha(theme.danger, 0.28))
+                        .child(
+                            text(err.to_string())
+                                .text_size(px(11.5))
+                                .text_color(theme.danger),
+                        ),
+                );
+            }
+
+            if let Some(code) = dlg.invite_code.as_ref() {
+                let b_copy = bridge.clone();
+                let code_copy = code.clone();
+                let short_code = if code.chars().count() > 68 {
+                    let prefix: String = code.chars().take(64).collect();
+                    format!("{prefix}...")
+                } else {
+                    code.clone()
+                };
+
+                invite_col = invite_col.child(
+                    view()
+                        .w_full()
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(theme.surface_subtle)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    text(locale.tr(
+                                        "One-time pairing link (valid 10 min)",
+                                        "一次性配对链接（10 分钟内有效）",
+                                        "一次性配對連結（10 分鐘內有效）",
+                                    ))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg),
+                                )
+                                .child(badge_pill(
+                                    remote_method_label(selected_method, locale),
+                                    with_alpha(theme.primary, 0.14),
+                                    theme.primary,
+                                )),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(theme.surface_card)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .child(
+                                    text(short_code)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.fg_secondary)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    button()
+                                        .on_press(move || {
+                                            b_copy
+                                                .send(BotSpaceCommand::CopyText(code_copy.clone()));
+                                        })
+                                        .h(px(30.0))
+                                        .px(px(12.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.primary)
+                                        .hover(move |s| s.bg(theme.primary_hover))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            svg(icons::copy())
+                                                .size(px(12.0))
+                                                .text_color(theme.primary_fg),
+                                        )
+                                        .child(
+                                            text(locale.tr(
+                                                "Copy link",
+                                                "复制配对链接",
+                                                "複製配對連結",
+                                            ))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.primary_fg),
+                                        ),
+                                )
+                                .child(pill_button(
+                                    locale.tr("Regenerate", "重新生成", "重新產生"),
+                                    Some(icons::refresh_cw()),
+                                    theme.surface_card,
+                                    theme.surface_hover,
+                                    theme.fg_secondary,
+                                    None,
+                                    move || {
+                                        if !invite_busy {
+                                            b_regen.send(BotSpaceCommand::GenerateColleagueInvite);
+                                        }
+                                    },
+                                )),
+                        ),
+                );
+            } else {
+                invite_col = invite_col.child(
+                    view()
+                        .w_full()
+                        .p(px(14.0))
+                        .rounded(px(12.0))
+                        .bg(theme.surface_subtle)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            text(if invite_busy {
+                                locale.tr(
+                                    "Generating one-time Bot Link pairing link.",
+                                    "正在生成一次性 Bot 互联配对链接。",
+                                    "正在產生一次性 Bot 互聯配對連結。",
+                                )
+                            } else {
+                                locale.tr(
+                                    "Generate a 10-minute pairing link to share with another Bot.",
+                                    "生成一个 10 分钟有效的互联配对链接分享给对方。",
+                                    "產生一個 10 分鐘有效的互聯配對連結分享給對方。",
+                                )
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                        )
+                        .child(pill_button(
+                            locale.tr("Generate link", "生成链接", "產生連結"),
+                            Some(icons::link_chain()),
+                            theme.primary,
+                            theme.primary_hover,
+                            theme.primary_fg,
+                            None,
+                            move || {
+                                if !invite_busy {
+                                    b_regen.send(BotSpaceCommand::GenerateColleagueInvite);
+                                }
+                            },
+                        )),
+                );
+            }
         }
 
         invite_col = invite_col.child(
@@ -1145,5 +1435,57 @@ mod tests {
         );
         assert_eq!(wait, "等待 老王 回复");
         assert_eq!(tone, PeerPhaseTone::Warning);
+    }
+
+    #[test]
+    fn remote_method_labels_and_transport_segments_cover_all_five_entries() {
+        assert_eq!(
+            BotLinkRemoteMethod::OfficialRelay.invite_transport_segment(),
+            Some("self_hosted_relay")
+        );
+        assert_eq!(
+            BotLinkRemoteMethod::LocalNetwork.invite_transport_segment(),
+            None
+        );
+        assert_eq!(
+            BotLinkRemoteMethod::TailscaleServe.invite_transport_segment(),
+            Some("tailnet")
+        );
+        assert_eq!(
+            BotLinkRemoteMethod::DirectHttps.invite_transport_segment(),
+            Some("direct")
+        );
+        assert_eq!(
+            BotLinkRemoteMethod::SelfHostedRelay.invite_transport_segment(),
+            Some("self_hosted_relay")
+        );
+        assert_eq!(
+            remote_method_label(BotLinkRemoteMethod::OfficialRelay, BotSpaceLocale::ZhCn),
+            "官方中继服务"
+        );
+        assert_eq!(
+            remote_method_label(BotLinkRemoteMethod::LocalNetwork, BotSpaceLocale::ZhCn),
+            "局域网配对"
+        );
+        assert_eq!(
+            remote_method_label(BotLinkRemoteMethod::DirectHttps, BotSpaceLocale::ZhCn),
+            "自管 Direct HTTPS"
+        );
+        assert_eq!(
+            remote_method_label(BotLinkRemoteMethod::SelfHostedRelay, BotSpaceLocale::ZhCn),
+            "自建 Relay"
+        );
+        assert_eq!(
+            remote_method_status_label(BotLinkMethodStatus::Online, BotSpaceLocale::ZhCn),
+            "在线"
+        );
+        assert_eq!(
+            remote_method_status_label(BotLinkMethodStatus::OnDemand, BotSpaceLocale::ZhCn),
+            "按需开启"
+        );
+        assert_eq!(
+            remote_method_status_label(BotLinkMethodStatus::Disabled, BotSpaceLocale::ZhCn),
+            "未启用"
+        );
     }
 }
