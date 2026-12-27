@@ -12,8 +12,9 @@ use vibex_core::{
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, accent_cta_btn, callout_banner, empty_state, format_bytes,
-    format_compact_number, ghost_btn, icons, markdown_view, modal_dialog_custom, muted_pill,
-    secondary_btn, section_card, setting_row, status_pill, text_field, toggle_switch, tonal_tile,
+    format_compact_number, ghost_btn, icon_btn, icons, markdown_view, modal_dialog_custom,
+    muted_pill, secondary_btn, section_card, setting_row, status_pill, text_field, toggle_switch,
+    tonal_tile, tonal_tooltip,
 };
 
 use crate::{
@@ -818,37 +819,52 @@ pub fn render_device_auth_modal(
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .gap(px(10.0))
+                        .gap(px(12.0))
+                        .child(view().w(px(28.0)).flex_shrink_0())
                         .child(
-                            text(auth.user_code.clone())
-                                .text_size(px(24.0))
-                                .font_family(SharedString::from("monospace"))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.fg),
+                            view().flex_shrink_0().child(
+                                text(auth.user_code.clone())
+                                    .text_size(px(24.0))
+                                    .font_family(SharedString::from("monospace"))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.fg),
+                            ),
                         )
-                        .child(secondary_btn(
-                            if is_copied {
-                                locale.tr("Copied", "已复制", "已複製")
-                            } else {
-                                locale.tr("Copy code", "复制验证码", "複製驗證碼")
-                            },
-                            Some(if is_copied {
-                                icons::check()
-                            } else {
-                                icons::copy()
-                            }),
-                            false,
-                            true,
-                            28.0,
-                            theme,
-                            move || {
-                                local.device_code_copied.set(Some(code_to_copy.clone()));
-                                b_copy.send(ManagementCommand::CopyToClipboard {
-                                    text: code_to_copy.clone(),
-                                    notice: copy_notice.clone(),
-                                });
-                            },
-                        )),
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .tooltip(tonal_tooltip(
+                                    if is_copied {
+                                        locale.tr("Copied", "已复制", "已複製")
+                                    } else {
+                                        locale.tr("Copy code", "复制验证码", "複製驗證碼")
+                                    },
+                                    theme,
+                                ))
+                                .child(icon_btn(
+                                    if is_copied {
+                                        icons::check()
+                                    } else {
+                                        icons::copy()
+                                    },
+                                    28.0,
+                                    15.0,
+                                    if is_copied {
+                                        theme.success
+                                    } else {
+                                        theme.fg_muted
+                                    },
+                                    false,
+                                    theme,
+                                    move || {
+                                        local.device_code_copied.set(Some(code_to_copy.clone()));
+                                        b_copy.send(ManagementCommand::CopyToClipboard {
+                                            text: code_to_copy.clone(),
+                                            notice: copy_notice.clone(),
+                                        });
+                                    },
+                                )),
+                        ),
                 )
                 .child(
                     text(auth.verification_uri.clone())
