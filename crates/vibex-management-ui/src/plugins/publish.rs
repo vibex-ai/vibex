@@ -42,20 +42,10 @@ pub fn render_published_workbench(
 
     let is_local = snap.plugins.is_local_authority;
     let b_pub = bridge.clone();
-    let b_ai = bridge.clone();
     let trailing = view()
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(secondary_btn(
-            locale.tr("Create with AI", "用 AI 创建插件", "用 AI 建立外掛"),
-            Some(icons::sparkles()),
-            false,
-            true,
-            28.0,
-            theme,
-            move || b_ai.send(ManagementCommand::StartCreatePluginWithAi),
-        ))
         .child(accent_cta_btn(
             locale.tr("Publish plugin", "发布插件", "發佈外掛"),
             Some(icons::upload()),
@@ -119,7 +109,11 @@ pub fn render_published_workbench(
     } else {
         let b_connect = bridge.clone();
         section_card(
-            Some(locale.tr("Connect GitHub to publish", "连接 GitHub 即可零服务器发布", "連接 GitHub 即可零伺服器發佈")),
+            Some(locale.tr(
+                "Connect GitHub to publish",
+                "连接 GitHub 即可发布你的插件",
+                "連接 GitHub 即可發佈你的外掛",
+            )),
             None,
             None,
             vec![setting_row(
