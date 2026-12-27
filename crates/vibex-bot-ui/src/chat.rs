@@ -2405,14 +2405,24 @@ fn render_top_fade_glass(theme: SpaceTheme) -> impl IntoElement {
 
 const STICKY_BOTTOM_THRESHOLD_PX: f32 = 56.0;
 const USER_SCROLL_UP_EPSILON_PX: f32 = 2.0;
+const OLDER_HISTORY_TRIGGER_MIN_PX: f32 = 180.0;
+const OLDER_HISTORY_TRIGGER_MAX_PX: f32 = 420.0;
+const OLDER_HISTORY_TRIGGER_VIEWPORT_RATIO: f32 = 0.45;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn older_history_trigger_top_px(viewport_h: f32) -> f32 {
+    (viewport_h * OLDER_HISTORY_TRIGGER_VIEWPORT_RATIO)
+        .clamp(OLDER_HISTORY_TRIGGER_MIN_PX, OLDER_HISTORY_TRIGGER_MAX_PX)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum AutoScrollAction {
     None,
     ScrollToEnd { animated: bool },
+    ScrollTo { y: f32, animated: bool },
 }
 
-/// Deterministic stick-to-bottom & send-to-bottom state machine for chat scroll views.
+/// Deterministic stick-to-bottom, send-to-bottom, and prepend-anchor state
+/// machine for chat scroll views.
 ///
 /// - Initial mount jumps straight to the latest message (`animated: false`).
 /// - Sending a message forces a smooth scroll to the bottom (`animated: true`)
@@ -2421,13 +2431,18 @@ enum AutoScrollAction {
 ///   indicator, incoming/streaming replies) tracks the bottom seamlessly.
 /// - Any upward scroll immediately unpins so we never fight the user; scrolling
 ///   back within [`STICKY_BOTTOM_THRESHOLD_PX`] of the bottom re-pins.
+/// - When older history is prepended above the viewport while unpinned, the
+///   scroll offset is shifted by the exact content height delta so the reader's
+///   anchor bubble stays visually stationary.
 #[derive(Debug, Clone)]
 struct AutoScrollState {
     pinned_to_bottom: bool,
     initialized: bool,
     pending_send_scroll: bool,
     pending_send_animated: bool,
+    pending_prepend_anchor: bool,
     programmatic_target_y: Option<f32>,
+    programmatic_anchor_y: Option<f32>,
     /// Tracks the lowest `overflow` observed while `offset_y > overflow`.
     /// `nsh-core` defers clamping `offset_y` downward to the next animation frame
     /// whenever content shrinks or the viewport grows; remembering that floor lets
@@ -2446,7 +2461,9 @@ impl AutoScrollState {
             initialized: false,
             pending_send_scroll: false,
             pending_send_animated: false,
+            pending_prepend_anchor: false,
             programmatic_target_y: None,
+            programmatic_anchor_y: None,
             pending_clamp_floor_y: None,
             last_offset_y: 0.0,
             last_viewport_h: 0.0,
@@ -2458,6 +2475,8 @@ impl AutoScrollState {
         self.pinned_to_bottom = true;
         self.pending_send_scroll = true;
         self.pending_send_animated = true;
+        self.pending_prepend_anchor = false;
+        self.programmatic_anchor_y = None;
         self.pending_clamp_floor_y = None;
     }
 
@@ -2465,7 +2484,49 @@ impl AutoScrollState {
         self.pinned_to_bottom = true;
         self.pending_send_scroll = true;
         self.pending_send_animated = false;
+        self.pending_prepend_anchor = false;
+        self.programmatic_anchor_y = None;
         self.pending_clamp_floor_y = None;
+    }
+
+    /// Arms scroll-offset compensation for the next layout pass after older
+    /// messages have been prepended above the current reading position.
+    fn arm_prepend_anchor(&mut self) {
+        if self.initialized && !self.pinned_to_bottom && !self.pending_send_scroll {
+            self.pending_prepend_anchor = true;
+        }
+    }
+
+    /// Unpins bottom-following when the user explicitly requests older messages
+    /// so newly prepended history stays in view instead of snapping to bottom.
+    fn unpin_for_older_load(&mut self) {
+        self.pinned_to_bottom = false;
+        self.pending_send_scroll = false;
+        self.pending_send_animated = false;
+        self.programmatic_target_y = None;
+    }
+
+    /// Returns `true` when the scroll view should fetch an older page:
+    /// either because the content does not yet overflow the viewport (so upward
+    /// scrolling cannot fire) or because the reader has unpinned and scrolled
+    /// near the top edge.
+    fn should_load_older(&self) -> bool {
+        if !self.initialized
+            || self.pending_send_scroll
+            || self.pending_prepend_anchor
+            || self.programmatic_anchor_y.is_some()
+            || self.programmatic_target_y.is_some()
+            || self.last_viewport_h <= 0.5
+            || self.last_content_h <= 0.5
+        {
+            return false;
+        }
+        let overflow = (self.last_content_h - self.last_viewport_h).max(0.0);
+        if overflow <= 1.0 {
+            return true;
+        }
+        !self.pinned_to_bottom
+            && self.last_offset_y <= older_history_trigger_top_px(self.last_viewport_h)
     }
 
     fn take_pending_send_scroll(&mut self) -> Option<bool> {
@@ -2500,6 +2561,8 @@ impl AutoScrollState {
             let animated = self.pending_send_scroll && self.pending_send_animated && !near_bottom;
             self.pending_send_scroll = false;
             self.pending_send_animated = false;
+            self.pending_prepend_anchor = false;
+            self.programmatic_anchor_y = None;
             self.pending_clamp_floor_y = None;
             if overflow > 1.0 && (overflow - offset_y) > 1.0 {
                 self.programmatic_target_y = Some(overflow);
@@ -2510,8 +2573,10 @@ impl AutoScrollState {
         }
 
         let prev_offset_y = self.last_offset_y;
+        let prev_content_h = self.last_content_h;
         let prev_overflow = (self.last_content_h - self.last_viewport_h).max(0.0);
-        let content_changed = (content_h - self.last_content_h).abs() > 0.5;
+        let content_delta = content_h - prev_content_h;
+        let content_changed = content_delta.abs() > 0.5;
         let viewport_changed = (viewport_h - self.last_viewport_h).abs() > 0.5;
         let scrolled_up = offset_y < prev_offset_y - USER_SCROLL_UP_EPSILON_PX;
         self.last_offset_y = offset_y;
@@ -2532,6 +2597,8 @@ impl AutoScrollState {
             let want_animated = self.pending_send_animated;
             self.pending_send_animated = false;
             self.pinned_to_bottom = true;
+            self.pending_prepend_anchor = false;
+            self.programmatic_anchor_y = None;
             self.pending_clamp_floor_y = None;
             if overflow > 1.0 && (overflow - offset_y) > 1.0 {
                 self.programmatic_target_y = Some(overflow);
@@ -2540,6 +2607,26 @@ impl AutoScrollState {
                 };
             }
             self.programmatic_target_y = None;
+            return AutoScrollAction::None;
+        }
+
+        // Preserve the reader's visual anchor when older history rows are
+        // prepended above the current scroll offset.
+        if self.pending_prepend_anchor && !self.pinned_to_bottom && content_changed {
+            self.pending_prepend_anchor = false;
+            self.programmatic_target_y = None;
+            self.pending_clamp_floor_y = None;
+            if overflow > 1.0 {
+                let target_y = (offset_y + content_delta).clamp(0.0, overflow);
+                if (target_y - offset_y).abs() > 0.5 {
+                    self.programmatic_anchor_y = Some(target_y);
+                    return AutoScrollAction::ScrollTo {
+                        y: target_y,
+                        animated: false,
+                    };
+                }
+            }
+            self.programmatic_anchor_y = None;
             return AutoScrollAction::None;
         }
 
@@ -2558,6 +2645,7 @@ impl AutoScrollState {
             if !is_platform_clamp {
                 self.pinned_to_bottom = false;
                 self.programmatic_target_y = None;
+                self.programmatic_anchor_y = None;
                 self.pending_clamp_floor_y = None;
                 return AutoScrollAction::None;
             }
@@ -2581,8 +2669,16 @@ impl AutoScrollState {
             } else if overflow <= 4.0 {
                 self.pinned_to_bottom = true;
                 self.programmatic_target_y = None;
+                self.programmatic_anchor_y = None;
             }
             return AutoScrollAction::None;
+        }
+
+        if let Some(anchor_y) = self.programmatic_anchor_y {
+            self.programmatic_anchor_y = None;
+            if (offset_y - anchor_y).abs() <= 4.0 {
+                return AutoScrollAction::None;
+            }
         }
 
         if let Some(target_y) = self.programmatic_target_y {
@@ -2602,35 +2698,76 @@ impl AutoScrollState {
 struct ChatAutoScroll {
     state: Rc<RefCell<AutoScrollState>>,
     send_rev: Signal<u64>,
+    wants_older: Signal<bool>,
 }
 
 impl ChatAutoScroll {
     fn scroll_to_end_on_send(&self) {
-        self.state.borrow_mut().request_scroll_to_end();
+        let next_wants_older = {
+            let mut st = self.state.borrow_mut();
+            st.request_scroll_to_end();
+            st.should_load_older()
+        };
+        if self.wants_older.get_untracked() != next_wants_older {
+            self.wants_older.set(next_wants_older);
+        }
         self.send_rev.update(|rev| *rev = rev.wrapping_add(1));
     }
 
     fn scroll_to_end_immediate(&self) {
-        self.state.borrow_mut().request_scroll_to_end_immediate();
+        let next_wants_older = {
+            let mut st = self.state.borrow_mut();
+            st.request_scroll_to_end_immediate();
+            st.should_load_older()
+        };
+        if self.wants_older.get_untracked() != next_wants_older {
+            self.wants_older.set(next_wants_older);
+        }
         self.send_rev.update(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    fn arm_prepend_anchor(&self) {
+        self.state.borrow_mut().arm_prepend_anchor();
+    }
+
+    fn unpin_for_older_load(&self) {
+        self.state.borrow_mut().unpin_for_older_load();
+    }
+
+    fn should_load_older(&self) -> bool {
+        self.state.borrow().should_load_older()
     }
 }
 
 fn bind_chat_autoscroll(scroll_ref: ElementRef) -> ChatAutoScroll {
     let state = Rc::new(RefCell::new(AutoScrollState::new()));
     let send_rev = signal(0u64);
+    let wants_older = signal(false);
 
     let watch_state = state.clone();
     watch_scroll(
         move || scroll_ref.node(),
         move |event: &ScrollEvent| {
-            let action = watch_state.borrow_mut().on_geometry_or_scroll(
-                event.offset.y.0,
-                event.size.height.0,
-                event.content_size.height.0,
-            );
-            if let AutoScrollAction::ScrollToEnd { animated } = action {
-                scroll_ref.scroll_to_end(animated);
+            let (action, next_wants_older) = {
+                let mut st = watch_state.borrow_mut();
+                let action = st.on_geometry_or_scroll(
+                    event.offset.y.0,
+                    event.size.height.0,
+                    event.content_size.height.0,
+                );
+                (action, st.should_load_older())
+            };
+            if wants_older.get_untracked() != next_wants_older {
+                wants_older.set(next_wants_older);
+            }
+            match action {
+                AutoScrollAction::None => {}
+                AutoScrollAction::ScrollToEnd { animated } => {
+                    scroll_ref.scroll_to_end(animated);
+                }
+                AutoScrollAction::ScrollTo { y, animated } => {
+                    scroll_ref.scroll_to(Point::new(px(0.0), px(y)), animated);
+                }
             }
         },
     );
@@ -2653,7 +2790,84 @@ fn bind_chat_autoscroll(scroll_ref: ElementRef) -> ChatAutoScroll {
         });
     });
 
-    ChatAutoScroll { state, send_rev }
+    ChatAutoScroll {
+        state,
+        send_rev,
+        wants_older,
+    }
+}
+
+/// Subtle top-of-stream pagination control with a fixed 36px height so
+/// transitioning between idle and loading states causes zero layout jump.
+fn render_older_history_row(
+    loading: bool,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    on_load: impl Fn() + 'static,
+) -> impl IntoElement {
+    let inner = if loading {
+        view()
+            .h(px(28.0))
+            .px(px(12.0))
+            .rounded_full()
+            .bg(with_alpha(theme.surface_card, 0.72))
+            .border_1()
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                svg(icons::refresh_cw())
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(theme.fg_muted),
+            )
+            .child(
+                text(locale.tr(
+                    "Loading earlier messages…",
+                    "正在加载更早消息…",
+                    "正在載入更早訊息…",
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+            )
+            .into_element()
+    } else {
+        button()
+            .on_press(on_load)
+            .h(px(28.0))
+            .px(px(12.0))
+            .rounded_full()
+            .bg(with_alpha(theme.surface_card, 0.72))
+            .border_1()
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.surface_hover))
+            .child(
+                svg(icons::chevron_up())
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(theme.fg_muted),
+            )
+            .child(
+                text(locale.tr("Load earlier messages", "加载更早消息", "載入更早訊息"))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_secondary),
+            )
+            .into_element()
+    };
+
+    view()
+        .w_full()
+        .h(px(36.0))
+        .mb(px(8.0))
+        .items_center()
+        .justify_center()
+        .child(inner)
 }
 
 /// Optimistic outgoing user message payload rendered immediately on Send before
@@ -4257,7 +4471,10 @@ fn direct_stream_memo(
         && !has_direct_topic_needs_you
         && !show_typing
         && !show_pending_reset_divider;
-    let is_loading = is_empty_stream && snap.direct_timeline_loading;
+    let is_loading = is_empty_stream
+        && (snap.direct_timeline_loading
+            || snap.direct_timeline_loading_older
+            || snap.direct_timeline_has_older);
     let is_initial_empty = is_empty_stream && !is_loading;
     let empty_hero = is_initial_empty.then(|| DirectEmptyHeroMemo {
         avatar: bot.avatar.clone(),
@@ -4594,7 +4811,12 @@ impl DirectEntranceTracker {
             return;
         }
 
-        let animate_batch = !reduced_motion && unseen.len() <= MAX_ROOM_ENTRANCE_BATCH;
+        let prepended = items
+            .iter()
+            .position(|item| st.seen_keys.contains(&item.key))
+            .is_some_and(|first_seen_idx| first_seen_idx > 0);
+        let animate_batch =
+            !reduced_motion && !prepended && unseen.len() <= MAX_ROOM_ENTRANCE_BATCH;
         let mut consumed_recent = false;
         let mut consumed_active = false;
         let mut saw_user = false;
@@ -5796,7 +6018,12 @@ impl RoomEntranceTracker {
             return;
         }
 
-        let animate_batch = !reduced_motion && unseen.len() <= MAX_ROOM_ENTRANCE_BATCH;
+        let prepended = items
+            .iter()
+            .position(|item| st.seen_persisted_ids.contains(&item.msg.id))
+            .is_some_and(|first_seen_idx| first_seen_idx > 0);
+        let animate_batch =
+            !reduced_motion && !prepended && unseen.len() <= MAX_ROOM_ENTRANCE_BATCH;
         let mut consumed_recent_handoffs = Vec::new();
         let mut consumed_active_handoffs = Vec::new();
         let mut saw_user_message = false;
@@ -6965,6 +7192,7 @@ pub fn render_direct_chat_stage(
         let bot_id = bot_id.clone();
         computed(move || snapshot.with(|snap| snap.direct_scope_key_for(&bot_id)))
     };
+    let last_requested_older_cursor = stored(Option::<(VibexSessionId, i64)>::None);
 
     // Clear transient chat state, bubble selections, and overlays whenever the
     // active Bot's selected topic session switches.
@@ -6985,6 +7213,7 @@ pub fn render_direct_chat_stage(
                 }
             });
             if changed {
+                last_requested_older_cursor.with(|slot| *slot = None);
                 pending_outgoing.set(PendingOutgoingState::default());
                 reply_quote.set(None);
                 reply_quote_item.set(None);
@@ -7527,6 +7756,8 @@ pub fn render_direct_chat_stage(
                     .pending_context_reset_at_ms_for(&bot_id, active_session_id.as_ref())
                     .is_some();
                 !snap.direct_timeline_loading
+                    && !snap.direct_timeline_loading_older
+                    && !snap.direct_timeline_has_older
                     && visible_entries.is_empty()
                     && effective_pending.optimistic_messages.is_empty()
                     && status.needs_you.is_empty()
@@ -9099,9 +9330,11 @@ pub fn render_direct_chat_stage(
     //   its own isolated slot with a smooth crossfade on first token arrival.
     let direct_entrance_tracker = DirectEntranceTracker::default();
     let direct_appearance_memo = computed(move || snapshot.with(|snap| snap.appearance.clone()));
+    let direct_prev_first_key = stored(Option::<(Option<VibexSessionId>, String)>::None);
 
     let direct_persisted_memo_sig = {
         let tracker = direct_entrance_tracker.clone();
+        let auto_scroll = auto_scroll.clone();
         computed(move || {
             let (session_key, items, is_loading) = direct_stream_memo_sig.with(|maybe| {
                 let Some(memo) = maybe.as_ref() else {
@@ -9189,6 +9422,21 @@ pub fn render_direct_chat_stage(
                 }
                 (memo.active_session_id.clone(), out, memo.is_loading)
             });
+            let prepended = direct_prev_first_key.with(|slot| {
+                let next_first = items.first().map(|item| item.key.clone());
+                let was_prepended = matches!(
+                    (slot.as_ref(), next_first.as_ref()),
+                    (Some((prev_sid, prev_key)), Some(cur_first))
+                        if prev_sid == &session_key
+                            && cur_first != prev_key
+                            && items.iter().skip(1).any(|item| &item.key == prev_key)
+                );
+                *slot = next_first.map(|key| (session_key.clone(), key));
+                was_prepended
+            });
+            if prepended {
+                auto_scroll.arm_prepend_anchor();
+            }
             tracker.observe_persisted(
                 &session_key,
                 &items,
@@ -9964,11 +10212,110 @@ pub fn render_direct_chat_stage(
         })
     };
 
+    #[derive(Clone, PartialEq)]
+    struct DirectOlderHistoryMemo {
+        session_id: Option<VibexSessionId>,
+        oldest_sequence: Option<i64>,
+        has_older: bool,
+        loading: bool,
+        loading_older: bool,
+        host_offline: bool,
+        has_visible_entries: bool,
+        locale: BotSpaceLocale,
+        theme: SpaceTheme,
+    }
+
+    let direct_older_history_memo_sig = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let has_visible_entries = direct_persisted_memo_sig.with(|items| !items.is_empty());
+            snapshot.with(|snap| DirectOlderHistoryMemo {
+                session_id: snap.active_session_id_for(&bot_id),
+                oldest_sequence: snap.direct_timeline.first().map(|item| item.sequence),
+                has_older: snap.direct_timeline_has_older,
+                loading: snap.direct_timeline_loading,
+                loading_older: snap.direct_timeline_loading_older,
+                host_offline: snap.host_offline,
+                has_visible_entries,
+                locale: snap.locale,
+                theme,
+            })
+        })
+    };
+
+    // Automatically fetch older persisted timeline turns when the reader scrolls
+    // near the top, when the loaded turns fit inside the viewport (unscrollable),
+    // or when the newest window contained only hidden system trigger messages.
+    {
+        let bot_id = bot_id.clone();
+        let bridge = bridge.clone();
+        let auto_scroll = auto_scroll.clone();
+        effect(move || {
+            let wants_older_scroll = auto_scroll.wants_older.get();
+            let memo = direct_older_history_memo_sig.get();
+            if !memo.has_older || memo.loading || memo.loading_older || memo.host_offline {
+                return;
+            }
+            let (Some(session_id), Some(oldest_seq)) = (memo.session_id, memo.oldest_sequence)
+            else {
+                return;
+            };
+            let should_fetch = !memo.has_visible_entries
+                || (wants_older_scroll && auto_scroll.should_load_older());
+            if !should_fetch {
+                return;
+            }
+            let cursor = (session_id.clone(), oldest_seq);
+            let already_requested =
+                last_requested_older_cursor.with(|slot| slot.as_ref() == Some(&cursor));
+            if already_requested {
+                return;
+            }
+            last_requested_older_cursor.with(|slot| *slot = Some(cursor));
+            bridge.send(BotSpaceCommand::LoadOlderDirectTimeline {
+                bot_id: bot_id.clone(),
+                session_id,
+            });
+        });
+    }
+
+    let direct_older_history_view = {
+        let bot_id = bot_id.clone();
+        let bridge = bridge.clone();
+        let auto_scroll = auto_scroll.clone();
+        dynamic(move || {
+            let memo = direct_older_history_memo_sig.get();
+            if !memo.has_visible_entries || (!memo.has_older && !memo.loading_older) {
+                return view().into_element();
+            }
+            let bot_id = bot_id.clone();
+            let bridge = bridge.clone();
+            let auto_scroll = auto_scroll.clone();
+            let session_id = memo.session_id.clone();
+            let oldest_seq = memo.oldest_sequence;
+            render_older_history_row(memo.loading_older, memo.locale, memo.theme, move || {
+                let Some(sid) = session_id.clone() else {
+                    return;
+                };
+                auto_scroll.unpin_for_older_load();
+                last_requested_older_cursor
+                    .with(|slot| *slot = oldest_seq.map(|seq| (sid.clone(), seq)));
+                bridge.send(BotSpaceCommand::LoadOlderDirectTimeline {
+                    bot_id: bot_id.clone(),
+                    session_id: sid,
+                });
+            })
+            .into_element()
+        })
+    };
+
     let stream_view = view()
         .w_full()
         .min_w(px(0.0))
         .max_w(move || content_max_w_length(&direct_appearance_memo.get()))
         .px(px(24.0))
+        .child(direct_older_history_view)
         .child(persisted_entries_view)
         .child(reset_divider_view)
         .child(optimistic_entries_view)
@@ -15067,6 +15414,8 @@ pub fn render_room_chat_stage(
     //   across `Send -> Thinking -> Streaming` with zero blank frames or flicker.
     let entrance_tracker = RoomEntranceTracker::default();
     let stream_appearance_memo = computed(move || snapshot.with(|snap| snap.appearance.clone()));
+    let room_prev_first_id = stored(Option::<String>::None);
+    let last_requested_room_older_cursor = stored(Option::<(usize, Option<String>)>::None);
 
     let room_optimistic_memo_sig = {
         let room_id = room_id.clone();
@@ -15082,6 +15431,7 @@ pub fn render_room_chat_stage(
     let room_persisted_memo_sig = {
         let room_id = room_id.clone();
         let tracker = entrance_tracker.clone();
+        let auto_scroll = auto_scroll.clone();
         computed(move || {
             let theme = theme_memo.get();
             let optimistic_len = room_optimistic_memo_sig.with(Vec::len);
@@ -15091,6 +15441,20 @@ pub fn render_room_chat_stage(
                 let is_loading = snap.room_messages_loading_id.as_deref() == Some(room_id.as_str());
                 (items, is_loading)
             });
+            let prepended = room_prev_first_id.with(|slot| {
+                let next_first = items.first().map(|item| item.msg.id.clone());
+                let was_prepended = matches!(
+                    (slot.as_ref(), next_first.as_ref()),
+                    (Some(prev_id), Some(cur_first))
+                        if cur_first != prev_id
+                            && items.iter().skip(1).any(|item| &item.msg.id == prev_id)
+                );
+                *slot = next_first;
+                was_prepended
+            });
+            if prepended {
+                auto_scroll.arm_prepend_anchor();
+            }
             tracker.observe_persisted(&items, is_loading, crate::effective_reduce_motion());
             items
         })
@@ -15315,6 +15679,92 @@ pub fn render_room_chat_stage(
         col.into_element()
     });
 
+    #[derive(Clone, PartialEq)]
+    struct RoomOlderHistoryMemo {
+        message_count: usize,
+        oldest_msg_id: Option<String>,
+        has_older: bool,
+        loading: bool,
+        loading_older: bool,
+        host_offline: bool,
+        has_visible_messages: bool,
+        locale: BotSpaceLocale,
+        theme: SpaceTheme,
+    }
+
+    let room_older_history_memo_sig = {
+        let room_id = room_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let has_visible_messages = room_persisted_memo_sig.with(|items| !items.is_empty());
+            snapshot.with(|snap| {
+                let msgs = room_messages_for_room(&snap.room_messages, &room_id);
+                RoomOlderHistoryMemo {
+                    message_count: msgs.len(),
+                    oldest_msg_id: msgs.first().map(|m| m.id.clone()),
+                    has_older: snap.room_messages_has_older,
+                    loading: snap.room_messages_loading_id.as_deref() == Some(room_id.as_str()),
+                    loading_older: snap.room_messages_loading_older_id.as_deref()
+                        == Some(room_id.as_str()),
+                    host_offline: snap.host_offline,
+                    has_visible_messages,
+                    locale: snap.locale,
+                    theme,
+                }
+            })
+        })
+    };
+
+    {
+        let room_id = room_id.clone();
+        let bridge = bridge.clone();
+        let auto_scroll = auto_scroll.clone();
+        effect(move || {
+            let wants_older_scroll = auto_scroll.wants_older.get();
+            let memo = room_older_history_memo_sig.get();
+            if !memo.has_older || memo.loading || memo.loading_older || memo.host_offline {
+                return;
+            }
+            if !wants_older_scroll || !auto_scroll.should_load_older() {
+                return;
+            }
+            let cursor = (memo.message_count, memo.oldest_msg_id.clone());
+            let already_requested =
+                last_requested_room_older_cursor.with(|slot| slot.as_ref() == Some(&cursor));
+            if already_requested {
+                return;
+            }
+            last_requested_room_older_cursor.with(|slot| *slot = Some(cursor));
+            bridge.send(BotSpaceCommand::LoadOlderRoomMessages {
+                room_id: room_id.clone(),
+            });
+        });
+    }
+
+    let room_older_history_view = {
+        let room_id = room_id.clone();
+        let bridge = bridge.clone();
+        let auto_scroll = auto_scroll.clone();
+        dynamic(move || {
+            let memo = room_older_history_memo_sig.get();
+            if !memo.has_visible_messages || (!memo.has_older && !memo.loading_older) {
+                return view().into_element();
+            }
+            let room_id = room_id.clone();
+            let bridge = bridge.clone();
+            let auto_scroll = auto_scroll.clone();
+            let cursor = (memo.message_count, memo.oldest_msg_id.clone());
+            render_older_history_row(memo.loading_older, memo.locale, memo.theme, move || {
+                auto_scroll.unpin_for_older_load();
+                last_requested_room_older_cursor.with(|slot| *slot = Some(cursor.clone()));
+                bridge.send(BotSpaceCommand::LoadOlderRoomMessages {
+                    room_id: room_id.clone(),
+                });
+            })
+            .into_element()
+        })
+    };
+
     let stream_view = view()
         .w_full()
         .min_w(px(0.0))
@@ -15322,6 +15772,7 @@ pub fn render_room_chat_stage(
         .px(px(24.0))
         .pt(px(108.0))
         .pb(px(18.0))
+        .child(room_older_history_view)
         .child(persisted_messages_view)
         .child(optimistic_messages_view)
         .child(live_rows_view)
@@ -20254,6 +20705,99 @@ mod tests {
         assert_eq!(
             st.on_geometry_or_scroll(1040.0, 400.0, 1540.0),
             AutoScrollAction::ScrollToEnd { animated: false }
+        );
+    }
+
+    #[test]
+    fn auto_scroll_state_triggers_older_history_and_preserves_prepend_anchor() {
+        use super::{AutoScrollAction, AutoScrollState};
+
+        // 1. Overflowing initial mount at bottom must NOT trigger older history.
+        let mut st = AutoScrollState::new();
+        assert_eq!(
+            st.on_geometry_or_scroll(0.0, 600.0, 2000.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert!(!st.should_load_older());
+        assert_eq!(
+            st.on_geometry_or_scroll(1400.0, 600.0, 2000.0),
+            AutoScrollAction::None
+        );
+        assert!(!st.should_load_older());
+
+        // 2. Scrolling upward near the top edge unpins and triggers older load.
+        assert_eq!(
+            st.on_geometry_or_scroll(900.0, 600.0, 2000.0),
+            AutoScrollAction::None
+        );
+        assert!(!st.should_load_older());
+        assert_eq!(
+            st.on_geometry_or_scroll(120.0, 600.0, 2000.0),
+            AutoScrollAction::None
+        );
+        assert!(st.should_load_older());
+
+        // 3. Arming prepend anchor suppresses duplicate fetches until anchor settles,
+        //    then shifts offset by exact prepended height delta without animation.
+        st.arm_prepend_anchor();
+        assert!(!st.should_load_older());
+        assert_eq!(
+            st.on_geometry_or_scroll(120.0, 600.0, 3200.0),
+            AutoScrollAction::ScrollTo {
+                y: 1320.0,
+                animated: false,
+            }
+        );
+        assert!(
+            !st.should_load_older(),
+            "must not cascade-load while prepend ScrollTo is in flight"
+        );
+        assert_eq!(
+            st.on_geometry_or_scroll(1320.0, 600.0, 3200.0),
+            AutoScrollAction::None
+        );
+        assert!(!st.should_load_older());
+        // Reader stays unpinned after prepend anchor settles; streaming at bottom does not yank.
+        assert_eq!(
+            st.on_geometry_or_scroll(1320.0, 600.0, 3360.0),
+            AutoScrollAction::None
+        );
+
+        // 4. Short unscrollable viewport auto-triggers older history while staying pinned
+        //    so initial open still lands at the bottom once history overflows.
+        let mut short_st = AutoScrollState::new();
+        assert_eq!(
+            short_st.on_geometry_or_scroll(0.0, 600.0, 220.0),
+            AutoScrollAction::None
+        );
+        assert!(short_st.should_load_older());
+        // Arming prepend anchor while pinned at bottom is a no-op so growth follows bottom.
+        short_st.arm_prepend_anchor();
+        assert_eq!(
+            short_st.on_geometry_or_scroll(0.0, 600.0, 1400.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert!(!short_st.should_load_older());
+
+        // 5. Manual click unpins even on a slightly overflowing pinned view so
+        //    prepended messages stay in view instead of snapping to bottom.
+        let mut manual_st = AutoScrollState::new();
+        assert_eq!(
+            manual_st.on_geometry_or_scroll(0.0, 600.0, 630.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert_eq!(
+            manual_st.on_geometry_or_scroll(30.0, 600.0, 630.0),
+            AutoScrollAction::None
+        );
+        manual_st.unpin_for_older_load();
+        manual_st.arm_prepend_anchor();
+        assert_eq!(
+            manual_st.on_geometry_or_scroll(30.0, 600.0, 1430.0),
+            AutoScrollAction::ScrollTo {
+                y: 830.0,
+                animated: false,
+            }
         );
     }
 
@@ -31823,6 +32367,22 @@ mod tests {
         tracker.observe_persisted(&sid_1, &with_handoff, false, false);
         assert!(tracker.take_entrance("agent:m3"));
 
+        // Older historical messages prepended before seen rows must NOT animate.
+        let mut with_prepended = vec![make_item(
+            "agent:m0",
+            super::DirectStreamEntry::AgentMessage {
+                item_id: "m0".into(),
+                text: "Older history".into(),
+                ts_ms: 500,
+            },
+        )];
+        with_prepended.extend(with_handoff.clone());
+        tracker.observe_persisted(&sid_1, &with_prepended, false, false);
+        assert!(
+            !tracker.take_entrance("agent:m0"),
+            "prepended older history must not play entrance animation"
+        );
+
         // Switching to a different topic session re-seeds without cascading existing rows.
         let topic2_initial = vec![make_item(
             "agent:t2_m1",
@@ -32307,5 +32867,329 @@ mod tests {
                 .any(|t| t.contains("Stream part 1 and part 2!")),
             "finalized Direct Bot message should stay visible after streaming handoff"
         );
+    }
+
+    #[test]
+    fn direct_chat_older_history_auto_loads_past_hidden_triggers_and_manual_button_emits_command() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentMessagePayload, AgentSessionSafety, BOT_FIRST_LOOK_GREETING_POLICY_ID,
+            BotAutonomyPreset, BotAvatar, BotAvatarColor, BotExecutionPolicy, BotExpressionState,
+            BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord, BotReplyStyle,
+            BotStatusSnapshot, MessageProvenance, SessionToolSettings, TimelineItemId,
+            TimelinePayload, UserMessagePayload, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let pump = |core: &mut Core<SimpleTextEngine>,
+                    parents: &mut HashMap<NodeId, NodeId>,
+                    texts: &mut HashMap<NodeId, String>,
+                    pressable: &mut HashSet<NodeId>| {
+            for _ in 0..8 {
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Insert { parent, child, .. } => {
+                            parents.insert(child, parent);
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            texts.remove(&id);
+                            parents.remove(&id);
+                            pressable.remove(&id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+        fn find_btn(
+            label: &str,
+            parents: &HashMap<NodeId, NodeId>,
+            texts: &HashMap<NodeId, String>,
+            pressable: &HashSet<NodeId>,
+        ) -> NodeId {
+            let text_id = texts
+                .iter()
+                .find(|(_, t)| t.as_str() == label)
+                .map(|(&id, _)| id)
+                .unwrap_or_else(|| panic!("missing button label {label}"));
+            let mut cur = Some(text_id);
+            while let Some(id) = cur {
+                if pressable.contains(&id) {
+                    return id;
+                }
+                cur = parents.get(&id).copied();
+            }
+            panic!("no pressable ancestor for {label}")
+        }
+
+        let bot_id = BotId::new();
+        let sid = VibexSessionId::new();
+
+        let status = BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "alpha".into(),
+                name: "Alpha".into(),
+                description: "Helper".into(),
+                template_id: None,
+                avatar: BotAvatar {
+                    tile_color: BotAvatarColor::Indigo,
+                    ..BotAvatar::default()
+                },
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 100,
+                updated_at_ms: 200,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        };
+
+        let mk = |session_id: &VibexSessionId, seq: i64, ts_ms: i64, payload: TimelinePayload| {
+            let mut item = make_item(seq, ts_ms, payload);
+            item.id = TimelineItemId::parse(format!("timeline_older_test_{seq}")).unwrap();
+            item.session_id = session_id.clone();
+            item
+        };
+
+        // Initial window contains ONLY hidden system trigger messages behind `has_older = true`.
+        let mut initial_snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            direct_timeline: vec![mk(
+                &sid,
+                20,
+                2_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Internal heartbeat wake".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: Default::default(),
+                    provenance: MessageProvenance::SystemContinuation {
+                        policy_id: BOT_FIRST_LOOK_GREETING_POLICY_ID.into(),
+                        trigger_event_id: String::new(),
+                    },
+                }),
+            )],
+            direct_timeline_has_older: true,
+            ..Default::default()
+        };
+        initial_snap.statuses.push(status);
+        initial_snap
+            .selected_session_by_bot
+            .insert(bot_id.clone(), sid.clone());
+
+        // `direct_stream_memo` must treat hidden-only + `has_older` as loading (no empty hero flash).
+        let probe_memo = super::direct_stream_memo(
+            &initial_snap,
+            &bot_id,
+            &super::PendingOutgoingState::default(),
+            SpaceTheme::from_snapshot(&initial_snap),
+        )
+        .expect("direct stream memo");
+        assert!(probe_memo.is_loading);
+        assert!(probe_memo.empty_hero.is_none());
+
+        let (bridge, mut rx) = BotSpaceBridge::new(initial_snap.clone());
+        type OlderSetup = (BotId, VibexSessionId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static OLDER_SETUP: RefCell<Option<OlderSetup>> = const { RefCell::new(None) };
+        }
+        OLDER_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((bot_id.clone(), sid.clone(), initial_snap, bridge));
+        });
+
+        #[component]
+        fn DirectOlderStage() -> impl IntoElement {
+            let (bot_id, sid, snap, bridge) = OLDER_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("older setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            let sid_page = sid.clone();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    button()
+                        .on_press(move || {
+                            let s_id = sid_page.clone();
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.direct_timeline_loading_older = false;
+                                s.direct_timeline_has_older = true;
+                                let mut older = make_item(
+                                    10,
+                                    1_000,
+                                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                                        text: "OLDER_VISIBLE_TURN".into(),
+                                        is_final: true,
+                                    }),
+                                );
+                                older.id = TimelineItemId::parse("timeline_older_test_10").unwrap();
+                                older.session_id = s_id;
+                                s.direct_timeline.insert(0, older);
+                            });
+                        })
+                        .child(text("__older_page_arrived__")),
+                )
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(720.0),
+            },
+        );
+        let root = Root::new::<DirectOlderStage>(|| ());
+        core.mount_root(&root);
+        let mut parents = HashMap::new();
+        let mut texts = HashMap::new();
+        let mut pressable = HashSet::new();
+        pump(&mut core, &mut parents, &mut texts, &mut pressable);
+
+        // 1. Auto-load must fire once immediately because the visible window is empty behind `has_older`.
+        let first_cmd = rx
+            .try_recv()
+            .expect("expected automatic LoadOlderDirectTimeline past hidden triggers");
+        assert!(matches!(
+            first_cmd,
+            BotSpaceCommand::LoadOlderDirectTimeline {
+                bot_id: ref bid,
+                session_id: ref s,
+            } if bid == &bot_id && s == &sid
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "must not emit duplicate LoadOlderDirectTimeline for the same cursor"
+        );
+
+        // 2. Older visible page arrives with `has_older` still true -> renders top "Load earlier messages" pill.
+        let arrive_btn = find_btn("__older_page_arrived__", &parents, &texts, &pressable);
+        core.component_event(arrive_btn, EventKind::Press, &EventPayload::None);
+        pump(&mut core, &mut parents, &mut texts, &mut pressable);
+        assert!(
+            texts.values().any(|t| t.contains("OLDER_VISIBLE_TURN")),
+            "prepended older message must render"
+        );
+
+        // 3. Clicking the top "Load earlier messages" pill dispatches LoadOlderDirectTimeline.
+        let load_btn = find_btn("Load earlier messages", &parents, &texts, &pressable);
+        core.component_event(load_btn, EventKind::Press, &EventPayload::None);
+        pump(&mut core, &mut parents, &mut texts, &mut pressable);
+        let manual_cmd = rx
+            .try_recv()
+            .expect("expected LoadOlderDirectTimeline from manual button press");
+        assert!(matches!(
+            manual_cmd,
+            BotSpaceCommand::LoadOlderDirectTimeline {
+                bot_id: ref bid,
+                session_id: ref s,
+            } if bid == &bot_id && s == &sid
+        ));
     }
 }

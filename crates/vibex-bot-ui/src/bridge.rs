@@ -693,6 +693,12 @@ pub struct BotSpaceSnapshot {
     /// True while switching to an uncached Direct Bot session whose initial
     /// timeline history is still loading so the empty hero does not flash.
     pub direct_timeline_loading: bool,
+    /// True when the active Direct Bot session has older persisted timeline
+    /// history before `direct_timeline.first()` that can be loaded on scroll-up.
+    pub direct_timeline_has_older: bool,
+    /// True while an older-history page fetch is currently in flight for the
+    /// active Direct Bot session.
+    pub direct_timeline_loading_older: bool,
     pub direct_home_sessions: Vec<BotHomeSessionSummary>,
     pub direct_undo_previous_home_session_id: Option<VibexSessionId>,
     pub direct_offers: Vec<BotOfferCard>,
@@ -713,6 +719,11 @@ pub struct BotSpaceSnapshot {
     pub room_messages: Vec<BotRoomMessage>,
     /// Room ID whose initial (uncached) message history is currently loading.
     pub room_messages_loading_id: Option<String>,
+    /// True when the active Group Room may have older messages beyond the
+    /// currently loaded `room_messages` window.
+    pub room_messages_has_older: bool,
+    /// Room ID whose older-history expansion fetch is currently in flight.
+    pub room_messages_loading_older_id: Option<String>,
     pub room_streaming_replies: Vec<BotRoomStreamingReply>,
 
     pub projects: Vec<BotProjectChoice>,
@@ -1430,12 +1441,23 @@ pub enum BotSpaceCommand {
     },
     RefreshHomeSessions(BotId),
     DismissFreshChatUndo(BotId),
+    /// Loads the previous persisted timeline page for the active Direct Bot
+    /// session when scrolling near the top or filling an unscrollable viewport.
+    LoadOlderDirectTimeline {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
     SendRoomMessage {
         room_id: String,
         text: String,
         attachments: Vec<MessageAttachment>,
     },
     StopRoom(String),
+    /// Expands the loaded message window for a Multi-Bot Group Room so earlier
+    /// persisted messages can be scrolled into view.
+    LoadOlderRoomMessages {
+        room_id: String,
+    },
 
     PickComposerAttachments {
         scope_key: String,

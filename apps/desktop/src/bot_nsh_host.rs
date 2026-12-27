@@ -42,7 +42,9 @@ use vibex_core::{
 };
 
 use super::bot_wiring::{BotSpaceTarget, format_bot_backend_error};
-use super::{VibexWorkbench, attachment_preview_image_format, unix_timestamp_ms};
+use super::{
+    AGENT_TIMELINE_TURN_WINDOW, VibexWorkbench, attachment_preview_image_format, unix_timestamp_ms,
+};
 
 fn current_bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
@@ -958,28 +960,41 @@ impl VibexWorkbench {
         let active_session_id =
             active_bot.and_then(|bot| self.bot_shell.active_session_id_for_bot(&bot.id));
 
-        let (direct_timeline, direct_timeline_loading) =
-            if let Some(active_sid) = active_session_id.as_ref() {
-                let has_cached_view = self.session_views.contains_key(active_sid.as_str());
-                let items = if self.view_session_id.as_ref() == Some(active_sid) {
-                    self.timeline.items.clone()
+        let (
+            direct_timeline,
+            direct_timeline_loading,
+            direct_timeline_has_older,
+            direct_timeline_loading_older,
+        ) = if let Some(active_sid) = active_session_id.as_ref() {
+            let has_cached_view = self.session_views.contains_key(active_sid.as_str());
+            let (items, has_older, older_in_flight) =
+                if self.view_session_id.as_ref() == Some(active_sid) {
+                    (
+                        self.timeline.items.clone(),
+                        self.timeline_has_older,
+                        self.timeline_older_in_flight > 0,
+                    )
                 } else if let Some(view) = self.session_views.get(active_sid.as_str()) {
-                    view.timeline.items.clone()
+                    (
+                        view.timeline.items.clone(),
+                        view.timeline_has_older,
+                        view.timeline_older_in_flight > 0,
+                    )
                 } else {
-                    Vec::new()
+                    (Vec::new(), false, false)
                 };
-                let loading = is_direct_timeline_loading(
-                    Some(active_sid),
-                    self.view_session_id.as_ref(),
-                    self.selected_session_id.as_ref(),
-                    has_cached_view,
-                    self.agent_loading,
-                    items.is_empty(),
-                );
-                (items, loading)
-            } else {
-                (Vec::new(), false)
-            };
+            let loading = is_direct_timeline_loading(
+                Some(active_sid),
+                self.view_session_id.as_ref(),
+                self.selected_session_id.as_ref(),
+                has_cached_view,
+                self.agent_loading,
+                items.is_empty(),
+            );
+            (items, loading, has_older, older_in_flight)
+        } else {
+            (Vec::new(), false, false, false)
+        };
 
         let mut ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState> = BTreeMap::new();
         for item in &direct_timeline {
@@ -1421,6 +1436,8 @@ impl VibexWorkbench {
             target,
             direct_timeline,
             direct_timeline_loading,
+            direct_timeline_has_older,
+            direct_timeline_loading_older,
             direct_home_sessions,
             direct_undo_previous_home_session_id,
             direct_offers,
@@ -1438,6 +1455,13 @@ impl VibexWorkbench {
             file_preview: self.bot_shell.nsh_file_preview.clone(),
             room_messages: self.bot_shell.selected_room_messages.clone(),
             room_messages_loading_id: self.bot_shell.loading_room_messages_id.clone(),
+            room_messages_has_older: match self.bot_shell.space_target.as_ref() {
+                Some(BotSpaceTarget::Room(room_id)) => {
+                    self.bot_shell.room_messages_has_older_for(room_id)
+                }
+                _ => false,
+            },
+            room_messages_loading_older_id: self.bot_shell.loading_older_room_messages_id.clone(),
             room_streaming_replies,
             projects,
             workspaces,
@@ -2041,6 +2065,9 @@ impl VibexWorkbench {
                     cx.notify();
                 }
             }
+            BotSpaceCommand::LoadOlderDirectTimeline { bot_id, session_id } => {
+                self.load_older_bot_direct_timeline(bot_id, session_id, cx);
+            }
             BotSpaceCommand::SendRoomMessage {
                 room_id,
                 text,
@@ -2050,6 +2077,9 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::StopRoom(room_id) => {
                 self.stop_room_bot_nsh_generation(room_id, true, cx);
+            }
+            BotSpaceCommand::LoadOlderRoomMessages { room_id } => {
+                self.load_older_bot_room_messages(room_id, cx);
             }
             BotSpaceCommand::PickComposerAttachments { scope_key } => {
                 self.pick_bot_composer_attachments(scope_key, cx);
@@ -2851,6 +2881,43 @@ impl VibexWorkbench {
             }
             host.bridge.update_latest_composer_draft(scope_key, "");
         }
+    }
+
+    fn load_older_bot_direct_timeline(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bot_shell.space_target.as_ref() != Some(&BotSpaceTarget::Bot(bot_id.clone()))
+            || self.bot_shell.active_session_id_for_bot(&bot_id).as_ref() != Some(&session_id)
+            || self.selected_session_id.as_ref() != Some(&session_id)
+            || self.view_session_id.as_ref() != Some(&session_id)
+            || self.timeline.session_id.as_ref() != Some(&session_id)
+        {
+            return;
+        }
+        if self.agent_loading
+            || self.timeline_load_updates.upgrade().is_some()
+            || !self.timeline_has_older
+            || self.timeline_older_in_flight > 0
+        {
+            return;
+        }
+        let Some(before_sequence) = self.timeline.items.first().map(|item| item.sequence) else {
+            return;
+        };
+        if !self.load_older_agent_timeline(
+            session_id,
+            before_sequence,
+            self.session_generation,
+            AGENT_TIMELINE_TURN_WINDOW,
+            cx,
+        ) {
+            return;
+        }
+        self.timeline_older_in_flight += 1;
+        cx.notify();
     }
 
     fn send_direct_bot_nsh_message(

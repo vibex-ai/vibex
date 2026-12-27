@@ -522,6 +522,11 @@ pub(super) enum PendingScopedBotTarget {
 pub(super) type BotStageGeometryCell =
     Rc<std::cell::Cell<Option<(gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>)>>>;
 
+/// Initial number of persisted messages fetched per Multi-Bot Group Room.
+pub(super) const BOT_ROOM_MESSAGE_PAGE_SIZE: usize = 200;
+/// Maximum persisted message window supported by `list_bot_room_messages`.
+pub(super) const BOT_ROOM_MESSAGE_MAX_LIMIT: usize = 1000;
+
 /// All Bot-layer state owned by [`VibexWorkbench`].
 #[derive(Default)]
 pub(super) struct BotShellState {
@@ -644,8 +649,16 @@ pub(super) struct BotShellState {
     /// Per-room cached message history so switching between visited rooms
     /// renders immediately without flashing the previous room's transcript.
     pub room_messages_cache: HashMap<String, Vec<BotRoomMessage>>,
+    /// Per-room progressive fetch limit (starts at 200, grows by +200 up to
+    /// 1000 when scrolling upward for earlier room history).
+    pub room_message_limits: HashMap<String, usize>,
+    /// Whether a room's latest fetch filled its requested limit and may still
+    /// have older messages below the currently loaded window.
+    pub room_messages_has_older: HashMap<String, bool>,
     /// Room ID whose initial (uncached) message history fetch is in flight.
     pub loading_room_messages_id: Option<String>,
+    /// Room ID whose older-history expansion fetch is currently in flight.
+    pub loading_older_room_messages_id: Option<String>,
     pub bot_previews: HashMap<BotId, String>,
     pub bot_last_activity_ms: HashMap<BotId, i64>,
     pub room_previews: HashMap<String, String>,
@@ -1013,6 +1026,21 @@ impl BotShellState {
         }
     }
 
+    pub fn room_message_limit_for(&self, room_id: &str) -> usize {
+        self.room_message_limits
+            .get(room_id)
+            .copied()
+            .unwrap_or(BOT_ROOM_MESSAGE_PAGE_SIZE)
+            .clamp(BOT_ROOM_MESSAGE_PAGE_SIZE, BOT_ROOM_MESSAGE_MAX_LIMIT)
+    }
+
+    pub fn room_messages_has_older_for(&self, room_id: &str) -> bool {
+        self.room_messages_has_older
+            .get(room_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// Commits a completed `refresh_bot_room_messages` fetch and atomically
     /// removes the settling streaming entries that were already pending when
     /// that fetch started.
@@ -1031,6 +1059,9 @@ impl BotShellState {
         if self.loading_room_messages_id.as_deref() == Some(room_id) {
             self.loading_room_messages_id = None;
         }
+        if self.loading_older_room_messages_id.as_deref() == Some(room_id) {
+            self.loading_older_room_messages_id = None;
+        }
         if let Some(messages) = messages {
             self.room_messages_cache
                 .insert(room_id.to_string(), messages.clone());
@@ -1038,6 +1069,46 @@ impl BotShellState {
                 self.selected_room_messages = messages;
             }
         }
+    }
+
+    /// Updates the room's pagination availability after a `list_bot_room_messages`
+    /// fetch returns `fetched_count` rows for a requested `fetched_limit`.
+    pub fn record_room_messages_window(
+        &mut self,
+        room_id: &str,
+        fetched_limit: usize,
+        fetched_count: usize,
+    ) {
+        let clamped_limit =
+            fetched_limit.clamp(BOT_ROOM_MESSAGE_PAGE_SIZE, BOT_ROOM_MESSAGE_MAX_LIMIT);
+        let has_older =
+            fetched_count >= clamped_limit && clamped_limit < BOT_ROOM_MESSAGE_MAX_LIMIT;
+        self.room_messages_has_older
+            .insert(room_id.to_string(), has_older);
+    }
+
+    /// Expands a room's fetch limit by one page if older messages are available.
+    /// Returns `true` when the caller should issue a refresh for the wider window.
+    pub fn begin_load_older_room_messages(&mut self, room_id: &str) -> bool {
+        if self.loading_room_messages_id.as_deref() == Some(room_id)
+            || self.loading_older_room_messages_id.as_deref() == Some(room_id)
+            || !self.room_messages_has_older_for(room_id)
+        {
+            return false;
+        }
+        let current_limit = self.room_message_limit_for(room_id);
+        let next_limit = current_limit
+            .saturating_add(BOT_ROOM_MESSAGE_PAGE_SIZE)
+            .min(BOT_ROOM_MESSAGE_MAX_LIMIT);
+        if next_limit <= current_limit {
+            self.room_messages_has_older
+                .insert(room_id.to_string(), false);
+            return false;
+        }
+        self.room_message_limits
+            .insert(room_id.to_string(), next_limit);
+        self.loading_older_room_messages_id = Some(room_id.to_string());
+        true
     }
 
     pub fn is_queue_steer_active(&self, scope_key: &str) -> bool {
@@ -1475,7 +1546,10 @@ impl BotShellState {
         self.selected_btw_by_session.clear();
         self.selected_room_messages.clear();
         self.room_messages_cache.clear();
+        self.room_message_limits.clear();
+        self.room_messages_has_older.clear();
         self.loading_room_messages_id = None;
+        self.loading_older_room_messages_id = None;
         self.room_streaming_replies.clear();
         self.settling_room_streaming_replies.clear();
         self.bot_previews.clear();
@@ -5728,6 +5802,15 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    pub(super) fn load_older_bot_room_messages(&mut self, room_id: String, cx: &mut Context<Self>) {
+        if !self.bot_shell.begin_load_older_room_messages(&room_id) {
+            cx.notify();
+            return;
+        }
+        cx.notify();
+        self.refresh_bot_room_messages(room_id, cx);
+    }
+
     pub(super) fn refresh_bot_room_messages(&mut self, room_id: String, cx: &mut Context<Self>) {
         let settling_snapshot: Vec<(String, BotId)> = self
             .bot_shell
@@ -5741,11 +5824,12 @@ impl VibexWorkbench {
                 .finish_room_messages_refresh(&room_id, None, &settling_snapshot, false);
             return;
         };
+        let fetch_limit = self.bot_shell.room_message_limit_for(&room_id);
         let requested_id = room_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let bot_api = backend.bot();
             let (messages, shared_items) = tokio::join!(
-                bot_api.list_bot_room_messages(room_id.clone(), Some(200)),
+                bot_api.list_bot_room_messages(room_id.clone(), Some(fetch_limit)),
                 bot_api.list_bot_room_shared_items(room_id),
             );
             (messages, shared_items.unwrap_or_default())
@@ -5762,6 +5846,11 @@ impl VibexWorkbench {
                     this.bot_shell.selected_room_shared_items = items;
                 }
                 if let Some(messages) = fetched {
+                    this.bot_shell.record_room_messages_window(
+                        &requested_id,
+                        fetch_limit,
+                        messages.len(),
+                    );
                     let last_visible = messages.iter().rev().find_map(|msg| {
                         if msg.sender_kind == BotRoomSenderKind::System {
                             return None;
@@ -5791,8 +5880,10 @@ impl VibexWorkbench {
                         cx.notify();
                     }
                 } else {
-                    let was_loading =
-                        this.bot_shell.loading_room_messages_id.as_deref() == Some(&requested_id);
+                    let was_loading = this.bot_shell.loading_room_messages_id.as_deref()
+                        == Some(&requested_id)
+                        || this.bot_shell.loading_older_room_messages_id.as_deref()
+                            == Some(&requested_id);
                     this.bot_shell.finish_room_messages_refresh(
                         &requested_id,
                         None,
@@ -5942,11 +6033,18 @@ impl VibexWorkbench {
                     this.bot_shell.action_error = Some(err.message);
                 } else {
                     this.bot_shell.room_messages_cache.remove(&deleted_id);
+                    this.bot_shell.room_message_limits.remove(&deleted_id);
+                    this.bot_shell.room_messages_has_older.remove(&deleted_id);
                     this.bot_shell.clear_room_streaming_for_room(&deleted_id);
                     if this.bot_shell.loading_room_messages_id.as_deref()
                         == Some(deleted_id.as_str())
                     {
                         this.bot_shell.loading_room_messages_id = None;
+                    }
+                    if this.bot_shell.loading_older_room_messages_id.as_deref()
+                        == Some(deleted_id.as_str())
+                    {
+                        this.bot_shell.loading_older_room_messages_id = None;
                     }
                     if this.bot_shell.space_target.as_ref()
                         == Some(&BotSpaceTarget::Room(deleted_id))
@@ -9169,5 +9267,39 @@ mod tests {
                 "FIFO must fail immediately without blocking"
             );
         }
+    }
+
+    #[test]
+    fn room_messages_progressive_window_expands_until_exhausted_or_capped() {
+        let mut shell = BotShellState::default();
+        assert_eq!(
+            shell.room_message_limit_for("room-1"),
+            BOT_ROOM_MESSAGE_PAGE_SIZE
+        );
+        assert!(!shell.room_messages_has_older_for("room-1"));
+        assert!(!shell.begin_load_older_room_messages("room-1"));
+
+        // Filling the 200-row initial window enables older-history expansion.
+        shell.record_room_messages_window("room-1", 200, 200);
+        assert!(shell.room_messages_has_older_for("room-1"));
+        assert!(shell.begin_load_older_room_messages("room-1"));
+        assert_eq!(shell.room_message_limit_for("room-1"), 400);
+        assert_eq!(
+            shell.loading_older_room_messages_id.as_deref(),
+            Some("room-1")
+        );
+        // Duplicate load while in flight is suppressed.
+        assert!(!shell.begin_load_older_room_messages("room-1"));
+
+        // Completing the refresh clears in-flight state; fewer rows than limit exhausts history.
+        shell.finish_room_messages_refresh("room-1", Some(Vec::new()), &[], true);
+        assert_eq!(shell.loading_older_room_messages_id, None);
+        shell.record_room_messages_window("room-1", 400, 312);
+        assert!(!shell.room_messages_has_older_for("room-1"));
+        assert!(!shell.begin_load_older_room_messages("room-1"));
+
+        // Hitting the 1000-row backend cap also marks older history exhausted.
+        shell.record_room_messages_window("room-2", BOT_ROOM_MESSAGE_MAX_LIMIT, 1000);
+        assert!(!shell.room_messages_has_older_for("room-2"));
     }
 }

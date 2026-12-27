@@ -4879,6 +4879,26 @@ const ROWS: &[TranslationRow] = &[
         "Por favor agende uma rotina recorrente para mim: ",
         "Пожалуйста, запланируй для меня регулярную задачу: "
     ),
+    row!(
+        "Load earlier messages",
+        "以前のメッセージを読み込む",
+        "이전 메시지 불러오기",
+        "Ältere Nachrichten laden",
+        "Charger les messages précédents",
+        "Cargar mensajes anteriores",
+        "Carregar mensagens anteriores",
+        "Загрузить более ранние сообщения"
+    ),
+    row!(
+        "Loading earlier messages…",
+        "以前のメッセージを読み込み中…",
+        "이전 메시지 불러오는 중…",
+        "Ältere Nachrichten werden geladen…",
+        "Chargement des messages précédents…",
+        "Cargando mensajes anteriores…",
+        "Carregando mensagens anteriores…",
+        "Загрузка более ранних сообщений…"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {
