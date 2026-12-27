@@ -60,13 +60,18 @@ impl TunnelSpec {
     }
 
     pub fn command(&self) -> Result<SshCommand, TunnelError> {
+        // Long-lived `-N -L` tunnels must keep `ControlMaster=no` (never opt
+        // into `with_managed_control_master()`): `ControlPersist` daemonizes
+        // the mux master so the foreground tunnel child exits early, causing
+        // the watchdog to loop, leak port forwards onto the master, and
+        // exhaust the server's `max_connections` limit. Short-lived probe /
+        // launch / pairing commands still use `with_managed_control_master()`.
         let mut command = SshCommand::for_destination(
             &self.program,
             &self.destination,
             self.config_path.as_deref(),
         )
-        .map_err(|error| TunnelError::new("ssh_tunnel_command_invalid", error.to_string()))?
-        .with_managed_control_master();
+        .map_err(|error| TunnelError::new("ssh_tunnel_command_invalid", error.to_string()))?;
         // `for_destination` disables config forwardings for non-tunnel SSH
         // commands and uses a 45s keepalive budget (15s x 3). A live tunnel
         // needs `-L` enabled and fast dead-peer detection (5s x 2 = 10s) so
@@ -664,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_command_uses_tight_keepalive_and_managed_control_master() {
+    fn tunnel_command_uses_tight_keepalive_and_disables_control_master() {
         let spec = spec(PathBuf::from("ssh"));
         let command = spec.command().unwrap();
         let args = command
@@ -676,10 +681,9 @@ mod tests {
         assert!(args.contains(&"ServerAliveCountMax=2".to_string()));
         assert!(!args.contains(&"ServerAliveInterval=15".to_string()));
         assert!(args.contains(&"ClearAllForwardings=no".to_string()));
-        #[cfg(unix)]
-        {
-            assert!(args.contains(&"ControlMaster=auto".to_string()));
-            assert!(args.contains(&"ControlPersist=60".to_string()));
-        }
+        assert!(args.contains(&"ControlMaster=no".to_string()));
+        assert!(args.contains(&"ControlPath=none".to_string()));
+        assert!(!args.contains(&"ControlMaster=auto".to_string()));
+        assert!(!args.iter().any(|arg| arg.starts_with("ControlPersist=")));
     }
 }

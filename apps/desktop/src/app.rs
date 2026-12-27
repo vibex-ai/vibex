@@ -32089,13 +32089,14 @@ impl VibexWorkbench {
         let sidebar_authority = remote_authority_key(&client.credential);
         let pool_kind = self.remote_runtime_kind_for(&runtime_id);
         let pool_route = self.runtime_route_badge_for(&runtime_id, &client);
-        self.runtime_pool.install_online_client(
+        let displaced = self.runtime_pool.install_online_client(
             &runtime_id,
             pool_kind,
             pool_route,
             client.clone(),
             unix_timestamp_ms(),
         );
+        self.disconnect_retired_pooled_client(displaced, cx);
         self.ensure_pooled_sidebar_pump(runtime_id.clone(), client.clone(), cx);
         self.disconnect_remote_client(cx);
         self.plugin_slots.clear_all_for_authority_switch(cx);
@@ -37722,11 +37723,12 @@ impl VibexWorkbench {
                             if auto_connect {
                                 this.schedule_pooled_reconnect(watched_id.clone(), reason, cx);
                             } else {
-                                this.runtime_pool.mark_offline(
+                                let retired = this.runtime_pool.mark_offline(
                                     &watched_id,
                                     RemoteRuntimeKind::Ssh,
                                     reason,
                                 );
+                                this.disconnect_retired_pooled_client(retired, cx);
                             }
                             this.sync_connections_live_status(cx);
                             cx.notify();
@@ -37768,11 +37770,12 @@ impl VibexWorkbench {
         match kind {
             RemoteRuntimeKind::Ssh => {
                 let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) else {
-                    self.runtime_pool.mark_offline(
+                    let retired = self.runtime_pool.mark_offline(
                         &runtime_id,
                         kind,
                         Some("SSH profile missing".to_string()),
                     );
+                    self.disconnect_retired_pooled_client(retired, cx);
                     return;
                 };
                 let reused_port = self
@@ -38081,11 +38084,12 @@ impl VibexWorkbench {
             }
             RemoteRuntimeKind::Wsl => {
                 let Some(profile) = self.wsl_profile_for_runtime(&runtime_id) else {
-                    self.runtime_pool.mark_offline(
+                    let retired = self.runtime_pool.mark_offline(
                         &runtime_id,
                         kind,
                         Some("WSL profile missing".to_string()),
                     );
+                    self.disconnect_retired_pooled_client(retired, cx);
                     return;
                 };
                 let home_dir = self
@@ -38275,7 +38279,7 @@ impl VibexWorkbench {
                 .sync_peer_instance_display_name(&runtime_id, name);
         }
         let route = self.runtime_route_badge_for(&runtime_id, &client);
-        self.runtime_pool.install_online_client_with_trust(
+        let displaced = self.runtime_pool.install_online_client_with_trust(
             &runtime_id,
             kind,
             route,
@@ -38284,6 +38288,7 @@ impl VibexWorkbench {
             default_peer_link_preset,
             unix_timestamp_ms(),
         );
+        self.disconnect_retired_pooled_client(displaced, cx);
         if trust_tier == vibex_core::PeerTrustTier::RestrictedPeer {
             self.refresh_peer_catalog(cx);
         } else {
@@ -38326,11 +38331,36 @@ impl VibexWorkbench {
         if auto_connect {
             self.schedule_pooled_reconnect(runtime_id, Some(error), cx);
         } else {
-            self.runtime_pool
+            let retired = self
+                .runtime_pool
                 .mark_offline(&runtime_id, kind, Some(error));
+            self.disconnect_retired_pooled_client(retired, cx);
             self.sync_connections_live_status(cx);
             cx.notify();
         }
+    }
+
+    /// Cleanly disconnects a displaced or offline pooled `DesktopRemoteClient`
+    /// unless it is still backing the active focal workbench, preventing leaked
+    /// `AutoRemoteTransport` tasks from exhausting the server's connection cap.
+    fn disconnect_retired_pooled_client(
+        &self,
+        retired: Option<DesktopRemoteClient>,
+        cx: &App,
+    ) {
+        let Some(client) = retired else {
+            return;
+        };
+        if self
+            .remote_client
+            .as_ref()
+            .is_some_and(|focal| Arc::ptr_eq(&focal.backend, &client.backend))
+        {
+            return;
+        }
+        gpui_tokio::Tokio::handle(cx).spawn(async move {
+            let _ = client.backend.disconnect().await;
+        });
     }
 
     fn schedule_pooled_reconnect(
@@ -38341,6 +38371,8 @@ impl VibexWorkbench {
     ) {
         let kind = self.remote_runtime_kind_for(&runtime_id);
         let generation = self.runtime_pool.generation(&runtime_id);
+        let retired = self.runtime_pool.take_client(&runtime_id);
+        self.disconnect_retired_pooled_client(retired, cx);
         let (_attempt, delay) =
             self.runtime_pool
                 .mark_reconnecting(&runtime_id, kind, unix_timestamp_ms(), last_error);
@@ -38718,7 +38750,9 @@ impl VibexWorkbench {
                                         this.schedule_pooled_reconnect(drain_id.clone(), None, cx);
                                     } else {
                                         let kind = this.remote_runtime_kind_for(&drain_id);
-                                        this.runtime_pool.mark_offline(&drain_id, kind, None);
+                                        let retired =
+                                            this.runtime_pool.mark_offline(&drain_id, kind, None);
+                                        this.disconnect_retired_pooled_client(retired, cx);
                                         this.sync_connections_live_status(cx);
                                         cx.notify();
                                     }
@@ -91632,7 +91666,7 @@ impl VibexWorkbench {
                     elements.push(self.render_sidebar_folder(
                         rt,
                         folder_id,
-                        Some(project_id.clone()),
+                        Some(project_id.to_string()),
                         children,
                         reorder_enabled,
                         cx,
@@ -91832,7 +91866,7 @@ impl VibexWorkbench {
                     elements.push(self.render_sidebar_folder(
                         rt,
                         folder_id,
-                        Some(project_id.to_string()),
+                        Some(project_id.clone()),
                         children,
                         reorder_enabled,
                         cx,

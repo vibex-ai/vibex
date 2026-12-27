@@ -484,6 +484,12 @@ impl RuntimeConnectionPool {
         }
     }
 
+    pub fn take_client(&mut self, runtime_id: &str) -> Option<DesktopRemoteClient> {
+        self.remotes
+            .get_mut(runtime_id)
+            .and_then(|slot| slot.client.take())
+    }
+
     pub fn install_online_client(
         &mut self,
         runtime_id: &str,
@@ -491,7 +497,7 @@ impl RuntimeConnectionPool {
         route: RuntimeRouteBadge,
         client: DesktopRemoteClient,
         now_ms: i64,
-    ) {
+    ) -> Option<DesktopRemoteClient> {
         self.install_online_client_with_trust(
             runtime_id,
             kind,
@@ -500,7 +506,7 @@ impl RuntimeConnectionPool {
             vibex_core::PeerTrustTier::SameOwner,
             vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
             now_ms,
-        );
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -513,7 +519,7 @@ impl RuntimeConnectionPool {
         trust_tier: vibex_core::PeerTrustTier,
         default_peer_link_preset: vibex_core::BotPeerLinkPreset,
         now_ms: i64,
-    ) {
+    ) -> Option<DesktopRemoteClient> {
         self.peer_pool.mark_online_with_trust(
             runtime_id,
             kind,
@@ -525,13 +531,18 @@ impl RuntimeConnectionPool {
             now_ms,
         );
         let slot = self.ensure_slot(runtime_id, kind);
-        slot.client = Some(client);
+        let displaced = slot.client.replace(client).filter(|old| {
+            slot.client
+                .as_ref()
+                .is_some_and(|new| !Arc::ptr_eq(&old.backend, &new.backend))
+        });
         slot.state = RuntimeConnectionState::Online { route };
         slot.last_online_at_ms = Some(now_ms);
         slot.last_error = None;
         slot.reconnect_attempt = 0;
         slot.reconnect_task = None;
         slot.connect_task = None;
+        displaced
     }
 
     pub fn mark_needs_attention(
@@ -553,14 +564,15 @@ impl RuntimeConnectionPool {
         runtime_id: &str,
         kind: RemoteRuntimeKind,
         last_error: Option<String>,
-    ) {
+    ) -> Option<DesktopRemoteClient> {
         self.peer_pool.mark_offline(runtime_id, kind);
         let slot = self.ensure_slot(runtime_id, kind);
         slot.connect_task = None;
         slot.sidebar_pump_task = None;
-        slot.client = None;
+        let retired = slot.client.take();
         slot.last_error = last_error.clone();
         slot.state = RuntimeConnectionState::Offline { last_error };
+        retired
     }
 
     pub fn mark_reconnecting(

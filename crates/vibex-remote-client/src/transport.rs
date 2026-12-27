@@ -5025,6 +5025,7 @@ async fn next_server_info<R>(reader: &mut R) -> BackendResult<RemoteServerInfoV2
 where
     R: WireReader,
 {
+    let mut last_close_reason: Option<RemoteCloseReason> = None;
     loop {
         match next_wire_with_timeout(reader, HANDSHAKE_STEP_TIMEOUT, "remote_handshake_timeout")
             .await?
@@ -5045,6 +5046,7 @@ where
                         if let Some(error) = handshake_close_error(&reason) {
                             return Err(error);
                         }
+                        last_close_reason = Some(reason);
                     }
                     _ => {}
                 }
@@ -5052,10 +5054,14 @@ where
             #[cfg(not(target_family = "wasm"))]
             Some(WireMessage::Ping(_)) => continue,
             Some(WireMessage::Closed) | None => {
-                return Err(BackendError::offline(
-                    "remote_socket_closed",
-                    "remote WebSocket closed during handshake",
-                ));
+                let message = match last_close_reason {
+                    Some(reason) if !reason.message.trim().is_empty() => format!(
+                        "remote WebSocket closed during handshake ({})",
+                        reason.message.trim()
+                    ),
+                    _ => "remote WebSocket closed during handshake".to_string(),
+                };
+                return Err(BackendError::offline("remote_socket_closed", message));
             }
             Some(WireMessage::Binary(_)) => {
                 return Err(BackendError::failed(
@@ -8706,6 +8712,38 @@ mod tests {
         assert_eq!(
             mapped.message,
             "remote host is offline or not connected to this relay room"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_server_info_preserves_transient_handshake_close_reason() {
+        struct ScriptedReader(std::collections::VecDeque<Option<WireMessage>>);
+        impl WireReader for ScriptedReader {
+            fn next_wire(&mut self) -> BackendFuture<'_, Option<WireMessage>> {
+                let next = self.0.pop_front().flatten();
+                Box::pin(async move { Ok(next) })
+            }
+        }
+
+        let close_frame = serde_json::to_string(&RemoteJsonMessageV2::Control(
+            RemoteControlMessageV2::Close(RemoteCloseReason {
+                code: RemoteCloseCode::ProtocolError,
+                message: "RemoteGateway connection limit was reached".to_string(),
+                retry: RemoteRetryClass::Never,
+            }),
+        ))
+        .unwrap();
+        let mut reader = ScriptedReader(std::collections::VecDeque::from([
+            Some(WireMessage::Text(close_frame)),
+            Some(WireMessage::Closed),
+        ]));
+        let err = next_server_info(&mut reader).await.unwrap_err();
+        assert_eq!(err.code, "remote_socket_closed");
+        assert!(
+            err.message
+                .contains("RemoteGateway connection limit was reached"),
+            "close reason should not be discarded: {}",
+            err.message
         );
     }
 
