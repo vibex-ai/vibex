@@ -114,10 +114,12 @@ pub struct PluginsLocalState {
     pub create_slug: Signal<String>,
     pub create_name: Signal<String>,
     pub create_description: Signal<String>,
+    pub device_code_copied: Signal<Option<String>>,
     pub publish_dir_nonce: Signal<u64>,
     pub publish_dir_input: Signal<String>,
     pub publish_visibility: Signal<PluginVisibility>,
     pub publish_release_notes: Signal<String>,
+    pub publish_notes_preview: Signal<bool>,
     pub publish_submit_pr: Signal<bool>,
 }
 
@@ -151,10 +153,12 @@ impl PluginsLocalState {
             create_slug: signal(String::new()),
             create_name: signal(String::new()),
             create_description: signal(String::new()),
+            device_code_copied: signal(None),
             publish_dir_nonce: signal(0),
             publish_dir_input: signal(String::new()),
             publish_visibility: signal(PluginVisibility::Public),
             publish_release_notes: signal(String::new()),
+            publish_notes_preview: signal(false),
             publish_submit_pr: signal(true),
         }
     }
@@ -185,7 +189,11 @@ impl PluginsLocalState {
             self.publish_visibility.set(pub_modal.visibility);
             self.publish_release_notes
                 .set(pub_modal.release_notes.clone());
+            self.publish_notes_preview.set(false);
             self.publish_submit_pr.set(pub_modal.submit_registry_pr);
+        }
+        if plugins.device_auth.is_none() && self.device_code_copied.get_untracked().is_some() {
+            self.device_code_copied.set(None);
         }
         if self.last_detail_plugin_id.get_untracked() != plugins.selected_detail_id {
             self.last_detail_plugin_id
@@ -259,6 +267,7 @@ pub fn render_plugins_workbench_live(
         if let Some(auth) = snap.plugins.device_auth.as_ref() {
             root = root.child(publish::render_device_auth_modal(
                 auth,
+                local,
                 locale,
                 theme,
                 b_body.clone(),

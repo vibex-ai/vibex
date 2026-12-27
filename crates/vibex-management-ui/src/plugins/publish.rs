@@ -4,15 +4,16 @@
 
 use std::sync::Arc;
 
-use nsh_base::button;
+use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    PluginCheckSeverity, PluginPublisherDeviceAuthState, PluginVisibility, PublishedPluginSummary,
+    PLUGIN_MAX_RELEASE_NOTES_CHARS, PluginCheckSeverity, PluginPublisherDeviceAuthState,
+    PluginVisibility, PublishedPluginSummary,
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, accent_cta_btn, callout_banner, empty_state, format_bytes,
-    format_compact_number, ghost_btn, icons, modal_dialog_custom, muted_pill, secondary_btn,
-    section_card, setting_row, status_pill, text_field, toggle_switch, tonal_tile,
+    format_compact_number, ghost_btn, icons, markdown_view, modal_dialog_custom, muted_pill,
+    secondary_btn, section_card, setting_row, status_pill, text_field, toggle_switch, tonal_tile,
 };
 
 use crate::{
@@ -719,6 +720,7 @@ pub fn render_create_with_ai_modal(
 /// Publisher sign-in and connector plugin `device_code` OAuth flows).
 pub fn render_device_auth_modal(
     auth: &PluginDeviceAuthView,
+    local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
@@ -726,9 +728,19 @@ pub fn render_device_auth_modal(
     let b_close = bridge.clone();
     let b_cancel = bridge.clone();
     let b_open = bridge.clone();
+    let b_copy = bridge.clone();
     let b_poll = bridge;
     let verify_url = auth.verification_uri.clone();
     let device_id = auth.device_code_id.clone();
+    let code_to_copy = auth.user_code.clone();
+    let is_copied = local.device_code_copied.get().as_deref() == Some(auth.user_code.as_str());
+    let copy_notice = locale
+        .tr(
+            "Verification code copied to clipboard",
+            "验证码已复制到剪贴板",
+            "驗證碼已複製到剪貼簿",
+        )
+        .to_owned();
     let provider = auth
         .provider_name
         .as_deref()
@@ -801,11 +813,42 @@ pub fn render_device_auth_modal(
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    text(auth.user_code.clone())
-                        .text_size(px(24.0))
-                        .font_family(SharedString::from("monospace"))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.fg),
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.0))
+                        .child(
+                            text(auth.user_code.clone())
+                                .text_size(px(24.0))
+                                .font_family(SharedString::from("monospace"))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.fg),
+                        )
+                        .child(secondary_btn(
+                            if is_copied {
+                                locale.tr("Copied", "已复制", "已複製")
+                            } else {
+                                locale.tr("Copy code", "复制验证码", "複製驗證碼")
+                            },
+                            Some(if is_copied {
+                                icons::check()
+                            } else {
+                                icons::copy()
+                            }),
+                            false,
+                            true,
+                            28.0,
+                            theme,
+                            move || {
+                                local.device_code_copied.set(Some(code_to_copy.clone()));
+                                b_copy.send(ManagementCommand::CopyToClipboard {
+                                    text: code_to_copy.clone(),
+                                    notice: copy_notice.clone(),
+                                });
+                            },
+                        )),
                 )
                 .child(
                     text(auth.verification_uri.clone())
@@ -931,6 +974,7 @@ pub fn render_publish_confirmation_modal(
     let b_pick = bridge.clone();
     let b_check = bridge.clone();
     let b_cancel = bridge.clone();
+    let b_open_link = bridge.clone();
     let b_commit = bridge;
 
     let mut body = view().w_full().flex_col().gap(px(12.0)).child(
@@ -1148,31 +1192,144 @@ pub fn render_publish_confirmation_modal(
         ));
     }
 
+    let is_preview = local.publish_notes_preview.get();
+    let notes_value = local.publish_release_notes.get();
+    let notes_char_count = notes_value.chars().count();
+    let notes_too_long = notes_char_count > PLUGIN_MAX_RELEASE_NOTES_CHARS;
+    let notes_editor = view()
+        .w_full()
+        .rounded(px(8.0))
+        .bg(theme.field_bg(true))
+        .border_1()
+        .border_color(if notes_too_long {
+            theme.danger
+        } else {
+            theme.input_border
+        })
+        .overflow_hidden()
+        .child(if is_preview {
+            scroll()
+                .w_full()
+                .min_h(px(128.0))
+                .max_h(px(220.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .child(markdown_view(
+                    notes_value,
+                    locale.tr("Nothing to preview yet", "暂无可预览内容", "尚無可預覽內容"),
+                    theme,
+                    move |url| {
+                        b_open_link.send(ManagementCommand::OpenExternalUrl { url });
+                    },
+                ))
+        } else {
+            scroll()
+                .w_full()
+                .min_h(px(128.0))
+                .max_h(px(220.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .child(
+                    input()
+                        .multiline(true)
+                        .value(local.publish_release_notes)
+                        .placeholder(locale.tr(
+                            "## What's new\n\n- Added ...\n- Fixed ...",
+                            "支持 Markdown 格式，例如：\n\n## 新增\n- ...\n\n## 修复\n- ...",
+                            "支援 Markdown 格式，例如：\n\n## 新增\n- ...\n\n## 修復\n- ...",
+                        ))
+                        .placeholder_color(theme.fg_muted)
+                        .caret_color(theme.primary)
+                        .font_family(SharedString::from("monospace"))
+                        .text_size(px(12.5))
+                        .line_height(px(18.5))
+                        .text_color(theme.fg)
+                        .w_full()
+                        .min_h(px(112.0))
+                        .on_change(move |v: &str| local.publish_release_notes.set(v.to_owned())),
+                )
+        });
+
     body = body.child(
         view()
             .w_full()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .child(
-                text(locale.tr("Release notes", "版本更新说明", "版本更新說明"))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                text(locale.tr("Release notes", "版本更新说明", "版本更新說明"))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg),
+                            )
+                            .child(muted_pill("Markdown", false, theme)),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(ghost_btn(
+                                locale.tr("Write", "编辑", "編輯"),
+                                None,
+                                !is_preview,
+                                false,
+                                24.0,
+                                theme,
+                                move || local.publish_notes_preview.set(false),
+                            ))
+                            .child(ghost_btn(
+                                locale.tr("Preview", "预览", "預覽"),
+                                None,
+                                is_preview,
+                                false,
+                                24.0,
+                                theme,
+                                move || local.publish_notes_preview.set(true),
+                            )),
+                    ),
             )
-            .child(text_field(
-                local.publish_release_notes,
-                locale.tr(
-                    "Describe what is new in this release",
-                    "简要说明本版本新增内容或修复项",
-                    "簡要說明本版本新增內容或修復項",
-                ),
-                false,
-                false,
-                false,
-                None,
-                theme,
-                move |v| local.publish_release_notes.set(v),
-            )),
+            .child(notes_editor)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(locale.tr(
+                            "Supports Markdown headings, lists, links, and code blocks",
+                            "支持 Markdown 标题、列表、链接与代码块",
+                            "支援 Markdown 標題、清單、連結與程式碼區塊",
+                        ))
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        text(format!(
+                            "{notes_char_count} / {PLUGIN_MAX_RELEASE_NOTES_CHARS}"
+                        ))
+                        .text_size(px(11.0))
+                        .font_family(SharedString::from("monospace"))
+                        .text_color(if notes_too_long {
+                            theme.danger
+                        } else {
+                            theme.fg_muted
+                        }),
+                    ),
+            ),
     );
 
     if let Some(done) = modal.published_result.as_ref() {
@@ -1246,7 +1403,7 @@ pub fn render_publish_confirmation_modal(
         .child(accent_cta_btn(
             commit_label,
             Some(icons::upload()),
-            !can_publish || modal.busy,
+            !can_publish || modal.busy || notes_too_long,
             30.0,
             theme,
             move || {
