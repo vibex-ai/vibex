@@ -131,9 +131,11 @@ vibex-topbar-ui = { path = "../../crates/vibex-topbar-ui" }
 vibex-terminal = { path = "../../crates/terminal" }
 vibex-workspace-snapshot = { path = "../../crates/workspace-snapshot" }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.24" }
-libc.workspace = true
 # Same version gpui-fast already resolves; needed so the Linux `PlatformWindow`
 # wrapper in `platform::bounded_text` can forward `HasWindowHandle` and
 # `HasDisplayHandle` without adding a new crate to the graph.

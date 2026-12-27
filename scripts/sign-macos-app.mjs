@@ -62,7 +62,7 @@ function exitDescription(result) {
   return result.signal ? `signal ${result.signal}` : `status ${result.status}`;
 }
 
-function run(command, args, timeoutMs = 300_000) {
+function run(command, args, timeoutMs = 900_000) {
   console.log(`> ${command} ${args.join(" ")}`);
   const result = spawnSync(command, args, { stdio: "inherit", timeout: timeoutMs });
   if (result.error) {

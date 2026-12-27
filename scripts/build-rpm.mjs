@@ -37,7 +37,7 @@ import { parseAr } from "./compress-deb.mjs";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_LICENSE = "AGPL-3.0-or-later";
 const DEFAULT_URL = "https://github.com/vibex-ai/vibex";
-const DEFAULT_COMMAND_TIMEOUT_MS = 300_000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 900_000;
 const HOST_TRIPLES = {
   x64: "x86_64-unknown-linux-gnu",
   arm64: "aarch64-unknown-linux-gnu"
