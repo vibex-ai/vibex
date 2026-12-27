@@ -146,9 +146,18 @@ const sharedOptions = {
   target: ["es2022"],
   sourcemap: true,
   jsx: "automatic",
-  jsxImportSource: "@vibex/ui",
-  // Vibex injects @vibex/api, @vibex/ui, and nsh virtual modules at runtime.
-  external: ["@vibex/api", "@vibex/ui", "nsh", "nsh/*"],
+  jsxImportSource: "@vibex-ai/ui",
+  // Vibex injects @vibex-ai/*, @vibex/*, and nsh virtual modules at runtime.
+  external: [
+    "@vibex-ai/api",
+    "@vibex-ai/ui",
+    "@vibex-ai/ui/*",
+    "@vibex/api",
+    "@vibex/ui",
+    "@vibex/ui/*",
+    "nsh",
+    "nsh/*",
+  ],
   logLevel: "info",
 };
 
@@ -221,7 +230,7 @@ function buildTsConfig() {
         module: "ESNext",
         moduleResolution: "Bundler",
         jsx: "react-jsx",
-        jsxImportSource: "@vibex/ui",
+        jsxImportSource: "@vibex-ai/ui",
         strict: true,
         noEmit: true,
         skipLibCheck: true,
@@ -290,8 +299,8 @@ function scaffoldNativeUi(opts) {
           pack: "npm run build && node scripts/pack.mjs",
         },
         devDependencies: {
-          "@vibex/api": "^1.0.0",
-          "@vibex/ui": "^1.0.0",
+          "@vibex-ai/api": "^1.0.0",
+          "@vibex-ai/ui": "^1.0.0",
           esbuild: "^0.25.0",
           typescript: "^5.8.0",
         },
@@ -310,8 +319,8 @@ function scaffoldNativeUi(opts) {
   writeFile(
     opts.dir,
     "src/index.tsx",
-    `import { host, vibex } from "@vibex/api";
-import { Button, Text, View, signal } from "@vibex/ui";
+    `import { host, vibex } from "@vibex-ai/api";
+import { Button, Text, View, signal } from "@vibex-ai/ui";
 
 const count = signal(0);
 const workspaceName = signal("Loading workspace...");
@@ -371,8 +380,8 @@ export default function App() {
   writeFile(
     opts.dir,
     "ui/bundle.js",
-    `import { host, vibex } from "@vibex/api";
-import { Button, Text, View, signal } from "@vibex/ui";
+    `import { host, vibex } from "@vibex-ai/api";
+import { Button, Text, View, signal } from "@vibex-ai/ui";
 
 const count = signal(0);
 host.on("agent.tool.invoke", async (req) => {
@@ -535,8 +544,8 @@ function scaffoldConnector(opts) {
           pack: "npm run build && node scripts/pack.mjs",
         },
         devDependencies: {
-          "@vibex/api": "^1.0.0",
-          "@vibex/ui": "^1.0.0",
+          "@vibex-ai/api": "^1.0.0",
+          "@vibex-ai/ui": "^1.0.0",
           esbuild: "^0.25.0",
           typescript: "^5.8.0",
         },
@@ -558,7 +567,7 @@ function scaffoldConnector(opts) {
   writeFile(
     opts.dir,
     "src/background.ts",
-    `import { host, vibex } from "@vibex/api";
+    `import { host, vibex } from "@vibex-ai/api";
 
 // Module-level state persists across calls inside Vibex's warm QuickJS pool.
 let processedCount = 0;
@@ -617,8 +626,8 @@ host.on("agent.tool.invoke", async (req) => {
   writeFile(
     opts.dir,
     "src/panel.tsx",
-    `import { vibex } from "@vibex/api";
-import { Button, Text, View, signal } from "@vibex/ui";
+    `import { vibex } from "@vibex-ai/api";
+import { Button, Text, View, signal } from "@vibex-ai/ui";
 
 const tokenReady = signal(false);
 const lastSync = signal("Never synced");
@@ -651,7 +660,7 @@ export default function ConnectorPanel() {
   writeFile(
     opts.dir,
     "bg/worker.js",
-    `import { host, vibex } from "@vibex/api";
+    `import { host, vibex } from "@vibex-ai/api";
 let processedCount = 0;
 host.on("agent.tool.invoke", async (req) => {
   processedCount += 1;
@@ -667,7 +676,7 @@ host.on("agent.tool.invoke", async (req) => {
   writeFile(
     opts.dir,
     "ui/bundle.js",
-    `import { Text, View } from "@vibex/ui";
+    `import { Text, View } from "@vibex-ai/ui";
 export default function App() {
   return View({
     style: { padding: 14 },

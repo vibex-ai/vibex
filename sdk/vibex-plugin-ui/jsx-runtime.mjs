@@ -1,8 +1,8 @@
 /**
- * Lightweight JSX/TSX runtime for `@vibex/ui` components.
+ * Lightweight JSX/TSX runtime for `@vibex-ai/ui` (and `@vibex/ui`) components.
  *
  * Allows external plugin authors to write standard TypeScript + TSX components
- * (`"jsx": "react-jsx"`, `"jsxImportSource": "@vibex/ui"`) and compile them
+ * (`"jsx": "react-jsx"`, `"jsxImportSource": "@vibex-ai/ui"`) and compile them
  * directly into Vibex host UI calls with zero React runtime overhead.
  */
 export function Fragment(props) {

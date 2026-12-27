@@ -1,8 +1,9 @@
 /**
- * Local test/stub module for `@vibex/ui`.
+ * Local test/stub module for `@vibex-ai/ui`.
  *
  * Inside Vibex's QuickJS sandbox, the host injects the native GPUI-backed
- * `@vibex/ui` module automatically; keep `"@vibex/ui"` external in esbuild/Vite.
+ * `@vibex-ai/ui` (and `@vibex/ui`) virtual modules automatically; keep them
+ * external in esbuild/Vite.
  */
 function stubComponent(name) {
   return function VibexUiStub(props = {}) {

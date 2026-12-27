@@ -58,7 +58,7 @@ pub const PLUGIN_PUBLISHER_SECRET_KEY: &str = "vibex.plugin_publisher.github";
 
 /// Default GitHub OAuth App client ID for Vibex plugin publishing Device Flow.
 /// Can be overridden via `VIBEX_GITHUB_OAUTH_CLIENT_ID`.
-pub const DEFAULT_GITHUB_OAUTH_CLIENT_ID: &str = "Ov23liVibexPluginPublisher";
+pub const DEFAULT_GITHUB_OAUTH_CLIENT_ID: &str = "Ov23lib6cNHcRQie8kqJ";
 
 const DEFAULT_GITHUB_WEB_BASE: &str = "https://github.com";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";

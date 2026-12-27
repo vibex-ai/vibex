@@ -1,9 +1,10 @@
 /**
- * TypeScript declarations for `@vibex/ui` — native GPUI-backed UI primitives
+ * TypeScript declarations for `@vibex-ai/ui` — native GPUI-backed UI primitives
  * and reactive signals injected by the Vibex plugin host.
  *
- * Mark `"@vibex/ui"` as external in your bundler so the bundle imports Vibex's
- * host-injected native UI module directly at runtime.
+ * Mark `"@vibex-ai/ui"`, `"@vibex-ai/ui/*"`, `"@vibex/ui"`, and `"@vibex/ui/*"`
+ * as external in your bundler so the bundle imports Vibex's host-injected
+ * native UI modules directly at runtime.
  */
 
 export type UiChild = string | number | boolean | null | undefined | UiElement | UiChild[] | (() => UiChild);

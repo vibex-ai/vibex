@@ -15,9 +15,7 @@ Official project scaffolding CLI for Vibex plugins (`vibex-plugin.v1`).
 ## Usage
 
 ```bash
-node sdk/create-vibex-plugin/bin/create-vibex-plugin.mjs my-plugin \
-  --template connector \
-  --publisher acme
+npx create-vibex-plugin my-plugin --template connector --publisher acme
 ```
 
-All generated TypeScript projects automatically mark `"@vibex/api"`, `"@vibex/ui"`, `"nsh"`, and `"nsh/*"` as external in `scripts/build.mjs` and emit SourceMap v3 files (`*.js.map`) so Vibex remaps QuickJS runtime stack frames back to your original `.ts` / `.tsx` lines in Config Center → Plugins → Diagnostics.
+All generated TypeScript projects automatically mark `"@vibex-ai/api"`, `"@vibex-ai/ui"`, `"@vibex-ai/ui/*"`, `"@vibex/api"`, `"@vibex/ui"`, `"@vibex/ui/*"`, `"nsh"`, and `"nsh/*"` as external in `scripts/build.mjs` and emit SourceMap v3 files (`*.js.map`) so Vibex remaps QuickJS runtime stack frames back to your original `.ts` / `.tsx` lines in **Config Center → Plugins → Diagnostics**.

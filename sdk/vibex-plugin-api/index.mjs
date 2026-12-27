@@ -1,9 +1,9 @@
 /**
- * Zero-dependency runtime wrapper for `@vibex/api` v1 over `nsh`'s `host` channel.
+ * Zero-dependency runtime wrapper for `@vibex-ai/api` v1 over `nsh`'s `host` channel.
  *
- * Inside Vibex's QuickJS runtime, the host injects its own `@vibex/api` virtual
- * ES module automatically; this file provides the matching ESM surface for
- * local unit testing and custom bundler setups.
+ * Inside Vibex's QuickJS runtime, the host injects its own `@vibex-ai/api`
+ * (and `@vibex/api`) virtual ES modules automatically; this file provides the
+ * matching ESM surface for local unit testing and custom bundler setups.
  */
 export const apiVersion = "1.0.0";
 

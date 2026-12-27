@@ -1,0 +1,241 @@
+name: Publish Plugin SDK
+
+# Publishes the official Vibex plugin SDK packages to npm:
+#   1. @vibex-ai/api        (sdk/vibex-plugin-api)
+#   2. @vibex-ai/ui         (sdk/vibex-plugin-ui)
+#   3. create-vibex-plugin  (sdk/create-vibex-plugin)
+#
+# Decoupled from `release.yml` so SDK updates publish independently on `sdk-v*`
+# tags or manual `workflow_dispatch`, and an npm outage never blocks desktop or
+# mobile releases.
+#
+# Authentication:
+#   - Supports npm Trusted Publishing (GitHub OIDC via `id-token: write`, zero
+#     long-lived secrets once each package is bound to this workflow on npmjs.com).
+#   - Also accepts an optional `NPM_TOKEN` repository secret (useful for the
+#     initial first-time publish of brand-new npm packages before Trusted
+#     Publishing bindings can be configured on npmjs.com).
+
+on:
+  push:
+    tags:
+      - "sdk-v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate and run `npm publish --dry-run` without publishing
+        required: false
+        type: boolean
+        default: true
+      dist_tag:
+        description: npm distribution tag to publish under
+        required: false
+        type: choice
+        default: latest
+        options:
+          - latest
+          - next
+          - canary
+      provenance:
+        description: Attach npm OIDC provenance attestation (`--provenance`)
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-plugin-sdk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Validate & Publish Vibex Plugin SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Verify SDK package manifests, tag version match, and CLI templates
+        shell: bash
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          import { execFileSync } from "node:child_process";
+          import fs from "node:fs";
+          import os from "node:os";
+          import path from "node:path";
+
+          const expectedPackages = [
+            { dir: "sdk/vibex-plugin-api", name: "@vibex-ai/api" },
+            { dir: "sdk/vibex-plugin-ui", name: "@vibex-ai/ui" },
+            { dir: "sdk/create-vibex-plugin", name: "create-vibex-plugin" },
+          ];
+
+          const versions = new Set();
+          for (const spec of expectedPackages) {
+            const pkgPath = path.join(spec.dir, "package.json");
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+            if (pkg.name !== spec.name) {
+              throw new Error(`${pkgPath}: expected name "${spec.name}", got "${pkg.name}"`);
+            }
+            if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(pkg.version || "")) {
+              throw new Error(`${pkgPath}: invalid semver version "${pkg.version}"`);
+            }
+            if (pkg.publishConfig?.access !== "public") {
+              throw new Error(`${pkgPath}: publishConfig.access must be "public"`);
+            }
+            versions.add(pkg.version);
+          }
+
+          if (versions.size !== 1) {
+            throw new Error(`All SDK packages must share one synchronized version; found: ${[...versions].join(", ")}`);
+          }
+          const [sdkVersion] = versions;
+          const refType = process.env.GITHUB_REF_TYPE || "";
+          const refName = process.env.GITHUB_REF_NAME || "";
+          if (refType === "tag" && refName.startsWith("sdk-v")) {
+            const tagVersion = refName.slice("sdk-v".length);
+            if (tagVersion !== sdkVersion) {
+              throw new Error(`Git tag "${refName}" does not match sdk/*/package.json version "${sdkVersion}"`);
+            }
+          }
+
+          // Smoke-test all 5 create-vibex-plugin templates + V8 WebAssembly.validate.
+          const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vibex-sdk-ci-"));
+          try {
+            for (const tpl of ["native-ui", "connector", "theme", "gateway-wasm", "mcp-bundle"]) {
+              const out = path.join(tmpRoot, tpl);
+              execFileSync(
+                "node",
+                [
+                  "sdk/create-vibex-plugin/bin/create-vibex-plugin.mjs",
+                  out,
+                  "--template",
+                  tpl,
+                  "--publisher",
+                  "acme",
+                  "--slug",
+                  `smoke-${tpl}`,
+                ],
+                { stdio: "pipe" },
+              );
+              const manifest = JSON.parse(
+                fs.readFileSync(path.join(out, "vibex-plugin.json"), "utf8"),
+              );
+              if (manifest.schemaVersion !== "vibex-plugin.v1") {
+                throw new Error(`Unexpected manifest schemaVersion for template ${tpl}`);
+              }
+              if (tpl === "gateway-wasm") {
+                const wasm = fs.readFileSync(path.join(out, "wasm/filter.wasm"));
+                if (!WebAssembly.validate(wasm)) {
+                  throw new Error("gateway-wasm starter wasm/filter.wasm failed WebAssembly.validate");
+                }
+              }
+            }
+          } finally {
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+          }
+
+          console.log(`SDK preflight passed for version ${sdkVersion} (all 3 packages + 5 CLI templates)`);
+          EOF
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_ver="$(npm --version)"
+          echo "Initial npm version: ${npm_ver}"
+          if ! node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map((n) => parseInt(n, 10) || 0);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            process.exit(ok ? 0 : 1);
+          ' "${npm_ver}"; then
+            npm install -g npm@latest
+            echo "Upgraded npm version: $(npm --version)"
+          fi
+
+      - name: Publish SDK packages to npm
+        shell: bash
+        env:
+          NPM_TOKEN_SECRET: ${{ secrets.NPM_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+          INPUT_PROVENANCE: ${{ inputs.provenance }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            DRY_RUN="${INPUT_DRY_RUN:-true}"
+            DIST_TAG="${INPUT_DIST_TAG:-latest}"
+            USE_PROVENANCE="${INPUT_PROVENANCE:-true}"
+          else
+            DRY_RUN="false"
+            DIST_TAG="latest"
+            USE_PROVENANCE="true"
+            # Prerelease tags such as `sdk-v1.0.0-rc.1` publish under `next`.
+            if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == sdk-v* ]]; then
+              tag_version="${GITHUB_REF_NAME#sdk-v}"
+              if [[ "${tag_version}" == *-* ]]; then
+                DIST_TAG="next"
+              fi
+            fi
+          fi
+
+          # Configure registry auth only when NPM_TOKEN is provided; otherwise
+          # leave `.npmrc` clean so npm >= 11.5.1 uses GitHub OIDC Trusted Publishing.
+          if [[ -n "${NPM_TOKEN_SECRET:-}" ]]; then
+            npmrc_path="${RUNNER_TEMP}/vibex-plugin-sdk.npmrc"
+            umask 077
+            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "${npmrc_path}"
+            export NPM_CONFIG_USERCONFIG="${npmrc_path}"
+            export NODE_AUTH_TOKEN="${NPM_TOKEN_SECRET}"
+            echo "Auth mode: NPM_TOKEN secret"
+          else
+            unset NODE_AUTH_TOKEN || true
+            echo "Auth mode: npm OIDC Trusted Publishing (no NPM_TOKEN set)"
+          fi
+
+          echo "Resolved publish settings: dry_run=${DRY_RUN}, dist_tag=${DIST_TAG}, provenance=${USE_PROVENANCE}"
+
+          packages=(
+            "sdk/vibex-plugin-api"
+            "sdk/vibex-plugin-ui"
+            "sdk/create-vibex-plugin"
+          )
+
+          for dir in "${packages[@]}"; do
+            name=$(node -p "JSON.parse(require('fs').readFileSync('${dir}/package.json', 'utf8')).name")
+            version=$(node -p "JSON.parse(require('fs').readFileSync('${dir}/package.json', 'utf8')).version")
+            echo "::group::${name}@${version} (${dir})"
+
+            if npm view "${name}@${version}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+              echo "${name}@${version} is already published on npm; skipping idempotently."
+              echo "::endgroup::"
+              continue
+            fi
+
+            publish_args=(publish --access public --registry=https://registry.npmjs.org --tag "${DIST_TAG}")
+            if [[ "${DRY_RUN}" == "true" ]]; then
+              publish_args+=(--dry-run)
+            elif [[ "${USE_PROVENANCE}" == "true" ]]; then
+              publish_args+=(--provenance)
+            fi
+
+            (cd "${dir}" && npm "${publish_args[@]}")
+            echo "::endgroup::"
+          done

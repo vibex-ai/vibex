@@ -1,10 +1,11 @@
 /**
- * TypeScript declarations for `@vibex/api` v1 — the typed HostChannel bridge
+ * TypeScript declarations for `@vibex-ai/api` v1 — the typed HostChannel bridge
  * exposed to sandboxed Vibex `nsh(js)` plugins on Desktop and headless Server.
  *
- * At runtime Vibex injects `@vibex/api` as a host virtual ES module; keep
- * `"@vibex/api"` marked as external in your bundler (esbuild/Vite) so your
- * bundle imports the host-provided implementation directly.
+ * At runtime Vibex injects `@vibex-ai/api` (and the built-in `@vibex/api` alias)
+ * as host virtual ES modules; keep `"@vibex-ai/api"` and `"@vibex/api"` marked
+ * as external in your bundler (esbuild/Vite) so your bundle imports the
+ * host-provided implementation directly.
  */
 
 export type PluginSlotKind =

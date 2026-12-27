@@ -1,5 +1,5 @@
 {
-  "name": "@vibex/ui",
+  "name": "@vibex-ai/ui",
   "version": "1.0.0",
   "description": "TypeScript declarations and TSX/JSX runtime for Vibex native plugin UI components (`vibex-plugin.v1`).",
   "license": "MIT",
@@ -10,7 +10,8 @@
     "index.d.ts",
     "index.mjs",
     "jsx-runtime.d.ts",
-    "jsx-runtime.mjs"
+    "jsx-runtime.mjs",
+    "README.md"
   ],
   "exports": {
     ".": {
@@ -26,8 +27,21 @@
       "import": "./jsx-runtime.mjs"
     }
   },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vibex-ai/vibex.git",
+    "directory": "sdk/vibex-plugin-ui"
+  },
+  "homepage": "https://github.com/vibex-ai/vibex/tree/main/sdk/vibex-plugin-ui#readme",
+  "bugs": {
+    "url": "https://github.com/vibex-ai/vibex/issues"
+  },
   "keywords": [
     "vibex",
+    "vibex-ai",
     "plugin",
     "ui",
     "tsx",

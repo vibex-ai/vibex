@@ -14,8 +14,21 @@
   "engines": {
     "node": ">=20.0.0"
   },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vibex-ai/vibex.git",
+    "directory": "sdk/create-vibex-plugin"
+  },
+  "homepage": "https://github.com/vibex-ai/vibex/tree/main/sdk/create-vibex-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/vibex-ai/vibex/issues"
+  },
   "keywords": [
     "vibex",
+    "vibex-ai",
     "plugin",
     "cli",
     "scaffold",

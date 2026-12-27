@@ -1,5 +1,5 @@
 {
-  "name": "@vibex/api",
+  "name": "@vibex-ai/api",
   "version": "1.0.0",
   "description": "TypeScript declarations and runtime wrapper for sandboxed Vibex plugins (`vibex-plugin.v1`).",
   "license": "MIT",
@@ -17,8 +17,21 @@
       "import": "./index.mjs"
     }
   },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vibex-ai/vibex.git",
+    "directory": "sdk/vibex-plugin-api"
+  },
+  "homepage": "https://github.com/vibex-ai/vibex/tree/main/sdk/vibex-plugin-api#readme",
+  "bugs": {
+    "url": "https://github.com/vibex-ai/vibex/issues"
+  },
   "keywords": [
     "vibex",
+    "vibex-ai",
     "plugin",
     "sdk",
     "connector",
