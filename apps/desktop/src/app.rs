@@ -15028,9 +15028,10 @@ impl Render for TimelineSurfaceView {
                     .timer(delay.max(Duration::from_millis(1)))
                     .await;
                 let still_has_backlog = timer_workbench
-                    .update(cx, |this, _| {
+                    .update(cx, |this, cx| {
                         this.with_session_view_for_render(timer_session_id.as_ref(), |this| {
                             this.timeline_streaming_pacer.clear_timer_armed();
+                            let _ = this.flush_timeline_surface_state_outside_draw(cx);
                             this.timeline_streaming_pacer.has_backlog()
                         })
                     })
@@ -17370,6 +17371,18 @@ pub struct VibexWorkbench {
     /// here is what keeps a split's panes from writing their row heights into
     /// whichever view released last. Keyed by session id, then by turn index.
     pending_timeline_turn_measurements: BTreeMap<String, PendingTimelineTurnMeasurements>,
+    /// Sessions whose surface-only deferred height/scroll updates are queued
+    /// for a post-draw `cx.defer` flush so `TimelineSurfaceView::render()`
+    /// never mutates `timeline_scroll` inside `gpui-fast`'s `try_splice_prepaint`.
+    /// The boolean indicates whether the deferred flush itself should notify
+    /// the session's `TimelineSurfaceView` afterwards.
+    pending_timeline_surface_flush_sessions: BTreeMap<String, bool>,
+    /// Coalesces multiple prepaint height callbacks in one frame into a single
+    /// post-draw `cx.defer` flush.
+    timeline_surface_flush_scheduled: bool,
+    /// Suppresses `cx.notify()` on `VibexWorkbench` while flushing surface-only
+    /// turn measurements outside `window.draw` so shell views stay retained.
+    suppress_timeline_height_workbench_notify: bool,
     /// Composer bounds prepaint measured for a session, parked until that
     /// session's own view renders again.
     ///
@@ -20041,6 +20054,9 @@ impl VibexWorkbench {
             markdown_surfaces_built: 0,
             composer_drafts: ComposerDraftStore::default(),
             pending_timeline_turn_measurements: BTreeMap::new(),
+            pending_timeline_surface_flush_sessions: BTreeMap::new(),
+            timeline_surface_flush_scheduled: false,
+            suppress_timeline_height_workbench_notify: false,
             pending_composer_geometries: BTreeMap::new(),
             child_agent_timelines: BTreeMap::new(),
             child_agent_markdown_states: BTreeMap::new(),
@@ -57651,6 +57667,12 @@ impl VibexWorkbench {
                 && after_max_offset_positive == before_max_offset_positive
                 && (self.timeline_follow.following_bottom
                     || (after_max_offset_positive == before_bottom_visible));
+            if surface_only {
+                // Apply any pending bottom-follow scroll before `window.draw`
+                // begins so `TimelineSurfaceView::render()` never mutates
+                // `timeline_scroll` inside `gpui-fast`'s `try_splice_prepaint`.
+                self.apply_pending_timeline_scroll();
+            }
             if surface_only
                 && reasoning_updates.is_some()
                 && reasoning_display_mode == ReasoningDisplayMode::LatestAtBottom
@@ -58298,6 +58320,48 @@ impl VibexWorkbench {
         }
     }
 
+    /// Moves `timeline_scroll` by `distance` pixels (positive = downward,
+    /// negative = upward) using [`gpui::ListState::scroll_to`] (`Scroll::Jump`)
+    /// rather than `scroll_by` (`Scroll::Continuous`).
+    ///
+    /// Programmatic steps must not register as continuous wheel scrolls, which
+    /// promote `gpui::list` to a list scroll layer mid-render.
+    fn scroll_timeline_by_pixels_jump(&self, distance: f32) {
+        if !distance.is_finite() || distance == 0.0 || self.timeline_row_sizes.is_empty() {
+            return;
+        }
+        let current = self.timeline_scroll.logical_scroll_top();
+        let row_count = self.timeline_row_sizes.len();
+        let start_px: f32 = self
+            .timeline_row_sizes
+            .iter()
+            .take(current.item_ix.min(row_count))
+            .map(|row| f32::from(row.height).max(0.0))
+            .sum::<f32>()
+            + if current.item_ix < row_count {
+                f32::from(current.offset_in_item).max(0.0)
+            } else {
+                0.0
+            };
+        let target_px = (start_px + distance).max(0.0);
+        let mut remaining = target_px;
+        let mut item_ix = 0_usize;
+        let mut offset_in_item = 0.0_f32;
+        while item_ix < row_count {
+            let row_h = f32::from(self.timeline_row_sizes[item_ix].height).max(0.0);
+            if remaining < row_h {
+                offset_in_item = remaining;
+                break;
+            }
+            remaining -= row_h;
+            item_ix += 1;
+        }
+        self.timeline_scroll.scroll_to(gpui::ListOffset {
+            item_ix,
+            offset_in_item: px(offset_in_item),
+        });
+    }
+
     /// Applies a reveal the last prepaint could not, and clears it.
     ///
     /// A `ListState` cannot be moved from inside its own prepaint, so the reveal
@@ -58308,7 +58372,7 @@ impl VibexWorkbench {
         if delta == px(0.0) {
             return;
         }
-        self.timeline_scroll.scroll_by(-delta);
+        self.scroll_timeline_by_pixels_jump(-f32::from(delta));
     }
 
     /// Prints a frame's scroll move when `VIBEX_TIMELINE_TRACE` is set.
@@ -59564,6 +59628,11 @@ impl VibexWorkbench {
                 && let Some(surface_view) = self.timeline_surface_views.get(session_id)
             {
                 surface_view.update(cx, |_, cx| cx.notify());
+                // Flush the parked heights and any resulting `timeline_scroll`
+                // updates via post-draw `cx.defer` (outside `window.draw`) so
+                // `TimelineSurfaceView::render()` never bumps `timeline_scroll`
+                // during `gpui-fast`'s `try_splice_prepaint`.
+                self.schedule_deferred_timeline_surface_flush(session_id, false, cx);
             } else {
                 self.notify_timeline_surfaces(cx);
             }
@@ -59571,7 +59640,79 @@ impl VibexWorkbench {
             && let Some(surface_view) = self.timeline_surface_views.get(session_id)
         {
             surface_view.update(cx, |_, cx| cx.notify());
+            self.schedule_deferred_timeline_surface_flush(session_id, false, cx);
         }
+    }
+
+    /// Queues a coalesced post-draw `cx.defer` pass that flushes deferred turn
+    /// heights and pending bottom-follow scroll state for `session_id` before
+    /// the next `window.draw` begins.
+    fn schedule_deferred_timeline_surface_flush(
+        &mut self,
+        session_id: &str,
+        notify_surface: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self
+            .pending_timeline_surface_flush_sessions
+            .entry(session_id.to_string())
+            .or_insert(false);
+        *entry |= notify_surface;
+        if self.timeline_surface_flush_scheduled {
+            return;
+        }
+        self.timeline_surface_flush_scheduled = true;
+        let workbench = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = workbench.update(cx, |this, cx| {
+                this.flush_deferred_timeline_surface_sessions(cx);
+            });
+        });
+    }
+
+    fn flush_deferred_timeline_surface_sessions(&mut self, cx: &mut Context<Self>) {
+        self.timeline_surface_flush_scheduled = false;
+        let sessions = std::mem::take(&mut self.pending_timeline_surface_flush_sessions);
+        for (raw_id, notify_surface) in sessions {
+            let Ok(session_id) = VibexSessionId::parse(&raw_id) else {
+                continue;
+            };
+            let changed = self.with_session_view_for_render(Some(&session_id), |this| {
+                this.flush_timeline_surface_state_outside_draw(cx)
+            });
+            if notify_surface
+                && changed
+                && let Some(surface_view) = self.timeline_surface_views.get(raw_id.as_str())
+            {
+                surface_view.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
+    /// Flushes deferred prepaint turn heights, batched virtual row sizes, and
+    /// pending bottom-follow scroll updates for the borrowed session *before*
+    /// `window.draw` begins.
+    ///
+    /// Keeping all `timeline_scroll` mutations outside
+    /// [`TimelineSurfaceView::render`] prevents mutating a `ListState` during
+    /// `gpui-fast 0.1.24`'s `try_splice_prepaint` rollback path, where stale
+    /// `layer.rows.frame` state otherwise corrupts nested `.cached()`
+    /// `RetainedSubtree` paint ranges and panics at `retained.rs:442:26`.
+    fn flush_timeline_surface_state_outside_draw(&mut self, cx: &mut Context<Self>) -> bool {
+        let had_deferred = self.timeline.session_id.as_ref().is_some_and(|sid| {
+            self.pending_timeline_turn_measurements
+                .contains_key(sid.as_str())
+        });
+        let previous_suppress = self.suppress_timeline_height_workbench_notify;
+        self.suppress_timeline_height_workbench_notify = true;
+        self.flush_deferred_timeline_turn_heights(cx);
+        self.suppress_timeline_height_workbench_notify = previous_suppress;
+        let heights_changed = self.apply_pending_timeline_row_heights();
+        let had_pending_scroll = self.timeline_scroll_to_latest_pending;
+        if self.timeline_row_sizes.len() == self.timeline_scroll.item_count() {
+            self.apply_pending_timeline_scroll();
+        }
+        had_deferred || heights_changed || had_pending_scroll
     }
 
     /// Replays the heights prepaint parked for the borrowed view's session.
@@ -59630,6 +59771,8 @@ impl VibexWorkbench {
             return;
         };
         self.pending_timeline_turn_measurements
+            .remove(session_id.as_str());
+        self.pending_timeline_surface_flush_sessions
             .remove(session_id.as_str());
     }
 
@@ -59786,7 +59929,9 @@ impl VibexWorkbench {
         ) {
             self.request_timeline_scroll_to_latest();
         }
-        cx.notify();
+        if !self.suppress_timeline_height_workbench_notify {
+            cx.notify();
+        }
     }
 
     /// Apply every height observed during the prior prepaint in one pass.
@@ -59994,11 +60139,18 @@ impl VibexWorkbench {
     /// [`TimelineSurfaceView`] without recording any GPUI scroll-offset reads.
     fn collect_timeline_surface_motion_schedule(
         &mut self,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> TimelineSurfaceMotionSchedule {
         if !self.timeline_smooth_motion_allowed() {
+            let had_active_smooth_scroll = self.timeline_smooth_scroll.is_active();
             self.timeline_smooth_scroll.cancel();
             self.timeline_streaming_pacer.pause();
+            if had_active_smooth_scroll && self.timeline_follow.following_bottom {
+                self.request_timeline_scroll_to_latest();
+                if let Some(session_id) = self.timeline.session_id.clone() {
+                    self.schedule_deferred_timeline_surface_flush(session_id.as_str(), true, cx);
+                }
+            }
             return TimelineSurfaceMotionSchedule::default();
         }
         let now = cx.background_executor().now();
@@ -60007,6 +60159,23 @@ impl VibexWorkbench {
             .prune_and_has_active(now, motion::speed_scale());
         let smooth_scroll_active =
             self.timeline_smooth_scroll.is_active() && self.timeline_smooth_scroll_allowed();
+        if smooth_scroll_active {
+            // This surface render lays out any newly grown row heights, so
+            // clear the one-frame layout deferral latch now; `on_next_frame`
+            // can step smoothly on the very next vsync before `window.draw`.
+            let _ = self.timeline_smooth_scroll.take_pending_layout_frame();
+        } else if self.timeline_smooth_scroll.is_active() {
+            // Smooth scroll is armed but disallowed (e.g. disclosure started
+            // or reduced motion flipped): settle it in `on_next_frame` rather
+            // than mutating `timeline_scroll` inside `TimelineSurfaceView::render`.
+            if self.timeline_smooth_scroll.try_mark_frame_scheduled() {
+                return TimelineSurfaceMotionSchedule {
+                    needs_animation_frame: true,
+                    pacer_delay: None,
+                };
+            }
+            return TimelineSurfaceMotionSchedule::default();
+        }
         if smooth_scroll_active || entrances_active {
             if self.timeline_smooth_scroll.try_mark_frame_scheduled() {
                 return TimelineSurfaceMotionSchedule {
@@ -60028,25 +60197,26 @@ impl VibexWorkbench {
     }
 
     /// Advances one frame of smooth bottom-follow / jump-to-bottom scrolling
-    /// right before `gpui::list` lays out the frame.
+    /// outside [`TimelineSurfaceView::render`] (from `window.on_next_frame` or
+    /// `TimelineView`'s `render_agent_workbench_for`).
     ///
-    /// No-op (zero scroll-offset reads) whenever `timeline_smooth_scroll` is
-    /// idle, so settled `TimelineSurfaceView` frames keep `splice_cached` intact.
-    fn step_timeline_smooth_scroll(&mut self, cx: &Context<Self>) {
+    /// Returns `true` when `timeline_scroll` was advanced or landed at bottom
+    /// so `window.on_next_frame` still paints the final landing frame.
+    fn step_timeline_smooth_scroll(&mut self, cx: &Context<Self>) -> bool {
         if !self.timeline_smooth_scroll.is_active() {
-            return;
+            return false;
         }
         if !self.timeline_follow.following_bottom {
             self.timeline_smooth_scroll.cancel();
-            return;
+            return false;
         }
         if !self.timeline_smooth_scroll_allowed() {
             self.timeline_smooth_scroll.cancel();
             self.scroll_timeline_to_latest();
-            return;
+            return true;
         }
         if self.timeline_smooth_scroll.take_pending_layout_frame() {
-            return;
+            return false;
         }
         let now = cx.background_executor().now();
         let remaining = self.timeline_distance_to_bottom();
@@ -60056,51 +60226,34 @@ impl VibexWorkbench {
             .step(remaining, viewport_h, now, motion::speed_scale())
         {
             crate::timeline_motion::SmoothScrollStep::Advance(delta) => {
-                // Advance via `scroll_to` (`Scroll::Jump`) rather than
-                // `scroll_by` (`Scroll::Continuous`): this chase runs inside
-                // `TimelineSurfaceView::render()` while live turns and 30Hz
-                // cached animations are actively rebuilding. Marking it as a
-                // continuous wheel scroll promotes `gpui::list` to a list
-                // layer mid-render, which triggers an inverted paint-range
-                // slice panic in `gpui-fast 0.1.24` on the next `splice_paint`.
-                let current = self.timeline_scroll.logical_scroll_top();
-                let mut remaining_delta = delta.max(0.0);
-                let mut item_ix = current.item_ix;
-                let mut offset_in_item = f32::from(current.offset_in_item).max(0.0);
-                while item_ix < self.timeline_row_sizes.len() {
-                    let row_h = f32::from(self.timeline_row_sizes[item_ix].height).max(0.0);
-                    let left_in_row = (row_h - offset_in_item).max(0.0);
-                    if remaining_delta < left_in_row {
-                        offset_in_item += remaining_delta;
-                        break;
-                    }
-                    remaining_delta -= left_in_row;
-                    item_ix += 1;
-                    offset_in_item = 0.0;
-                }
-                self.timeline_scroll.scroll_to(gpui::ListOffset {
-                    item_ix,
-                    offset_in_item: px(offset_in_item),
-                });
+                self.scroll_timeline_by_pixels_jump(delta.max(0.0));
+                true
             }
             crate::timeline_motion::SmoothScrollStep::LandAtBottom => {
                 self.scroll_timeline_to_latest();
+                true
             }
-            crate::timeline_motion::SmoothScrollStep::Idle => {}
+            crate::timeline_motion::SmoothScrollStep::Idle => false,
         }
     }
 
-    /// Runs inside `window.on_next_frame` to clear the frame latch and decide
-    /// whether [`TimelineSurfaceView`] still needs another vsync redraw.
+    /// Runs inside `window.on_next_frame` (before `window.draw` begins) to
+    /// clear the frame latch, advance any smooth-scroll chase outside
+    /// `TimelineSurfaceView::render`, and decide whether [`TimelineSurfaceView`]
+    /// needs another vsync redraw.
     fn should_notify_timeline_motion_frame(
         &mut self,
         session_id: Option<&VibexSessionId>,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> bool {
         let now = cx.background_executor().now();
         self.with_session_view_for_render(session_id, |this| {
             this.timeline_smooth_scroll.clear_frame_scheduled();
-            this.timeline_smooth_scroll.is_active()
+            let synced = this.flush_timeline_surface_state_outside_draw(cx);
+            let stepped = this.step_timeline_smooth_scroll(cx);
+            synced
+                || stepped
+                || this.timeline_smooth_scroll.is_active()
                 || this
                     .timeline_live_row_entrances
                     .prune_and_has_active(now, motion::speed_scale())
@@ -105422,16 +105575,31 @@ impl VibexWorkbench {
     /// rebuilt the workbench, and a workbench notify refreshes the sidebar, the
     /// composer and every group pane.
     fn render_timeline_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // Replay deferred prepaint height measurements and pending bottom
-        // scrolls here as well as in `render_agent_workbench_for` so narrow
-        // streaming-delta repaints that notify only `TimelineSurfaceView` stay
-        // synchronized without rebuilding `TimelineView` or `ComposerView`.
-        // None of these helpers record GPUI scroll-offset reads, preserving
-        // `gpui-fast`'s `splice_cached` inside `TimelineSurfaceView`.
-        self.flush_deferred_timeline_turn_heights(cx);
-        self.apply_pending_timeline_row_heights();
-        self.apply_pending_timeline_scroll();
-        self.step_timeline_smooth_scroll(cx);
+        // Never mutate `timeline_scroll` inside `TimelineSurfaceView::render()`:
+        // `TimelineSurfaceView` is a `.cached()` child mounted beside sibling
+        // `timeline_scroll` offset readers (`ScrollbarOverlay` and
+        // `TurnPreviewRailView`). Mutating `timeline_scroll` here bumps its
+        // `StateVersion` mid-`try_splice_prepaint` in `gpui-fast 0.1.24`,
+        // causing splice rollback without clearing `layer.rows.frame`, which
+        // corrupts nested `.cached()` `RetainedSubtree` paint ranges and panics
+        // in `PaintIndex::shifted` (`retained.rs:442:26`).
+        //
+        // Deferred height measurements, pending bottom scrolls, and smooth
+        // scroll steps are applied strictly outside `TimelineSurfaceView::render`
+        // (post-draw `cx.defer`, `window.on_next_frame`,
+        // `apply_timeline_events_to_borrowed_view`, and `TimelineView`'s
+        // `render_agent_workbench_for`). If any pending state still arrives
+        // here unexpectedly, defer it rather than mutating `timeline_scroll`.
+        if let Some(session_id) = self.timeline.session_id.clone() {
+            let has_pending_surface_sync = self
+                .pending_timeline_turn_measurements
+                .contains_key(session_id.as_str())
+                || !self.timeline_pending_turn_heights.is_empty()
+                || self.timeline_scroll_to_latest_pending;
+            if has_pending_surface_sync {
+                self.schedule_deferred_timeline_surface_flush(session_id.as_str(), true, cx);
+            }
+        }
         let strings = self.strings();
         let content_max_width = session_content_max_width(self.ui_state.session.content_width);
         let content_insets = self.session_content_insets();
@@ -105955,6 +106123,7 @@ impl VibexWorkbench {
         }
         self.timeline_viewport = viewport;
         self.apply_pending_timeline_reveal();
+        let _ = self.step_timeline_smooth_scroll(cx);
         let content_max_width = session_content_max_width(self.ui_state.session.content_width);
         // The same insets keep the timeline, the composer and the banners
         // between them on one spine: the pane's gutter, widened on both sides
@@ -192976,6 +193145,56 @@ Intro paragraph.
         assert!(
             !group_panel.contains("render_timeline_top_fade_veil("),
             "the top fade veil is scoped to project sessions, not group sessions"
+        );
+    }
+
+    #[test]
+    fn timeline_surface_render_never_mutates_timeline_scroll_or_calls_scroll_by() {
+        let source = include_str!("app.rs");
+        let surface = source
+            .split_once("    fn render_timeline_surface(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_workbench_for("))
+            .map(|(body, _)| body)
+            .expect("timeline surface renderer should remain inspectable");
+        for forbidden in [
+            "self.flush_deferred_timeline_turn_heights(",
+            "self.apply_pending_timeline_row_heights(",
+            "self.apply_pending_timeline_scroll(",
+            "self.step_timeline_smooth_scroll(",
+            "self.timeline_scroll.scroll_by(",
+            "self.timeline_scroll.scroll_to(",
+            "self.timeline_scroll.scroll_to_end(",
+            "self.timeline_scroll.pause_following_tail(",
+            "self.timeline_scroll.set_follow_mode(",
+        ] {
+            assert!(
+                !surface.contains(forbidden),
+                "TimelineSurfaceView::render() must not call `{forbidden}` inside gpui-fast's try_splice_prepaint"
+            );
+        }
+
+        let motion_frame = source
+            .split_once("    fn should_notify_timeline_motion_frame(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn request_timeline_scroll_to_latest("))
+            .map(|(body, _)| body)
+            .expect("timeline motion frame callback should remain inspectable");
+        assert!(
+            motion_frame.contains("this.step_timeline_smooth_scroll(cx)"),
+            "smooth scroll must advance in window.on_next_frame before window.draw"
+        );
+        assert!(
+            motion_frame.contains("this.flush_timeline_surface_state_outside_draw(cx)"),
+            "deferred surface heights/scrolls must flush before window.draw"
+        );
+
+        let reveal = source
+            .split_once("    fn apply_pending_timeline_reveal(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Prints a frame's scroll move"))
+            .map(|(body, _)| body)
+            .expect("pending timeline reveal should remain inspectable");
+        assert!(
+            !reveal.contains(".scroll_by("),
+            "apply_pending_timeline_reveal must use Scroll::Jump (`scroll_to`), not continuous `scroll_by`"
         );
     }
 }

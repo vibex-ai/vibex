@@ -2161,5 +2161,213 @@ mod tests {
                 "scrollbar-overlay must unmount after idle timeout under ScrollbarMode::Always"
             );
         }
+
+        /// Driving programmatic `ListState::scroll_to` steps from
+        /// `window.on_next_frame` (outside the `.cached()` surface's `render()`)
+        /// avoids `gpui-fast 0.1.24`'s `try_splice_prepaint` rollback path and
+        /// never corrupts nested `.cached()` row paint ranges (`retained.rs:442:26`),
+        /// even after real wheel scrolling promotes the list to a scroll layer
+        /// while row heights grow and a sibling `.cached()` row animates.
+        #[gpui::test]
+        fn pinned_scrollbar_overlay_with_on_next_frame_list_scroll_keeps_retained_paint_ranges_valid(
+            cx: &mut TestAppContext,
+        ) {
+            use std::cell::{Cell, RefCell};
+            use std::rc::Rc;
+
+            use gpui::{
+                AppContext as _, Entity, ListAlignment, ListOffset, ListState, ScrollDelta,
+                ScrollEvent, StyleRefinement, TouchPhase, list, point,
+            };
+
+            use crate::gpui_ext::pinned_scrollbar_overlay;
+
+            struct RowView;
+            impl Render for RowView {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div().size_full().bg(gpui::blue()).child("row")
+                }
+            }
+
+            struct AnimRowView {
+                animate: Rc<Cell<bool>>,
+            }
+            impl Render for AnimRowView {
+                fn render(
+                    &mut self,
+                    window: &mut Window,
+                    _: &mut Context<Self>,
+                ) -> impl IntoElement {
+                    if self.animate.get() {
+                        window.request_animation_frame();
+                    }
+                    div().size_full().bg(gpui::yellow()).child("anim")
+                }
+            }
+
+            struct ListSurfaceView {
+                list_state: ListState,
+                row_view: Entity<RowView>,
+                anim_view: Entity<AnimRowView>,
+                remaining_steps: Rc<Cell<u32>>,
+                grown: Rc<Cell<bool>>,
+            }
+
+            impl Render for ListSurfaceView {
+                fn render(
+                    &mut self,
+                    window: &mut Window,
+                    cx: &mut Context<Self>,
+                ) -> impl IntoElement {
+                    if self.remaining_steps.get() > 0 {
+                        let owner = cx.entity_id();
+                        let list_state = self.list_state.clone();
+                        let remaining_steps = self.remaining_steps.clone();
+                        let grown = self.grown.clone();
+                        window.on_next_frame(move |_, cx| {
+                            let left = remaining_steps.get();
+                            if left > 0 {
+                                remaining_steps.set(left - 1);
+                                grown.set(true);
+                                let top = list_state.logical_scroll_top();
+                                list_state.scroll_to(ListOffset {
+                                    item_ix: top.item_ix + 1,
+                                    offset_in_item: px(0.0),
+                                });
+                                cx.notify(owner);
+                            }
+                        });
+                    }
+                    let row_view = self.row_view.clone();
+                    let anim_view = self.anim_view.clone();
+                    let extra_h = if self.grown.get() { px(36.0) } else { px(24.0) };
+                    div().size_full().bg(gpui::green()).child(
+                        list(self.list_state.clone(), move |ix, _, _| {
+                            if ix == 2 {
+                                row_view
+                                    .clone()
+                                    .cached(StyleRefinement::default().w_full().h(px(24.0)))
+                                    .into_any_element()
+                            } else if ix == 3 {
+                                anim_view
+                                    .clone()
+                                    .cached(StyleRefinement::default().w_full().h(px(24.0)))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .h(if ix == 4 { extra_h } else { px(24.0) })
+                                    .child(format!("row-{ix}"))
+                                    .into_any_element()
+                            }
+                        })
+                        .size_full(),
+                    )
+                }
+            }
+
+            struct ShellView {
+                list_state: ListState,
+                surface: Entity<ListSurfaceView>,
+            }
+
+            impl Render for ShellView {
+                fn render(
+                    &mut self,
+                    window: &mut Window,
+                    cx: &mut Context<Self>,
+                ) -> impl IntoElement {
+                    div()
+                        .relative()
+                        .w(px(240.0))
+                        .h(px(160.0))
+                        .bg(gpui::red())
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .relative()
+                                .w(px(240.0))
+                                .h(px(120.0))
+                                .child(
+                                    self.surface
+                                        .clone()
+                                        .cached(StyleRefinement::default().size_full()),
+                                )
+                                .child(pinned_scrollbar_overlay(
+                                    "safe-on-next-frame-list-bar",
+                                    &self.list_state,
+                                    gpui_component::scroll::ScrollbarAxis::Vertical,
+                                    window,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .h(px(40.0))
+                                .children((0..80).map(|i| div().child(format!("c{i}")))),
+                        )
+                }
+            }
+
+            cx.update(gpui_component::init);
+            let remaining_steps = Rc::new(Cell::new(0));
+            let grown = Rc::new(Cell::new(false));
+            let animate = Rc::new(Cell::new(false));
+            let surface_slot: Rc<RefCell<Option<Entity<ListSurfaceView>>>> =
+                Rc::new(RefCell::new(None));
+            let anim_slot: Rc<RefCell<Option<Entity<AnimRowView>>>> = Rc::new(RefCell::new(None));
+            let (shell, cx) = cx.add_window_view(|_, cx| {
+                let list_state = ListState::new(30, ListAlignment::Top, px(0.0)).measure_all();
+                let row_view = cx.new(|_| RowView);
+                let anim_view = cx.new(|_| AnimRowView {
+                    animate: animate.clone(),
+                });
+                *anim_slot.borrow_mut() = Some(anim_view.clone());
+                let surface = cx.new(|_| ListSurfaceView {
+                    list_state: list_state.clone(),
+                    row_view,
+                    anim_view,
+                    remaining_steps: remaining_steps.clone(),
+                    grown: grown.clone(),
+                });
+                *surface_slot.borrow_mut() = Some(surface.clone());
+                ShellView {
+                    list_state,
+                    surface,
+                }
+            });
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            // Consecutive wheel events promote `gpui::list` to a scroll layer.
+            for _ in 0..3 {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(100.0), px(60.0)),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-8.0))),
+                    touch_phase: TouchPhase::Moved,
+                    ..Default::default()
+                });
+            }
+            let surface = surface_slot.borrow().clone().unwrap();
+            let anim = anim_slot.borrow().clone().unwrap();
+            remaining_steps.set(2);
+            animate.set(true);
+            cx.update(|_, cx| {
+                surface.update(cx, |_, cx| cx.notify());
+                anim.update(cx, |_, cx| cx.notify());
+            });
+            for _ in 0..4 {
+                cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    let _ = window.draw(cx);
+                });
+            }
+            // Rebuild outer `ShellView` so it reuses `ListSurfaceView`
+            // (`RetainedSubtrees::finish_frame` at `retained.rs:583`).
+            animate.set(false);
+            cx.update(|_, cx| shell.update(cx, |_, cx| cx.notify()));
+            assert_eq!(remaining_steps.get(), 0);
+        }
     }
 }

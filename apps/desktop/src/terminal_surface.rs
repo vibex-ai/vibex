@@ -1488,7 +1488,8 @@ impl TerminalSurface {
         let now = Instant::now();
         match self.pending_local_echo.as_mut() {
             Some((existing_tid, buf, ts))
-                if *existing_tid == tid && now.saturating_duration_since(*ts) < Duration::from_millis(1500) =>
+                if *existing_tid == tid
+                    && now.saturating_duration_since(*ts) < Duration::from_millis(1500) =>
             {
                 if buf.len() + value.len() <= 128 {
                     buf.push_str(value);

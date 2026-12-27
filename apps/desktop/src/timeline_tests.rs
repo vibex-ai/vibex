@@ -8641,3 +8641,168 @@ fn smooth_jump_to_bottom_glides_when_enabled_and_snaps_under_reduced_motion(
         "reduced motion jump must land in one frame, remaining={reduced_dist}"
     );
 }
+
+#[gpui::test]
+fn timeline_surface_smooth_scroll_after_wheel_does_not_underflow_retained_paint_index(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let session_id = VibexSessionId::parse("session_retained_underflow_repro").unwrap();
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.session.turn_preview_rail = false;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.agent_loading = false;
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        CachedTimelineProbe { workbench }
+    });
+    let workbench = slot
+        .borrow()
+        .clone()
+        .expect("the probe mounted the workbench");
+
+    let mut items = Vec::new();
+    for turn in 0..12_usize {
+        let base = 1000 + turn as i64 * 4;
+        items.push(resume_test_timeline_item(
+            &session_id,
+            base,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: format!("Question {turn}"),
+                ..Default::default()
+            }),
+        ));
+        items.push(resume_test_timeline_item(
+            &session_id,
+            base + 1,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: format!("Answer {turn}: {}", "detail text ".repeat(28)),
+                is_final: true,
+            }),
+        ));
+    }
+    items.push(resume_test_timeline_item(
+        &session_id,
+        5000,
+        TimelinePayload::UserMessage(UserMessagePayload {
+            text: "Stream live response".into(),
+            ..Default::default()
+        }),
+    ));
+    items.push(resume_test_timeline_item(
+        &session_id,
+        5001,
+        TimelinePayload::AgentMessageDelta(vibex_core::AgentMessageDeltaPayload {
+            text_delta: "Initial streaming line.\n\n".into(),
+            chunk_index: 0,
+            phase: None,
+        }),
+    ));
+
+    workbench.update(cx, |w, cx| {
+        w.selected_session_id = Some(session_id.clone());
+        w.view_session_id = Some(session_id.clone());
+        w.timeline.replace_authoritative(session_id.clone(), items);
+        w.timeline_follow.set_following_bottom(true);
+        w.rebuild_timeline_sizes();
+        w.request_timeline_scroll_to_latest();
+        cx.notify();
+    });
+    // Settle initial measurements so earlier turns become `.cached()` `TimelineTurnView`s
+    // and `TimelineView` enters passthrough mode.
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_millis(32));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+    }
+
+    // 1. Consecutive wheel-scroll events (without intervening non-scroll draws)
+    // promote `gpui::list` to a list scroll layer (`layer.record = Some(...)`).
+    for delta_y in [24.0_f32, 24.0, 24.0, -16.0, -16.0] {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.simulate_event(ScrollEvent {
+            position: point(px(300.0), px(220.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(delta_y))),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+    }
+    // Let wheel-idle settle so bottom follow is allowed to resume/chase.
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 2. While `TimelineView` is clean (passthrough) and `gpui::list` has a scroll layer,
+    // arm smooth chase + notify only `TimelineSurfaceView`, and feed live streaming
+    // chunks with `simulate_next_frame` + `draw` (without `window.refresh()`).
+    workbench.update(cx, |w, cx| {
+        w.timeline_follow.set_following_bottom(true);
+        w.timeline_smooth_scroll.arm_jump_to_bottom(false);
+        w.notify_timeline_surface_views_only(cx);
+    });
+    for step in 0..12_u32 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        if step % 3 == 0 {
+            let seq = 5002 + step as i64;
+            let item = resume_test_timeline_item(
+                &session_id,
+                seq,
+                TimelinePayload::AgentMessageDelta(vibex_core::AgentMessageDeltaPayload {
+                    text_delta: format!(
+                        "Chunk {step} adding more wrapped prose to grow the trailing turn.\n\n"
+                    ),
+                    chunk_index: step + 1,
+                    phase: None,
+                }),
+            );
+            workbench.update(cx, |w, cx| {
+                let (dirty, _, surface_only) = w.apply_timeline_events_to_borrowed_view(
+                    &session_id,
+                    vec![TimelineLiveEvent {
+                        session_id: session_id.clone(),
+                        sequence: seq,
+                        item,
+                    }],
+                    cx,
+                );
+                if dirty {
+                    if surface_only {
+                        w.notify_timeline_surface_views_only(cx);
+                    } else {
+                        w.notify_timeline_surfaces(cx);
+                    }
+                }
+            });
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+    }
+    // 3. Notify outer `TimelineView` so it rebuilds while reusing
+    // `TimelineSurfaceView` (`RetainedSubtrees::finish_frame` at `retained.rs:583`).
+    let timeline_view = workbench.update(cx, |w, cx| w.ensure_timeline_view(cx));
+    cx.update(|_, cx| timeline_view.update(cx, |_, cx| cx.notify()));
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let _ = window.draw(cx);
+        });
+    }
+}

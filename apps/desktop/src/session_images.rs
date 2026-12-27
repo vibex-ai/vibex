@@ -72,8 +72,7 @@ const THUMBNAIL_FALLBACK_ASPECT_RATIO: f32 = 4.0 / 3.0;
 
 /// Resolves a workspace-relative remote image path to a locally cached file
 /// path (returning `None` while the background remote fetch is in flight).
-pub(super) type SessionImageRemoteResolver =
-    Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+pub(super) type SessionImageRemoteResolver = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 
 /// A local image claimed from a Markdown `Image` node.
 struct SessionImage {
@@ -158,19 +157,19 @@ impl SessionImagePlugin {
         }
         let raw_path = if lowercase.starts_with("file:") {
             let parsed = url::Url::parse(url).ok()?;
-            super::file_url_to_path(&parsed)?.to_string_lossy().into_owned()
+            super::file_url_to_path(&parsed)?
+                .to_string_lossy()
+                .into_owned()
         } else {
             let decoded = percent_decode_str(url).decode_utf8().ok()?;
-            if !Path::new(decoded.as_ref()).is_absolute() && url::Url::parse(decoded.as_ref()).is_ok()
+            if !Path::new(decoded.as_ref()).is_absolute()
+                && url::Url::parse(decoded.as_ref()).is_ok()
             {
                 return None;
             }
             decoded.into_owned()
         };
-        let norm_root = self
-            .workspace_root
-            .to_string_lossy()
-            .replace('\\', "/");
+        let norm_root = self.workspace_root.to_string_lossy().replace('\\', "/");
         let norm_root = norm_root.trim_end_matches('/');
         let norm_raw = raw_path.replace('\\', "/");
         let candidate_rel = if !norm_root.is_empty()
