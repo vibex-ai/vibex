@@ -29,9 +29,9 @@ use vibex_backend::{SessionCatalogSnapshot, WorkspaceSummary};
 use vibex_core::RemoteSidebarOrganizationSnapshot;
 
 /// At most this many transcript windows are kept.
-pub(crate) const TIMELINE_CACHE_SESSIONS: usize = 30;
+pub(crate) const TIMELINE_CACHE_SESSIONS: usize = 50;
 /// At most this many bytes of transcript windows are kept, together.
-pub(crate) const TIMELINE_CACHE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+pub(crate) const TIMELINE_CACHE_MAX_BYTES: u64 = 48 * 1024 * 1024;
 
 const CATALOG_FILE: &str = "catalog.json";
 const BOT_OVERVIEW_FILE: &str = "bot-overview.json";

@@ -2316,6 +2316,62 @@ fn short_non_scrollable_transcript_does_not_loop_when_load_older_fails() {
     assert!(!app.screen().shows("older-attempts=2"));
 }
 
+#[component]
+fn ShortOlderSyncGatedShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let has_older = signal(true);
+    let loading = signal(false);
+    let syncing = signal(true);
+    let attempts = signal(0u32);
+    let mut latest = entry(
+        "s1:sync-latest",
+        EntryKind::Agent,
+        "Claude",
+        "Cached short tail",
+    );
+    latest.conclusion = true;
+    host.has_older = has_older;
+    host.loading_older = loading;
+    host.timeline_syncing = syncing;
+    host.timeline = signal(vec![latest]);
+    host.on_load_older = Rc::new(move || {
+        loading.set(true);
+        attempts.update(|count| *count += 1);
+    });
+    view()
+        .relative()
+        .size_full()
+        .child(session::session(host))
+        .child(
+            view()
+                .test_id("finish-sync")
+                .absolute()
+                .bottom(px(8.0))
+                .right(px(8.0))
+                .z_index(10)
+                .on_press(move || syncing.set(false))
+                .child(text(move || {
+                    format!("sync-older-attempts={}", attempts.get())
+                })),
+        )
+}
+
+#[test]
+fn short_non_scrollable_transcript_waits_for_sync_before_auto_loading_older() {
+    let mut config = EngineConfig::new(Root::of::<ShortOlderSyncGatedShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(900.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Cached short tail").unwrap();
+    app.wait_for("sync-older-attempts=0").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert!(
+        app.screen().shows("sync-older-attempts=0"),
+        "older history must not auto-load while initial sync is still in flight"
+    );
+    app.press("id:finish-sync").unwrap();
+    app.wait_for("sync-older-attempts=1").unwrap();
+}
+
 #[test]
 fn a_turn_shows_its_fold_and_the_attachments_it_carried() {
     let mut config = EngineConfig::new(Root::of::<TurnShell>());

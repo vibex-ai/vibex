@@ -3697,6 +3697,8 @@ fn timeline_view(
     });
     let has_older = host.has_older;
     let loading_older = host.loading_older;
+    let timeline_syncing = host.timeline_syncing;
+    let connection = host.connection;
     let on_load_older = host.on_load_older.clone();
     let show_older_row = computed(move || has_older.get() || loading_older.get());
     // The elapsed label on a running turn's fold counts, on the desktop, once a
@@ -4141,6 +4143,8 @@ fn timeline_view(
             let _active_id = active.get();
             let more = has_older.get();
             let loading = loading_older.get();
+            let syncing = timeline_syncing.get();
+            let online = connection.get() == ConnectionState::Online;
             let _watch_rev = scroll_watch_rev.get();
             let visible_len = visible.with(|indices| {
                 let _first_id = indices.first().and_then(|&index| {
@@ -4153,7 +4157,8 @@ fn timeline_view(
                 auto_older_gen.set(auto_older_gen.get().wrapping_add(1));
                 return;
             }
-            if loading {
+            if loading || syncing || !online {
+                auto_older_gen.set(auto_older_gen.get().wrapping_add(1));
                 return;
             }
             let Some(node_at_schedule) = list_ref.node() else {
@@ -4175,7 +4180,11 @@ fn timeline_view(
                 if auto_older_gen.get() != generation {
                     return;
                 }
-                if !has_older.get_untracked() || loading_older.get_untracked() {
+                if !has_older.get_untracked()
+                    || loading_older.get_untracked()
+                    || timeline_syncing.get_untracked()
+                    || connection.get_untracked() != ConnectionState::Online
+                {
                     return;
                 }
                 let Some(current_node) = list_ref.node() else {
@@ -4435,6 +4444,8 @@ fn timeline_view(
                                     .on_load_more_at_start(move || {
                                         if has_older.get_untracked()
                                             && !loading_older.get_untracked()
+                                            && !timeline_syncing.get_untracked()
+                                            && connection.get_untracked() == ConnectionState::Online
                                         {
                                             on_load_older_start();
                                         }
@@ -4452,6 +4463,8 @@ fn timeline_view(
                                         if *range.start() == 0
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
+                                            && !timeline_syncing.get_untracked()
+                                            && connection.get_untracked() == ConnectionState::Online
                                         {
                                             on_load_older_prefetch();
                                         }
@@ -4536,6 +4549,8 @@ fn timeline_view(
                                         if event.offset.y.0 <= OLDER_TRIGGER
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
+                                            && !timeline_syncing.get_untracked()
+                                            && connection.get_untracked() == ConnectionState::Online
                                         {
                                             on_load_older_scroll();
                                         }
@@ -4550,6 +4565,8 @@ fn timeline_view(
                                         if offset.y.0 <= OLDER_TRIGGER
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
+                                            && !timeline_syncing.get_untracked()
+                                            && connection.get_untracked() == ConnectionState::Online
                                         {
                                             on_load_older_drag();
                                         }
