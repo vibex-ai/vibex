@@ -7994,6 +7994,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         ru: "Собрать команду ботов",
     },
     CopyRow {
+        en: "Build and refine the Vibex plugin `{name}` (`{id}`) in `{dir}` using the `vibex-plugin-dev` guidelines. Run `plugin_check` after edits and preview live changes in Vibex.",
+        ja: "`vibex-plugin-dev` ガイドラインに従って、`{dir}` 内の Vibex プラグイン `{name}`（`{id}`）を構築・改善してください。編集後は `plugin_check` を実行し、Vibex でライブ変更をプレビューしてください。",
+        ko: "`vibex-plugin-dev` 가이드라인에 따라 `{dir}`의 Vibex 플러그인 `{name}`(`{id}`)을(를) 빌드하고 개선하세요. 수정 후 `plugin_check`를 실행하고 Vibex에서 실시간 변경 사항을 미리 보세요.",
+        de: "Erstelle und verfeinere das Vibex-Plugin `{name}` (`{id}`) in `{dir}` gemäß den `vibex-plugin-dev`-Richtlinien. Führe nach Änderungen `plugin_check` aus und sieh dir die Live-Vorschau in Vibex an.",
+        fr: "Créez et peaufinez le plugin Vibex `{name}` (`{id}`) dans `{dir}` en suivant les recommandations `vibex-plugin-dev`. Exécutez `plugin_check` après chaque modification et prévisualisez les changements en direct dans Vibex.",
+        es: "Crea y perfecciona el plugin de Vibex `{name}` (`{id}`) en `{dir}` siguiendo las pautas de `vibex-plugin-dev`. Ejecuta `plugin_check` tras cada edición y previsualiza los cambios en directo en Vibex.",
+        pt_br: "Crie e aprimore o plugin Vibex `{name}` (`{id}`) em `{dir}` seguindo as diretrizes de `vibex-plugin-dev`. Execute `plugin_check` após as edições e visualize as alterações ao vivo no Vibex.",
+        ru: "Создайте и доработайте плагин Vibex `{name}` (`{id}`) в `{dir}` согласно рекомендациям `vibex-plugin-dev`. Запускайте `plugin_check` после правок и просматривайте изменения в реальном времени в Vibex.",
+    },
+    CopyRow {
         en: "Built-in",
         ja: "組み込み",
         ko: "기본 제공",

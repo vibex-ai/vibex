@@ -2996,10 +2996,20 @@ impl ManagementCenter {
                             cx,
                         );
                         if !scaffolded.starter_prompt.trim().is_empty() {
+                            let prompt = crate::locale::text_filled(
+                                "Build and refine the Vibex plugin `{name}` (`{id}`) in `{dir}` using the `vibex-plugin-dev` guidelines. Run `plugin_check` after edits and preview live changes in Vibex.",
+                                "请参考 `vibex-plugin-dev` 规范，在 `{dir}` 中构建并完善 Vibex 插件 `{name}`（`{id}`）。每次修改后运行 `plugin_check` 校验，并在 Vibex 中实时预览效果。",
+                                "請參考 `vibex-plugin-dev` 規範，在 `{dir}` 中建構並完善 Vibex 外掛 `{name}`（`{id}`）。每次修改後執行 `plugin_check` 驗證，並在 Vibex 中即時預覽效果。",
+                                &[
+                                    ("name", scaffolded.manifest.name.clone()),
+                                    ("id", scaffolded.plugin_id.as_str().to_owned()),
+                                    ("dir", scaffolded.directory.clone()),
+                                ],
+                            );
                             cx.emit(ManagementEvent::StartPluginAuthoringSession {
                                 plugin_id: scaffolded.plugin_id.as_str().to_owned(),
                                 directory: scaffolded.directory.clone(),
-                                prompt: scaffolded.starter_prompt.clone(),
+                                prompt,
                                 is_local: this.runtime.is_some(),
                             });
                         }
