@@ -84,6 +84,18 @@ pub const MIN_HEIGHT: u32 = 620;
 
 static SAFE_MODE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SAFE_MODE_EXITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DESKTOP_WEBHOOK_BIND: std::sync::OnceLock<std::net::SocketAddr> = std::sync::OnceLock::new();
+
+/// Records an explicit `--webhook-bind <addr>` CLI override for opt-in
+/// inbound Forge & plugin webhook listening in desktop mode.
+pub fn set_desktop_webhook_bind(addr: std::net::SocketAddr) {
+    let _ = DESKTOP_WEBHOOK_BIND.set(addr);
+}
+
+/// Returns the CLI `--webhook-bind` address if explicitly supplied.
+pub fn desktop_webhook_bind() -> Option<std::net::SocketAddr> {
+    DESKTOP_WEBHOOK_BIND.get().copied()
+}
 
 /// Enables emergency safe mode (`--safe-mode` / `VIBEX_SAFE_MODE=1`), which
 /// skips loading third-party plugin themes, visual effects, `nsh(js)` views,

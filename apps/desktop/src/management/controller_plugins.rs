@@ -27,7 +27,8 @@ use vibex_core::{
 };
 use vibex_management_ui::bridge::{
     PendingPluginInstallReview, PluginCreateStarterTemplate, PluginDeviceAuthView,
-    PluginDiagnosticLogItem, PluginPublishModalState, PluginRuntimeDiagnosticsView,
+    PluginDiagnosticLogItem, PluginKvPreviewItem, PluginPublishModalState, PluginRpcTraceItem,
+    PluginRuntimeDiagnosticsView,
 };
 use vibex_management_ui::{
     ManagementCommand, PluginMarketSort, PluginThemePreviewBannerView, PluginsSlice, PluginsSubView,
@@ -261,26 +262,85 @@ impl ManagementCenter {
                 .selected_detail_id
                 .as_deref()
                 .and_then(|raw| PluginId::parse(raw).ok())
-                .and_then(|pid| p.diagnostics.as_ref().map(|reg| reg.snapshot(&pid)))
-                .map(|snap| PluginRuntimeDiagnosticsView {
-                    active_mounts: snap.metrics.active_mounts,
-                    total_mounts: snap.metrics.total_mounts,
-                    rpc_allowed_count: snap.metrics.rpc_allowed_count,
-                    rpc_denied_count: snap.metrics.rpc_denied_count,
-                    error_count: snap.metrics.error_count,
-                    reload_count: snap.metrics.reload_count,
-                    last_error: snap.metrics.last_error,
-                    recent_logs: snap
-                        .entries
-                        .into_iter()
-                        .map(|e| PluginDiagnosticLogItem {
-                            timestamp_ms: e.timestamp_ms,
-                            level: e.level.tag().to_owned(),
-                            source: e.source,
-                            code: e.code,
-                            message: e.message,
+                .and_then(|pid| {
+                    let snap = p.diagnostics.as_ref().map(|reg| reg.snapshot(&pid))?;
+                    let kv_entries = self
+                        .plugin_favorites_dir()
+                        .and_then(|home| {
+                            let svc = vibex_config_switch::PluginConfigService::new(
+                                &home,
+                                home.join("vibex.db"),
+                            );
+                            let list = svc
+                                .plugin_kv_list(vibex_core::PluginKvListRequest {
+                                    plugin_id: pid.clone(),
+                                    prefix: None,
+                                })
+                                .ok()?;
+                            let mut items = Vec::new();
+                            for key in list.keys.into_iter().take(24) {
+                                let raw_val = svc
+                                    .plugin_kv_get(vibex_core::PluginKvGetRequest {
+                                        plugin_id: pid.clone(),
+                                        key: key.clone(),
+                                    })
+                                    .ok()
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "null".to_owned());
+                                let redacted =
+                                    crate::plugin_host::diagnostics::redact_diagnostic_text(
+                                        &raw_val,
+                                    );
+                                let preview: String = if redacted.chars().count() > 140 {
+                                    let mut s: String = redacted.chars().take(140).collect();
+                                    s.push('…');
+                                    s
+                                } else {
+                                    redacted
+                                };
+                                items.push(PluginKvPreviewItem {
+                                    key,
+                                    value_preview: preview,
+                                });
+                            }
+                            Some(items)
                         })
-                        .collect(),
+                        .unwrap_or_default();
+                    Some(PluginRuntimeDiagnosticsView {
+                        active_mounts: snap.metrics.active_mounts,
+                        total_mounts: snap.metrics.total_mounts,
+                        rpc_allowed_count: snap.metrics.rpc_allowed_count,
+                        rpc_denied_count: snap.metrics.rpc_denied_count,
+                        error_count: snap.metrics.error_count,
+                        reload_count: snap.metrics.reload_count,
+                        last_error: snap.metrics.last_error,
+                        warm_worker_active: snap.metrics.warm_worker_active,
+                        warm_worker_hits: snap.metrics.warm_worker_hits,
+                        warm_worker_misses: snap.metrics.warm_worker_misses,
+                        recent_logs: snap
+                            .entries
+                            .into_iter()
+                            .map(|e| PluginDiagnosticLogItem {
+                                timestamp_ms: e.timestamp_ms,
+                                level: e.level.tag().to_owned(),
+                                source: e.source,
+                                code: e.code,
+                                message: e.message,
+                            })
+                            .collect(),
+                        rpc_traces: snap
+                            .rpc_traces
+                            .into_iter()
+                            .map(|t| PluginRpcTraceItem {
+                                timestamp_ms: t.timestamp_ms,
+                                method: t.method,
+                                status: t.status,
+                                duration_ms: t.duration_ms,
+                                summary: t.summary,
+                            })
+                            .collect(),
+                        kv_entries,
+                    })
                 }),
             create_ai_modal_open: p.create_ai_modal_open,
             device_auth: p.device_auth.clone(),
@@ -699,6 +759,10 @@ impl ManagementCenter {
                     );
                 }
                 cx.notify();
+                None
+            }
+            ManagementCommand::SimulatePluginWebhook { plugin_id, hook_id } => {
+                self.run_simulate_plugin_webhook(plugin_id, hook_id, cx);
                 None
             }
             ManagementCommand::FilterMarketByPublisher { publisher } => {
@@ -3298,6 +3362,178 @@ impl ManagementCenter {
             }
         })
         .detach();
+    }
+
+    fn run_simulate_plugin_webhook(
+        &mut self,
+        plugin_id: String,
+        hook_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.runtime.clone() else {
+            self.plugins.error = Some(
+                management_locale_text(
+                    "Webhook simulation is only available on the local Vibex authority",
+                    "Webhook 模拟触发仅在本地 Vibex 宿主上可用",
+                    "Webhook 模擬觸發僅在本機 Vibex 宿主上可用",
+                )
+                .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        let diagnostics = self.plugins.diagnostics.clone();
+        self.set_plugin_busy(
+            "webhook_test",
+            Some(plugin_id.clone()),
+            management_locale_text(
+                "Sending test webhook event...",
+                "正在发送测试 Webhook 事件...",
+                "正在傳送測試 Webhook 事件...",
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let pid_for_diag = parsed_id.clone();
+            let hook_for_diag = hook_id.clone();
+            let res = management_off_thread(cx, async move {
+                let cfg = runtime.config();
+                let svc =
+                    vibex_config_switch::PluginConfigService::new(&cfg.home_dir, &cfg.database_path);
+                let detail = svc.get_plugin_detail(&parsed_id)?;
+                let plugin = detail.plugin;
+                let webhook = plugin
+                    .manifest
+                    .contributes
+                    .webhooks
+                    .iter()
+                    .find(|w| w.id == hook_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        vibex_core::VibexError::validation(
+                            "plugin_webhook_not_found",
+                            format!("webhook `{hook_id}` not declared on plugin `{parsed_id}`"),
+                        )
+                    })?;
+                let secret = svc
+                    .resolve_plugin_secret_plaintext(&parsed_id, &webhook.secret_setting)?
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        vibex_core::VibexError::permission(
+                            "plugin_webhook_secret_missing",
+                            format!(
+                                "configure secret `{}` in Settings before testing webhook `{hook_id}`",
+                                webhook.secret_setting
+                            ),
+                        )
+                    })?;
+                let now_ms = vibex_core::unix_timestamp_ms();
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "simulated": true,
+                    "source": "vibex_diagnostics",
+                    "hookId": hook_id,
+                    "triggeredAtMs": now_ms,
+                }))
+                .unwrap_or_default();
+                let mut headers = BTreeMap::new();
+                headers.insert("content-type".to_owned(), "application/json".to_owned());
+                let sig_header = webhook
+                    .signature_header
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(match webhook.auth_kind {
+                        vibex_core::PluginWebhookAuthKind::HmacSha256 => "x-hub-signature-256",
+                        vibex_core::PluginWebhookAuthKind::BearerToken => "authorization",
+                        vibex_core::PluginWebhookAuthKind::StaticHeader => "x-webhook-token",
+                    })
+                    .to_ascii_lowercase();
+                let sig_val = match webhook.auth_kind {
+                    vibex_core::PluginWebhookAuthKind::HmacSha256 => {
+                        format!(
+                            "sha256={}",
+                            vibex_desktop_runtime::hmac_sha256_hex(secret.as_bytes(), &body)
+                        )
+                    }
+                    vibex_core::PluginWebhookAuthKind::BearerToken => format!("Bearer {secret}"),
+                    vibex_core::PluginWebhookAuthKind::StaticHeader => secret,
+                };
+                headers.insert(sig_header, sig_val);
+                if let Some(delivery_hdr) = webhook
+                    .delivery_id_header
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    headers.insert(
+                        delivery_hdr.to_ascii_lowercase(),
+                        format!("sim-{now_ms}"),
+                    );
+                }
+                if let Some(event_hdr) = webhook
+                    .event_type_header
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    headers.insert(event_hdr.to_ascii_lowercase(), "vibex.simulated".to_owned());
+                }
+                runtime
+                    .ingest_plugin_webhook(vibex_core::PluginWebhookIngestRequest {
+                        plugin_slug: plugin.slug,
+                        hook_id,
+                        headers,
+                        body,
+                    })
+                    .await
+                    .map_err(vibex_backend::BackendError::from)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok(outcome) => {
+                        if let Some(reg) = diagnostics.as_ref() {
+                            reg.record(
+                                &pid_for_diag,
+                                crate::plugin_host::PluginDiagnosticLevel::Info,
+                                "webhook_simulator",
+                                "plugin_webhook_simulated",
+                                format!(
+                                    "Simulated webhook `{hook_for_diag}` accepted={} duplicate={}",
+                                    outcome.accepted, outcome.duplicate
+                                ),
+                            );
+                        }
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Simulated webhook delivered successfully",
+                                "测试 Webhook 已成功触发",
+                                "測試 Webhook 已成功觸發",
+                            )
+                            .to_owned(),
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(reg) = diagnostics.as_ref() {
+                            reg.record(
+                                &pid_for_diag,
+                                crate::plugin_host::PluginDiagnosticLevel::Error,
+                                "webhook_simulator",
+                                &err.code,
+                                &err.message,
+                            );
+                        }
+                        this.plugins.error = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn run_reload_local_plugin(

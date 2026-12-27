@@ -166,9 +166,31 @@ fn run() {
     configure_allocator();
     let raw_arguments = std::env::args().skip(1).collect::<Vec<_>>();
     let mut arguments = Vec::with_capacity(raw_arguments.len());
-    for arg in raw_arguments {
+    let mut arg_iter = raw_arguments.into_iter();
+    while let Some(arg) = arg_iter.next() {
         if arg == "--safe-mode" {
             vibex_desktop::enable_safe_mode();
+        } else if arg == "--webhook-bind" {
+            if let Some(raw_addr) = arg_iter.next() {
+                match raw_addr.trim().parse::<std::net::SocketAddr>() {
+                    Ok(addr) => vibex_desktop::set_desktop_webhook_bind(addr),
+                    Err(err) => {
+                        eprintln!("Invalid --webhook-bind address `{raw_addr}`: {err}");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                eprintln!("--webhook-bind requires a socket address (e.g. 127.0.0.1:8788)");
+                std::process::exit(2);
+            }
+        } else if let Some(raw_addr) = arg.strip_prefix("--webhook-bind=") {
+            match raw_addr.trim().parse::<std::net::SocketAddr>() {
+                Ok(addr) => vibex_desktop::set_desktop_webhook_bind(addr),
+                Err(err) => {
+                    eprintln!("Invalid --webhook-bind address `{raw_addr}`: {err}");
+                    std::process::exit(2);
+                }
+            }
         } else if arg.starts_with("vibex://oauth/callback") {
             let home = resolve_desktop_sentinel_home();
             let _ =
@@ -203,7 +225,10 @@ fn run() {
     if arguments.first().map(String::as_str)
         == Some(vibex_desktop::ssh_connection::command::SSH_ASKPASS_HELPER_ARG)
     {
-        let prompt = arguments.get(1).map(String::as_str).unwrap_or("SSH authentication:");
+        let prompt = arguments
+            .get(1)
+            .map(String::as_str)
+            .unwrap_or("SSH authentication:");
         match vibex_desktop::ssh_connection::command::run_ssh_askpass_helper_from_env(prompt) {
             Ok(secret) => {
                 println!("{secret}");

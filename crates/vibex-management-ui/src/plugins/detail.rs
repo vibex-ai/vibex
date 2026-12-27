@@ -2281,8 +2281,21 @@ fn format_plugin_diagnostics_clipboard_text(
             "reloads: {} errors: {}",
             rt.reload_count, rt.error_count
         ));
+        lines.push(format!(
+            "warm_worker: active={} hits={} misses={}",
+            rt.warm_worker_active, rt.warm_worker_hits, rt.warm_worker_misses
+        ));
         if let Some(err) = rt.last_error.as_deref() {
             lines.push(format!("last_sandbox_error: {err}"));
+        }
+        if !rt.rpc_traces.is_empty() {
+            lines.push("--- recent_rpc_traces ---".to_owned());
+            for trace in rt.rpc_traces.iter().rev().take(20) {
+                lines.push(format!(
+                    "[{}] {} {}",
+                    trace.status, trace.method, trace.summary
+                ));
+            }
         }
         if !rt.recent_logs.is_empty() {
             lines.push("--- recent_logs ---".to_owned());
@@ -2310,8 +2323,8 @@ fn render_diagnostics_tab(
     let has_logs = runtime_diagnostics.is_some_and(|rt| !rt.recent_logs.is_empty());
     let pid_copy = pid.clone();
     let b_copy = bridge.clone();
-    let pid_clear = pid;
-    let b_clear = bridge;
+    let pid_clear = pid.clone();
+    let b_clear = bridge.clone();
     let diag_actions = view()
         .flex_row()
         .items_center()
@@ -2423,6 +2436,32 @@ fn render_diagnostics_tab(
             true,
             theme,
         ));
+        rows.push(kv_row(
+            locale.tr(
+                "Background QuickJS worker",
+                "后台 QuickJS 热复用池",
+                "背景 QuickJS 熱重用池",
+            ),
+            locale.tr_fmt(
+                "{state} · {hits} warm hits / {misses} cold starts",
+                "{state} · {hits} 次热命中 / {misses} 次冷启动",
+                "{state} · {hits} 次熱命中 / {misses} 次冷啟動",
+                &[
+                    (
+                        "state",
+                        if rt.warm_worker_active {
+                            locale.tr("Warm", "已预热", "已預熱").to_owned()
+                        } else {
+                            locale.tr("Idle", "空闲", "閒置").to_owned()
+                        },
+                    ),
+                    ("hits", rt.warm_worker_hits.to_string()),
+                    ("misses", rt.warm_worker_misses.to_string()),
+                ],
+            ),
+            true,
+            theme,
+        ));
         if let Some(last_err) = rt.last_error.as_deref() {
             rows.push(kv_row(
                 locale.tr("Last sandbox error", "最近沙箱异常", "最近沙箱異常"),
@@ -2451,6 +2490,114 @@ fn render_diagnostics_tab(
         rows,
         theme,
     ));
+
+    if let Some(rt) = runtime_diagnostics
+        && !rt.rpc_traces.is_empty()
+    {
+        let trace_rows: Vec<AnyElement> = rt
+            .rpc_traces
+            .iter()
+            .rev()
+            .take(24)
+            .map(|trace| {
+                let detail_text = if trace.summary.is_empty() {
+                    trace.status.clone()
+                } else {
+                    format!("[{}] {}", trace.status, trace.summary)
+                };
+                kv_row(trace.method.clone(), detail_text, true, theme)
+            })
+            .collect();
+        col = col.child(section_card(
+            Some(locale.tr(
+                "HostChannel RPC timeline",
+                "HostChannel RPC 调用时间轴",
+                "HostChannel RPC 呼叫時間軸",
+            )),
+            None,
+            None,
+            trace_rows,
+            theme,
+        ));
+    }
+
+    if let Some(rt) = runtime_diagnostics
+        && !rt.kv_entries.is_empty()
+    {
+        let kv_rows: Vec<AnyElement> = rt
+            .kv_entries
+            .iter()
+            .take(24)
+            .map(|item| kv_row(item.key.clone(), item.value_preview.clone(), true, theme))
+            .collect();
+        col = col.child(section_card(
+            Some(locale.tr(
+                "Plugin KV storage inspector",
+                "插件 KV 存储查看器",
+                "外掛 KV 儲存檢視器",
+            )),
+            None,
+            None,
+            kv_rows,
+            theme,
+        ));
+    }
+
+    if !p.manifest.contributes.webhooks.is_empty() {
+        let mut webhook_rows = Vec::new();
+        for wh in &p.manifest.contributes.webhooks {
+            let pid_sim = pid.clone();
+            let hook_id = wh.id.clone();
+            let b_sim = bridge.clone();
+            let route = format!("POST /webhooks/plugins/{}/{}", p.slug, wh.id);
+            webhook_rows.push(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                text(wh.id.clone())
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg),
+                            )
+                            .child(text(route).text_size(px(11.0)).text_color(theme.fg_muted)),
+                    )
+                    .child(secondary_btn(
+                        locale.tr("Send test event", "模拟触发", "模擬觸發"),
+                        None,
+                        false,
+                        p.lifecycle_state != PluginLifecycleState::Enabled,
+                        24.0,
+                        theme,
+                        move || {
+                            b_sim.send(ManagementCommand::SimulatePluginWebhook {
+                                plugin_id: pid_sim.clone(),
+                                hook_id: hook_id.clone(),
+                            });
+                        },
+                    ))
+                    .into_element(),
+            );
+        }
+        col = col.child(section_card(
+            Some(locale.tr(
+                "Webhook test simulator",
+                "Webhook 模拟触发器",
+                "Webhook 模擬觸發器",
+            )),
+            None,
+            None,
+            webhook_rows,
+            theme,
+        ));
+    }
 
     if let Some(rt) = runtime_diagnostics
         && !rt.recent_logs.is_empty()

@@ -1,14 +1,27 @@
 {
   "name": "@vibex/api",
-  "version": "0.2.0",
-  "description": "TypeScript declarations and runtime wrapper for sandboxed Vibex nsh(js) plugins.",
+  "version": "1.0.0",
+  "description": "TypeScript declarations and runtime wrapper for sandboxed Vibex plugins (`vibex-plugin.v1`).",
   "license": "MIT",
-  "types": "index.d.ts",
-  "main": "index.mjs",
+  "type": "module",
+  "types": "./index.d.ts",
+  "main": "./index.mjs",
+  "files": [
+    "index.d.ts",
+    "index.mjs",
+    "README.md"
+  ],
   "exports": {
     ".": {
       "types": "./index.d.ts",
       "import": "./index.mjs"
     }
-  }
+  },
+  "keywords": [
+    "vibex",
+    "plugin",
+    "sdk",
+    "connector",
+    "nsh"
+  ]
 }

@@ -11532,6 +11532,7 @@ name = "vibex-desktop-runtime"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "bzip2",
  "chrono",

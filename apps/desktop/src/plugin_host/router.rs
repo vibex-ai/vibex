@@ -902,7 +902,32 @@ pub fn attach_vibex_host_channel(channel: &HostChannel, ctx: Arc<PluginHostConte
     }
 }
 
+fn summarize_rpc_params_for_trace(data: &Value) -> String {
+    let Some(obj) = data.as_object() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for (k, v) in obj.iter().take(4) {
+        let lower = k.to_ascii_lowercase();
+        if lower.contains("secret") || lower.contains("token") || lower.contains("password") {
+            parts.push(format!("{k}=[REDACTED]"));
+            continue;
+        }
+        match v {
+            Value::String(s) => {
+                let preview: String = s.chars().take(48).collect();
+                parts.push(format!("{k}={preview:?}"));
+            }
+            Value::Bool(b) => parts.push(format!("{k}={b}")),
+            Value::Number(n) => parts.push(format!("{k}={n}")),
+            _ => parts.push(k.clone()),
+        }
+    }
+    parts.join(", ")
+}
+
 fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: HostCall) {
+    let trace_summary = summarize_rpc_params_for_trace(call.data());
     if !ctx.grants.has_rpc(method) {
         let msg = format!(
             "permission/plugin_capability_denied: plugin `{}` is not granted `{method}`",
@@ -915,11 +940,15 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
             "plugin_capability_denied",
             &msg,
         );
+        ctx.diagnostics
+            .record_rpc_trace(&ctx.plugin_id, method, "denied", 0, &trace_summary);
         call.reject(msg);
         return;
     }
 
     ctx.diagnostics.record_rpc_allowed(&ctx.plugin_id);
+    ctx.diagnostics
+        .record_rpc_trace(&ctx.plugin_id, method, "ok", 0, &trace_summary);
 
     match method {
         // -------------------------------------------------------------------

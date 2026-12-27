@@ -1186,11 +1186,74 @@ pub struct PluginAgentToolContribution {
     pub input_schema: Value,
 }
 
+/// Hard ceiling (2 MiB) for a compiled `.wasm` Model Gateway filter module.
+pub const PLUGIN_GATEWAY_WASM_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Default deterministic instruction fuel budget per Wasm filter invocation.
+pub const PLUGIN_GATEWAY_WASM_DEFAULT_FUEL: u64 = 500_000;
+/// Maximum allowed instruction fuel budget per Wasm filter invocation.
+pub const PLUGIN_GATEWAY_WASM_MAX_FUEL: u64 = 2_000_000;
+/// Maximum linear memory pages (64 KiB each; 256 pages = 16 MiB) per Wasm filter instance.
+pub const PLUGIN_GATEWAY_WASM_MAX_MEMORY_PAGES: u32 = 256;
+
+const fn default_gateway_filter_priority() -> i32 {
+    100
+}
+
+fn default_gateway_filter_phases() -> Vec<PluginGatewayFilterPhase> {
+    vec![PluginGatewayFilterPhase::Request]
+}
+
+/// Interception stage for a Model Gateway Wasm filter (`contributes.gatewayFilters`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginGatewayFilterPhase {
+    Request,
+    Response,
+}
+
+/// Failure disposition when a Model Gateway Wasm filter traps or exhausts fuel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginGatewayFilterFailureMode {
+    /// Reject the gateway turn on Wasm trap or fuel exhaustion (default for security filters).
+    #[default]
+    FailClosed,
+    /// Log a warning and forward the unmodified turn when the filter traps.
+    FailOpen,
+}
+
+/// Declares a sandboxed WebAssembly filter (`vibex:gateway/filter@1.0.0`) attached
+/// to `ModelGatewayService`'s Canonical IR pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginGatewayFilterContribution {
+    pub id: String,
+    /// Relative path inside the plugin package to the compiled `.wasm` module.
+    pub wasm: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Optional route-group IDs to scope this filter to; empty matches all gateway requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_groups: Vec<String>,
+    #[serde(default = "default_gateway_filter_phases")]
+    pub phases: Vec<PluginGatewayFilterPhase>,
+    #[serde(default)]
+    pub failure_mode: PluginGatewayFilterFailureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fuel: Option<u64>,
+    #[serde(default = "default_gateway_filter_priority")]
+    pub priority: i32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginContributes {
     #[serde(default)]
     pub views: Vec<PluginViewContribution>,
+    /// Optional standalone JS bundle entry for headless/background `agentTools`,
+    /// `webhooks`, `schedules`, `hooks`, and `imChannels` when no UI `views` are declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_entry: Option<String>,
     #[serde(default)]
     pub custom_editors: Vec<PluginCustomEditorContribution>,
     #[serde(default)]
@@ -1217,6 +1280,8 @@ pub struct PluginContributes {
     pub schedules: Vec<PluginScheduleContribution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub im_channels: Vec<PluginImChannelContribution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_filters: Vec<PluginGatewayFilterContribution>,
     #[serde(default)]
     pub settings_schema: Option<Value>,
 }
@@ -1278,6 +1343,8 @@ pub struct PluginCapabilities {
     pub agent: Vec<String>,
     #[serde(default)]
     pub theme: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway: Vec<String>,
     #[serde(default)]
     pub network: PluginNetworkCapabilities,
     #[serde(default)]
@@ -1311,6 +1378,9 @@ impl PluginCapabilities {
         }
         for scope in &self.theme {
             keys.insert(format!("theme.{}", scope.trim().to_ascii_lowercase()));
+        }
+        for scope in &self.gateway {
+            keys.insert(format!("gateway.{}", scope.trim().to_ascii_lowercase()));
         }
         for host in &self.network.hosts {
             keys.insert(format!("network.host:{}", host.trim().to_ascii_lowercase()));
@@ -2001,7 +2071,103 @@ impl PluginManifest {
                 ));
             }
         }
+        if let Some(bg_entry) = self.contributes.background_entry.as_deref() {
+            if !is_safe_plugin_relative_path(bg_entry) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_entry_path_invalid",
+                    Some("contributes.backgroundEntry"),
+                    format!("backgroundEntry `{bg_entry}` must be a safe relative package path"),
+                ));
+            } else if bg_entry.ends_with(".nshc") {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_bytecode_forbidden",
+                    Some("contributes.backgroundEntry"),
+                    "raw QuickJS bytecode (.nshc) is forbidden; ship UTF-8 JS source (.js)",
+                ));
+            }
+        }
+        if !self.contributes.gateway_filters.is_empty() {
+            let cap_keys = self.capabilities.canonical_keys();
+            if !cap_keys.contains("gateway.filter") {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_gateway_capability_missing",
+                    Some("capabilities.gateway"),
+                    "plugins declaring `contributes.gatewayFilters` must declare `capabilities.gateway: [\"filter\"]`",
+                ));
+            }
+            let mut seen_filter_ids = BTreeSet::new();
+            for filter in &self.contributes.gateway_filters {
+                if !is_plugin_segment(&filter.id, 48) {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_gateway_filter_invalid",
+                        Some("contributes.gatewayFilters"),
+                        format!(
+                            "gatewayFilter id `{}` must be lowercase kebab-case",
+                            filter.id
+                        ),
+                    ));
+                } else if !seen_filter_ids.insert(filter.id.clone()) {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_gateway_filter_duplicate",
+                        Some("contributes.gatewayFilters"),
+                        format!("duplicate gatewayFilter id `{}`", filter.id),
+                    ));
+                }
+                if !is_safe_plugin_relative_path(&filter.wasm) || !filter.wasm.ends_with(".wasm") {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_gateway_filter_invalid",
+                        Some("contributes.gatewayFilters"),
+                        format!(
+                            "gatewayFilter `{}` wasm path `{}` must be a safe relative `.wasm` path",
+                            filter.id, filter.wasm
+                        ),
+                    ));
+                }
+                if filter.phases.is_empty() {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_gateway_filter_invalid",
+                        Some("contributes.gatewayFilters"),
+                        format!(
+                            "gatewayFilter `{}` must declare at least one phase (`request` or `response`)",
+                            filter.id
+                        ),
+                    ));
+                }
+                if let Some(fuel) = filter.max_fuel
+                    && !(1_000..=PLUGIN_GATEWAY_WASM_MAX_FUEL).contains(&fuel)
+                {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_gateway_filter_invalid",
+                        Some("contributes.gatewayFilters"),
+                        format!(
+                            "gatewayFilter `{}` maxFuel ({fuel}) must be within 1000..={PLUGIN_GATEWAY_WASM_MAX_FUEL}",
+                            filter.id
+                        ),
+                    ));
+                }
+            }
+        }
         findings
+    }
+
+    /// Resolves the canonical JS bundle entry path for background / headless
+    /// `agentTools`, `webhooks`, `schedules`, `hooks`, and `imChannels`.
+    ///
+    /// Prefers `contributes.backgroundEntry` when specified, falling back to the
+    /// first `contributes.views` entry.
+    pub fn resolve_js_tool_entry(&self) -> Option<&str> {
+        self.contributes
+            .background_entry
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.contributes
+                    .views
+                    .first()
+                    .map(|v| v.entry.trim())
+                    .filter(|s| !s.is_empty())
+            })
     }
 
     pub fn validate_strict(&self) -> VibexResult<()> {
@@ -2053,6 +2219,10 @@ pub struct PluginUpdateDelta {
     pub added_im_channels: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_im_channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_gateway_filters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_gateway_filters: Vec<String>,
     pub has_escalated_permissions: bool,
 }
 
@@ -2162,12 +2332,27 @@ pub fn compute_plugin_update_delta(
     let (added_im_channels, removed_im_channels) =
         diff_sets(&im_channel_set(current), &im_channel_set(candidate));
 
+    let gateway_filter_set = |m: &PluginManifest| -> BTreeSet<String> {
+        m.contributes
+            .gateway_filters
+            .iter()
+            .map(|f| format!("{}:{}", f.id, f.wasm))
+            .collect()
+    };
+    let (added_gateway_filters, removed_gateway_filters) =
+        diff_sets(&gateway_filter_set(current), &gateway_filter_set(candidate));
+
+    let added_background_entry = current.contributes.background_entry.is_none()
+        && candidate.contributes.background_entry.is_some();
+
     let has_escalated_permissions = !added_permissions.is_empty()
         || !added_mcp_servers.is_empty()
         || !added_agent_tools.is_empty()
         || !added_webhooks.is_empty()
         || !added_schedules.is_empty()
-        || !added_im_channels.is_empty();
+        || !added_im_channels.is_empty()
+        || !added_gateway_filters.is_empty()
+        || added_background_entry;
 
     PluginUpdateDelta {
         from_version: current.version.clone(),
@@ -2192,6 +2377,8 @@ pub fn compute_plugin_update_delta(
         removed_schedules,
         added_im_channels,
         removed_im_channels,
+        added_gateway_filters,
+        removed_gateway_filters,
         has_escalated_permissions,
     }
 }

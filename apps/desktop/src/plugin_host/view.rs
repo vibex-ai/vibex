@@ -109,6 +109,8 @@ pub struct PluginViewMount {
     pub entry_path: String,
     pub version: String,
     home_dir: Option<PathBuf>,
+    asset_dir: Option<PathBuf>,
+    last_bundle_source: Option<String>,
     nsh_view: Entity<AppView>,
     env: NshHostEnv,
     host_channel: HostChannel,
@@ -176,7 +178,7 @@ impl PluginViewMount {
             title: view_title.clone(),
             appearance: nsh_platform_gpui::Appearance::System,
             limits: plugin_sandbox_limits(),
-            asset_base: asset_dir.map(AssetBase::Directory),
+            asset_base: asset_dir.clone().map(AssetBase::Directory),
             host: host_channel.clone(),
             ..Default::default()
         };
@@ -230,6 +232,8 @@ impl PluginViewMount {
             entry_path,
             version,
             home_dir,
+            asset_dir,
+            last_bundle_source: None,
             nsh_view,
             env,
             host_channel,
@@ -252,6 +256,7 @@ impl PluginViewMount {
         cx: &mut Context<Self>,
     ) {
         self.version = version;
+        self.last_bundle_source = std::str::from_utf8(bundle_bytes).ok().map(str::to_owned);
         match build_sandboxed_bundle_for_surface(
             &self.plugin_id,
             &self.entry_path,
@@ -390,7 +395,13 @@ impl PluginViewMount {
     }
 
     fn handle_app_error(&mut self, err: &AppError, cx: &mut Context<Self>) {
-        let redacted = redact_diagnostic_text(&err.message);
+        let remapped = vibex_config_switch::remap_plugin_error_with_sourcemap(
+            self.asset_dir.as_deref(),
+            &self.entry_path,
+            self.last_bundle_source.as_deref(),
+            &err.message,
+        );
+        let redacted = redact_diagnostic_text(&remapped);
         let (level, code, kind_label) = match err.kind {
             AppErrorKind::Stopped => (
                 PluginDiagnosticLevel::ResourceLimit,

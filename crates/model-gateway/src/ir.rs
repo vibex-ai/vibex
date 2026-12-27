@@ -16,9 +16,11 @@
 //! 3. A part that cannot be represented by the target protocol is reported,
 //!    never silently dropped.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Role {
     User,
     Assistant,
@@ -33,7 +35,8 @@ impl Role {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// The model reached a natural end.
     #[default]
@@ -119,13 +122,15 @@ impl StopReason {
 }
 
 /// One block of a message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ContentPart {
     Text(String),
     /// Reasoning the model produced. `vendor` is the protocol that owns the
     /// accompanying signature, when there is one.
     Reasoning {
         text: String,
+        #[serde(default)]
         signature: Option<OpaqueSignature>,
     },
     Image {
@@ -139,6 +144,7 @@ pub enum ContentPart {
     ToolResult {
         call_id: String,
         content: Vec<ContentPart>,
+        #[serde(default)]
         is_error: bool,
     },
     /// A field the source protocol produced that must travel back to the same
@@ -150,7 +156,8 @@ pub enum ContentPart {
 }
 
 /// Where an image's bytes come from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ImageSource {
     /// Inline base64 with its media type.
     Base64 { media_type: String, data: String },
@@ -165,28 +172,32 @@ pub enum ImageSource {
 }
 
 /// An opaque signature, kept with the protocol that issued it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpaqueSignature {
     pub protocol: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalMessage {
     pub role: Role,
     pub parts: Vec<ContentPart>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub parameters: Value,
     /// The client asked for strict schema adherence.
+    #[serde(default)]
     pub strict: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolChoice {
     #[default]
     Auto,
@@ -197,36 +208,51 @@ pub enum ToolChoice {
 
 /// Sampling parameters shared by every protocol. `None` means "the client did
 /// not ask", which is distinct from "the client asked for the default".
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SamplingParams {
+    #[serde(default)]
     pub temperature: Option<f64>,
+    #[serde(default)]
     pub top_p: Option<f64>,
+    #[serde(default)]
     pub max_tokens: Option<u64>,
+    #[serde(default)]
     pub stop: Vec<String>,
 }
 
 /// Reasoning request as the client expressed it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningRequest {
     /// The client turned visible reasoning off explicitly.
+    #[serde(default)]
     pub disabled: bool,
     /// A level the client asked for, in the Agent's own vocabulary.
+    #[serde(default)]
     pub effort: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalRequest {
     /// The model id the client asked for, which may carry a Provider prefix.
     pub model: String,
+    #[serde(default)]
     pub system: Vec<ContentPart>,
+    #[serde(default)]
     pub messages: Vec<CanonicalMessage>,
+    #[serde(default)]
     pub tools: Vec<ToolDefinition>,
+    #[serde(default)]
     pub tool_choice: ToolChoice,
+    #[serde(default)]
     pub parallel_tool_calls: Option<bool>,
+    #[serde(default)]
     pub sampling: SamplingParams,
+    #[serde(default)]
     pub reasoning: ReasoningRequest,
+    #[serde(default)]
     pub stream: bool,
     /// Fields the source protocol must get back verbatim.
+    #[serde(default)]
     pub opaque: Vec<Value>,
 }
 
@@ -276,12 +302,17 @@ impl CanonicalRequest {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalUsage {
+    #[serde(default)]
     pub input_tokens: u64,
+    #[serde(default)]
     pub output_tokens: u64,
+    #[serde(default)]
     pub cached_read_tokens: u64,
+    #[serde(default)]
     pub cached_write_tokens: u64,
+    #[serde(default)]
     pub reasoning_tokens: u64,
 }
 
@@ -306,12 +337,17 @@ impl CanonicalUsage {
 }
 
 /// A complete reply, as the collector assembles it from stream events.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalResponse {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub parts: Vec<ContentPart>,
+    #[serde(default)]
     pub stop: StopReason,
+    #[serde(default)]
     pub usage: CanonicalUsage,
 }
 

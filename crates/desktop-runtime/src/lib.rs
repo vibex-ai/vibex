@@ -59,6 +59,7 @@ mod timeline_display_settings;
 pub mod ui_sandbox;
 mod usage;
 mod vibex_use;
+pub mod webhook_http;
 mod workbench;
 mod worktree;
 
@@ -138,6 +139,9 @@ pub use peer_pool::{
 };
 pub use vibex_computer::{ComputerSessionKey, service::ComputerRuntimeSettings};
 pub use vibex_remote::InboundPhoneFrame;
+pub use webhook_http::{
+    WebhookServerConfig, WebhookServerHandle, build_webhook_router, spawn_webhook_server,
+};
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
 pub use agent_limit_notices::AgentLimitNoticeTracker;
@@ -6284,6 +6288,7 @@ impl DesktopRuntime {
             provider_config_service.clone(),
             ModelGatewayLimits::default(),
         );
+        model_gateway.attach_plugin_home(config.home_dir.clone());
         forge.attach_ai_completer(Arc::new(crate::forge_review::RuntimeForgeAiCompleter::new(
             db_path.clone(),
             model_gateway.clone(),

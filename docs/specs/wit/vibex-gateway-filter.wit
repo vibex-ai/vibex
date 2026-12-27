@@ -1,0 +1,53 @@
+package vibex:gateway@1.0.0;
+
+/// Deterministic WebAssembly filter interface executed inside Vibex's
+/// `ModelGatewayService` Canonical IR pipeline.
+///
+/// Security invariants:
+/// - Zero host network, filesystem, clock, or WASI imports.
+/// - Linear memory capped at 256 pages (16 MiB).
+/// - Deterministic instruction fuel budget enforced per turn.
+/// - Routes with zero matching filters remain on the zero-copy byte-for-byte
+///   passthrough fast path.
+interface filter {
+  /// Filter action returned by `on-request` and `on-response`.
+  ///
+  /// Core Wasm linear-memory ABI (`wasm32-unknown-unknown`):
+  /// - Guest exports `memory`, `vibex_alloc(len: i32) -> i32`, and at least one
+  ///   phase entrypoint:
+  ///   - `vibex_on_request(ptr: i32, len: i32) -> i64`
+  ///   - `vibex_on_response(ptr: i32, len: i32) -> i64`
+  /// - Host allocates UTF-8 JSON via `vibex_alloc`, writes the input envelope:
+  ///   - Request phase:
+  ///     `{ "phase": "request", "routeGroup": "...", "inboundProtocol": "...", "settings": {...}, "request": <CanonicalRequest> }`
+  ///   - Response phase:
+  ///     `{ "phase": "response", "routeGroup": "...", "inboundProtocol": "...", "settings": {...}, "response": <CanonicalResponse> }`
+  /// - Guest returns a packed `u64` (`((out_ptr as u64) << 32) | (out_len as u64)`)
+  ///   pointing to a UTF-8 JSON `filter-decision` in guest linear memory:
+  ///   - `{ "action": "allow" }`
+  ///   - `{ "action": "mutate", "request": <CanonicalRequest> }`
+  ///   - `{ "action": "mutate", "response": <CanonicalResponse> }`
+  ///   - `{ "action": "block", "status": 403, "code": "policy_blocked", "message": "..." }`
+  ///   Returning `0` is a zero-allocation shorthand for `{ "action": "allow" }`.
+  record filter-block {
+    status: u16,
+    code: string,
+    message: string,
+  }
+
+  variant filter-decision {
+    allow,
+    mutate(string),
+    block(filter-block),
+  }
+
+  /// Inspect, redact/mutate, or block a CanonicalRequest JSON before upstream dispatch.
+  on-request: func(envelope-json: string) -> filter-decision;
+
+  /// Inspect, redact/mutate, or block a CanonicalResponse JSON before returning to the Agent.
+  on-response: func(envelope-json: string) -> filter-decision;
+}
+
+world gateway-filter {
+  export filter;
+}

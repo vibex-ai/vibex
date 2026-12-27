@@ -1,0 +1,36 @@
+{
+  "name": "@vibex/ui",
+  "version": "1.0.0",
+  "description": "TypeScript declarations and TSX/JSX runtime for Vibex native plugin UI components (`vibex-plugin.v1`).",
+  "license": "MIT",
+  "type": "module",
+  "types": "./index.d.ts",
+  "main": "./index.mjs",
+  "files": [
+    "index.d.ts",
+    "index.mjs",
+    "jsx-runtime.d.ts",
+    "jsx-runtime.mjs"
+  ],
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./jsx-runtime": {
+      "types": "./jsx-runtime.d.ts",
+      "import": "./jsx-runtime.mjs"
+    },
+    "./jsx-dev-runtime": {
+      "types": "./jsx-runtime.d.ts",
+      "import": "./jsx-runtime.mjs"
+    }
+  },
+  "keywords": [
+    "vibex",
+    "plugin",
+    "ui",
+    "tsx",
+    "nsh"
+  ]
+}

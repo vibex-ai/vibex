@@ -33,7 +33,7 @@ pub use boot_sentinel::{
 };
 pub use diagnostics::{
     PluginDiagnosticEntry, PluginDiagnosticLevel, PluginDiagnosticsRegistry,
-    PluginDiagnosticsSnapshot, PluginRuntimeMetrics,
+    PluginDiagnosticsSnapshot, PluginRpcTraceEntry, PluginRuntimeMetrics,
 };
 pub use router::{
     PluginHostContext, PluginKvStore, PluginKvStoreRegistry, PluginSessionSnapshot,

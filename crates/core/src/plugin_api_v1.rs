@@ -65,6 +65,21 @@ pub struct PluginApiFeatureFlagsV1 {
     /// bytecode keyed by `BYTECODE_VERSION` + bundle SHA-256.
     #[serde(default)]
     pub host_bytecode_cache: bool,
+    /// Host pools warm headless QuickJS workers across background tool, webhook,
+    /// and scheduled invocations with idle TTL eviction.
+    #[serde(default)]
+    pub warm_background_workers: bool,
+    /// Host exposes full non-GUI `@vibex/api` v1 workspace/git/agent RPCs to
+    /// headless server and background workers.
+    #[serde(default)]
+    pub headless_rpc_parity: bool,
+    /// Host remaps runtime JS errors and stack frames through SourceMap v3.
+    #[serde(default)]
+    pub sourcemap_diagnostics: bool,
+    /// Host supports deterministic WebAssembly (`vibex:gateway/filter@1.0.0`)
+    /// filters on the Model Gateway Canonical IR pipeline.
+    #[serde(default)]
+    pub gateway_wasm_filters: bool,
 }
 
 impl PluginApiCapabilitiesV1 {
@@ -103,6 +118,10 @@ impl PluginApiCapabilitiesV1 {
                 compact_mobile_ui: false,
                 host_module_shims: true,
                 host_bytecode_cache: true,
+                warm_background_workers: true,
+                headless_rpc_parity: true,
+                sourcemap_diagnostics: true,
+                gateway_wasm_filters: true,
             },
         }
     }
@@ -133,6 +152,10 @@ impl PluginApiCapabilitiesV1 {
                 compact_mobile_ui: false,
                 host_module_shims: true,
                 host_bytecode_cache: true,
+                warm_background_workers: true,
+                headless_rpc_parity: true,
+                sourcemap_diagnostics: true,
+                gateway_wasm_filters: true,
             },
         }
     }

@@ -948,13 +948,14 @@ async fn serve(
     config_check(&config)?;
     let webhook_config = webhook::WebhookServerConfig::from_env_and_args(webhook_bind)?;
     let runtime = DesktopRuntime::start(config.clone()).await?;
-    runtime
-        .vibex_use()
-        .attach_plugin_tools(plugin_tools::ServerPluginAgentToolRuntime::new(
+    runtime.vibex_use().attach_plugin_tools(
+        plugin_tools::ServerPluginAgentToolRuntime::new_with_runtime(
             config.home_dir.clone(),
             config.database_path.clone(),
             tokio::runtime::Handle::current(),
-        ));
+            Arc::clone(&runtime),
+        ),
+    );
     let peer_pool = peer_pool::ServerPeerPool::new(
         config.home_dir.clone(),
         config.database_path.clone(),

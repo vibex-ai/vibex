@@ -1157,6 +1157,7 @@ impl PluginSlotManager {
         self.timeline_subscribers
             .retain(|k| &k.plugin_id != plugin_id);
         self.host.tool_bridge.unregister_live_channel(plugin_id);
+        self.host.tool_bridge.invalidate_warm_worker(plugin_id);
         self.host.evict_kv_store(plugin_id);
     }
 
@@ -1190,6 +1191,7 @@ impl PluginSlotManager {
         self.registered_commands.clear();
         self.loaded_hooks.clear();
         self.timeline_subscribers.clear();
+        self.host.tool_bridge.clear_warm_workers();
         self.host.clear_kv_stores();
         self.host.set_home_dir(None);
         self.host.sync_dev_watchers(&[]);
@@ -1305,6 +1307,9 @@ impl PluginSlotManager {
             tokio_handle.clone(),
         );
         mount.update(cx, |m, _| m.rebind_host_context(host_ctx));
+        self.host
+            .tool_bridge
+            .invalidate_warm_worker(&plugin.plugin_id);
         self.host
             .diagnostics
             .record_reload(&plugin.plugin_id, &format!("Reloaded view `{}`", view.id));

@@ -71,6 +71,15 @@ pub enum GatewayError {
         group: String,
         reason: String,
     },
+    /// A sandboxed Model Gateway WebAssembly filter (`vibex:gateway/filter@1.0.0`)
+    /// blocked the request/response or trapped in fail-closed mode.
+    ///
+    /// Never blames the upstream Provider or cools a Key.
+    FilterBlocked {
+        status: u16,
+        code: String,
+        message: String,
+    },
     /// The gateway's own configuration is unusable.
     NotConfigured(String),
     /// An internal invariant broke. Never includes request content.
@@ -89,6 +98,7 @@ impl GatewayError {
             Self::Upstream { status, .. } => *status,
             Self::ProtocolMismatch { .. } | Self::TranslationFailed { .. } => 502,
             Self::RoutePaused { .. } => 503,
+            Self::FilterBlocked { status, .. } => *status,
             Self::NotConfigured(_) => 503,
             Self::Internal(_) => 500,
         }
@@ -106,6 +116,7 @@ impl GatewayError {
             Self::ProtocolMismatch { .. } => "model_gateway_protocol_mismatch",
             Self::TranslationFailed { .. } => "model_gateway_translation_failed",
             Self::RoutePaused { .. } => "model_gateway_route_paused",
+            Self::FilterBlocked { .. } => "model_gateway_filter_blocked",
             Self::NotConfigured(_) => "model_gateway_not_configured",
             Self::Internal(_) => "model_gateway_internal",
         }
@@ -154,6 +165,13 @@ impl GatewayError {
             Self::RoutePaused { group, reason } => format!(
                 "Routing for `{group}` is paused: {reason}"
             ),
+            Self::FilterBlocked { code, message, .. } => {
+                if code.is_empty() {
+                    message.clone()
+                } else {
+                    format!("[{code}] {message}")
+                }
+            }
             Self::NotConfigured(detail) => format!("The gateway is not configured: {detail}"),
             Self::Internal(detail) => format!("The gateway could not complete this request: {detail}"),
         }

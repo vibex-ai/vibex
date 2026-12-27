@@ -20,18 +20,21 @@ use tar::Archive;
 use vibex_core::{
     CURRENT_NSH_RUNTIME_VERSION, InstalledPlugin, McpServer, McpServerAgentMatrix,
     McpServerEnvEntry, McpServerHeaderEntry, McpServerId, McpServerScopeKind, McpServerStatus,
-    McpServerTransportKind, PLUGIN_API_VERSION, PLUGIN_IDLE_SUGGESTION_MS,
-    PLUGIN_MAX_EXTRACTED_BYTES, PLUGIN_MAX_FILES, PLUGIN_MAX_SINGLE_FILE_BYTES,
-    PLUGIN_MAX_THEME_EXTRACTED_BYTES, PLUGIN_THEME_ALLOWED_ICON_SLOTS,
-    PLUGIN_THEME_MAX_DECORATIONS, PluginActionKind, PluginActionStatus, PluginAdvisory,
-    PluginAutoUpdatePolicy, PluginAutoUpdateRequest, PluginBatchIdsRequest, PluginBatchResult,
-    PluginCallOwnMcpToolRequest, PluginCategory, PluginCheckFinding, PluginCheckReport,
-    PluginCheckSeverity, PluginCompatibilityReconcileReport, PluginCompatibilityTransition,
-    PluginDetailResponse, PluginEnabledThemePayload, PluginId, PluginInstalledListResponse,
-    PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest, PluginKvListResponse,
-    PluginKvSetRequest, PluginLifecycleState, PluginLocalAttachRequest, PluginManifest,
-    PluginOAuthCodeExchangeRequest, PluginOAuthConnectParams, PluginOAuthContribution,
-    PluginOAuthDeviceAuthStart, PluginOAuthGrantFlow, PluginOAuthRedirectMode, PluginOAuthStatus,
+    McpServerTransportKind, PLUGIN_API_VERSION, PLUGIN_GATEWAY_WASM_DEFAULT_FUEL,
+    PLUGIN_GATEWAY_WASM_MAX_BYTES, PLUGIN_GATEWAY_WASM_MAX_FUEL,
+    PLUGIN_GATEWAY_WASM_MAX_MEMORY_PAGES, PLUGIN_IDLE_SUGGESTION_MS, PLUGIN_MAX_EXTRACTED_BYTES,
+    PLUGIN_MAX_FILES, PLUGIN_MAX_SINGLE_FILE_BYTES, PLUGIN_MAX_THEME_EXTRACTED_BYTES,
+    PLUGIN_THEME_ALLOWED_ICON_SLOTS, PLUGIN_THEME_MAX_DECORATIONS, PluginActionKind,
+    PluginActionStatus, PluginAdvisory, PluginAutoUpdatePolicy, PluginAutoUpdateRequest,
+    PluginBatchIdsRequest, PluginBatchResult, PluginCallOwnMcpToolRequest, PluginCategory,
+    PluginCheckFinding, PluginCheckReport, PluginCheckSeverity, PluginCompatibilityReconcileReport,
+    PluginCompatibilityTransition, PluginDetailResponse, PluginEnabledThemePayload,
+    PluginGatewayFilterContribution, PluginGatewayFilterFailureMode, PluginGatewayFilterPhase,
+    PluginId, PluginInstalledListResponse, PluginKvDeleteRequest, PluginKvGetRequest,
+    PluginKvListRequest, PluginKvListResponse, PluginKvSetRequest, PluginLifecycleState,
+    PluginLocalAttachRequest, PluginManifest, PluginOAuthCodeExchangeRequest,
+    PluginOAuthConnectParams, PluginOAuthContribution, PluginOAuthDeviceAuthStart,
+    PluginOAuthGrantFlow, PluginOAuthRedirectMode, PluginOAuthStatus,
     PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginProxyHttpRequest,
     PluginProxyHttpResponse, PluginPublisherDeviceAuthState, PluginPublisherDeviceAuthStatus,
     PluginResolvedScreenshot, PluginSecretSetRequest, PluginSecretStatus, PluginSetEnabledRequest,
@@ -597,6 +600,23 @@ pub struct EnabledPluginThemeSource {
     pub contribution: PluginThemeContribution,
 }
 
+/// An enabled, user-approved WebAssembly filter (`vibex:gateway/filter@1.0.0`)
+/// loaded from an installed plugin for execution inside `ModelGatewayService`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivePluginGatewayWasmFilter {
+    pub plugin_id: PluginId,
+    pub plugin_version: String,
+    pub filter_id: String,
+    pub route_groups: Vec<String>,
+    pub phases: Vec<PluginGatewayFilterPhase>,
+    pub failure_mode: PluginGatewayFilterFailureMode,
+    pub max_fuel: u64,
+    pub priority: i32,
+    pub wasm_sha256: String,
+    pub wasm_bytes: Vec<u8>,
+    pub settings: Value,
+}
+
 #[derive(Debug, Clone)]
 pub struct PluginConfigService {
     pub(crate) home_dir: PathBuf,
@@ -899,8 +919,14 @@ impl PluginConfigService {
         for view in &manifest.contributes.views {
             required_paths.push(("contributes.views", view.entry.as_str()));
         }
+        if let Some(bg_entry) = manifest.contributes.background_entry.as_deref() {
+            required_paths.push(("contributes.backgroundEntry", bg_entry));
+        }
         for editor in &manifest.contributes.custom_editors {
             required_paths.push(("contributes.customEditors", editor.entry.as_str()));
+        }
+        for filter in &manifest.contributes.gateway_filters {
+            required_paths.push(("contributes.gatewayFilters", filter.wasm.as_str()));
         }
         for skill in &manifest.contributes.skills {
             required_paths.push(("contributes.skills", skill.as_str()));
@@ -944,6 +970,7 @@ impl PluginConfigService {
             .views
             .iter()
             .map(|v| v.entry.as_str())
+            .chain(manifest.contributes.background_entry.as_deref())
             .chain(
                 manifest
                     .contributes
@@ -968,6 +995,47 @@ impl PluginConfigService {
                 read_confined_file_utf8(directory, entry, PLUGIN_MAX_SINGLE_FILE_BYTES as usize)
             {
                 validate_plugin_js_bundle_static(&manifest, entry, &source, &mut findings);
+            }
+        }
+
+        // Static validation for declared Model Gateway Wasm filters (`contributes.gatewayFilters`).
+        for filter in &manifest.contributes.gateway_filters {
+            if !is_safe_plugin_relative_path(&filter.wasm) {
+                continue;
+            }
+            match read_confined_file_bytes(directory, &filter.wasm, PLUGIN_GATEWAY_WASM_MAX_BYTES) {
+                Ok(bytes) => {
+                    validate_plugin_gateway_wasm_static(filter, &bytes, &mut findings);
+                }
+                Err(ConfinedFileReadError::NotFound) => {}
+                Err(ConfinedFileReadError::TooLarge { max_bytes }) => {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_gateway_wasm_too_large",
+                        Some(filter.wasm.clone()),
+                        format!(
+                            "gateway Wasm module `{}` exceeds maximum size ({max_bytes} bytes)",
+                            filter.wasm
+                        ),
+                    ));
+                }
+                Err(ConfinedFileReadError::SymlinkOrSpecial(msg))
+                | Err(ConfinedFileReadError::UnsafePath(msg)) => {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_archive_unsafe",
+                        Some(filter.wasm.clone()),
+                        msg,
+                    ));
+                }
+                Err(ConfinedFileReadError::InvalidUtf8(_)) | Err(ConfinedFileReadError::Io(_)) => {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_gateway_wasm_invalid",
+                        Some(filter.wasm.clone()),
+                        format!(
+                            "gateway Wasm module `{}` could not be read safely",
+                            filter.wasm
+                        ),
+                    ));
+                }
             }
         }
 
@@ -3956,13 +4024,14 @@ impl PluginConfigService {
                 ));
             };
 
-        // Only entries explicitly declared as views or custom editors may be
-        // hydrated via `fetch_plugin_ui_bundle`.
+        // Only entries explicitly declared as views, backgroundEntry, or custom
+        // editors may be hydrated via `fetch_plugin_ui_bundle`.
         let declared = target_manifest
             .contributes
             .views
             .iter()
             .any(|v| v.entry == entry)
+            || target_manifest.contributes.background_entry.as_deref() == Some(entry)
             || target_manifest
                 .contributes
                 .custom_editors
@@ -4112,6 +4181,107 @@ impl PluginConfigService {
             sha256,
             bytes,
         })
+    }
+
+    /// Collects all active, user-approved Model Gateway Wasm filter modules
+    /// (`contributes.gatewayFilters` + granted `"gateway.filter"` capability)
+    /// across enabled installed plugins, ordered deterministically by
+    /// `(priority, plugin_id, filter_id)`.
+    pub fn collect_active_gateway_wasm_filters(
+        &self,
+    ) -> VibexResult<Vec<ActivePluginGatewayWasmFilter>> {
+        self.reconcile_installed_compatibility_once();
+        let conn = self.open_migrated_db()?;
+        let plugins = PluginRepository::list_plugins(&conn)?;
+        let mut active = Vec::new();
+
+        for plugin in plugins {
+            if plugin.lifecycle_state != PluginLifecycleState::Enabled
+                || plugin.manifest.contributes.gateway_filters.is_empty()
+            {
+                continue;
+            }
+            if !plugin
+                .manifest
+                .capabilities
+                .canonical_keys()
+                .contains("gateway.filter")
+            {
+                continue;
+            }
+            let permissions = PluginRepository::list_permissions(&conn, &plugin.plugin_id)?;
+            let gateway_granted = permissions
+                .iter()
+                .any(|p| p.capability_key == "gateway.filter" && p.granted);
+            if !gateway_granted {
+                continue;
+            }
+
+            let versions = PluginRepository::list_versions(&conn, &plugin.plugin_id)?;
+            let Some(install_dir) = active_install_dir_for_plugin(&plugin, &versions) else {
+                continue;
+            };
+
+            let mut merged_settings = serde_json::Map::new();
+            if let Some(props) = plugin
+                .manifest
+                .contributes
+                .settings_schema
+                .as_ref()
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object)
+            {
+                for (key, prop) in props {
+                    let is_secret = prop.get("format").and_then(Value::as_str) == Some("secret");
+                    if !is_secret && let Some(default_val) = prop.get("default") {
+                        merged_settings.insert(key.clone(), default_val.clone());
+                    }
+                }
+            }
+            for entry in PluginRepository::list_settings(&conn, &plugin.plugin_id)? {
+                merged_settings.insert(entry.setting_key, entry.value);
+            }
+            let settings_json = Value::Object(merged_settings);
+
+            for filter in &plugin.manifest.contributes.gateway_filters {
+                if !is_safe_plugin_relative_path(&filter.wasm) {
+                    continue;
+                }
+                let Ok(wasm_bytes) = read_confined_file_bytes(
+                    &install_dir,
+                    &filter.wasm,
+                    PLUGIN_GATEWAY_WASM_MAX_BYTES,
+                ) else {
+                    continue;
+                };
+                let wasm_sha256 = sha256_hex(&wasm_bytes);
+                let max_fuel = filter
+                    .max_fuel
+                    .unwrap_or(PLUGIN_GATEWAY_WASM_DEFAULT_FUEL)
+                    .clamp(1_000, PLUGIN_GATEWAY_WASM_MAX_FUEL);
+                active.push(ActivePluginGatewayWasmFilter {
+                    plugin_id: plugin.plugin_id.clone(),
+                    plugin_version: plugin.installed_version.clone(),
+                    filter_id: filter.id.clone(),
+                    route_groups: filter.route_groups.clone(),
+                    phases: filter.phases.clone(),
+                    failure_mode: filter.failure_mode,
+                    max_fuel,
+                    priority: filter.priority,
+                    wasm_sha256,
+                    wasm_bytes,
+                    settings: settings_json.clone(),
+                });
+            }
+        }
+
+        active.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+                .then_with(|| a.filter_id.cmp(&b.filter_id))
+        });
+        Ok(active)
     }
 
     // -----------------------------------------------------------------------
@@ -6788,6 +6958,266 @@ pub(crate) fn resolve_theme_preview_from_dir(
         }));
     }
     Ok(None)
+}
+
+fn read_wasm_u32_leb128(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        let &byte = bytes.get(*cursor)?;
+        *cursor += 1;
+        result |= u32::from(byte & 0x7F).checked_shl(shift)?;
+        if (byte & 0x80) == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn read_wasm_name<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a str> {
+    let len = read_wasm_u32_leb128(bytes, cursor)? as usize;
+    let end = cursor.checked_add(len)?;
+    let slice = bytes.get(*cursor..end)?;
+    *cursor = end;
+    std::str::from_utf8(slice).ok()
+}
+
+/// Static binary validation for `contributes.gatewayFilters` `.wasm` modules.
+///
+/// Verifies Wasm 1.0 magic/version, rejects disallowed host imports (preventing
+/// WASI/filesystem/network capabilities from leaking into gateway filters),
+/// checks linear memory page ceilings, and confirms required ABI exports
+/// (`memory`, `vibex_alloc`, and the declared phase entrypoints).
+fn validate_plugin_gateway_wasm_static(
+    filter: &PluginGatewayFilterContribution,
+    bytes: &[u8],
+    findings: &mut Vec<PluginCheckFinding>,
+) {
+    let path = Some(filter.wasm.clone());
+    if bytes.len() < 8 || &bytes[0..4] != b"\0asm" || bytes[4..8] != [1, 0, 0, 0] {
+        findings.push(PluginCheckFinding::error(
+            "plugin_gateway_wasm_invalid",
+            path,
+            format!(
+                "gateway Wasm module `{}` is not a valid WebAssembly 1.0 binary",
+                filter.wasm
+            ),
+        ));
+        return;
+    }
+
+    let mut cursor = 8usize;
+    let mut exports = BTreeSet::new();
+    let mut declared_memory_pages: Option<u32> = None;
+
+    while cursor < bytes.len() {
+        let section_id = bytes[cursor];
+        cursor += 1;
+        let Some(section_len) = read_wasm_u32_leb128(bytes, &mut cursor) else {
+            findings.push(PluginCheckFinding::error(
+                "plugin_gateway_wasm_invalid",
+                path,
+                format!(
+                    "gateway Wasm module `{}` has a truncated section length",
+                    filter.wasm
+                ),
+            ));
+            return;
+        };
+        let Some(section_end) = cursor.checked_add(section_len as usize) else {
+            findings.push(PluginCheckFinding::error(
+                "plugin_gateway_wasm_invalid",
+                path,
+                format!(
+                    "gateway Wasm module `{}` section size overflows buffer",
+                    filter.wasm
+                ),
+            ));
+            return;
+        };
+        if section_end > bytes.len() {
+            findings.push(PluginCheckFinding::error(
+                "plugin_gateway_wasm_invalid",
+                path,
+                format!(
+                    "gateway Wasm module `{}` section exceeds file length",
+                    filter.wasm
+                ),
+            ));
+            return;
+        }
+        let sec = &bytes[cursor..section_end];
+        cursor = section_end;
+
+        match section_id {
+            // Import section: only optional `env.vibex_log` is permitted.
+            2 => {
+                let mut sc = 0usize;
+                if let Some(count) = read_wasm_u32_leb128(sec, &mut sc) {
+                    for _ in 0..count {
+                        let (Some(module), Some(name)) =
+                            (read_wasm_name(sec, &mut sc), read_wasm_name(sec, &mut sc))
+                        else {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_gateway_wasm_invalid",
+                                path.clone(),
+                                format!(
+                                    "gateway Wasm module `{}` has malformed import section",
+                                    filter.wasm
+                                ),
+                            ));
+                            return;
+                        };
+                        let Some(&kind) = sec.get(sc) else {
+                            return;
+                        };
+                        sc += 1;
+                        let allowed_import = kind == 0 && module == "env" && name == "vibex_log";
+                        if !allowed_import {
+                            findings.push(PluginCheckFinding::error(
+                                "plugin_gateway_wasm_import_forbidden",
+                                path.clone(),
+                                format!(
+                                    "gateway Wasm module `{}` imports forbidden host symbol `{module}.{name}` (only optional pure `env.vibex_log` is allowed)",
+                                    filter.wasm
+                                ),
+                            ));
+                        }
+                        match kind {
+                            // func type index
+                            0 => {
+                                let _ = read_wasm_u32_leb128(sec, &mut sc);
+                            }
+                            // table: elemtype + limits
+                            1 => {
+                                sc = sc.saturating_add(1);
+                                if let Some(&flags) = sec.get(sc) {
+                                    sc += 1;
+                                    let _ = read_wasm_u32_leb128(sec, &mut sc);
+                                    if (flags & 0x01) != 0 {
+                                        let _ = read_wasm_u32_leb128(sec, &mut sc);
+                                    }
+                                }
+                            }
+                            // memory limits
+                            2 => {
+                                if let Some(&flags) = sec.get(sc) {
+                                    sc += 1;
+                                    let _ = read_wasm_u32_leb128(sec, &mut sc);
+                                    if (flags & 0x01) != 0 {
+                                        let _ = read_wasm_u32_leb128(sec, &mut sc);
+                                    }
+                                }
+                            }
+                            // global: valtype + mutability
+                            3 => {
+                                sc = sc.saturating_add(2);
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            // Memory section: check minimum pages against PLUGIN_GATEWAY_WASM_MAX_MEMORY_PAGES.
+            5 => {
+                let mut sc = 0usize;
+                if let Some(count) = read_wasm_u32_leb128(sec, &mut sc) {
+                    for _ in 0..count {
+                        let Some(&flags) = sec.get(sc) else {
+                            break;
+                        };
+                        sc += 1;
+                        let Some(min_pages) = read_wasm_u32_leb128(sec, &mut sc) else {
+                            break;
+                        };
+                        if (flags & 0x01) != 0 {
+                            let _ = read_wasm_u32_leb128(sec, &mut sc);
+                        }
+                        declared_memory_pages = Some(
+                            declared_memory_pages.map_or(min_pages, |prev| prev.max(min_pages)),
+                        );
+                    }
+                }
+            }
+            // Export section: collect exported symbols.
+            7 => {
+                let mut sc = 0usize;
+                if let Some(count) = read_wasm_u32_leb128(sec, &mut sc) {
+                    for _ in 0..count {
+                        let Some(name) = read_wasm_name(sec, &mut sc) else {
+                            break;
+                        };
+                        let Some(&_kind) = sec.get(sc) else {
+                            break;
+                        };
+                        sc += 1;
+                        let _ = read_wasm_u32_leb128(sec, &mut sc);
+                        exports.insert(name.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(pages) = declared_memory_pages
+        && pages > PLUGIN_GATEWAY_WASM_MAX_MEMORY_PAGES
+    {
+        findings.push(PluginCheckFinding::error(
+            "plugin_gateway_wasm_memory_too_large",
+            path.clone(),
+            format!(
+                "gateway Wasm module `{}` declares {pages} initial memory pages (limit is {PLUGIN_GATEWAY_WASM_MAX_MEMORY_PAGES} pages = 16 MiB)",
+                filter.wasm
+            ),
+        ));
+    }
+
+    if !exports.contains("memory") {
+        findings.push(PluginCheckFinding::error(
+            "plugin_gateway_wasm_export_missing",
+            path.clone(),
+            format!(
+                "gateway Wasm module `{}` must export linear `memory`",
+                filter.wasm
+            ),
+        ));
+    }
+    if !exports.contains("vibex_alloc") {
+        findings.push(PluginCheckFinding::error(
+            "plugin_gateway_wasm_export_missing",
+            path.clone(),
+            format!(
+                "gateway Wasm module `{}` must export `vibex_alloc(len: i32) -> i32`",
+                filter.wasm
+            ),
+        ));
+    }
+    if filter.phases.contains(&PluginGatewayFilterPhase::Request)
+        && !exports.contains("vibex_on_request")
+    {
+        findings.push(PluginCheckFinding::error(
+            "plugin_gateway_wasm_export_missing",
+            path.clone(),
+            format!(
+                "gateway Wasm module `{}` declares `request` phase but does not export `vibex_on_request(ptr: i32, len: i32) -> i64`",
+                filter.wasm
+            ),
+        ));
+    }
+    if filter.phases.contains(&PluginGatewayFilterPhase::Response)
+        && !exports.contains("vibex_on_response")
+    {
+        findings.push(PluginCheckFinding::error(
+            "plugin_gateway_wasm_export_missing",
+            path,
+            format!(
+                "gateway Wasm module `{}` declares `response` phase but does not export `vibex_on_response(ptr: i32, len: i32) -> i64`",
+                filter.wasm
+            ),
+        ));
+    }
 }
 
 pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> VibexResult<()> {

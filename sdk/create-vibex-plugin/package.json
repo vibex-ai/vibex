@@ -1,0 +1,25 @@
+{
+  "name": "create-vibex-plugin",
+  "version": "1.0.0",
+  "description": "Official project scaffolding CLI for Vibex plugins (TypeScript + TSX + esbuild + SourceMaps + Model Gateway Wasm filters).",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "create-vibex-plugin": "./bin/create-vibex-plugin.mjs"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "vibex",
+    "plugin",
+    "cli",
+    "scaffold",
+    "tsx",
+    "wasm"
+  ]
+}

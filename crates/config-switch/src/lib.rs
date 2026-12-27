@@ -93,17 +93,20 @@ pub mod plugin_bytecode_cache;
 mod plugin_market;
 pub mod plugin_mcp_pool;
 pub mod plugin_publish;
+pub mod plugin_sourcemap;
 pub mod program_resolution;
 mod provider_projection;
 pub use model_gateway::*;
 pub use plugin::{
-    EnabledPluginThemeSource, OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64, PluginConfigService,
+    ActivePluginGatewayWasmFilter, EnabledPluginThemeSource,
+    OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64, PluginConfigService,
 };
 pub use plugin_authoring::{
     BUILTIN_PLUGIN_DEV_SKILL_ID, BUILTIN_PLUGIN_DEV_SKILL_MARKDOWN, ExposedPluginAgentTool,
     PluginPublishDraftPreview, PluginScaffoldRequest, PluginScaffoldResult, PluginStarterTemplate,
-    VIBEX_PLUGIN_API_DTS, canonical_plugin_tool_name, is_mutating_plugin_authoring_tool,
-    is_plugin_authoring_tool, plugin_authoring_tool_definitions, validate_agent_tool_arguments,
+    VIBEX_PLUGIN_API_DTS, VIBEX_PLUGIN_UI_DTS, canonical_plugin_tool_name,
+    is_mutating_plugin_authoring_tool, is_plugin_authoring_tool, plugin_authoring_tool_definitions,
+    validate_agent_tool_arguments,
 };
 pub use plugin_bytecode_cache::{CompiledPluginBytecode, PluginBytecodeCache};
 pub use plugin_market::{PluginAdvisoryPollResult, PluginAutoUpdatePollResult};
@@ -114,6 +117,10 @@ pub use plugin_mcp_pool::{
 pub use plugin_publish::{
     DEFAULT_GITHUB_OAUTH_CLIENT_ID, DeterministicPluginArchive, PLUGIN_PUBLISHER_SECRET_KEY,
     build_deterministic_vbxpkg,
+};
+pub use plugin_sourcemap::{
+    MAX_PLUGIN_SOURCEMAP_BYTES, PluginSourceMap, ResolvedSourceLocation,
+    remap_plugin_error_with_sourcemap,
 };
 pub use program_resolution::{
     ResolvedAgentProgram, apply_user_cli_compatibility_policy,

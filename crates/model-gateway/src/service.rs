@@ -569,6 +569,12 @@ pub struct ModelGatewayService {
     /// through something the request can await. Entries are removed as they are
     /// settled, so a prompt that was never drawn cannot leak.
     failover_asks: Mutex<BTreeMap<String, FailoverSender>>,
+    /// Optional Vibex home directory used to load user-approved plugin Model
+    /// Gateway Wasm filters (`contributes.gatewayFilters`).
+    plugin_home_dir: RwLock<Option<std::path::PathBuf>>,
+    /// Compiled WebAssembly filter chain (`vibex:gateway/filter@1.0.0`).
+    /// Empty by default so routes without filters remain zero-copy passthrough.
+    wasm_filters: Arc<crate::wasm_filter::GatewayWasmFilterChain>,
 }
 
 /// What the optional classifier said about one turn.
@@ -674,7 +680,53 @@ impl ModelGatewayService {
             failover_asks: Mutex::new(BTreeMap::new()),
             inflight: RwLock::new(Vec::new()),
             events: RwLock::new(None),
+            plugin_home_dir: RwLock::new(None),
+            wasm_filters: Arc::new(crate::wasm_filter::GatewayWasmFilterChain::new()),
         })
+    }
+
+    /// Attaches the Vibex home directory so the gateway automatically loads
+    /// active, user-approved plugin Wasm filters (`contributes.gatewayFilters`).
+    pub fn attach_plugin_home(&self, home_dir: impl Into<std::path::PathBuf>) {
+        *self
+            .plugin_home_dir
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(home_dir.into());
+        self.refresh_wasm_filters();
+    }
+
+    /// Directly installs a set of active Wasm gateway filters (useful for tests
+    /// and programmatic overrides).
+    pub fn set_wasm_filters(
+        &self,
+        filters: Vec<vibex_config_switch::ActivePluginGatewayWasmFilter>,
+    ) {
+        self.wasm_filters.replace_filters(filters);
+    }
+
+    /// Reloads active plugin Wasm filters from `PluginConfigService` when a
+    /// plugin home directory is attached.
+    pub fn refresh_wasm_filters(&self) {
+        let home_dir = self
+            .plugin_home_dir
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(home_dir) = home_dir else {
+            return;
+        };
+        let svc = vibex_config_switch::PluginConfigService::new(&home_dir, &self.db_path);
+        match svc.collect_active_gateway_wasm_filters() {
+            Ok(active) => self.wasm_filters.replace_filters(active),
+            Err(err) => {
+                tracing::warn!(
+                    target: "vibex.model_gateway.wasm",
+                    code = %err.code,
+                    message = %err.message,
+                    "failed to refresh gateway Wasm filters"
+                );
+            }
+        }
     }
 
     pub fn runtime(&self) -> GatewayRuntime {
@@ -898,6 +950,7 @@ impl ModelGatewayService {
             })
             .collect::<BTreeMap<_, _>>();
 
+        self.refresh_wasm_filters();
         Ok(GatewaySnapshot {
             settings,
             upstreams,
@@ -933,6 +986,7 @@ impl ModelGatewayService {
             .snapshot
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.refresh_wasm_filters();
     }
 
     /// Applies a settings change to the running listener.
@@ -1454,11 +1508,32 @@ impl ModelGatewayService {
         headers: &HeaderMap,
         body: &[u8],
     ) -> GatewayResult<PreparedCall> {
-        let request = parse_request(inbound, body)?;
+        let mut request = parse_request(inbound, body)?;
         let body_value: Value = serde_json::from_slice(body).map_err(|_| {
             GatewayError::MalformedRequest("the body is not valid JSON".to_string())
         })?;
         let snapshot = self.cached_snapshot()?;
+        // Fast path: when zero active Wasm filters match `(route_group, Request)`,
+        // skip IR serialization completely and keep byte-for-byte passthrough.
+        let filter_group_id = resolved_group_id(&request.model).map(str::to_string);
+        let mut request_mutated_by_wasm = false;
+        if self.wasm_filters.has_filters_for(
+            filter_group_id.as_deref(),
+            vibex_core::PluginGatewayFilterPhase::Request,
+        ) {
+            let outcome = self.wasm_filters.apply_request_filters(
+                filter_group_id.as_deref(),
+                inbound,
+                request,
+            )?;
+            request = outcome.request;
+            request_mutated_by_wasm = outcome.mutated;
+        }
+        let has_response_wasm_filters = self.wasm_filters.has_filters_for(
+            filter_group_id.as_deref(),
+            vibex_core::PluginGatewayFilterPhase::Response,
+        );
+        let disable_passthrough = request_mutated_by_wasm || has_response_wasm_filters;
         // A group may set its own ceiling. It is checked instead of the
         // gateway's rather than in addition: a group that composes three
         // Providers needs one ceiling over the composition, and the per-Key
@@ -1621,6 +1696,7 @@ impl ModelGatewayService {
                 now,
                 &tool_names,
                 session.as_deref(),
+                disable_passthrough,
             ) {
                 Ok(member) => members.push(member),
                 // A member that cannot be called at all is skipped so the next
@@ -2090,6 +2166,7 @@ impl ModelGatewayService {
         now: i64,
         tool_names: &ToolNameMap,
         session: Option<&str>,
+        disable_passthrough: bool,
     ) -> GatewayResult<PreparedMember> {
         let profile_id = resolved.profile.clone();
         let upstream =
@@ -2123,7 +2200,7 @@ impl ModelGatewayService {
         }
         let plan = choose_target(inbound, &upstream, learned, &snapshot.settings.policy)?;
         let target = plan.target;
-        let passthrough = plan.passthrough;
+        let passthrough = plan.passthrough && !disable_passthrough;
         let endpoint = upstream.endpoint_for_call(target).cloned().ok_or_else(|| {
             GatewayError::TranslationDisabled {
                 wire_protocol_id: target.wire_protocol_id().to_string(),
@@ -3993,7 +4070,8 @@ fn member_failure_kind(error: &GatewayError) -> GatewayFailureKind {
         GatewayError::TranslationDisabled { .. }
         | GatewayError::UnsupportedImageReference
         | GatewayError::MalformedRequest(_)
-        | GatewayError::RoutePaused { .. } => GatewayFailureKind::Other,
+        | GatewayError::RoutePaused { .. }
+        | GatewayError::FilterBlocked { .. } => GatewayFailureKind::Other,
         GatewayError::ModelNotFound { .. } | GatewayError::Internal(_) => GatewayFailureKind::Other,
     }
 }
@@ -4892,6 +4970,42 @@ pub(crate) async fn forward(
                         // encoder runs means every protocol's reply names the
                         // tool the client can actually call.
                         tool_names.restore_event(&mut event);
+                        if let CanonicalEvent::TextDelta(text) = &mut event
+                            && service.wasm_filters.has_filters_for(
+                                prepared.group_id.as_deref(),
+                                vibex_core::PluginGatewayFilterPhase::Response,
+                            )
+                        {
+                            let chunk_resp = crate::ir::CanonicalResponse {
+                                id: prepared.request_id.as_str().to_owned(),
+                                model: answered_model.clone(),
+                                parts: vec![crate::ir::ContentPart::Text(text.clone())],
+                                ..Default::default()
+                            };
+                            match service.wasm_filters.apply_response_filters(
+                                prepared.group_id.as_deref(),
+                                prepared.inbound,
+                                chunk_resp,
+                            ) {
+                                Ok(out) if out.mutated => {
+                                    let joined: String = out
+                                        .response
+                                        .parts
+                                        .into_iter()
+                                        .filter_map(|p| match p {
+                                            crate::ir::ContentPart::Text(t) => Some(t),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    *text = joined;
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    decode_error = Some(err);
+                                    break;
+                                }
+                            }
+                        }
                         accumulator.apply(&event);
                         match encoder.encode(&event) {
                             Ok(bytes) => translated.push_str(&bytes),
@@ -5142,6 +5256,48 @@ pub(crate) async fn gather(
     // knows the name it declared, so the rewritten form is translated back
     // before the reply is rendered in the client's protocol.
     tool_names.restore_response(&mut response);
+    if service.wasm_filters.has_filters_for(
+        prepared.group_id.as_deref(),
+        vibex_core::PluginGatewayFilterPhase::Response,
+    ) {
+        match service.wasm_filters.apply_response_filters(
+            prepared.group_id.as_deref(),
+            prepared.inbound,
+            response,
+        ) {
+            Ok(filtered) => {
+                response = filtered.response;
+            }
+            Err(error) => {
+                service.record(
+                    prepared,
+                    &RequestOutcome {
+                        kind: GatewayRequestOutcome::Failed,
+                        profile_id: Some(profile_id.clone()),
+                        target: Some(target),
+                        skipped_cooling: prepared
+                            .member(&profile_id)
+                            .map(|member| member.skipped_cooling)
+                            .unwrap_or(0),
+                        skipped_over_limit: prepared
+                            .member(&profile_id)
+                            .map(|member| member.skipped_over_limit)
+                            .unwrap_or(0),
+                        credential: Some(key.id.clone()),
+                        status: Some(error.status()),
+                        usage,
+                        latency_ms: Some(started.elapsed().as_millis() as i64),
+                        served: None,
+                        failed_attempts,
+                        skipped_members,
+                        error_code: Some(error.code().to_string()),
+                        error_message: Some(vibex_core::gateway_diagnostic_text(&error.message())),
+                    },
+                );
+                return Err(error);
+            }
+        }
+    }
     let rendered = match render_response(prepared.inbound, &response) {
         Ok(rendered) => rendered,
         Err(error) => {

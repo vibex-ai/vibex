@@ -27,6 +27,7 @@ mod server;
 mod service;
 pub mod stream;
 mod tool_names;
+pub mod wasm_filter;
 mod wire;
 
 pub use error::GatewayError;
@@ -45,5 +46,8 @@ pub use service::{
     GatewayKeySummary, GatewayLimits, GatewayModelEntry, GatewayRuntime, GatewaySnapshot,
     GatewayUpstream, ModelGatewayService, PreparedCall, apply_auth, apply_provider_headers,
     endpoint_url, resolved_provider_headers,
+};
+pub use wasm_filter::{
+    GatewayWasmFilterChain, RequestFilterOutcome, ResponseFilterOutcome, WasmFilterError,
 };
 pub use wire::{WireProtocol, build_upstream_request, parse_reply, parse_request, render_response};

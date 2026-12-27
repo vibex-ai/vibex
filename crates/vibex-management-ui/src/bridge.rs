@@ -305,6 +305,21 @@ pub struct PluginDiagnosticLogItem {
     pub message: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRpcTraceItem {
+    pub timestamp_ms: i64,
+    pub method: String,
+    pub status: String,
+    pub duration_ms: u64,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginKvPreviewItem {
+    pub key: String,
+    pub value_preview: String,
+}
+
 /// Live per-plugin runtime sandbox metrics & recent redacted diagnostics.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginRuntimeDiagnosticsView {
@@ -315,7 +330,12 @@ pub struct PluginRuntimeDiagnosticsView {
     pub error_count: u64,
     pub reload_count: u64,
     pub last_error: Option<String>,
+    pub warm_worker_active: bool,
+    pub warm_worker_hits: u64,
+    pub warm_worker_misses: u64,
     pub recent_logs: Vec<PluginDiagnosticLogItem>,
+    pub rpc_traces: Vec<PluginRpcTraceItem>,
+    pub kv_entries: Vec<PluginKvPreviewItem>,
 }
 
 /// Starter template kind selected inside the `Create with AI` plugin modal.
@@ -2626,6 +2646,10 @@ pub enum ManagementCommand {
     },
     ClearPluginDiagnostics {
         plugin_id: String,
+    },
+    SimulatePluginWebhook {
+        plugin_id: String,
+        hook_id: String,
     },
     FilterMarketByPublisher {
         publisher: String,
