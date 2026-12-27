@@ -5,25 +5,280 @@
 //! work is a fixed `sh -s` script supplied on stdin.
 
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use vibex_core::{VibexError, VibexResult};
 
 use super::console::hidden_command;
-use super::error::SshFailure;
+use super::error::{SshFailure, SshFailureKind};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+pub const SSH_ASKPASS_HELPER_ARG: &str = "--ssh-askpass-helper";
+const ASKPASS_PORT_ENV: &str = "VIBEX_SSH_ASKPASS_PORT";
+const ASKPASS_TOKEN_ENV: &str = "VIBEX_SSH_ASKPASS_TOKEN";
 const CONNECT_TIMEOUT_SECONDS: u32 = 10;
 const ALIVE_INTERVAL_SECONDS: u32 = 15;
 const ALIVE_COUNT_MAX: u32 = 3;
 const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_SSH_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_SSH_STDERR_BYTES: usize = 1024 * 1024;
+
+/// Request dispatched to the desktop UI when OpenSSH invokes `SSH_ASKPASS` for
+/// an encrypted key passphrase, password, or keyboard-interactive 2FA OTP.
+pub struct SshAskpassRequest {
+    pub prompt: String,
+    pub destination: String,
+    pub response: mpsc::SyncSender<Option<String>>,
+}
+
+type SshAskpassHandler = Arc<dyn Fn(SshAskpassRequest) + Send + Sync>;
+
+static SSH_ASKPASS_HANDLER: OnceLock<Mutex<Option<SshAskpassHandler>>> = OnceLock::new();
+
+/// Registers the desktop UI callback that prompts the user for SSH passphrases,
+/// passwords, or 2FA verification codes when non-interactive key auth fails.
+pub fn register_ssh_askpass_handler(handler: SshAskpassHandler) {
+    let slot = SSH_ASKPASS_HANDLER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(handler);
+    }
+}
+
+fn current_ssh_askpass_handler() -> Option<SshAskpassHandler> {
+    let slot = SSH_ASKPASS_HANDLER.get()?;
+    slot.lock().ok().and_then(|g| g.clone())
+}
+
+/// Self-exec helper invoked by OpenSSH via `SSH_ASKPASS`. Talks over loopback
+/// to the parent Vibex Desktop process with a one-time token so no secret ever
+/// touches disk or command-line arguments.
+pub fn run_ssh_askpass_helper_from_env(prompt: &str) -> Result<String, String> {
+    let port: u16 = std::env::var(ASKPASS_PORT_ENV)
+        .map_err(|_| "missing VIBEX_SSH_ASKPASS_PORT".to_string())?
+        .trim()
+        .parse()
+        .map_err(|_| "invalid VIBEX_SSH_ASKPASS_PORT".to_string())?;
+    let token = std::env::var(ASKPASS_TOKEN_ENV)
+        .map_err(|_| "missing VIBEX_SSH_ASKPASS_TOKEN".to_string())?;
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .map_err(|e| format!("failed to connect to askpass bridge: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let clean_prompt = prompt.replace(['\r', '\n'], " ");
+    writeln!(stream, "{token}\t{clean_prompt}")
+        .map_err(|e| format!("failed to send askpass prompt: {e}"))?;
+    let _ = stream.flush();
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("failed to read askpass reply: {e}"))?;
+    let status = status_line.trim_end_matches(['\r', '\n']);
+    if let Some(secret) = status.strip_prefix("OK\t") {
+        Ok(secret.to_string())
+    } else {
+        Err("SSH authentication prompt was cancelled".to_string())
+    }
+}
+
+/// Returns the private `0700` Unix `ControlPath` template used by Vibex-managed
+/// SSH multiplexing (`%C` keeps socket filenames short and collision-free).
+#[cfg(unix)]
+pub(crate) fn managed_ssh_control_socket_template() -> Option<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Unix domain socket paths are capped at 104 bytes on macOS (`sun_path`).
+    // `%C` expands to 40 hex chars, so keep the directory prefix <= 56 bytes.
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        candidates.push(PathBuf::from(xdg).join("vx-ssh"));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        candidates.push(PathBuf::from(home).join(".vibex").join("ssh"));
+    }
+    let uid = unsafe { libc::geteuid() };
+    candidates.push(std::env::temp_dir().join(format!("vxssh-{uid}")));
+
+    for dir in candidates {
+        let dir_str = dir.to_string_lossy();
+        if dir_str.len() + 44 > 98 {
+            continue;
+        }
+        if std::fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        return Some(format!("{}/%C", dir_str.trim_end_matches('/')));
+    }
+    None
+}
+
+/// Closes any stale Vibex-managed SSH `ControlMaster` socket for `destination`
+/// (for example after system sleep/wake or a Wi-Fi/VPN switch) so the next
+/// connection establishes a fresh TCP handshake immediately.
+pub fn cleanup_managed_control_socket(
+    program: &Path,
+    destination: &SshDestination,
+    config_path: Option<&Path>,
+) {
+    #[cfg(unix)]
+    if let Some(control_path) = managed_ssh_control_socket_template()
+        && let Ok(mut cmd) = SshCommand::for_destination(program, destination, config_path)
+    {
+        for arg in &mut cmd.args {
+            if arg == "ControlPath=none" {
+                *arg = OsString::from(format!("ControlPath={control_path}"));
+            }
+        }
+        if let Some(pos) = cmd.args.iter().position(|a| a == "--") {
+            cmd.args
+                .splice(pos..pos, [OsString::from("-O"), OsString::from("exit")]);
+        }
+        let _ = cmd.run_with_timeout(Duration::from_secs(2));
+    }
+    #[cfg(not(unix))]
+    let _ = (program, destination, config_path);
+}
+
+struct AskpassBridgeGuard {
+    shutdown: Arc<AtomicBool>,
+    port: u16,
+    script_path: Option<PathBuf>,
+}
+
+impl Drop for AskpassBridgeGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        if let Some(path) = self.script_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn ensure_askpass_launcher_script() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let base_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".vibex").join("ssh"))
+        .unwrap_or_else(|| std::env::temp_dir().join("vibex-ssh"));
+    std::fs::create_dir_all(&base_dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o700));
+        let token = vibex_core::RequestId::new();
+        let path = base_dir.join(format!("askpass-{}.sh", token.as_str()));
+        let escaped_exe = shell_quote(&exe.to_string_lossy());
+        let body = format!("#!/bin/sh\nexec {escaped_exe} {SSH_ASKPASS_HELPER_ARG} \"$1\"\n");
+        std::fs::write(&path, body).ok()?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+        Some(path)
+    }
+    #[cfg(windows)]
+    {
+        let token = vibex_core::RequestId::new();
+        let path = base_dir.join(format!("askpass-{}.cmd", token.as_str()));
+        let body = format!(
+            "@echo off\r\n\"{}\" {} \"%~1\"\r\n",
+            exe.display(),
+            SSH_ASKPASS_HELPER_ARG
+        );
+        std::fs::write(&path, body).ok()?;
+        Some(path)
+    }
+}
+
+fn install_askpass_env_for_command(
+    command: &mut Command,
+    destination_label: String,
+    active: bool,
+) -> Option<AskpassBridgeGuard> {
+    if !active {
+        return None;
+    }
+    let handler = current_ssh_askpass_handler()?;
+    let script_path = ensure_askpass_launcher_script()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let token = format!(
+        "{}{}",
+        vibex_core::RequestId::new().as_str(),
+        vibex_core::RequestId::new().as_str()
+    );
+    let expected_token = token.clone();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_flag = shutdown.clone();
+
+    thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            if shutdown_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(s) => s,
+                Err(_) => continue,
+            });
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            let Some((recv_token, prompt)) = trimmed.split_once('\t') else {
+                let _ = writeln!(stream, "CANCEL");
+                continue;
+            };
+            if recv_token != expected_token {
+                let _ = writeln!(stream, "CANCEL");
+                continue;
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            handler(SshAskpassRequest {
+                prompt: prompt.to_string(),
+                destination: destination_label.clone(),
+                response: tx,
+            });
+            match rx.recv_timeout(Duration::from_secs(180)) {
+                Ok(Some(secret)) => {
+                    let clean_secret = secret.replace(['\r', '\n'], "");
+                    let _ = writeln!(stream, "OK\t{clean_secret}");
+                }
+                _ => {
+                    let _ = writeln!(stream, "CANCEL");
+                }
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    command.env("SSH_ASKPASS", &script_path);
+    command.env("SSH_ASKPASS_REQUIRE", "force");
+    if std::env::var_os("DISPLAY").is_none() {
+        command.env("DISPLAY", "vibex:0");
+    }
+    command.env(ASKPASS_PORT_ENV, port.to_string());
+    command.env(ASKPASS_TOKEN_ENV, token);
+    Some(AskpassBridgeGuard {
+        shutdown,
+        port,
+        script_path: Some(script_path),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshDestination {
@@ -64,6 +319,12 @@ pub struct SshCommand {
     /// here on are shell-quoted before OpenSSH joins them into its remote
     /// command string.
     pub(crate) remote_arg_start: Option<usize>,
+    /// When true, `run_with_timeout` will retry once with `SSH_ASKPASS` if
+    /// `BatchMode=yes` fails with `SshFailureKind::Authentication` and the
+    /// desktop UI has registered an askpass handler.
+    pub(crate) allow_interactive_retry: bool,
+    /// True on the interactive `SSH_ASKPASS` attempt itself.
+    pub(crate) interactive_askpass: bool,
 }
 
 #[derive(Debug)]
@@ -94,6 +355,8 @@ impl SshCommand {
             args: Vec::new(),
             stdin: None,
             remote_arg_start: None,
+            allow_interactive_retry: false,
+            interactive_askpass: false,
         }
     }
 
@@ -140,6 +403,8 @@ impl SshCommand {
             args,
             stdin: None,
             remote_arg_start: None,
+            allow_interactive_retry: false,
+            interactive_askpass: false,
         })
     }
 
@@ -170,6 +435,78 @@ impl SshCommand {
         Ok(self)
     }
 
+    /// Opts this command into a Vibex-managed private `0700` Unix SSH
+    /// `ControlMaster` directory so multi-step provisioning, home inspection,
+    /// startup, pairing, and tunnel setup over slow jump-hosts/VPNs share one
+    /// authenticated SSH connection instead of repeating handshakes. Also
+    /// enables a single interactive `SSH_ASKPASS` retry when `BatchMode=yes`
+    /// fails because a key passphrase, password, or 2FA OTP is required.
+    pub fn with_managed_control_master(mut self) -> Self {
+        self.allow_interactive_retry = true;
+        #[cfg(unix)]
+        if let Some(control_path) = managed_ssh_control_socket_template() {
+            let mut has_persist = false;
+            for arg in &mut self.args {
+                if arg == "ControlMaster=no" {
+                    *arg = OsString::from("ControlMaster=auto");
+                } else if arg == "ControlPath=none" {
+                    *arg = OsString::from(format!("ControlPath={control_path}"));
+                } else if arg.to_string_lossy().starts_with("ControlPersist=") {
+                    has_persist = true;
+                }
+            }
+            if !has_persist
+                && let Some(pos) = self.args.iter().position(|a| a == "-p")
+            {
+                self.args.splice(
+                    pos..pos,
+                    [OsString::from("-o"), OsString::from("ControlPersist=60")],
+                );
+                if let Some(start) = self.remote_arg_start.as_mut() {
+                    *start += 2;
+                }
+            }
+        }
+        self
+    }
+
+    /// Enables a single non-TTY `SSH_ASKPASS` prompt for passphrase, password,
+    /// or 2FA OTP retry when `BatchMode=yes` failed with `Permission denied`.
+    pub fn enable_interactive_askpass(&mut self) {
+        self.interactive_askpass = true;
+        for arg in &mut self.args {
+            if arg == "BatchMode=yes" {
+                *arg = OsString::from("BatchMode=no");
+            }
+        }
+        if !self
+            .args
+            .iter()
+            .any(|a| a.to_string_lossy().starts_with("NumberOfPasswordPrompts="))
+            && let Some(pos) = self.args.iter().position(|a| a == "--")
+        {
+            self.args.splice(
+                pos..pos,
+                [
+                    OsString::from("-o"),
+                    OsString::from("NumberOfPasswordPrompts=1"),
+                ],
+            );
+            if let Some(start) = self.remote_arg_start.as_mut() {
+                *start += 2;
+            }
+        }
+    }
+
+    fn destination_label(&self) -> String {
+        if let Some(pos) = self.args.iter().position(|a| a == "--")
+            && let Some(target) = self.args.get(pos + 1)
+        {
+            return target.to_string_lossy().into_owned();
+        }
+        "SSH host".to_string()
+    }
+
     fn append_args(&self, command: &mut Command) {
         for (index, arg) in self.args.iter().enumerate() {
             if self.remote_arg_start.is_some_and(|start| index >= start) {
@@ -185,11 +522,33 @@ impl SshCommand {
     }
 
     pub fn run_with_timeout(&self, timeout: Duration) -> Result<SshOutput, SshFailure> {
+        match self.run_with_timeout_once(timeout) {
+            Ok(out) => Ok(out),
+            Err(err)
+                if err.kind == SshFailureKind::Authentication
+                    && self.allow_interactive_retry
+                    && !self.interactive_askpass
+                    && current_ssh_askpass_handler().is_some() =>
+            {
+                let mut interactive = self.clone();
+                interactive.enable_interactive_askpass();
+                interactive.run_with_timeout_once(timeout.max(Duration::from_secs(180)))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn run_with_timeout_once(&self, timeout: Duration) -> Result<SshOutput, SshFailure> {
         #[cfg(test)]
         let _process_guard = crate::ssh_connection::test_support::process_guard();
         let mut command = hidden_command(&self.program);
         self.append_args(&mut command);
         command.env("LC_ALL", "C");
+        let _askpass_guard = install_askpass_env_for_command(
+            &mut command,
+            self.destination_label(),
+            self.interactive_askpass,
+        );
         command.stdin(if self.stdin.is_some() {
             Stdio::piped()
         } else {
@@ -303,6 +662,11 @@ impl SshCommand {
         let mut command = hidden_command(&self.program);
         self.append_args(&mut command);
         command.env("LC_ALL", "C");
+        let _askpass_guard = install_askpass_env_for_command(
+            &mut command,
+            self.destination_label(),
+            self.interactive_askpass,
+        );
         command.stdin(if self.stdin.is_some() {
             Stdio::piped()
         } else {

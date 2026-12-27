@@ -332,6 +332,17 @@ impl FileTreeProjection {
         Arc::new(self.expanded_paths.clone())
     }
 
+    /// Returns all non-directory relative paths currently loaded in the tree,
+    /// enabling instant client-side filtering for `@` file mentions before a
+    /// remote search round-trip completes.
+    pub fn cached_file_paths(&self) -> Vec<String> {
+        self.nodes
+            .values()
+            .filter(|node| node.entry.kind != FileEntryKind::Directory)
+            .map(|node| node.entry.path.clone())
+            .collect()
+    }
+
     pub fn begin_load(&mut self, path: &str) -> u64 {
         self.generation = self.generation.saturating_add(1).max(1);
         let path = normalize_relative_path(path);

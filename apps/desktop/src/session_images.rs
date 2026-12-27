@@ -70,9 +70,15 @@ const THUMBNAIL_MIN_EDGE_REMS: f32 = 2.5;
 /// SVG or a corrupt file cannot collapse its slot to a hairline.
 const THUMBNAIL_FALLBACK_ASPECT_RATIO: f32 = 4.0 / 3.0;
 
+/// Resolves a workspace-relative remote image path to a locally cached file
+/// path (returning `None` while the background remote fetch is in flight).
+pub(super) type SessionImageRemoteResolver =
+    Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
 /// A local image claimed from a Markdown `Image` node.
 struct SessionImage {
     path: PathBuf,
+    reveal_relative_path: Option<String>,
     label: String,
     /// Pixel dimensions after EXIF orientation, read from the file header when
     /// the document is parsed. `None` when the format keeps its size only in
@@ -87,6 +93,10 @@ pub(super) struct SessionImagePlugin {
     /// Canonicalized on the first image the parser resolves, not on every
     /// frame: the plugin is rebuilt for every Markdown view render.
     canonical_root: OnceLock<Option<PathBuf>>,
+    /// When driving a remote runtime, resolves workspace-relative remote paths
+    /// against the client's bounded local remote-image cache instead of
+    /// probing the client's own filesystem.
+    remote_resolver: Option<SessionImageRemoteResolver>,
     /// The width the transcript column currently offers, in pixels. The
     /// thumbnail cap is the smaller of this and its own rem-based limit, so a
     /// figure in a narrow pane shrinks with the column instead of overflowing
@@ -112,11 +122,84 @@ impl SessionImagePlugin {
         Self {
             workspace_root,
             canonical_root: OnceLock::new(),
+            remote_resolver: None,
             available_width,
             open,
             reveal,
             parser_revision,
         }
+    }
+
+    pub(super) fn with_remote_resolver(
+        mut self,
+        resolver: SessionImageRemoteResolver,
+        cache_revision: u64,
+    ) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.workspace_root.hash(&mut hasher);
+        cache_revision.hash(&mut hasher);
+        self.parser_revision = hasher.finish();
+        self.remote_resolver = Some(resolver);
+        self
+    }
+
+    fn resolve_remote_relative(&self, url: &str) -> Option<String> {
+        let trimmed = url.trim();
+        let url = trimmed.split(['?', '#']).next().unwrap_or_default().trim();
+        if url.is_empty() {
+            return None;
+        }
+        let lowercase = url.to_ascii_lowercase();
+        if lowercase.starts_with("data:")
+            || lowercase.starts_with("http://")
+            || lowercase.starts_with("https://")
+        {
+            return None;
+        }
+        let raw_path = if lowercase.starts_with("file:") {
+            let parsed = url::Url::parse(url).ok()?;
+            super::file_url_to_path(&parsed)?.to_string_lossy().into_owned()
+        } else {
+            let decoded = percent_decode_str(url).decode_utf8().ok()?;
+            if !Path::new(decoded.as_ref()).is_absolute() && url::Url::parse(decoded.as_ref()).is_ok()
+            {
+                return None;
+            }
+            decoded.into_owned()
+        };
+        let norm_root = self
+            .workspace_root
+            .to_string_lossy()
+            .replace('\\', "/");
+        let norm_root = norm_root.trim_end_matches('/');
+        let norm_raw = raw_path.replace('\\', "/");
+        let candidate_rel = if !norm_root.is_empty()
+            && let Some(stripped) = norm_raw.strip_prefix(norm_root)
+            && (stripped.is_empty() || stripped.starts_with('/'))
+        {
+            stripped.trim_start_matches('/')
+        } else if !norm_raw.starts_with('/') {
+            norm_raw.as_str()
+        } else {
+            // Root-relative Markdown path like `/docs/ui.png`.
+            norm_raw.trim_start_matches('/')
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for comp in candidate_rel.split('/') {
+            match comp {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                seg => parts.push(seg),
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let rel = parts.join("/");
+        super::attachment_preview_image_format(Path::new(&rel), None)?;
+        Some(rel)
     }
 
     /// A stable parser identity for this workspace. Rebuilding the plugin each
@@ -230,9 +313,22 @@ impl MarkdownPlugin for SessionImagePlugin {
         let MarkdownAst::Image(image) = node else {
             return None;
         };
-        let path = self.resolve(&image.url)?;
+        let (path, reveal_relative_path) = if let Some(resolver) = self.remote_resolver.as_ref() {
+            let rel = self.resolve_remote_relative(&image.url)?;
+            let local_cached = resolver(&rel)?;
+            (local_cached, Some(rel))
+        } else {
+            let local = self.resolve(&image.url)?;
+            let rel = self.workspace_relative_path(&local);
+            (local, rel)
+        };
         let label = if image.alt.trim().is_empty() {
-            path.file_name()?.to_string_lossy().into_owned()
+            reveal_relative_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .or_else(|| path.file_name())?
+                .to_string_lossy()
+                .into_owned()
         } else {
             image.alt.clone()
         };
@@ -245,6 +341,7 @@ impl MarkdownPlugin for SessionImagePlugin {
         let data = SessionImage {
             intrinsic_size: intrinsic_image_size(&path),
             path,
+            reveal_relative_path,
             label: label.clone(),
         };
         Some(
@@ -287,7 +384,10 @@ impl MarkdownPlugin for SessionImagePlugin {
         let tooltip_label = action_label.clone();
         // A file outside the workspace has no row in its tree, so the menu
         // shows the preview alone rather than an action that cannot resolve.
-        let reveal_address = self.workspace_relative_path(&image.path);
+        let reveal_address = image
+            .reveal_relative_path
+            .clone()
+            .or_else(|| self.workspace_relative_path(&image.path));
         let menu_open = open.clone();
         let menu_label = label.clone();
         let menu_path = path.clone();

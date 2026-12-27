@@ -657,6 +657,8 @@ pub enum RemoteAgentOperationKind {
     SetComposerDraft,
     ScanLocalHistory,
     ImportLocalHistory,
+    SearchSessions,
+    StageAttachment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1888,6 +1890,8 @@ pub enum RemoteAgentRequest {
     SetComposerDraft(RemoteAgentSetComposerDraftRequest),
     ScanLocalHistory(RemoteAgentScanLocalHistoryRequest),
     ImportLocalHistory(RemoteAgentImportLocalHistoryRequest),
+    SearchSessions(RemoteAgentSearchSessionsRequest),
+    StageAttachment(RemoteAgentStageAttachmentRequest),
 }
 
 impl RemoteAgentRequest {
@@ -1933,7 +1937,8 @@ impl RemoteAgentRequest {
             | Self::GetSidebarOrganization(_)
             | Self::DownloadSessionCloneArtifactChunk(_)
             | Self::GetAgentToolPreferences(_)
-            | Self::ScanLocalHistory(_) => true,
+            | Self::ScanLocalHistory(_)
+            | Self::SearchSessions(_) => true,
             Self::BotRpc(request) => request.request.is_read_only(),
             Self::ForgeRpc(request) => request.request.is_read_only(),
             Self::PluginRpc(request) => request.request.is_read_only(),
@@ -1987,7 +1992,8 @@ impl RemoteAgentRequest {
             | Self::SetAgentToolEnabled(_)
             | Self::SetTimelineDisplaySettings(_)
             | Self::SetComposerDraft(_)
-            | Self::ImportLocalHistory(_) => false,
+            | Self::ImportLocalHistory(_)
+            | Self::StageAttachment(_) => false,
         }
     }
 
@@ -2099,6 +2105,8 @@ impl RemoteAgentRequest {
             Self::SetComposerDraft(_) => RemoteAgentOperationKind::SetComposerDraft,
             Self::ScanLocalHistory(_) => RemoteAgentOperationKind::ScanLocalHistory,
             Self::ImportLocalHistory(_) => RemoteAgentOperationKind::ImportLocalHistory,
+            Self::SearchSessions(_) => RemoteAgentOperationKind::SearchSessions,
+            Self::StageAttachment(_) => RemoteAgentOperationKind::StageAttachment,
         }
     }
 }
@@ -2162,6 +2170,48 @@ pub struct RemoteAgentImportLocalHistoryResponse {
     pub result: crate::LocalHistoryImportResult,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSearchSessionsRequest {
+    pub auth: RemoteAuthProof,
+    pub query: String,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSessionSearchHit {
+    pub session_id: VibexSessionId,
+    pub sequence: i64,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSearchSessionsResponse {
+    pub hits: Vec<RemoteAgentSessionSearchHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentStageAttachmentRequest {
+    pub auth: RemoteAuthProof,
+    pub upload_id: String,
+    pub filename: String,
+    pub mime_type: Option<String>,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub bytes_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentStageAttachmentResponse {
+    pub remote_path: String,
+    pub file_uri: String,
+    pub written_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteWorkbenchOperationKind {
@@ -2181,6 +2231,8 @@ pub enum RemoteWorkbenchOperationKind {
     FileRename,
     FileCreateDirectory,
     FileCopy,
+    FileTrash,
+    FileFormat,
     GitStatus,
     GitDiff,
     GitStage,
@@ -2217,6 +2269,7 @@ pub enum RemoteWorkbenchOperationKind {
     ProjectPortRelease,
     BrowserRpc,
     ComputerRpc,
+    TerminalSwitchShell,
 }
 
 /// Starts packing a project for a Project Port (capability
@@ -2923,6 +2976,62 @@ pub struct RemoteTerminalKillResponse {
     pub terminal: TerminalSession,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTerminalSwitchShellRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::TerminalSwitchShellRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTerminalSwitchShellResponse {
+    pub terminal: TerminalSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileTrashRequest {
+    pub auth: RemoteAuthProof,
+    pub workspace_id: crate::ids::WorkspaceId,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileTrashResponse {
+    pub trashed_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileFormatRequest {
+    pub workspace_id: crate::ids::WorkspaceId,
+    pub path: String,
+    pub language: Option<String>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileFormatResponse {
+    pub formatted: String,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileFormatRequest {
+    pub auth: RemoteAuthProof,
+    pub request: FileFormatRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileFormatResponse {
+    pub result: FileFormatResponse,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RemoteWorkbenchRequest {
@@ -2942,6 +3051,8 @@ pub enum RemoteWorkbenchRequest {
     FileRename(RemoteFileMutationRequest),
     FileCreateDirectory(RemoteFileMutationRequest),
     FileCopy(RemoteFileMutationRequest),
+    FileTrash(RemoteFileTrashRequest),
+    FileFormat(RemoteFileFormatRequest),
     GitStatus(RemoteGitStatusRequest),
     GitDiff(RemoteGitDiffRequest),
     GitStage(RemoteGitStageRequest),
@@ -2985,6 +3096,7 @@ pub enum RemoteWorkbenchRequest {
     TerminalSnapshot(RemoteTerminalSnapshotRequest),
     TerminalWrite(RemoteTerminalWriteRequest),
     TerminalResize(RemoteTerminalResizeRequest),
+    TerminalSwitchShell(RemoteTerminalSwitchShellRequest),
     TerminalKill(RemoteTerminalKillRequest),
     ProjectPortExportStart(RemoteProjectPortExportStartRequest),
     ProjectPortExportStatus(RemoteProjectPortTransferRequest),
@@ -3008,6 +3120,7 @@ impl RemoteWorkbenchRequest {
             | Self::FileListTree(_)
             | Self::FileRead(_)
             | Self::FileSearch(_)
+            | Self::FileFormat(_)
             | Self::GitStatus(_)
             | Self::GitDiff(_)
             | Self::GitHistory(_)
@@ -3041,6 +3154,7 @@ impl RemoteWorkbenchRequest {
             | Self::FileRename(_)
             | Self::FileCreateDirectory(_)
             | Self::FileCopy(_)
+            | Self::FileTrash(_)
             | Self::GitStage(_)
             | Self::GitUnstage(_)
             | Self::GitRevert(_)
@@ -3068,6 +3182,7 @@ impl RemoteWorkbenchRequest {
             | Self::TerminalCreate(_)
             | Self::TerminalWrite(_)
             | Self::TerminalResize(_)
+            | Self::TerminalSwitchShell(_)
             | Self::TerminalKill(_)
             // Starting an export creates staged state on the source; releasing
             // one deletes it.
@@ -3096,6 +3211,8 @@ impl RemoteWorkbenchRequest {
             Self::FileRename(_) => RemoteWorkbenchOperationKind::FileRename,
             Self::FileCreateDirectory(_) => RemoteWorkbenchOperationKind::FileCreateDirectory,
             Self::FileCopy(_) => RemoteWorkbenchOperationKind::FileCopy,
+            Self::FileTrash(_) => RemoteWorkbenchOperationKind::FileTrash,
+            Self::FileFormat(_) => RemoteWorkbenchOperationKind::FileFormat,
             Self::GitStatus(_) => RemoteWorkbenchOperationKind::GitStatus,
             Self::GitDiff(_) => RemoteWorkbenchOperationKind::GitDiff,
             Self::GitStage(_) => RemoteWorkbenchOperationKind::GitStage,
@@ -3141,6 +3258,7 @@ impl RemoteWorkbenchRequest {
             Self::TerminalSnapshot(_) => RemoteWorkbenchOperationKind::TerminalSnapshot,
             Self::TerminalWrite(_) => RemoteWorkbenchOperationKind::TerminalWrite,
             Self::TerminalResize(_) => RemoteWorkbenchOperationKind::TerminalResize,
+            Self::TerminalSwitchShell(_) => RemoteWorkbenchOperationKind::TerminalSwitchShell,
             Self::TerminalKill(_) => RemoteWorkbenchOperationKind::TerminalKill,
             Self::ProjectPortExportStart(_) => RemoteWorkbenchOperationKind::ProjectPortExportStart,
             Self::ProjectPortExportStatus(_) => {

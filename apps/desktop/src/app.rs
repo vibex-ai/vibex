@@ -15546,6 +15546,28 @@ struct CachedAuthorityNewSessionState {
     new_session_group_id: Option<String>,
 }
 
+const AUTHORITY_WORKBENCH_CACHE_LIMIT: usize = 6;
+const AUTHORITY_PARKED_SESSION_VIEW_LIMIT: usize = 4;
+
+struct CachedAuthorityWorkbenchState {
+    sessions: Vec<AgentSession>,
+    workspaces: Vec<(ProjectRecord, WorkspaceRecord)>,
+    workspace_contexts: BTreeMap<String, WorkspaceContextProjection>,
+    selected_session_id: Option<VibexSessionId>,
+    view_session_id: Option<VibexSessionId>,
+    active_view: Option<SessionView>,
+    session_views: BTreeMap<String, SessionView>,
+    session_view_lru: VecDeque<String>,
+    session_search_index: BTreeMap<String, SessionSearchIndexEntry>,
+}
+
+#[derive(Clone)]
+enum RemoteWorkspaceImageCacheEntry {
+    Loading,
+    Ready(PathBuf),
+    Failed,
+}
+
 #[derive(Clone)]
 struct ComposerTerminalDrag {
     terminal_id: String,
@@ -16732,6 +16754,40 @@ pub struct VibexWorkbench {
     session_search_index: BTreeMap<String, SessionSearchIndexEntry>,
     session_search_index_loading: bool,
     session_search_generation: u64,
+    /// Per-authority parked workbench state (loaded timelines, scroll offsets,
+    /// open views, and search index) so switching between local and remote
+    /// instances restores immediately instead of blanking and refetching.
+    authority_workbench_caches: HashMap<String, CachedAuthorityWorkbenchState>,
+    authority_workbench_cache_lru: VecDeque<String>,
+    /// On-demand SSH `-L` local port forwards opened for remote `localhost:<port>`
+    /// links clicked from remote terminals, chat replies, or previews.
+    remote_port_forwards: BTreeMap<(String, u16), (u16, TunnelProcess)>,
+    /// Bounded local disk cache of remote workspace images rendered in Agent
+    /// Markdown replies and "Viewed N images" timeline cards.
+    remote_image_cache:
+        Arc<std::sync::Mutex<HashMap<(String, String), RemoteWorkspaceImageCacheEntry>>>,
+    remote_image_cache_revision: u64,
+    remote_image_fetch_tx: mpsc::UnboundedSender<(vibex_core::WorkspaceId, String)>,
+    #[allow(dead_code)]
+    remote_image_fetch_task: Option<Task<()>>,
+    /// Per-session debounce counter preventing keystroke-level remote draft RPC
+    /// storms while still flushing cleared drafts immediately on send.
+    remote_draft_sync_seq: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// Short-lived cache for remote `/` and `$` composer commands so filtering
+    /// while typing does not wait on a round-trip per character.
+    remote_composer_command_cache: HashMap<(String, String), (std::time::Instant, Vec<AgentCommandEntry>)>,
+    /// Server-side `search_sessions` hits merged into `Cmd+K` across the active
+    /// remote and all online pooled remote instances.
+    remote_session_search_hits: Vec<SessionSearchResult>,
+    remote_session_search_query: Option<String>,
+    remote_session_search_task: Option<Task<()>>,
+    remote_session_search_generation: u64,
+    #[allow(dead_code)]
+    remote_wake_watchdog_task: Option<Task<()>>,
+    last_window_inactive_at: Option<std::time::Instant>,
+    #[allow(dead_code)]
+    ssh_askpass_task: Option<Task<()>>,
+    remote_deferred_housekeeping_task: Option<Task<()>>,
     /// Results of the last scan, valid for `session_search_results_query`.
     ///
     /// The scan walks every indexed document, so it must not run in `render`:
@@ -19066,6 +19122,19 @@ impl VibexWorkbench {
                         cx,
                     );
                 }
+                CodeWorkbenchEvent::OpenRemoteInExternalTool {
+                    tool_id,
+                    relative_path,
+                } => {
+                    this.handle_open_remote_in_external_tool(
+                        tool_id.clone(),
+                        relative_path.clone(),
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::OpenRemoteLocalhostUrl { url } => {
+                    this.open_remote_localhost_forwarded_url(url.clone(), window, cx);
+                }
             },
         ));
         agent_subscriptions.push(cx.subscribe(
@@ -19439,6 +19508,8 @@ impl VibexWorkbench {
             .cloned()
             .collect();
         sidebar_mirrors.strip_sessions_all(&initial_side_chat_ids);
+        let (remote_image_fetch_tx, remote_image_fetch_rx) =
+            mpsc::unbounded_channel::<(vibex_core::WorkspaceId, String)>();
         let mut this = Self {
             focus_handle,
             session_terminal_surfaces: BTreeMap::new(),
@@ -19694,6 +19765,23 @@ impl VibexWorkbench {
             session_search_index: BTreeMap::new(),
             session_search_index_loading: false,
             session_search_generation: 0,
+            authority_workbench_caches: HashMap::new(),
+            authority_workbench_cache_lru: VecDeque::new(),
+            remote_port_forwards: BTreeMap::new(),
+            remote_image_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            remote_image_cache_revision: 0,
+            remote_image_fetch_tx,
+            remote_image_fetch_task: None,
+            remote_draft_sync_seq: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            remote_composer_command_cache: HashMap::new(),
+            remote_session_search_hits: Vec::new(),
+            remote_session_search_query: None,
+            remote_session_search_task: None,
+            remote_session_search_generation: 0,
+            remote_wake_watchdog_task: None,
+            last_window_inactive_at: None,
+            ssh_askpass_task: None,
+            remote_deferred_housekeeping_task: None,
             session_search_results: Rc::new(Vec::new()),
             session_search_results_query: None,
             session_search_scan_generation: 0,
@@ -20061,6 +20149,9 @@ impl VibexWorkbench {
         };
         this.schedule_startup_loading_indicator(cx);
         this.start_sidebar_auto_archive_schedule(cx);
+        this.start_remote_image_fetcher(remote_image_fetch_rx, cx);
+        this.start_ssh_askpass_listener(cx);
+        this.start_remote_wake_watchdog(cx);
         // The stable shell asks once about RC data sitting next to its own
         // home. The answer decides the first runtime start, so it is deferred
         // to the first frame where the window it renders in exists.
@@ -20090,7 +20181,7 @@ impl VibexWorkbench {
             // system installers finish in their own window.
             let install_on_exit = this.ui_state.desktop_behavior.auto_update
                 && matches!(this.update_snapshot.state, UpdateState::Staged { .. });
-            this.sidebar_mirrors.flush_now();
+            this.sidebar_mirrors.flush_on_exit();
             let pooled_clients = this.runtime_pool.shutdown_all();
             let pooled_disconnect = (!pooled_clients.is_empty()).then(|| {
                 gpui_tokio::Tokio::spawn(cx, async move {
@@ -20193,8 +20284,20 @@ impl VibexWorkbench {
         // setting asks for it. Recording the activation state here keeps that
         // decision in the motion layer.
         self.window_activation_subscription =
-            Some(cx.observe_window_activation(window, |_this, window, cx| {
-                motion::set_window_active(window.is_window_active(), cx);
+            Some(cx.observe_window_activation(window, |this, window, cx| {
+                let active = window.is_window_active();
+                motion::set_window_active(active, cx);
+                if active {
+                    let inactive_long_enough = this
+                        .last_window_inactive_at
+                        .take()
+                        .is_some_and(|at| at.elapsed() >= Duration::from_secs(4));
+                    if inactive_long_enough {
+                        this.probe_remote_connections_on_resume(false, cx);
+                    }
+                } else {
+                    this.last_window_inactive_at = Some(std::time::Instant::now());
+                }
             }));
         let focus = if self.onboarding.open {
             self.onboarding.focus_handle.clone()
@@ -29476,7 +29579,8 @@ impl VibexWorkbench {
                 &destination,
                 profile.ssh_config_path.as_deref(),
             )
-            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            .map_err(|error| format!("{}: {}", error.code, error.message))?
+            .with_managed_control_master();
             crate::ssh_connection::homes::scan(&command, &profile.remote_install_root)
                 .map_err(|error| error.to_string())
         });
@@ -30447,7 +30551,8 @@ impl VibexWorkbench {
                 &destination,
                 profile.ssh_config_path.as_deref(),
             )
-            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            .map_err(|error| format!("{}: {}", error.code, error.message))?
+            .with_managed_control_master();
             let environment = probe(&command, profile.remote_port, MIN_FREE_KB)
                 .map_err(|error| format!("{}: {}", error.code(), error.message()))?;
             let artifact_os = normalized_server_os(&environment.os);
@@ -30646,7 +30751,7 @@ impl VibexWorkbench {
             &destination,
             profile.ssh_config_path.as_deref(),
         ) {
-            Ok(command) => command,
+            Ok(command) => command.with_managed_control_master(),
             Err(error) => {
                 let message = format!("{}: {}", error.code, error.message);
                 self.ssh_uninstall_error = Some(message.clone());
@@ -31051,7 +31156,8 @@ impl VibexWorkbench {
                 &destination,
                 profile.ssh_config_path.as_deref(),
             )
-            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            .map_err(|error| format!("{}: {}", error.code, error.message))?
+            .with_managed_control_master();
             publish_preparing_stage(
                 &stage,
                 PreparingStage::new(
@@ -32002,78 +32108,98 @@ impl VibexWorkbench {
         // remote authority, even on direct-boot-to-remote sessions.
         let _ = self.ensure_local_speech_service(cx);
         self.backend = Some(facade.clone());
-        // Hydrate remote system governance state (managed Agent updates,
-        // outbound network proxy, and remote enabled plugin themes).
-        self.refresh_remote_agent_updates(cx);
-        self.refresh_remote_network_proxy(cx);
-        self.sync_remote_plugin_themes(cx);
-        self.remote_relay_server_allows_live_preview = None;
-        if facade
-            .capabilities()
-            .phone
-            .supports(vibex_backend::BackendOperation::PhoneRead)
-        {
-            let remote_phone = facade.phone().clone();
-            let authority_generation = self.authority_generation;
-            let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                remote_phone.relay_server_allows_phone_live_preview().await
-            });
-            cx.spawn(async move |entity, cx| {
-                if let Ok(Ok(allowed)) = runner.await {
-                    let _ = entity.update(cx, |this, cx| {
-                        if this.authority_generation != authority_generation {
-                            return;
-                        }
-                        this.remote_relay_server_allows_live_preview = Some(allowed);
-                        this.settings_view.update(cx, |_, cx| cx.notify());
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
-        self.start_remote_multimodal_control_bridges(facade.clone(), cx);
-        if facade
-            .capabilities()
-            .computer
-            .supports(vibex_backend::BackendOperation::ComputerRead)
-        {
-            self.detect_computer_driver(cx);
-        }
-        // Hydrate per-Agent built-in tool preferences from the remote authority
-        // when it supports them, and push current timeline display preferences.
-        if facade
-            .capabilities()
-            .agent
-            .supports(vibex_backend::BackendOperation::AgentToolPreferences)
-        {
-            let remote_agent = facade.agent().clone();
-            let authority_generation = self.authority_generation;
-            let runner =
-                gpui_tokio::Tokio::spawn(
-                    cx,
-                    async move { remote_agent.agent_tool_preferences().await },
-                );
-            cx.spawn(async move |entity, cx| {
-                if let Ok(Ok(preferences)) = runner.await {
-                    let _ = entity.update(cx, |this, cx| {
-                        if this.authority_generation != authority_generation {
-                            return;
-                        }
-                        this.ui_state.agent_tools = preferences;
-                        this.sync_agent_tool_state(cx);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
+        let restored_workbench =
+            self.restore_authority_workbench_state(&sidebar_authority, cx);
         self.sync_agent_tool_state(cx);
-        self.sync_timeline_display_settings_to_runtime(cx);
-        self.sync_bots_from_backend(cx);
         self.attach_remote_event_stream(backend, cx);
-        self.refresh_plugin_slots(cx);
         self.load_agent_overview(cx);
+        if restored_workbench {
+            // Re-bind the restored session's workspace immediately so parked
+            // code tabs, expanded file trees, and editor buffers paint on frame
+            // 0 without waiting for the background overview pass.
+            if let Some(session_id) = self.selected_session_id.clone() {
+                self.select_session(session_id, cx);
+            }
+        }
+        // Defer non-critical background governance & plugin housekeeping so it
+        // never competes with the immediate session hydration on the link.
+        let deferred_generation = self.authority_generation;
+        let deferred_facade = facade.clone();
+        self.remote_deferred_housekeeping_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.authority_generation != deferred_generation {
+                        return;
+                    }
+                    this.refresh_remote_agent_updates(cx);
+                    this.refresh_remote_network_proxy(cx);
+                    this.sync_remote_plugin_themes(cx);
+                    this.remote_relay_server_allows_live_preview = None;
+                    if deferred_facade
+                        .capabilities()
+                        .phone
+                        .supports(vibex_backend::BackendOperation::PhoneRead)
+                    {
+                        let remote_phone = deferred_facade.phone().clone();
+                        let authority_generation = this.authority_generation;
+                        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                            remote_phone.relay_server_allows_phone_live_preview().await
+                        });
+                        cx.spawn(async move |entity, cx| {
+                            if let Ok(Ok(allowed)) = runner.await {
+                                let _ = entity.update(cx, |this, cx| {
+                                    if this.authority_generation != authority_generation {
+                                        return;
+                                    }
+                                    this.remote_relay_server_allows_live_preview = Some(allowed);
+                                    this.settings_view.update(cx, |_, cx| cx.notify());
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    this.start_remote_multimodal_control_bridges(deferred_facade.clone(), cx);
+                    if deferred_facade
+                        .capabilities()
+                        .computer
+                        .supports(vibex_backend::BackendOperation::ComputerRead)
+                    {
+                        this.detect_computer_driver(cx);
+                    }
+                    if deferred_facade
+                        .capabilities()
+                        .agent
+                        .supports(vibex_backend::BackendOperation::AgentToolPreferences)
+                    {
+                        let remote_agent = deferred_facade.agent().clone();
+                        let authority_generation = this.authority_generation;
+                        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                            remote_agent.agent_tool_preferences().await
+                        });
+                        cx.spawn(async move |entity, cx| {
+                            if let Ok(Ok(preferences)) = runner.await {
+                                let _ = entity.update(cx, |this, cx| {
+                                    if this.authority_generation != authority_generation {
+                                        return;
+                                    }
+                                    this.ui_state.agent_tools = preferences;
+                                    this.sync_agent_tool_state(cx);
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    this.sync_timeline_display_settings_to_runtime(cx);
+                    this.sync_bots_from_backend(cx);
+                    this.refresh_plugin_slots(cx);
+                });
+            },
+        ));
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = Some(
             locale::text(
@@ -32708,7 +32834,7 @@ impl VibexWorkbench {
         let config_path = profile.ssh_config_path.clone();
         let command =
             match SshCommand::for_destination(program, &destination, config_path.as_deref()) {
-                Ok(command) => command,
+                Ok(command) => command.with_managed_control_master(),
                 Err(error) => {
                     self.finish_runtime_connect_failure(
                         BackendError::offline(
@@ -33735,12 +33861,19 @@ impl VibexWorkbench {
             management.set_runtime(runtime.clone(), cx);
         });
         self.backend = Some(facade);
+        let restored_local =
+            self.restore_authority_workbench_state(SidebarUiState::LOCAL_AUTHORITY, cx);
         self.sync_bots_from_backend(cx);
         self.attach_update_status(runtime.clone(), cx);
         self.attach_event_stream(runtime.clone(), cx);
         self.refresh_plugin_slots(cx);
         self.load_local_runtime_name(runtime.clone(), cx);
         self.load_agent_overview(cx);
+        if restored_local
+            && let Some(session_id) = self.selected_session_id.clone()
+        {
+            self.select_session(session_id, cx);
+        }
         self.finish_startup_loading(cx);
         // The settings own whether computer use runs, so the runtime is told
         // what the user chose rather than the other way round. This is also
@@ -34960,6 +35093,12 @@ impl VibexWorkbench {
     fn reset_authority_state(&mut self, cx: &mut Context<Self>) {
         let active_authority = self.ui_state.sidebar.active_authority().to_string();
         self.cache_active_authority_new_session_state(&active_authority);
+        self.cache_active_authority_workbench_state(&active_authority, cx);
+        self.remote_deferred_housekeeping_task = None;
+        self.remote_composer_command_cache.clear();
+        self.remote_session_search_task = None;
+        self.remote_session_search_hits.clear();
+        self.remote_session_search_query = None;
         // Invalidate and cancel every in-flight authority-scoped read before
         // switching sidebar arrangements: a slow `workspace_context_task` or
         // `agent_overview_task` from the authority we are leaving must never
@@ -34998,6 +35137,7 @@ impl VibexWorkbench {
         self.session_search_generation = self.session_search_generation.wrapping_add(1);
         self.session_search_scan_generation = self.session_search_scan_generation.wrapping_add(1);
         self.session_search_scan_task = None;
+        self.remote_session_search_task = None;
         self.session_search_results = Rc::new(Vec::new());
         self.session_search_results_query = None;
         self.pending_sidebar_locate_selected = false;
@@ -35143,6 +35283,136 @@ impl VibexWorkbench {
         self.agent_auth_contexts_loading = false;
         self.invalidate_sidebar_projection_cache();
         self.bot_shell.reset_for_backend_switch();
+    }
+
+    /// Snapshots the outgoing authority's loaded sessions, scroll position,
+    /// recent `SessionView`s, and search index so returning to this authority
+    /// paints immediately on frame 0 without blanking or refetching history.
+    fn cache_active_authority_workbench_state(
+        &mut self,
+        authority: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sessions_loaded && self.sessions.is_empty() && self.session_views.is_empty() {
+            return;
+        }
+        let mut parked_views = std::mem::take(&mut self.session_views);
+        let mut parked_lru = std::mem::take(&mut self.session_view_lru);
+        while parked_views.len() > AUTHORITY_PARKED_SESSION_VIEW_LIMIT {
+            let evict_key = parked_lru
+                .pop_front()
+                .or_else(|| parked_views.keys().next().cloned());
+            let Some(key) = evict_key else {
+                break;
+            };
+            if let Some(mut evicted) = parked_views.remove(&key) {
+                self.release_session_view_image_resources(&mut evicted, Some(cx));
+            }
+        }
+        for view in parked_views.values_mut() {
+            view.timeline.mark_lagged();
+            view.composer_input = None;
+            view.composer_subscription = None;
+        }
+        let active_view = if self.view_session_id.is_some() {
+            let composer_input = self.view.composer_input.clone();
+            let composer_subscription = self.view.composer_subscription.take();
+            let mut fresh = SessionView::new(self.ui_state.session.content_width);
+            fresh.composer_input = composer_input;
+            fresh.composer_subscription = composer_subscription;
+            let mut parked_active = std::mem::replace(&mut self.view, fresh);
+            parked_active.timeline.mark_lagged();
+            parked_active.composer_input = None;
+            parked_active.composer_subscription = None;
+            Some(parked_active)
+        } else {
+            None
+        };
+        let state = CachedAuthorityWorkbenchState {
+            sessions: std::mem::take(&mut self.sessions),
+            workspaces: std::mem::take(&mut self.workspaces),
+            workspace_contexts: std::mem::take(&mut self.workspace_contexts),
+            selected_session_id: self.selected_session_id.clone(),
+            view_session_id: self.view_session_id.clone(),
+            active_view,
+            session_views: parked_views,
+            session_view_lru: parked_lru,
+            session_search_index: std::mem::take(&mut self.session_search_index),
+        };
+        if let Some(mut old) = self
+            .authority_workbench_caches
+            .insert(authority.to_string(), state)
+        {
+            if let Some(mut view) = old.active_view.take() {
+                self.release_session_view_image_resources(&mut view, Some(cx));
+            }
+            for mut view in old.session_views.into_values() {
+                self.release_session_view_image_resources(&mut view, Some(cx));
+            }
+        }
+        self.authority_workbench_cache_lru
+            .retain(|key| key != authority);
+        self.authority_workbench_cache_lru
+            .push_back(authority.to_string());
+        while self.authority_workbench_caches.len() > AUTHORITY_WORKBENCH_CACHE_LIMIT {
+            let Some(evict_authority) = self.authority_workbench_cache_lru.pop_front() else {
+                break;
+            };
+            if let Some(mut old) = self.authority_workbench_caches.remove(&evict_authority) {
+                if let Some(mut view) = old.active_view.take() {
+                    self.release_session_view_image_resources(&mut view, Some(cx));
+                }
+                for mut view in old.session_views.into_values() {
+                    self.release_session_view_image_resources(&mut view, Some(cx));
+                }
+            }
+        }
+    }
+
+    /// Restores the incoming authority's parked workbench state immediately on
+    /// switch-back so timelines, scroll positions, and search indices paint
+    /// without waiting for the network overview round-trip.
+    fn restore_authority_workbench_state(
+        &mut self,
+        authority: &str,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(cached) = self.authority_workbench_caches.remove(authority) else {
+            return false;
+        };
+        self.authority_workbench_cache_lru
+            .retain(|key| key != authority);
+        self.sessions = cached.sessions;
+        self.workspaces = cached.workspaces;
+        self.workspace_contexts = cached.workspace_contexts;
+        self.session_search_index = cached.session_search_index;
+        self.session_views = cached.session_views;
+        self.session_view_lru = cached.session_view_lru;
+        self.sessions_loaded = !self.sessions.is_empty() || !self.workspaces.is_empty();
+        if let Some(mut restored_view) = cached.active_view {
+            let composer_input = self.view.composer_input.clone();
+            let composer_subscription = self.view.composer_subscription.take();
+            restored_view.composer_input = composer_input;
+            restored_view.composer_subscription = composer_subscription;
+            self.view = restored_view;
+            self.view_session_id = cached.view_session_id;
+        }
+        let target_session_id = self
+            .pending_scoped_session_focus
+            .as_ref()
+            .map(|(_, sid)| sid.clone())
+            .filter(|sid| self.sessions.iter().any(|s| &s.id == sid))
+            .or_else(|| {
+                cached
+                    .selected_session_id
+                    .filter(|sid| self.sessions.iter().any(|s| &s.id == sid))
+            });
+        if let Some(target_sid) = target_session_id {
+            self.selected_session_id = Some(target_sid);
+            self.new_session_open = false;
+        }
+        self.invalidate_sidebar_projection_cache();
+        true
     }
 
     /// Snapshots the outgoing authority's new-session agents, runtime catalog,
@@ -37467,7 +37737,7 @@ impl VibexWorkbench {
                             &destination,
                             config_path.as_deref(),
                         ) {
-                            Ok(cmd) => cmd,
+                            Ok(cmd) => cmd.with_managed_control_master(),
                             Err(e) => {
                                 return BgSshOutcome::Failed(format!("{}: {}", e.code, e.message));
                             }
@@ -38034,6 +38304,7 @@ impl VibexWorkbench {
 
         enum MirrorSignal {
             Snapshot(Box<crate::sidebar_mirror::RuntimeSidebarMirror>),
+            SessionUpdated(Box<AgentSession>),
             BotMirror(Box<BotRuntimeMirror>),
             Renamed(String),
             Disconnected,
@@ -38206,6 +38477,16 @@ impl VibexWorkbench {
                             return;
                         }
                     }
+                    PumpWake::Backend(Ok(Some(BackendEvent::SessionUpdated(session)))) => {
+                        if tx
+                            .send(MirrorSignal::SessionUpdated(Box::new(session)))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        pacer.request_sidebar();
+                    }
                     PumpWake::Backend(Ok(Some(event)))
                         if backend_event_invalidates_sidebar_mirror(&event) =>
                     {
@@ -38287,6 +38568,17 @@ impl VibexWorkbench {
                                 }
                                 if outcome.visual_changed {
                                     this.sidebar_store.invalidate_projection(&drain_id);
+                                    cx.notify();
+                                }
+                                true
+                            }
+                            MirrorSignal::SessionUpdated(session) => {
+                                if this
+                                    .sidebar_mirrors
+                                    .patch_session_live(&drain_id, &session)
+                                {
+                                    this.sidebar_store.invalidate_projection(&drain_id);
+                                    this.schedule_sidebar_mirror_flush(cx);
                                     cx.notify();
                                 }
                                 true
@@ -42259,6 +42551,10 @@ impl VibexWorkbench {
                     // Names no workspace, so every context is re-read, on the
                     // same paced path an overview uses.
                     self.invalidate_workspace_contexts(cx);
+                    if self.remote_client.is_some() {
+                        self.code_workbench
+                            .update(cx, |workbench, cx| workbench.on_remote_workspace_changed(cx));
+                    }
                 }
             }
         }
@@ -42548,17 +42844,6 @@ impl VibexWorkbench {
         let bot_home_workspace_ids = self.bot_shell.bot_home_workspace_ids.clone();
         self.agent_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let catalog = if let Some(shared_agent) = shared_agent.as_ref() {
-                shared_agent.sync_session_catalog(!catalog_delta).await?
-            } else {
-                backend.agent().sync_session_catalog(!catalog_delta).await?
-            };
-            // The catalogue revision this pass read is committed only once
-            // the pass has installed the rows and every projection the change
-            // flagged. A pass that fails, is superseded, or drops a flagged
-            // projection leaves it uncommitted, so the next pass reads whole.
-            let mut catalog_commit = catalog.commit_token;
-            let sessions = catalog.sessions;
             let pending_submissions = local_authority
                 .as_ref()
                 .and_then(|runtime| {
@@ -42569,51 +42854,176 @@ impl VibexWorkbench {
                         .ok()
                 })
                 .unwrap_or_default();
-            let held_workspaces = held_workspaces.filter(|held| {
-                !catalog.workspaces_changed
-                    && sessions.iter().all(|session| {
-                        remote_read_pacing::session_uses_bot_home_workspace(
-                            session,
-                            &bot_home_workspace_ids,
-                        ) || held
-                            .iter()
-                            .any(|(_, workspace)| workspace.id == session.workspace_id)
-                    })
-            });
-            let workspaces: Vec<(ProjectRecord, WorkspaceRecord)> = match held_workspaces {
-                Some(held) => held,
-                None => backend
-                    .workspace()
-                    .list_workspaces()
-                    .await?
-                    .into_iter()
-                    .map(|summary| (summary.project, summary.workspace))
-                    .collect(),
-            };
-            let agent_catalog = if include_agent_catalog {
-                let agents = backend
-                    .management()
-                    .list_agents(AgentListRequest {
-                        include_disabled: true,
-                    })
-                    .await
-                    .map(|response| new_session_agent_snapshots(response.agents))
-                    .unwrap_or_default();
-                let profiles = backend.management().list_profiles().await?;
-                Some((agents, profiles))
-            } else {
-                None
-            };
-            let remote_sidebar_organization =
-                if local_authority.is_none() && catalog.sidebar_changed {
-                    let organization = backend.sidebar().sidebar_organization().await.ok();
-                    if organization.is_none() {
-                        catalog_commit = None;
-                    }
-                    organization
+
+            let (catalog, workspaces, agent_catalog, remote_sidebar_organization, catalog_commit) =
+                if !catalog_delta {
+                    // Cold switch / full overview: run all 5 independent reads
+                    // concurrently so a remote switch pays 1 RTT instead of 5
+                    // serial round-trips.
+                    let catalog_fut = async {
+                        if let Some(shared_agent) = shared_agent.as_ref() {
+                            shared_agent.sync_session_catalog(true).await
+                        } else {
+                            backend.agent().sync_session_catalog(true).await
+                        }
+                    };
+                    let workspaces_fut = async {
+                        backend
+                            .workspace()
+                            .list_workspaces()
+                            .await
+                            .map(|list| {
+                                list.into_iter()
+                                    .map(|summary| (summary.project, summary.workspace))
+                                    .collect::<Vec<(ProjectRecord, WorkspaceRecord)>>()
+                            })
+                    };
+                    let agents_fut = async {
+                        if include_agent_catalog {
+                            Some(
+                                backend
+                                    .management()
+                                    .list_agents(AgentListRequest {
+                                        include_disabled: true,
+                                    })
+                                    .await
+                                    .map(|response| new_session_agent_snapshots(response.agents))
+                                    .unwrap_or_default(),
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    let profiles_fut = async {
+                        if include_agent_catalog {
+                            Some(backend.management().list_profiles().await)
+                        } else {
+                            None
+                        }
+                    };
+                    let sidebar_fut = async {
+                        if local_authority.is_none() {
+                            Some(backend.sidebar().sidebar_organization().await.ok())
+                        } else {
+                            None
+                        }
+                    };
+                    let (cat_res, ws_res, agents_opt, profiles_opt, sidebar_opt) = tokio::join!(
+                        catalog_fut,
+                        workspaces_fut,
+                        agents_fut,
+                        profiles_fut,
+                        sidebar_fut
+                    );
+                    let catalog = cat_res?;
+                    let workspaces = ws_res?;
+                    let agent_catalog = match (agents_opt, profiles_opt) {
+                        (Some(agents), Some(profiles_res)) => Some((agents, profiles_res?)),
+                        _ => None,
+                    };
+                    let mut catalog_commit = catalog.commit_token;
+                    let remote_sidebar_organization = match sidebar_opt {
+                        Some(Some(org)) => Some(org),
+                        Some(None) => {
+                            catalog_commit = None;
+                            None
+                        }
+                        None => None,
+                    };
+                    (
+                        catalog,
+                        workspaces,
+                        agent_catalog,
+                        remote_sidebar_organization,
+                        catalog_commit,
+                    )
                 } else {
-                    None
+                    let catalog = if let Some(shared_agent) = shared_agent.as_ref() {
+                        shared_agent.sync_session_catalog(false).await?
+                    } else {
+                        backend.agent().sync_session_catalog(false).await?
+                    };
+                    let mut catalog_commit = catalog.commit_token;
+                    let held_workspaces = held_workspaces.filter(|held| {
+                        !catalog.workspaces_changed
+                            && catalog.sessions.iter().all(|session| {
+                                remote_read_pacing::session_uses_bot_home_workspace(
+                                    session,
+                                    &bot_home_workspace_ids,
+                                ) || held
+                                    .iter()
+                                    .any(|(_, workspace)| workspace.id == session.workspace_id)
+                            })
+                    });
+                    let need_sidebar = local_authority.is_none() && catalog.sidebar_changed;
+                    let ws_fut = async {
+                        match held_workspaces {
+                            Some(held) => Ok(held),
+                            None => backend
+                                .workspace()
+                                .list_workspaces()
+                                .await
+                                .map(|list| {
+                                    list.into_iter()
+                                        .map(|summary| (summary.project, summary.workspace))
+                                        .collect::<Vec<(ProjectRecord, WorkspaceRecord)>>()
+                                }),
+                        }
+                    };
+                    let agents_fut = async {
+                        if include_agent_catalog {
+                            Some(
+                                backend
+                                    .management()
+                                    .list_agents(AgentListRequest {
+                                        include_disabled: true,
+                                    })
+                                    .await
+                                    .map(|response| new_session_agent_snapshots(response.agents))
+                                    .unwrap_or_default(),
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    let profiles_fut = async {
+                        if include_agent_catalog {
+                            Some(backend.management().list_profiles().await)
+                        } else {
+                            None
+                        }
+                    };
+                    let sidebar_fut = async {
+                        if need_sidebar {
+                            Some(backend.sidebar().sidebar_organization().await.ok())
+                        } else {
+                            None
+                        }
+                    };
+                    let (ws_res, agents_opt, profiles_opt, sidebar_opt) =
+                        tokio::join!(ws_fut, agents_fut, profiles_fut, sidebar_fut);
+                    let workspaces = ws_res?;
+                    let agent_catalog = match (agents_opt, profiles_opt) {
+                        (Some(agents), Some(profiles_res)) => Some((agents, profiles_res?)),
+                        _ => None,
+                    };
+                    let remote_sidebar_organization = match sidebar_opt {
+                        Some(Some(org)) => Some(org),
+                        Some(None) => {
+                            catalog_commit = None;
+                            None
+                        }
+                        None => None,
+                    };
+                    (
+                        catalog,
+                        workspaces,
+                        agent_catalog,
+                        remote_sidebar_organization,
+                        catalog_commit,
+                    )
                 };
+            let sessions = catalog.sessions;
             Ok::<_, vibex_backend::BackendError>((
                 sessions,
                 pending_submissions,
@@ -56671,10 +57081,31 @@ impl VibexWorkbench {
                             TimelinePayload::AgentMessage(message) if message.is_final
                         )
                 });
+            let remote_workspace_mutated = self.remote_client.is_some()
+                && selected_session_id.as_ref() == Some(&session_id)
+                && batch.iter().any(|event| {
+                    timeline_live_event_is_well_formed(event)
+                        && (matches!(
+                            &event.item.payload,
+                            TimelinePayload::AgentMessage(message) if message.is_final
+                        ) || matches!(
+                            &event.item.payload,
+                            TimelinePayload::ToolCall(tool)
+                                if matches!(
+                                    tool.status,
+                                    vibex_core::ToolCallStatus::Completed
+                                        | vibex_core::ToolCallStatus::Failed
+                                )
+                        ))
+                });
             let (changed, needs_refetch, batch_surface_only) =
                 self.apply_timeline_events_to_borrowed_view(&session_id, batch, cx);
             if watched_final_answer {
                 self.keep_watched_turn_answer_open();
+            }
+            if remote_workspace_mutated {
+                self.code_workbench
+                    .update(cx, |workbench, cx| workbench.on_remote_workspace_changed(cx));
             }
             self.release_session_view_unweighed();
             if changed {
@@ -60552,20 +60983,151 @@ impl VibexWorkbench {
             return;
         };
 
-        let runner = match trigger_kind {
-            // Locally, the `@` lists are the workspace tree and the collaborator
-            // catalogue: no provider is asked, and both are file and database
-            // work, so they run on the background executor to stay off the
-            // async runtime. Against a paired remote authority the same read is
-            // a Remote v2 RPC and must run inside Tokio.
-            AgentCommandTrigger::Mention if self.remote_client.is_none() => {
-                ComposerDiscovery::Background(cx.background_executor().spawn(async move {
-                    discover_desktop_composer_commands(backend, request).await
-                }))
+        let is_remote = self.remote_client.is_some();
+        let query_lower = request
+            .query
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let remote_cache_key = is_remote
+            .then(|| {
+                let scope = format!(
+                    "{}:{}:{}",
+                    self.runtime_registry.active_runtime_id(),
+                    request
+                        .workspace_id
+                        .as_ref()
+                        .map(|w| w.as_str())
+                        .unwrap_or_default(),
+                    request
+                        .agent_id
+                        .as_ref()
+                        .map(|a| a.as_str())
+                        .unwrap_or_default()
+                );
+                let kind = match trigger_kind {
+                    AgentCommandTrigger::Slash => "slash",
+                    AgentCommandTrigger::Dollar => "dollar",
+                    AgentCommandTrigger::Mention => "mention",
+                };
+                (scope, kind.to_string())
+            });
+
+        // Instant zero-latency candidates while connected to a remote instance:
+        // - `@`: immediately filter already-loaded file tree paths so the popup
+        //   tracks every keystroke without waiting on a network round-trip.
+        // - `/` and `$`: serve directly from the 60s per-runtime command cache.
+        if is_remote {
+            match trigger_kind {
+                AgentCommandTrigger::Mention => {
+                    if let Some(ws_id) = request.workspace_id.as_ref() {
+                        let cached_paths = self.code_workbench.read(cx).cached_file_tree_paths(ws_id);
+                        if !cached_paths.is_empty() {
+                            let instant_entries: Vec<AgentCommandEntry> = cached_paths
+                                .into_iter()
+                                .filter(|p| {
+                                    query_lower.is_empty()
+                                        || p.to_ascii_lowercase().contains(&query_lower)
+                                })
+                                .take(COMPOSER_SUGGESTION_MAX_ROWS)
+                                .map(|path| AgentCommandEntry {
+                                    id: format!("cached-file:{path}"),
+                                    trigger: AgentCommandTrigger::Mention,
+                                    source_kind: AgentCommandSourceKind::Reference,
+                                    label: path.clone(),
+                                    description: None,
+                                    insertion_text: format!("@{path}"),
+                                    command_name: None,
+                                    provider_kind: None,
+                                    prompt_id: None,
+                                    skill_id: None,
+                                    reference_path: Some(path),
+                                    selection_behavior:
+                                        vibex_core::AgentCommandSelectionBehavior::Insert,
+                                    execution_behavior: AgentCommandExecutionBehavior::None,
+                                    destructive: false,
+                                    metadata: Vec::new(),
+                                })
+                                .collect();
+                            if !instant_entries.is_empty() {
+                                self.suggestions = instant_entries;
+                                self.reseat_suggestion_selection(false);
+                            }
+                        }
+                    }
+                }
+                AgentCommandTrigger::Slash | AgentCommandTrigger::Dollar => {
+                    if let Some(key) = remote_cache_key.as_ref()
+                        && let Some((fetched_at, cached)) =
+                            self.remote_composer_command_cache.get(key)
+                        && fetched_at.elapsed() < Duration::from_secs(60)
+                    {
+                        let filtered: Vec<AgentCommandEntry> = cached
+                            .iter()
+                            .filter(|entry| {
+                                query_lower.is_empty()
+                                    || entry.label.to_ascii_lowercase().contains(&query_lower)
+                                    || entry
+                                        .command_name
+                                        .as_deref()
+                                        .is_some_and(|n| n.to_ascii_lowercase().contains(&query_lower))
+                                    || entry
+                                        .description
+                                        .as_deref()
+                                        .is_some_and(|d| d.to_ascii_lowercase().contains(&query_lower))
+                            })
+                            .take(COMPOSER_SUGGESTION_MAX_ROWS)
+                            .cloned()
+                            .collect();
+                        self.suggestions = filtered;
+                        self.suggestion_loading = false;
+                        self.reseat_suggestion_selection(false);
+                        if let Some(index) = self.suggestion_selection.selected_index {
+                            self.suggestion_scroll.scroll_to_item(index);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
             }
-            _ => ComposerDiscovery::Async(gpui_tokio::Tokio::spawn(cx, async move {
+        }
+
+        let debounce_ms = if is_remote && !query_lower.is_empty() {
+            120
+        } else {
+            0
+        };
+        let remote_cache_key_for_store = (is_remote
+            && matches!(
+                trigger_kind,
+                AgentCommandTrigger::Slash | AgentCommandTrigger::Dollar
+            )
+            && query_lower.is_empty())
+        .then_some(remote_cache_key)
+        .flatten();
+
+        let runner = if debounce_ms > 0 {
+            ComposerDiscovery::Async(gpui_tokio::Tokio::spawn(cx, async move {
+                tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
                 discover_desktop_composer_commands(backend, request).await
-            })),
+            }))
+        } else {
+            match trigger_kind {
+                // Locally, the `@` lists are the workspace tree and the collaborator
+                // catalogue: no provider is asked, and both are file and database
+                // work, so they run on the background executor to stay off the
+                // async runtime. Against a paired remote authority the same read is
+                // a Remote v2 RPC and must run inside Tokio.
+                AgentCommandTrigger::Mention if self.remote_client.is_none() => {
+                    ComposerDiscovery::Background(cx.background_executor().spawn(async move {
+                        discover_desktop_composer_commands(backend, request).await
+                    }))
+                }
+                _ => ComposerDiscovery::Async(gpui_tokio::Tokio::spawn(cx, async move {
+                    discover_desktop_composer_commands(backend, request).await
+                })),
+            }
         };
         self.suggestion_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -60588,6 +61150,15 @@ impl VibexWorkbench {
                             ),
                             Err(_) => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
                         };
+                    if let Some(cache_key) = remote_cache_key_for_store.as_ref()
+                        && !entries.is_empty()
+                    {
+                        if this.remote_composer_command_cache.len() >= 32 {
+                            this.remote_composer_command_cache.clear();
+                        }
+                        this.remote_composer_command_cache
+                            .insert(cache_key.clone(), (std::time::Instant::now(), entries.clone()));
+                    }
                     this.suggestions = entries;
                     this.phrase_suggestions = quick_phrases;
                     let (delegation_entries, mut session_entries) =
@@ -65267,10 +65838,12 @@ impl VibexWorkbench {
         &self,
         entity: WeakEntity<Self>,
     ) -> Option<session_images::SessionImagePlugin> {
-        let workspace_root = self.view_session()?.workspace_root.trim();
+        let session = self.view_session()?;
+        let workspace_root = session.workspace_root.trim();
         if workspace_root.is_empty() {
             return None;
         }
+        let workspace_id = session.workspace_id.clone();
         let reveal_entity = entity.clone();
         let open: session_images::SessionImageOpen = Arc::new(move |path, label, window, cx| {
             let _ = entity.update(cx, |this, cx| {
@@ -65283,12 +65856,41 @@ impl VibexWorkbench {
                     this.reveal_session_image_in_files(&relative_path, window, cx);
                 });
             });
-        Some(session_images::SessionImagePlugin::new(
+        let mut plugin = session_images::SessionImagePlugin::new(
             PathBuf::from(workspace_root),
             self.estimated_timeline_content_width(),
             open,
             reveal,
-        ))
+        );
+        if self.remote_client.is_some() {
+            let cache = self.remote_image_cache.clone();
+            let fetch_tx = self.remote_image_fetch_tx.clone();
+            let revision = self.remote_image_cache_revision;
+            let resolver: session_images::SessionImageRemoteResolver =
+                Arc::new(move |relative_path: &str| {
+                    let key = (workspace_id.as_str().to_string(), relative_path.to_string());
+                    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.get(&key) {
+                        Some(RemoteWorkspaceImageCacheEntry::Ready(local_path))
+                            if local_path.is_file() =>
+                        {
+                            Some(local_path.clone())
+                        }
+                        Some(
+                            RemoteWorkspaceImageCacheEntry::Loading
+                            | RemoteWorkspaceImageCacheEntry::Failed,
+                        ) => None,
+                        _ => {
+                            guard.insert(key, RemoteWorkspaceImageCacheEntry::Loading);
+                            let _ = fetch_tx
+                                .send((workspace_id.clone(), relative_path.to_string()));
+                            None
+                        }
+                    }
+                });
+            plugin = plugin.with_remote_resolver(resolver, revision);
+        }
+        Some(plugin)
     }
 
     fn known_inline_entities(&self) -> Vec<vibex_ui::inline_token::KnownInlineEntity> {
@@ -66963,6 +67565,10 @@ impl VibexWorkbench {
                 self.reveal_code_preview(cx);
                 return;
             }
+        }
+        if self.remote_client.is_some() && parse_remote_localhost_port(url).is_some() {
+            self.open_remote_localhost_forwarded_url(url.to_string(), window, cx);
+            return;
         }
         if let Err(error) = validate_external_open_url(url)
             .and_then(|validated| crate::platform::open_external_url(&validated.url))
@@ -77151,6 +77757,7 @@ impl VibexWorkbench {
         // documents around until the next open refreshes what changed.
         self.session_search_scan_generation = self.session_search_scan_generation.wrapping_add(1);
         self.session_search_scan_task = None;
+        self.remote_session_search_task = None;
         self.session_search_results = Rc::new(Vec::new());
         self.session_search_results_query = None;
         // A confirmed action may have opened a dialog of its own; focus belongs
@@ -77173,6 +77780,15 @@ impl VibexWorkbench {
     fn refresh_session_search_index(&mut self, cx: &mut Context<Self>) {
         // Session search indexes authoritative timelines, so it reads them
         // through the backend facade and works against a paired runtime too.
+        // When connected to a remote runtime that supports server-side
+        // `search_sessions`, skip downloading 1 MiB pages of every remote
+        // session onto this client — `trigger_remote_session_search` queries
+        // the server directly in one compact RPC instead.
+        if self.remote_client.is_some() {
+            self.session_search_index_loading = false;
+            self.session_search_index_task = None;
+            return;
+        }
         let Some(runtime) = self.backend.clone() else {
             return;
         };
@@ -77404,7 +78020,11 @@ impl VibexWorkbench {
     fn on_command_palette_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
         self.command_palette_query = query;
         let (_, stripped) = parse_global_search_host_filter(self.command_palette_query.as_str());
-        if normalized_session_search_query(&stripped).is_empty() {
+        let normalized = normalized_session_search_query(&stripped);
+        if normalized.is_empty() {
+            self.remote_session_search_task = None;
+            self.remote_session_search_hits.clear();
+            self.remote_session_search_query = None;
             self.ensure_session_search_results();
         } else {
             // The first query of a visit brings the index up to date: it
@@ -77414,6 +78034,7 @@ impl VibexWorkbench {
                 self.refresh_session_search_index(cx);
             }
             self.schedule_session_search_scan(SESSION_SEARCH_DEBOUNCE, cx);
+            self.trigger_remote_session_search(normalized, cx);
         }
         cx.notify();
     }
@@ -82866,7 +83487,28 @@ impl VibexWorkbench {
             && let Ok(parsed_id) = VibexSessionId::parse(session_id.to_string())
             && let Some(handle) = self.plugin_tokio_handle(cx)
         {
+            let seq_map = self.remote_draft_sync_seq.clone();
+            let key = session_id.to_string();
+            let seq = {
+                let mut guard = seq_map.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = guard.entry(key.clone()).or_insert(0);
+                *entry = entry.wrapping_add(1);
+                *entry
+            };
+            let flush_immediately = text.is_none();
             handle.spawn(async move {
+                if !flush_immediately {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    let latest = seq_map
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(0);
+                    if latest != seq {
+                        return;
+                    }
+                }
                 let _ = backend.agent().set_composer_draft(parsed_id, text).await;
             });
         }
@@ -82887,6 +83529,769 @@ impl VibexWorkbench {
             })
             .collect();
         runtime.replace_session_composer_drafts(drafts);
+    }
+
+    fn resolve_or_fetch_remote_workspace_image(
+        &self,
+        workspace_id: &vibex_core::WorkspaceId,
+        relative_path: &str,
+    ) -> Option<PathBuf> {
+        let key = (workspace_id.as_str().to_string(), relative_path.to_string());
+        let mut guard = self
+            .remote_image_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.get(&key) {
+            Some(RemoteWorkspaceImageCacheEntry::Ready(path)) if path.is_file() => {
+                Some(path.clone())
+            }
+            Some(
+                RemoteWorkspaceImageCacheEntry::Loading | RemoteWorkspaceImageCacheEntry::Failed,
+            ) => None,
+            _ => {
+                guard.insert(key, RemoteWorkspaceImageCacheEntry::Loading);
+                let _ = self
+                    .remote_image_fetch_tx
+                    .send((workspace_id.clone(), relative_path.to_string()));
+                None
+            }
+        }
+    }
+
+    fn start_remote_image_fetcher(
+        &mut self,
+        mut rx: mpsc::UnboundedReceiver<(vibex_core::WorkspaceId, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let cache = self.remote_image_cache.clone();
+        let cache_dir = self
+            .config
+            .as_ref()
+            .map(|cfg| cfg.home_dir.join("desktop").join("remote-image-cache"))
+            .unwrap_or_else(|| std::env::temp_dir().join("vibex-remote-image-cache"));
+        self.remote_image_fetch_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                while let Some((workspace_id, relative_path)) = rx.recv().await {
+                    let backend_opt = entity
+                        .read_with(cx, |this, _| {
+                            this.remote_client.is_some().then(|| this.backend.clone()).flatten()
+                        })
+                        .ok()
+                        .flatten();
+                    let Some(backend) = backend_opt else {
+                        let key = (workspace_id.as_str().to_string(), relative_path);
+                        cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                        continue;
+                    };
+                    let key = (workspace_id.as_str().to_string(), relative_path.clone());
+                    let dir = cache_dir.clone();
+                    let cache_for_task = cache.clone();
+                    let entity_for_task = entity.clone();
+                    let ws_for_read = workspace_id.clone();
+                    let rel_for_read = relative_path.clone();
+                    let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                        const MAX_REMOTE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+                        let bytes = backend
+                            .file()
+                            .read_file_bytes(ws_for_read, rel_for_read.clone(), MAX_REMOTE_IMAGE_BYTES)
+                            .await
+                            .ok()?;
+                        tokio::task::spawn_blocking(move || {
+                            use std::hash::{Hash as _, Hasher as _};
+                            std::fs::create_dir_all(&dir).ok()?;
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            key.0.hash(&mut hasher);
+                            key.1.hash(&mut hasher);
+                            let hash = hasher.finish();
+                            let ext = Path::new(&rel_for_read)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                                .unwrap_or("img");
+                            let dest = dir.join(format!("{hash:016x}.{ext}"));
+                            std::fs::write(&dest, &bytes).ok()?;
+                            Some(dest)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    });
+                    cx.spawn(async move |cx| {
+                        let fetched = runner.await.ok().flatten();
+                        let entry = match fetched {
+                            Some(path) => RemoteWorkspaceImageCacheEntry::Ready(path),
+                            None => RemoteWorkspaceImageCacheEntry::Failed,
+                        };
+                        {
+                            let mut guard =
+                                cache_for_task.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.len() > 256 {
+                                guard.clear();
+                            }
+                            guard.insert(
+                                (workspace_id.as_str().to_string(), relative_path),
+                                entry,
+                            );
+                        }
+                        let _ = entity_for_task.update(cx, |this, cx| {
+                            this.remote_image_cache_revision =
+                                this.remote_image_cache_revision.wrapping_add(1);
+                            this.timeline_image_dimensions.clear();
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            },
+        ));
+    }
+
+    fn start_ssh_askpass_listener(&mut self, cx: &mut Context<Self>) {
+        let (tx, mut rx) =
+            mpsc::unbounded_channel::<crate::ssh_connection::command::SshAskpassRequest>();
+        crate::ssh_connection::command::register_ssh_askpass_handler(Arc::new(move |req| {
+            let _ = tx.send(req);
+        }));
+        self.ssh_askpass_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                while let Some(request) = rx.recv().await {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.open_ssh_askpass_dialog(request, cx);
+                    });
+                }
+            },
+        ));
+    }
+
+    fn open_ssh_askpass_dialog(
+        &mut self,
+        request: crate::ssh_connection::command::SshAskpassRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(window_handle) = self.window_handle else {
+            let _ = request.response.send(None);
+            return;
+        };
+
+        struct AskpassResponder(
+            std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Option<String>>>>,
+        );
+        impl AskpassResponder {
+            fn reply(&self, value: Option<String>) {
+                if let Some(tx) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(value);
+                }
+            }
+        }
+        impl Drop for AskpassResponder {
+            fn drop(&mut self) {
+                self.reply(None);
+            }
+        }
+
+        let prompt_text = request.prompt;
+        let destination_label = request.destination;
+        let responder = Arc::new(AskpassResponder(std::sync::Mutex::new(Some(
+            request.response,
+        ))));
+        let _ = window_handle.update(cx, |_, window, cx| {
+            let secret_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(locale::text(
+                        "Enter passphrase, password, or verification code",
+                        "输入私钥密码、登录密码或二步验证码",
+                        "輸入私鑰密碼、登入密碼或二步驗證碼",
+                    ))
+                    .masked(true)
+            });
+            let resp_for_submit = responder.clone();
+            let resp_for_cancel = responder.clone();
+            let resp_for_enter = responder.clone();
+            let input_for_enter = secret_input.clone();
+            let title = format!(
+                "{} · {destination_label}",
+                locale::text("SSH Authentication", "SSH 身份验证", "SSH 身分驗證")
+            );
+            let enter_sub = window.subscribe(
+                &secret_input,
+                cx,
+                move |_: Entity<InputState>, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let value = input_for_enter.read(cx).value().to_string();
+                        resp_for_enter.reply(Some(value));
+                        window.close_dialog(cx);
+                    }
+                },
+            );
+            enter_sub.detach();
+            window.open_dialog(cx, move |dialog, _, _| {
+                let resp_cancel = resp_for_cancel.clone();
+                let resp_submit = resp_for_submit.clone();
+                let input_view = secret_input.clone();
+                let input_read = secret_input.clone();
+                dialog
+                    .title(title.clone())
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(div().text_sm().child(prompt_text.clone()))
+                            .child(Input::new(&input_view).mask_toggle()),
+                    )
+                    .footer(
+                        DialogFooter::new()
+                            .child(
+                                DialogClose::new().child(
+                                    Button::new("ssh-askpass-cancel")
+                                        .outline()
+                                        .label(locale::text("Cancel", "取消", "取消"))
+                                        .on_click(move |_, _, _| {
+                                            resp_cancel.reply(None);
+                                        }),
+                                ),
+                            )
+                            .child(
+                                DialogAction::new().child(
+                                    Button::new("ssh-askpass-submit")
+                                        .primary()
+                                        .label(locale::text("Continue", "继续", "繼續"))
+                                        .on_click(move |_, _, cx| {
+                                            let value = input_read.read(cx).value().to_string();
+                                            resp_submit.reply(Some(value));
+                                        }),
+                                ),
+                            ),
+                    )
+            });
+        });
+    }
+
+    /// Detects OS sleep/wake (lid open) via wall-clock jump against a 2-second
+    /// sleep and immediately probes all remote transports instead of waiting
+    /// up to 45 seconds for TCP/WebSocket heartbeats to time out.
+    fn start_remote_wake_watchdog(&mut self, cx: &mut Context<Self>) {
+        self.remote_wake_watchdog_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let mut last_wall = std::time::SystemTime::now();
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let now_wall = std::time::SystemTime::now();
+                    let jumped = now_wall
+                        .duration_since(last_wall)
+                        .is_ok_and(|delta| delta >= Duration::from_secs(6));
+                    last_wall = now_wall;
+                    if jumped {
+                        let alive = entity
+                            .update(cx, |this, cx| {
+                                this.probe_remote_connections_on_resume(true, cx);
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                }
+            },
+        ));
+    }
+
+    fn probe_remote_connections_on_resume(&mut self, is_system_wake: bool, cx: &mut Context<Self>) {
+        let signal = if is_system_wake {
+            vibex_remote_client::RemoteLifecycleSignal::ComputerResumed
+        } else {
+            vibex_remote_client::RemoteLifecycleSignal::AppResumed
+        };
+
+        // 1. Immediately wake any pooled runtimes waiting on long backoff timers.
+        let waking_ids = self.runtime_pool.reconnecting_runtime_ids();
+        for runtime_id in waking_ids {
+            if let Some(runtime) = self
+                .runtime_registry
+                .remote_or_colleague(&runtime_id)
+                .cloned()
+                && runtime.auto_connect
+            {
+                self.runtime_pool.reset_reconnect_backoff(&runtime_id);
+                self.connect_pooled_runtime_in_background(runtime, cx);
+            }
+        }
+
+        // 2. Fast 3-second liveness probe for active + online pooled remotes.
+        let mut targets: Vec<(String, DesktopRemoteClient)> = self.runtime_pool.online_clients();
+        if let Some(active) = self.remote_client.as_ref()
+            && !targets.iter().any(|(id, _)| id == &active.runtime_id)
+        {
+            targets.push((active.runtime_id.clone(), active.clone()));
+        }
+        for (runtime_id, client) in targets {
+            let transport = client.backend.transport().clone();
+            transport.apply_lifecycle_signal(signal.clone());
+            let ssh_profile = self.ssh_profile_for_runtime(&runtime_id);
+            let probe_rt = runtime_id.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                transport
+                    .heartbeat_with_timeout(Duration::from_secs(3))
+                    .await
+                    .is_ok()
+            });
+            cx.spawn(async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let healthy = runner.await.unwrap_or(false);
+                if healthy {
+                    return;
+                }
+                if let Some(profile) = ssh_profile {
+                    let program = profile
+                        .ssh_client_path
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("ssh"));
+                    let destination = profile.ssh_destination();
+                    let cfg = profile.ssh_config_path.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            crate::ssh_connection::command::cleanup_managed_control_socket(
+                                &program,
+                                &destination,
+                                cfg.as_deref(),
+                            );
+                        })
+                        .await;
+                }
+                let _ = entity.update(cx, |this, cx| {
+                    this.runtime_pool.drop_ssh_tunnel(&probe_rt);
+                    this.runtime_pool.reset_reconnect_backoff(&probe_rt);
+                    this.remote_port_forwards
+                        .retain(|(rt, _), _| rt != &probe_rt);
+                    if this
+                        .remote_client
+                        .as_ref()
+                        .is_some_and(|c| c.runtime_id == probe_rt)
+                    {
+                        this.ssh_tunnel = None;
+                        this.ssh_tunnel_spec = None;
+                        this.ssh_tunnel_generation = this.ssh_tunnel_generation.wrapping_add(1);
+                        this.ssh_tunnel_task = None;
+                        if let Some(runtime) = this.runtime_registry.remote(&probe_rt).cloned() {
+                            if let Some(profile) = this.wsl_profile_for_runtime(&probe_rt) {
+                                this.begin_wsl_restore(
+                                    runtime,
+                                    profile,
+                                    RuntimeConnectOrigin::Switch,
+                                    cx,
+                                );
+                            } else if let Some(profile) = this.ssh_profile_for_runtime(&probe_rt) {
+                                this.begin_ssh_restore(
+                                    runtime,
+                                    profile,
+                                    RuntimeConnectOrigin::Switch,
+                                    cx,
+                                );
+                            } else {
+                                this.begin_remote_connect(
+                                    runtime,
+                                    RuntimeConnectOrigin::Switch,
+                                    cx,
+                                );
+                            }
+                        }
+                    } else if let Some(runtime) = this
+                        .runtime_registry
+                        .remote_or_colleague(&probe_rt)
+                        .cloned()
+                        && runtime.auto_connect
+                    {
+                        this.connect_pooled_runtime_in_background(runtime, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Runs server-side `search_sessions` in parallel across the active remote
+    /// runtime and every online pooled remote runtime so `Cmd+K` returns
+    /// sub-second cross-instance message hits without downloading full history.
+    fn trigger_remote_session_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let mut backends: Vec<(String, String, BackendFacade)> = Vec::new();
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        if self.remote_client.is_some()
+            && let Some(backend) = self.backend.clone()
+        {
+            backends.push((
+                active_id.clone(),
+                self.runtime_display_label(&active_id),
+                backend,
+            ));
+        }
+        for (rt_id, client) in self.runtime_pool.online_clients() {
+            if backends.iter().any(|(existing, _, _)| existing == &rt_id) {
+                continue;
+            }
+            backends.push((
+                rt_id.clone(),
+                self.runtime_display_label(&rt_id),
+                client.backend.facade(),
+            ));
+        }
+        if backends.is_empty() {
+            return;
+        }
+        self.remote_session_search_generation =
+            self.remote_session_search_generation.wrapping_add(1);
+        let generation = self.remote_session_search_generation;
+        let query_for_search = query.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let futs = backends.into_iter().map(|(rt_id, rt_label, facade)| {
+                let q = query_for_search.clone();
+                async move {
+                    let res = facade.agent().search_sessions(q, 32).await;
+                    (rt_id, rt_label, res)
+                }
+            });
+            futures_util::future::join_all(futs).await
+        });
+        self.remote_session_search_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcomes = runner.await.unwrap_or_default();
+                let _ = entity.update(cx, |this, cx| {
+                    if this.remote_session_search_generation != generation {
+                        return;
+                    }
+                    let mut results = Vec::new();
+                    let active_rt = this.runtime_registry.active_runtime_id().to_string();
+                    for (rt_id, rt_label, res) in outcomes {
+                        let Ok(hits) = res else {
+                            continue;
+                        };
+                        let badge = (rt_id != LOCAL_RUNTIME_ID).then(|| rt_label.clone());
+                        for hit in hits {
+                            let (title, project_name, agent_id, last_ms) = if rt_id == active_rt {
+                                this.sessions
+                                    .iter()
+                                    .find(|s| s.id == hit.session_id)
+                                    .map(|s| {
+                                        let proj = this
+                                            .workspaces
+                                            .iter()
+                                            .find(|(_, w)| w.id == s.workspace_id)
+                                            .map(|(p, _)| this.sidebar_project_display_name(p))
+                                            .unwrap_or_default();
+                                        (
+                                            s.title.clone(),
+                                            proj,
+                                            s.agent_id.clone(),
+                                            s.last_message_at_ms,
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        (
+                                            hit.session_id.as_str().to_string(),
+                                            String::new(),
+                                            AgentId::parse("codex").expect("valid agent id"),
+                                            0,
+                                        )
+                                    })
+                            } else if let Some(mirror) = this.sidebar_mirrors.get(&rt_id) {
+                                mirror
+                                    .sessions
+                                    .iter()
+                                    .find(|s| s.id == hit.session_id)
+                                    .map(|s| {
+                                        let proj = mirror
+                                            .projects
+                                            .iter()
+                                            .find(|p| p.id == s.project_id)
+                                            .map(|p| p.name.clone())
+                                            .unwrap_or_default();
+                                        let aid = AgentId::parse(s.agent_id.clone())
+                                            .unwrap_or_else(|_| {
+                                                AgentId::parse("codex").expect("valid agent id")
+                                            });
+                                        (s.title.clone(), proj, aid, s.updated_at_ms)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        (
+                                            hit.session_id.as_str().to_string(),
+                                            String::new(),
+                                            AgentId::parse("codex").expect("valid agent id"),
+                                            0,
+                                        )
+                                    })
+                            } else {
+                                (
+                                    hit.session_id.as_str().to_string(),
+                                    String::new(),
+                                    AgentId::parse("codex").expect("valid agent id"),
+                                    0,
+                                )
+                            };
+                            results.push(SessionSearchResult {
+                                session_id: hit.session_id.clone(),
+                                runtime_id: Some(rt_id.clone()),
+                                host_badge: badge.clone(),
+                                agent_id,
+                                session_title: title,
+                                project_name,
+                                last_message_at_ms: last_ms,
+                                excerpt: (!hit.snippet.trim().is_empty()).then_some(hit.snippet),
+                                target: Some(SessionSearchTarget {
+                                    session_id: hit.session_id,
+                                    turn_id: String::new(),
+                                    item_id: None,
+                                    first_sequence: hit.sequence,
+                                }),
+                            });
+                        }
+                    }
+                    this.remote_session_search_hits = results;
+                    this.remote_session_search_query = Some(query);
+                    this.remote_session_search_task = None;
+                    cx.notify();
+                });
+            },
+        ));
+    }
+
+    fn handle_open_remote_in_external_tool(
+        &mut self,
+        tool_id: String,
+        relative_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_root = self
+            .view_session()
+            .map(|s| s.workspace_root.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.workspaces
+                    .first()
+                    .map(|(_, w)| w.root_path.trim().to_string())
+            })
+            .unwrap_or_default();
+        let full_remote_path = if relative_path.trim().is_empty() {
+            workspace_root.clone()
+        } else if workspace_root.is_empty() {
+            relative_path.clone()
+        } else {
+            format!(
+                "{}/{}",
+                workspace_root.trim_end_matches('/'),
+                relative_path.trim_start_matches('/')
+            )
+        };
+        if tool_id == "copy-remote-path" {
+            cx.write_to_clipboard(ClipboardItem::new_string(full_remote_path.clone()));
+            self.runtime_note = Some(format!(
+                "{}: {full_remote_path}",
+                locale::text("Copied remote path", "已复制远程路径", "已複製遠端路徑")
+            ));
+            cx.notify();
+            return;
+        }
+        let runtime_id = self.runtime_registry.active_runtime_id().to_string();
+        let ssh_profile = self.ssh_profile_for_runtime(&runtime_id);
+        let wsl_profile = self.wsl_profile_for_runtime(&runtime_id);
+        if tool_id == "native-terminal" {
+            if let Some(profile) = ssh_profile {
+                let target = if !profile.ssh_alias.trim().is_empty() {
+                    profile.ssh_alias.clone()
+                } else if let Some(user) = profile.user.as_deref().filter(|u| !u.is_empty()) {
+                    format!("{user}@{}", profile.host)
+                } else {
+                    profile.host.clone()
+                };
+                let cmd = if profile.port == 22 {
+                    format!("ssh -t {target} \"cd '{}' && exec \\$SHELL -l\"", full_remote_path.replace('\'', "'\\''"))
+                } else {
+                    format!("ssh -t -p {} {target} \"cd '{}' && exec \\$SHELL -l\"", profile.port, full_remote_path.replace('\'', "'\\''"))
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                self.runtime_note = Some(
+                    locale::text(
+                        "Copied remote SSH terminal command to clipboard",
+                        "已复制远程 SSH 终端命令到剪贴板",
+                        "已複製遠端 SSH 終端命令到剪貼簿",
+                    )
+                    .to_string(),
+                );
+                cx.notify();
+            }
+            return;
+        }
+        let encoded_path = if full_remote_path.starts_with('/') {
+            full_remote_path.clone()
+        } else {
+            format!("/{full_remote_path}")
+        };
+        let uri = if let Some(profile) = ssh_profile {
+            let authority = if !profile.ssh_alias.trim().is_empty() {
+                profile.ssh_alias.clone()
+            } else {
+                let host_part = if profile.port == 22 {
+                    profile.host.clone()
+                } else {
+                    format!("{}:{}", profile.host, profile.port)
+                };
+                match profile.user.as_deref().filter(|u| !u.is_empty()) {
+                    Some(user) => format!("{user}@{host_part}"),
+                    None => host_part,
+                }
+            };
+            match tool_id.as_str() {
+                "vscode" => Some(format!("vscode://vscode-remote/ssh-remote+{authority}{encoded_path}")),
+                "vscode-insiders" => Some(format!(
+                    "vscode-insiders://vscode-remote/ssh-remote+{authority}{encoded_path}"
+                )),
+                "cursor" => Some(format!("cursor://vscode-remote/ssh-remote+{authority}{encoded_path}")),
+                "windsurf" => Some(format!(
+                    "windsurf://vscode-remote/ssh-remote+{authority}{encoded_path}"
+                )),
+                "zed" => Some(format!("zed://ssh/{authority}{encoded_path}")),
+                _ => None,
+            }
+        } else if let Some(profile) = wsl_profile {
+            let distro = &profile.distro;
+            match tool_id.as_str() {
+                "vscode" => Some(format!("vscode://vscode-remote/wsl+{distro}{encoded_path}")),
+                "vscode-insiders" => Some(format!(
+                    "vscode-insiders://vscode-remote/wsl+{distro}{encoded_path}"
+                )),
+                "cursor" => Some(format!("cursor://vscode-remote/wsl+{distro}{encoded_path}")),
+                "windsurf" => Some(format!("windsurf://vscode-remote/wsl+{distro}{encoded_path}")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(uri) = uri {
+            if let Err(err) = crate::platform::open_external_url(&uri) {
+                self.agent_error = Some(format!("{}: {}", err.code, err.message));
+                cx.notify();
+            }
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(full_remote_path));
+            self.runtime_note = Some(
+                locale::text(
+                    "Remote IDE launch requires an SSH or WSL profile; copied remote path instead",
+                    "外部 IDE 远程打开需要 SSH 或 WSL 配置，已复制远程路径",
+                    "外部 IDE 遠端開啟需要 SSH 或 WSL 設定，已複製遠端路徑",
+                )
+                .to_string(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn open_remote_localhost_forwarded_url(
+        &mut self,
+        url: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote_port) = parse_remote_localhost_port(&url) else {
+            let _ = validate_external_open_url(&url)
+                .and_then(|v| crate::platform::open_external_url(&v.url));
+            return;
+        };
+        let runtime_id = self.runtime_registry.active_runtime_id().to_string();
+        let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) else {
+            let _ = validate_external_open_url(&url)
+                .and_then(|v| crate::platform::open_external_url(&v.url));
+            return;
+        };
+        // Never double-forward Vibex's own SSH gateway loopback port or an
+        // existing forwarded local port.
+        if remote_port == profile.local_tunnel_port
+            || self
+                .remote_port_forwards
+                .values()
+                .any(|(lp, _)| *lp == remote_port)
+        {
+            let _ = validate_external_open_url(&url)
+                .and_then(|v| crate::platform::open_external_url(&v.url));
+            return;
+        }
+        let key = (runtime_id.clone(), remote_port);
+        if let Some((local_port, tunnel)) = self.remote_port_forwards.get_mut(&key)
+            && tunnel.try_wait().ok().flatten().is_none()
+        {
+            let target = rewrite_url_port(&url, *local_port).unwrap_or(url);
+            let _ = validate_external_open_url(&target)
+                .and_then(|v| crate::platform::open_external_url(&v.url));
+            return;
+        }
+        self.remote_port_forwards.remove(&key);
+        let program = profile
+            .ssh_client_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("ssh"));
+        let destination = profile.ssh_destination();
+        let config_path = profile.ssh_config_path.clone();
+        self.runtime_note = Some(format!(
+            "{} localhost:{remote_port}…",
+            locale::text(
+                "Forwarding remote port",
+                "正在转发远程端口",
+                "正在轉發遠端連接埠"
+            )
+        ));
+        cx.notify();
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let spawn_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let local_port = select_local_port(remote_port, 20)
+                            .or_else(|_| select_local_port(0, 1))
+                            .map_err(|e| e.to_string())?;
+                        let spec = TunnelSpec::new(
+                            program,
+                            destination,
+                            config_path,
+                            local_port,
+                            remote_port,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let mut tunnel =
+                            TunnelProcess::spawn(&spec).map_err(|e| e.to_string())?;
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while !crate::ssh_connection::wsl::localhost_forwarded(local_port) {
+                            if std::time::Instant::now() >= deadline
+                                || tunnel.try_wait().ok().flatten().is_some()
+                            {
+                                let _ = tunnel.stop();
+                                return Err(format!(
+                                    "timed out forwarding remote localhost:{remote_port}"
+                                ));
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Ok::<_, String>((local_port, tunnel))
+                    })
+                    .await;
+                let _ = entity.update(cx, |this, cx| match spawn_res {
+                    Ok((local_port, tunnel)) => {
+                        this.remote_port_forwards
+                            .insert(key, (local_port, tunnel));
+                        let forwarded =
+                            rewrite_url_port(&url, local_port).unwrap_or_else(|| url.clone());
+                        this.runtime_note = Some(format!(
+                            "Forwarded remote localhost:{remote_port} → localhost:{local_port}"
+                        ));
+                        let _ = validate_external_open_url(&forwarded)
+                            .and_then(|v| crate::platform::open_external_url(&v.url));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.agent_error = Some(err);
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
     }
 
     fn set_close_behavior(&mut self, behavior: CloseBehavior, cx: &mut Context<Self>) {
@@ -83006,16 +84411,20 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.ui_state.browser.link_open_mode.uses_embedded_browser() {
-            return false;
+        if self.ui_state.browser.link_open_mode.uses_embedded_browser() {
+            let opened = self.code_workbench.update(cx, |workbench, cx| {
+                workbench.open_web_link(url.to_string(), window, cx)
+            });
+            if opened {
+                self.reveal_code_preview(cx);
+                return true;
+            }
         }
-        let opened = self.code_workbench.update(cx, |workbench, cx| {
-            workbench.open_web_link(url.to_string(), window, cx)
-        });
-        if opened {
-            self.reveal_code_preview(cx);
+        if self.remote_client.is_some() && parse_remote_localhost_port(url).is_some() {
+            self.open_remote_localhost_forwarded_url(url.to_string(), window, cx);
+            return true;
         }
-        opened
+        false
     }
 
     fn set_browser_link_open_mode(
@@ -116498,15 +117907,25 @@ impl VibexWorkbench {
             let rem_size = f32::from(window.rem_size());
             let available_width =
                 (self.estimated_timeline_content_width() - 2.0 * rem_size).max(0.0);
-            let intrinsic_size = self.timeline_image_intrinsic_size(image_path);
             let workspace_root = self
                 .view_session()
                 .map(|session| session.workspace_root.as_str());
             let reveal_path =
                 agent_file_operation_preview_path(&image_path.to_string_lossy(), workspace_root);
+            let resolved_local_path = if self.remote_client.is_some() {
+                if let (Some(session), Some(rel)) = (self.view_session(), reveal_path.as_deref()) {
+                    self.resolve_or_fetch_remote_workspace_image(&session.workspace_id, rel)
+                } else {
+                    None
+                }
+            } else {
+                Some(image_path.to_path_buf())
+            };
+            let display_path = resolved_local_path.as_deref().unwrap_or(image_path);
+            let intrinsic_size = self.timeline_image_intrinsic_size(display_path);
             let card = timeline_image::preview_card(
                 &row.id,
-                image_path,
+                display_path,
                 target_name,
                 intrinsic_size,
                 available_width,
@@ -125646,6 +127065,23 @@ impl VibexWorkbench {
                 // tracking `(runtime_id, session_id)` so L1 mirrors never duplicate it.
                 seen_sessions.insert(key);
                 merged_sessions.push(enriched);
+            }
+        }
+
+        if !query_empty && self.remote_session_search_query.as_deref() == Some(query) {
+            for hit in &self.remote_session_search_hits {
+                let rt_id = hit.runtime_id.as_deref().unwrap_or(active_id.as_str());
+                let rt_label = hit
+                    .host_badge
+                    .as_deref()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.runtime_display_label(rt_id));
+                if !host_matches(rt_id, &rt_label) {
+                    continue;
+                }
+                let key = (rt_id.to_string(), hit.session_id.as_str().to_string());
+                seen_sessions.insert(key);
+                merged_sessions.push(hit.clone());
             }
         }
 
@@ -141699,7 +143135,8 @@ impl FoundationSettings {
                     )
                 };
             let command = SshCommand::for_destination("ssh", &destination, config_path.as_deref())
-                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+                .map_err(|error| format!("{}: {}", error.code, error.message))?
+                .with_managed_control_master();
             let mut remote_port = supervisor::DEFAULT_REMOTE_PORT;
             let mut last_port_error = None;
             let mut probed_environment = None;
@@ -142135,7 +143572,7 @@ impl FoundationSettings {
             &destination,
             profile.ssh_config_path.as_deref(),
         ) {
-            Ok(command) => command,
+            Ok(command) => command.with_managed_control_master(),
             Err(error) => {
                 self.connections_log_view = Some(SshLogView {
                     profile_id,
@@ -148356,6 +149793,25 @@ fn aggregated_instance_tab_abnormal_state(
     } else {
         None
     }
+}
+
+fn parse_remote_localhost_port(raw: &str) -> Option<u16> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]" | "0.0.0.0") {
+        return None;
+    }
+    parsed.port_or_known_default()
+}
+
+fn rewrite_url_port(raw: &str, local_port: u16) -> Option<String> {
+    let mut parsed = url::Url::parse(raw.trim()).ok()?;
+    let _ = parsed.set_host(Some("127.0.0.1"));
+    let _ = parsed.set_port(Some(local_port));
+    Some(parsed.into())
 }
 
 /// Formats an SSH profile's human-readable host endpoint (`user@host[:port]`,

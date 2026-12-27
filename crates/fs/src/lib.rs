@@ -879,6 +879,25 @@ impl WorkspaceFileService {
         Ok(())
     }
 
+    /// Moves validated workspace entries into a recoverable Trash folder on the
+    /// host machine (XDG `~/.local/share/Trash/files` on Linux, `~/.Trash` on
+    /// macOS, or `<workspace_root>/.vibex-trash/` when home trash is on a
+    /// different mount or unavailable).
+    pub fn trash_paths(&self, workspace_id: &WorkspaceId, paths: &[String]) -> VibexResult<usize> {
+        self.ensure_workspace(workspace_id)?;
+        let mut count = 0usize;
+        for rel in paths {
+            if rel.trim().is_empty() {
+                continue;
+            }
+            let path = self.resolve_existing_entry(rel)?;
+            let _mutation = FileMutationGuard::claim([path.clone()])?;
+            move_entry_to_host_trash(&self.root, &path)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     pub fn copy_path(&self, request: &FileMutationRequest) -> VibexResult<FileTreeEntry> {
         self.ensure_workspace(&request.workspace_id)?;
         let source = self.resolve_existing_entry(&request.path)?;
@@ -2637,6 +2656,63 @@ pub fn run_files_smoke(root: impl AsRef<Path>) -> VibexResult<FileSmokeResult> {
         search_hits: hits.len(),
         timestamp_ms: unix_timestamp_ms(),
     })
+}
+
+fn move_entry_to_host_trash(workspace_root: &Path, entry: &Path) -> VibexResult<()> {
+    let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+        return Err(VibexError::validation(
+            "file_trash_invalid_name",
+            "cannot move root or unnamed entry to trash",
+        ));
+    };
+    let stamp = unix_timestamp_ms();
+    let candidate_dirs = {
+        let mut dirs = Vec::new();
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join(".Trash"));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+                dirs.push(PathBuf::from(xdg).join("Trash").join("files"));
+            } else if let Some(home) = std::env::var_os("HOME") {
+                dirs.push(
+                    PathBuf::from(home)
+                        .join(".local")
+                        .join("share")
+                        .join("Trash")
+                        .join("files"),
+                );
+            }
+        }
+        dirs.push(workspace_root.join(".vibex-trash"));
+        dirs
+    };
+
+    let mut last_err = None;
+    for trash_dir in candidate_dirs {
+        if fs::create_dir_all(&trash_dir).is_err() {
+            continue;
+        }
+        let mut dst = trash_dir.join(name);
+        if dst.exists() {
+            dst = trash_dir.join(format!("{stamp}-{name}"));
+        }
+        match fs::rename(entry, &dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(VibexError::storage(
+        "file_trash_failed",
+        format!(
+            "failed to move path to trash: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no writable trash directory".to_string())
+        ),
+    ))
 }
 
 #[cfg(test)]

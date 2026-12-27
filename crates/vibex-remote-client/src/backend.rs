@@ -220,6 +220,9 @@ pub struct WebRemoteBackend {
     /// Offers dismissed via the legacy `MarkInboxState` fallback against older
     /// remote runtimes that do not yet recognize `RemoteBotAction::DismissOffer`.
     fallback_dismissed_offers: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
+    /// Monotonic per-(terminal, generation) sequence counter for low-latency
+    /// binary `TerminalInput` frames.
+    terminal_input_sequences: Arc<Mutex<BTreeMap<(String, u64), u64>>>,
     auth: RemoteAuthProof,
 }
 
@@ -378,6 +381,7 @@ async fn inline_local_image_attachments(attachments: &mut [vibex_core::MessageAt
 async fn inline_local_image_attachments(_attachments: &mut [vibex_core::MessageAttachment]) {}
 
 async fn inline_local_image_attachments_in_sidebar_mutation(
+    backend: &WebRemoteBackend,
     mutation: &mut vibex_core::RemoteSidebarOrganizationMutation,
 ) {
     match mutation {
@@ -389,6 +393,7 @@ async fn inline_local_image_attachments_in_sidebar_mutation(
             attachments, ..
         } => {
             inline_local_image_attachments(attachments).await;
+            backend.stage_local_non_inlined_attachments(attachments).await;
         }
         _ => {}
     }
@@ -405,6 +410,7 @@ impl Clone for WebRemoteBackend {
             rpc_gate: self.rpc_gate.clone(),
             session_catalog: self.session_catalog.clone(),
             fallback_dismissed_offers: self.fallback_dismissed_offers.clone(),
+            terminal_input_sequences: self.terminal_input_sequences.clone(),
             auth: self.auth.clone(),
         }
     }
@@ -421,6 +427,7 @@ impl WebRemoteBackend {
             unknown_mutation_queries: Arc::new(Mutex::new(BTreeMap::new())),
             disconnect_drain: Arc::new(Mutex::new(DisconnectDrainState::default())),
             fallback_dismissed_offers: Arc::new(Mutex::new(BTreeMap::new())),
+            terminal_input_sequences: Arc::new(Mutex::new(BTreeMap::new())),
             auth,
         }
     }
@@ -489,6 +496,116 @@ impl WebRemoteBackend {
 
     pub fn transport(&self) -> &Arc<dyn RemoteTransport> {
         &self.transport
+    }
+
+    /// Uploads client-local non-inlined `file://` attachments (such as PDFs,
+    /// logs, source files, archives, or >10 MiB images) in bounded chunks onto
+    /// the remote runtime's staged attachment directory and rewrites their URI
+    /// to the remote host's `file://` path so remote Agents can read them.
+    #[cfg(not(target_family = "wasm"))]
+    async fn stage_local_non_inlined_attachments(
+        &self,
+        attachments: &mut [vibex_core::MessageAttachment],
+    ) {
+        const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
+        const CHUNK_BYTES: usize = 512 * 1024;
+
+        for attachment in attachments.iter_mut() {
+            let Some(uri) = attachment.uri.as_deref().map(str::trim) else {
+                continue;
+            };
+            if uri.is_empty()
+                || uri.starts_with("data:")
+                || uri.starts_with("http://")
+                || uri.starts_with("https://")
+                || uri.starts_with(vibex_core::UI_SURFACE_QUOTE_URI_PREFIX)
+                || uri.starts_with(vibex_core::INLINE_ATTACHMENT_URI_PREFIX)
+            {
+                continue;
+            }
+            let local_path = if let Some(decoded) = vibex_core::local_path_from_file_uri(uri) {
+                decoded
+            } else if std::path::Path::new(uri).is_absolute() {
+                std::path::PathBuf::from(uri)
+            } else {
+                continue;
+            };
+            let path_for_read = local_path.clone();
+            let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || {
+                read_local_inline_image_bytes(&path_for_read, MAX_STAGED_BYTES)
+            })
+            .await
+            else {
+                continue;
+            };
+            let filename = local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_string();
+            let upload_id = vibex_core::RequestId::new()
+                .as_str()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(48)
+                .collect::<String>();
+            let total_bytes = bytes.len() as u64;
+            let mut offset = 0usize;
+            let mut remote_file_uri = None;
+            while offset < bytes.len() {
+                let end = (offset + CHUNK_BYTES).min(bytes.len());
+                let chunk_b64 =
+                    base64::engine::general_purpose::STANDARD.encode(&bytes[offset..end]);
+                let req = RemoteAgentRequest::StageAttachment(
+                    vibex_core::RemoteAgentStageAttachmentRequest {
+                        auth: self.auth(),
+                        upload_id: upload_id.clone(),
+                        filename: filename.clone(),
+                        mime_type: attachment.mime_type.clone(),
+                        offset: offset as u64,
+                        total_bytes,
+                        bytes_base64: chunk_b64,
+                    },
+                );
+                let key = format!("stage-att:{upload_id}:{offset}");
+                match self
+                    .rpc(
+                        RemoteOperationKind::AgentSession,
+                        req,
+                        Some(vibex_core::RequestId::new()),
+                        Some((&key, None, None)),
+                        vibex_core::RemoteTimeoutClass::LongRunning,
+                    )
+                    .await
+                {
+                    Ok(val) => {
+                        if let Ok(resp) =
+                            decode::<vibex_core::RemoteAgentStageAttachmentResponse>(val)
+                        {
+                            remote_file_uri = Some(resp.file_uri);
+                        } else {
+                            remote_file_uri = None;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        remote_file_uri = None;
+                        break;
+                    }
+                }
+                offset = end;
+            }
+            if let Some(file_uri) = remote_file_uri {
+                attachment.uri = Some(file_uri);
+            }
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    async fn stage_local_non_inlined_attachments(
+        &self,
+        _attachments: &mut [vibex_core::MessageAttachment],
+    ) {
     }
 
     /// Reads only the timeline items a client missed.
@@ -724,7 +841,7 @@ impl WebRemoteBackend {
         mut mutation: vibex_core::RemoteSidebarOrganizationMutation,
         expected_revision: Option<u64>,
     ) -> BackendResult<vibex_core::RemoteSidebarOrganizationSnapshot> {
-        inline_local_image_attachments_in_sidebar_mutation(&mut mutation).await;
+        inline_local_image_attachments_in_sidebar_mutation(self, &mut mutation).await;
         let payload = RemoteAgentRequest::MutateSidebarOrganization(
             vibex_core::RemoteSidebarOrganizationMutateRequest {
                 auth: self.auth(),
@@ -1503,6 +1620,8 @@ impl AgentBackend for WebRemoteBackend {
             let request_id = request.request_id.clone();
             let mut request_payload = request.payload;
             inline_local_image_attachments(&mut request_payload.message.attachments).await;
+            this.stage_local_non_inlined_attachments(&mut request_payload.message.attachments)
+                .await;
             let query = GetMessageSubmissionRequest {
                 session_id: request_payload.message.session_id.clone(),
                 message_idempotency_key: request_payload.message.message_idempotency_key.clone(),
@@ -2439,6 +2558,8 @@ impl AgentBackend for WebRemoteBackend {
             let request_id = request.request_id.clone();
             let mut request_payload = request.payload;
             inline_local_image_attachments(&mut request_payload.attachments).await;
+            this.stage_local_non_inlined_attachments(&mut request_payload.attachments)
+                .await;
             let query = GetMessageSubmissionRequest {
                 session_id: request_payload.session_id.clone(),
                 message_idempotency_key: request_payload.message_idempotency_key.clone(),
@@ -2556,6 +2677,8 @@ impl AgentBackend for WebRemoteBackend {
             let key = Self::mutation_key(&request);
             let mut request_payload = request.payload;
             inline_local_image_attachments(&mut request_payload.attachments).await;
+            this.stage_local_non_inlined_attachments(&mut request_payload.attachments)
+                .await;
             let payload = RemoteAgentRequest::SteerMessage(RemoteAgentSteerMessageRequest {
                 auth: this.auth(),
                 request: request_payload,
@@ -2795,6 +2918,8 @@ impl AgentBackend for WebRemoteBackend {
             let key = Self::mutation_key(&request);
             let mut request_payload = request.payload;
             inline_local_image_attachments(&mut request_payload.message.attachments).await;
+            this.stage_local_non_inlined_attachments(&mut request_payload.message.attachments)
+                .await;
             let payload =
                 RemoteAgentRequest::ReplaceUserMessage(RemoteAgentReplaceUserMessageRequest {
                     auth: this.auth(),
@@ -2963,6 +3088,32 @@ impl AgentBackend for WebRemoteBackend {
                     "the desktop did not confirm session deletion",
                 ))
             }
+        })
+    }
+
+    fn search_sessions(
+        &self,
+        query: String,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::RemoteAgentSessionSearchHit>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteAgentRequest::SearchSessions(vibex_core::RemoteAgentSearchSessionsRequest {
+                    auth: this.auth(),
+                    query,
+                    limit: Some(limit),
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentSearchSessionsResponse>(value)?.hits)
         })
     }
 
@@ -3319,6 +3470,8 @@ impl AgentBackend for WebRemoteBackend {
             let key = Self::mutation_key(&request);
             let mut request_payload = request.payload;
             inline_local_image_attachments(&mut request_payload.attachments).await;
+            this.stage_local_non_inlined_attachments(&mut request_payload.attachments)
+                .await;
             let payload =
                 RemoteAgentRequest::ExecuteCommand(vibex_core::RemoteAgentExecuteCommandRequest {
                     auth: this.auth(),
@@ -4265,6 +4418,58 @@ impl FileBackend for WebRemoteBackend {
                     "remote file was not deleted",
                 ))
             }
+        })
+    }
+
+    fn trash_paths(
+        &self,
+        workspace_id: WorkspaceId,
+        request: MutationRequest<Vec<String>>,
+    ) -> BackendFuture<'_, usize> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteWorkbenchRequest::FileTrash(vibex_core::RemoteFileTrashRequest {
+                    auth: this.auth(),
+                    workspace_id,
+                    paths: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteFileTrashResponse>(value)?.trashed_count)
+        })
+    }
+
+    fn format_file(
+        &self,
+        request: vibex_core::FileFormatRequest,
+    ) -> BackendFuture<'_, vibex_core::FileFormatResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteWorkbenchRequest::FileFormat(vibex_core::RemoteFileFormatRequest {
+                    auth: this.auth(),
+                    request,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteFileFormatResponse>(value)?.result)
         })
     }
 }
@@ -6886,6 +7091,57 @@ impl TerminalBackend for WebRemoteBackend {
         let this = self.clone();
         Box::pin(async move {
             request.validate()?;
+            let bytes = request.payload.data.as_bytes();
+            let snapshot = this.transport.state();
+            if snapshot.state == crate::transport::RemoteConnectionState::Online
+                && let Some(generation) = snapshot.session_epoch
+                && generation > 0
+                && !bytes.is_empty()
+                && bytes.len() <= vibex_core::REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES
+            {
+                let stream_id = request.payload.terminal_id.as_str().to_string();
+                let seq_key = (stream_id.clone(), generation);
+                let sequence = {
+                    let mut map = this
+                        .terminal_input_sequences
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if map.len() > 256 {
+                        map.retain(|(_, epoch), _| *epoch == generation);
+                    }
+                    let entry = map.entry(seq_key.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    *entry
+                };
+                let frame = vibex_core::RemoteBinaryFrame {
+                    header: vibex_core::RemoteBinaryFrameHeader {
+                        protocol_version: vibex_core::RemoteProtocolVersionRange::v2().max,
+                        kind: vibex_core::RemoteBinaryFrameKind::TerminalInput,
+                        stream_id,
+                        request_id: None,
+                        generation,
+                        sequence,
+                        offset: 0,
+                        total_size: None,
+                        snapshot: false,
+                        end_of_stream: false,
+                        checksum_sha256: None,
+                        payload_length: bytes.len() as u32,
+                    },
+                    payload: bytes.to_vec(),
+                };
+                if this.transport.send_binary(frame).await.is_ok() {
+                    return Ok(());
+                }
+                // Roll back the unused sequence if binary delivery failed before
+                // hitting the wire so a subsequent retry stays contiguous.
+                if let Ok(mut map) = this.terminal_input_sequences.lock()
+                    && let Some(entry) = map.get_mut(&seq_key)
+                    && *entry == sequence
+                {
+                    *entry = entry.saturating_sub(1);
+                }
+            }
             let key = Self::mutation_key(&request);
             let payload = RemoteWorkbenchRequest::TerminalWrite(RemoteTerminalWriteRequest {
                 auth: this.auth(),
@@ -6958,6 +7214,33 @@ impl TerminalBackend for WebRemoteBackend {
                 )
                 .await?;
             Ok(decode::<RemoteTerminalKillResponse>(value)?.terminal)
+        })
+    }
+
+    fn switch_shell(
+        &self,
+        request: MutationRequest<vibex_core::TerminalSwitchShellRequest>,
+    ) -> BackendFuture<'_, TerminalSession> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteWorkbenchRequest::TerminalSwitchShell(
+                vibex_core::RemoteTerminalSwitchShellRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Terminal,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteTerminalSwitchShellResponse>(value)?.terminal)
         })
     }
 }

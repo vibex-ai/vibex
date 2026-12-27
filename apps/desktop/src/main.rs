@@ -200,6 +200,20 @@ fn run() {
         }
         return;
     }
+    if arguments.first().map(String::as_str)
+        == Some(vibex_desktop::ssh_connection::command::SSH_ASKPASS_HELPER_ARG)
+    {
+        let prompt = arguments.get(1).map(String::as_str).unwrap_or("SSH authentication:");
+        match vibex_desktop::ssh_connection::command::run_ssh_askpass_helper_from_env(prompt) {
+            Ok(secret) => {
+                println!("{secret}");
+                return;
+            }
+            Err(_) => {
+                std::process::exit(1);
+            }
+        }
+    }
     if arguments.len() == 1 && arguments[0] == "--browser-mcp" {
         if let Err(error) = run_browser_mcp_stdio() {
             eprintln!("Browser MCP sidecar failed: {error}");

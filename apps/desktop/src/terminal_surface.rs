@@ -308,6 +308,9 @@ pub struct TerminalSurface {
     last_search_refresh: Option<Instant>,
     active_search_match: usize,
     marked_text: Option<String>,
+    /// Optimistic local echo shown immediately at the cursor while typing into
+    /// a primary-screen remote terminal before the remote PTY round-trip lands.
+    pending_local_echo: Option<(TerminalId, String, Instant)>,
     selection_anchor: Option<TerminalGridPoint>,
     selection_text: Option<String>,
     active_hyperlink: Option<String>,
@@ -670,6 +673,7 @@ impl TerminalSurface {
             last_search_refresh: None,
             active_search_match: 0,
             marked_text: None,
+            pending_local_echo: None,
             selection_anchor: None,
             selection_text: None,
             active_hyperlink: None,
@@ -1050,6 +1054,13 @@ impl TerminalSurface {
                             Some(title.clone())
                         };
                     }
+                    if self
+                        .pending_local_echo
+                        .as_ref()
+                        .is_some_and(|(echo_tid, _, _)| echo_tid == &result.terminal_id)
+                    {
+                        self.pending_local_echo = None;
+                    }
                     changed = true;
                 }
                 Ok(None) => {}
@@ -1205,6 +1216,21 @@ impl TerminalSurface {
         let Ok(Some(request)) = self.resize.observe(terminal_id.clone(), width, height) else {
             return;
         };
+        if self.transport.is_remote() {
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.session.id == terminal_id)
+                && let Ok(mut backend) = tab.backend.lock()
+            {
+                backend.resize(request.rows, request.cols);
+                let frame = backend.frame();
+                tab.frame.force_full_repaint();
+                tab.frame.apply(&frame);
+            }
+            self.mark_all_rows_dirty(request.rows);
+            cx.notify();
+        }
         let transport = self.transport.clone();
         let resize_request = request.clone();
         let future = Box::pin(async move { transport.resize_terminal(&resize_request).await });
@@ -1403,16 +1429,114 @@ impl TerminalSurface {
                 if !value.is_ascii() {
                     self.ime_commits = self.ime_commits.saturating_add(1);
                 }
+                if self.record_predictive_echo_text(value) {
+                    cx.notify();
+                }
                 self.last_error_code.take().is_some()
             }
             Err(()) => true,
         }
     }
 
-    fn send_key(&mut self, key: TerminalKey, modifiers: TerminalModifiers, cx: &mut Context<Self>) {
-        if let Some(bytes) = self.encode_active_key(key, modifiers)
-            && self.write_active(&bytes, cx).is_err()
+    fn record_predictive_echo_text(&mut self, value: &str) -> bool {
+        if !self.transport.is_remote() || value.is_empty() {
+            return false;
+        }
+        if !value
+            .chars()
+            .all(|c| !c.is_control() && c != '\n' && c != '\r')
         {
+            self.pending_local_echo = None;
+            return true;
+        }
+        let Some(tab) = self.active_tab.and_then(|idx| self.tabs.get(idx)) else {
+            return false;
+        };
+        let modes = tab.frame.modes();
+        if modes.alternate_screen
+            || modes.application_cursor
+            || modes.mouse_reporting
+            || tab.frame.display_offset() > 0
+        {
+            self.pending_local_echo = None;
+            return false;
+        }
+        let Some(cursor) = tab.frame.cursor() else {
+            return false;
+        };
+        // Never echo on password / passphrase / PIN prompts.
+        let mut row_line = String::new();
+        for col in 0..tab.frame.columns() {
+            if let Some(cell) = tab.frame.cell(TerminalGridPoint {
+                row: cursor.row,
+                column: col,
+            }) {
+                row_line.push_str(&cell.text);
+            }
+        }
+        let row_lower = row_line.to_ascii_lowercase();
+        if row_lower.contains("password")
+            || row_lower.contains("passphrase")
+            || row_lower.contains("verification code")
+            || row_lower.contains("otp")
+            || row_lower.contains("密码")
+        {
+            self.pending_local_echo = None;
+            return false;
+        }
+        let tid = tab.session.id.clone();
+        let now = Instant::now();
+        match self.pending_local_echo.as_mut() {
+            Some((existing_tid, buf, ts))
+                if *existing_tid == tid && now.saturating_duration_since(*ts) < Duration::from_millis(1500) =>
+            {
+                if buf.len() + value.len() <= 128 {
+                    buf.push_str(value);
+                }
+                *ts = now;
+            }
+            _ => {
+                self.pending_local_echo = Some((tid, value.to_string(), now));
+            }
+        }
+        true
+    }
+
+    fn update_predictive_echo_for_key(
+        &mut self,
+        key: &TerminalKey,
+        modifiers: TerminalModifiers,
+    ) -> bool {
+        if !self.transport.is_remote() {
+            return false;
+        }
+        if modifiers.control || modifiers.alt {
+            return self.pending_local_echo.take().is_some();
+        }
+        match key {
+            TerminalKey::Backspace => {
+                if let Some((_, buf, ts)) = self.pending_local_echo.as_mut() {
+                    buf.pop();
+                    *ts = Instant::now();
+                    if buf.is_empty() {
+                        self.pending_local_echo = None;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => self.pending_local_echo.take().is_some(),
+        }
+    }
+
+    fn send_key(&mut self, key: TerminalKey, modifiers: TerminalModifiers, cx: &mut Context<Self>) {
+        let echo_changed = self.update_predictive_echo_for_key(&key, modifiers);
+        if let Some(bytes) = self.encode_active_key(key, modifiers) {
+            if self.write_active(&bytes, cx).is_err() || echo_changed {
+                cx.notify();
+            }
+        } else if echo_changed {
             cx.notify();
         }
     }
@@ -2738,7 +2862,16 @@ impl TerminalSurface {
         let paint_entity = cx.entity();
         let input_focus = self.focus.clone();
         let cursor = tab.frame.cursor();
-        let marked_text = self.marked_text.clone();
+        let marked_text = self.marked_text.clone().or_else(|| {
+            self.pending_local_echo
+                .as_ref()
+                .filter(|(tid, text, ts)| {
+                    tid == &tab.session.id
+                        && !text.is_empty()
+                        && ts.elapsed() < Duration::from_millis(1500)
+                })
+                .map(|(_, text, _)| text.clone())
+        });
         let horizontal_padding = self.horizontal_padding();
         let vertical_padding = self.vertical_padding();
         let cell_metrics = measured_terminal_cell_metrics(cx.text_system().as_ref(), cx, self.mode);

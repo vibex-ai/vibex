@@ -65,13 +65,19 @@ impl TunnelSpec {
             &self.destination,
             self.config_path.as_deref(),
         )
-        .map_err(|error| TunnelError::new("ssh_tunnel_command_invalid", error.to_string()))?;
+        .map_err(|error| TunnelError::new("ssh_tunnel_command_invalid", error.to_string()))?
+        .with_managed_control_master();
         // `for_destination` disables config forwardings for non-tunnel SSH
-        // commands. A tunnel explicitly requires `-L`, so switch that flag off
-        // before splicing `-L`.
+        // commands and uses a 45s keepalive budget (15s x 3). A live tunnel
+        // needs `-L` enabled and fast dead-peer detection (5s x 2 = 10s) so
+        // sleep/wake and Wi-Fi handoffs recover promptly instead of stalling.
         for arg in &mut command.args {
             if arg == "ClearAllForwardings=yes" {
                 *arg = OsString::from("ClearAllForwardings=no");
+            } else if arg == "ServerAliveInterval=15" {
+                *arg = OsString::from("ServerAliveInterval=5");
+            } else if arg == "ServerAliveCountMax=3" {
+                *arg = OsString::from("ServerAliveCountMax=2");
             }
         }
         let target_index = command

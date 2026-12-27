@@ -720,6 +720,25 @@ pub(crate) enum CodeWorkbenchEvent {
         path: String,
         is_directory: bool,
     },
+    /// Open a remote workspace path in a local external SSH/WSL tool (VS Code
+    /// Remote-SSH/WSL, Cursor Remote, local SSH terminal, or clipboard copy).
+    OpenRemoteInExternalTool {
+        tool_id: String,
+        relative_path: String,
+    },
+    /// Open a remote `http(s)://localhost:<port>` link via an on-demand SSH
+    /// local port forward when the embedded browser is not handling it.
+    OpenRemoteLocalhostUrl {
+        url: String,
+    },
+}
+
+struct AbortOnDropTask(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDropTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Plugin custom editor registration synced from `PluginSlotManager`.
@@ -1320,6 +1339,12 @@ struct ParkedStateLayout {
     workspace_id: Option<String>,
     preview: PreviewState,
     panel: PanelPresentationState,
+    /// Cached workspace file tree, Git status, and editor buffers parked across
+    /// instance/session switches so returning paints immediately on frame 0
+    /// while a silent background refresh reconciles any newer remote edits.
+    file_tree: Option<FileTreeProjection>,
+    git: Option<GitWorkbenchState>,
+    editors: Option<EditorBufferRegistry>,
 }
 
 struct AgentEditLineProvider {
@@ -2585,6 +2610,8 @@ pub struct CodeWorkbench {
     tree_tasks: BTreeMap<String, Task<()>>,
     tree_refreshing: bool,
     tree_refresh_task: Option<Task<()>>,
+    remote_unchanged_tree_polls: u8,
+    remote_preview_server: Option<(WorkspaceId, u16, String, AbortOnDropTask)>,
     workspace_poll_task: Option<Task<()>>,
     git_status_poll_task: Option<Task<()>>,
     status_task: Option<Task<()>>,
@@ -2892,6 +2919,8 @@ impl CodeWorkbench {
             tree_tasks: BTreeMap::new(),
             tree_refreshing: false,
             tree_refresh_task: None,
+            remote_unchanged_tree_polls: 0,
+            remote_preview_server: None,
             workspace_poll_task: None,
             git_status_poll_task: None,
             status_task: None,
@@ -4721,6 +4750,9 @@ impl CodeWorkbench {
                         workspace_id: None,
                         preview,
                         panel: PanelPresentationState::default(),
+                        file_tree: None,
+                        git: None,
+                        editors: None,
                     },
                 )
             })
@@ -4855,12 +4887,38 @@ impl CodeWorkbench {
             .workspace
             .as_ref()
             .map(|workspace| workspace.id.as_str().to_string());
+        let (file_tree, git, editors) = if workspace_id.is_some() {
+            (
+                Some(self.file_tree.clone()),
+                Some(self.git.clone()),
+                Some(self.editors.clone()),
+            )
+        } else {
+            (None, None, None)
+        };
+        if self.parked_states.len() >= 12 {
+            // Keep parked full snapshots bounded on low-memory machines.
+            if let Some(evict_key) = self
+                .parked_states
+                .keys()
+                .find(|k| k.as_str() != owner.as_str())
+                .cloned()
+                && let Some(evicted) = self.parked_states.get_mut(&evict_key)
+            {
+                evicted.file_tree = None;
+                evicted.git = None;
+                evicted.editors = None;
+            }
+        }
         self.parked_states.insert(
             owner,
             ParkedStateLayout {
                 workspace_id,
                 preview,
                 panel,
+                file_tree,
+                git,
+                editors,
             },
         );
     }
@@ -5455,6 +5513,8 @@ impl CodeWorkbench {
         self.tree_loading = false;
         self.tree_refreshing = false;
         self.tree_refresh_task = None;
+        self.remote_unchanged_tree_polls = 0;
+        self.remote_preview_server = None;
         self.workspace_poll_task = None;
         self.git_status_poll_task = None;
         self.status_loading = false;
@@ -5544,6 +5604,9 @@ impl CodeWorkbench {
         // The adopted panel is installed after the workspace resets below, so
         // the incoming scope's expanded directories and Git view survive them.
         let mut adopted_panel = None;
+        let mut adopted_file_tree = None;
+        let mut adopted_git = None;
+        let mut adopted_editors = None;
         if !preserve_restored {
             // The outgoing scope keeps its tabs and panel: park them before the
             // teardown below drops every surface they depend on, then adopt the
@@ -5558,11 +5621,18 @@ impl CodeWorkbench {
             } else {
                 ParkedStateLayout::default()
             };
+            let matches_workspace =
+                parked.workspace_id.as_deref() == Some(workspace_id.as_str());
             self.preview = parked.preview;
             adopted_panel = Some(parked.panel);
+            if matches_workspace {
+                adopted_file_tree = parked.file_tree;
+                adopted_git = parked.git;
+                adopted_editors = parked.editors;
+            }
             self.preview_layout_generation = self.preview_layout_generation.wrapping_add(1);
             self.set_preview_panel_fullscreen(false, cx);
-            self.editors = EditorBufferRegistry::default();
+            self.editors = adopted_editors.unwrap_or_default();
             self.editor_bindings.clear();
             self.editor_subscriptions.clear();
             self.selected_file_path = None;
@@ -5624,6 +5694,8 @@ impl CodeWorkbench {
         self.tree_loading = false;
         self.tree_refreshing = false;
         self.tree_refresh_task = None;
+        self.remote_unchanged_tree_polls = 0;
+        self.remote_preview_server = None;
         self.workspace_poll_task = None;
         self.git_status_poll_task = None;
         self.status_loading = false;
@@ -5655,17 +5727,25 @@ impl CodeWorkbench {
         self.editor_problems_panel_open = false;
         self.commit_detail_tasks.clear();
         self.stash_detail_tasks.clear();
-        self.file_tree.reset_workspace(workspace_id.clone());
-        let root_name = self
-            .workspace
-            .as_ref()
-            .and_then(|workspace| workspace.root.file_name())
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .unwrap_or("workspace")
-            .to_string();
-        self.file_tree.set_root_name(root_name);
-        self.git.reset_workspace(workspace_id);
+        if let Some(tree) = adopted_file_tree {
+            self.file_tree = tree;
+        } else {
+            self.file_tree.reset_workspace(workspace_id.clone());
+            let root_name = self
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.root.file_name())
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("workspace")
+                .to_string();
+            self.file_tree.set_root_name(root_name);
+        }
+        if let Some(git) = adopted_git {
+            self.git = git;
+        } else {
+            self.git.reset_workspace(workspace_id);
+        }
         self.sync_git_status_snapshot();
         // The incoming workspace starts out unprobed: the first status read
         // settles whether it is a repository at all. A folder that is not one
@@ -5702,9 +5782,33 @@ impl CodeWorkbench {
         }
         self.load_workspace_terminals(backend, cx);
         self.start_workspace_polling(cx);
+        if !self.is_local_authority && !self.editors.buffers.is_empty() {
+            self.refresh_remote_open_editors(cx);
+        }
         self.persist(cx);
         self.persist_editor_recovery(cx);
         cx.notify();
+    }
+
+    /// Returns cached relative file paths already loaded in the file tree for
+    /// `workspace_id`, so composer `@` mentions can answer immediately without
+    /// waiting for a remote search round-trip.
+    pub(crate) fn cached_file_tree_paths(&self, workspace_id: &WorkspaceId) -> Vec<String> {
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| &ws.id == workspace_id)
+        {
+            return self.file_tree.cached_file_paths();
+        }
+        for parked in self.parked_states.values() {
+            if parked.workspace_id.as_deref() == Some(workspace_id.as_str())
+                && let Some(tree) = parked.file_tree.as_ref()
+            {
+                return tree.cached_file_paths();
+            }
+        }
+        Vec::new()
     }
 
     fn reconcile_file_selection(&mut self) {
@@ -6257,9 +6361,13 @@ impl CodeWorkbench {
                         if this.files_surface_visible {
                             if this.dir_watch.is_some() && this.local_workspace_root.is_some() {
                                 watched_fallback_interval
+                            } else if !this.is_local_authority && this.remote_unchanged_tree_polls > 0 {
+                                file_tree_interval.saturating_mul(u32::from(this.remote_unchanged_tree_polls) + 1)
                             } else {
                                 file_tree_interval
                             }
+                        } else if !this.is_local_authority && !this.editors.buffers.is_empty() {
+                            Duration::from_secs(3)
                         } else {
                             HIDDEN_WORKSPACE_POLL_INTERVAL
                         }
@@ -6273,6 +6381,9 @@ impl CodeWorkbench {
                         }
                         if this.files_surface_visible {
                             this.refresh_file_tree(cx);
+                        }
+                        if !this.is_local_authority {
+                            this.refresh_remote_open_editors(cx);
                         }
                         true
                     })
@@ -6349,24 +6460,50 @@ impl CodeWorkbench {
         else {
             return;
         };
+        let expanded = self.file_tree.expanded_directory_paths();
         let mut paths = vec![String::new()];
-        paths.extend(self.file_tree.expanded_directory_paths());
+        // Root `""` already walks `max_depth: 4`, so shallow expanded folders
+        // (depth 1..=2 with no expanded child deeper than 3) do not need their
+        // own redundant network round-trips on every poll.
+        for candidate in &expanded {
+            if candidate.is_empty() {
+                continue;
+            }
+            let depth = candidate.split('/').filter(|s| !s.is_empty()).count();
+            let has_deep_expanded_child = expanded.iter().any(|other| {
+                other.len() > candidate.len()
+                    && other.starts_with(candidate.as_str())
+                    && other.as_bytes().get(candidate.len()) == Some(&b'/')
+                    && other.split('/').filter(|s| !s.is_empty()).count() >= 4
+            });
+            if depth >= 3 || has_deep_expanded_child {
+                paths.push(candidate.clone());
+            }
+        }
         let ticket = self.file_tree.begin_refresh();
         self.tree_refreshing = true;
         let request_workspace_id = workspace.id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let mut results = Vec::with_capacity(paths.len());
-            for path in paths {
-                let request = FileTreeRequest {
-                    workspace_id: request_workspace_id.clone(),
-                    path: (!path.is_empty()).then_some(path.clone()),
-                    max_depth: Some(if path.is_empty() { 4 } else { 8 }),
-                    include_hidden: true,
-                };
-                let result = backend.file().file_tree(request).await;
-                results.push((path, result));
-            }
-            results
+            use futures_util::StreamExt as _;
+
+            futures_util::stream::iter(paths)
+                .map(|path| {
+                    let backend = backend.clone();
+                    let ws_id = request_workspace_id.clone();
+                    async move {
+                        let request = FileTreeRequest {
+                            workspace_id: ws_id,
+                            path: (!path.is_empty()).then_some(path.clone()),
+                            max_depth: Some(if path.is_empty() { 4 } else { 8 }),
+                            include_hidden: true,
+                        };
+                        let result = backend.file().file_tree(request).await;
+                        (path, result)
+                    }
+                })
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await
         });
         self.tree_refresh_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
@@ -6409,14 +6546,78 @@ impl CodeWorkbench {
                     entries,
                     &failed_subtrees,
                 ) {
+                    this.remote_unchanged_tree_polls = 0;
                     this.reconcile_file_selection();
                     this.continue_file_search_directory_reveal(cx);
                     this.continue_file_tree_reveal(cx);
                     this.sync_directory_watch(cx);
                     cx.notify();
+                } else if !this.is_local_authority {
+                    this.remote_unchanged_tree_polls =
+                        this.remote_unchanged_tree_polls.saturating_add(1).min(3);
                 }
             });
         }));
+    }
+
+    /// Re-reads open editor tabs against a paired remote authority so edits
+    /// written by a remote Agent immediately appear on screen with changed-line
+    /// gutter highlights (or surface an explicit conflict warning when dirty).
+    pub(crate) fn refresh_remote_open_editors(&mut self, cx: &mut Context<Self>) {
+        if self.is_local_authority || !self.workspace_root_available {
+            return;
+        }
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let active_paths: BTreeSet<String> = self
+            .preview
+            .tabs
+            .values()
+            .filter_map(|tab| match &tab.target {
+                PreviewTarget::File { path } if !is_local_external_path(path) => {
+                    Some(path.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut candidates: Vec<String> = active_paths.iter().cloned().collect();
+        for path in self.editors.buffers.keys() {
+            if !is_local_external_path(path) && !active_paths.contains(path) {
+                candidates.push(path.clone());
+            }
+        }
+        for path in candidates.into_iter().take(6) {
+            if self
+                .editors
+                .buffers
+                .get(&path)
+                .is_none_or(|buf| buf.pending_save.is_some())
+            {
+                continue;
+            }
+            if !self.file_watch_reads.insert(path.clone()) {
+                continue;
+            }
+            self.read_watched_file(path, workspace.generation, cx);
+        }
+    }
+
+    /// Triggered immediately when the remote event stream or an Agent file/git
+    /// tool activity reports workspace changes so editors, file tree, and git
+    /// status update without waiting for the next background timer tick.
+    pub(crate) fn on_remote_workspace_changed(&mut self, cx: &mut Context<Self>) {
+        if self.is_local_authority || self.workspace.is_none() {
+            return;
+        }
+        self.remote_unchanged_tree_polls = 0;
+        self.refresh_remote_open_editors(cx);
+        if self.files_surface_visible {
+            self.refresh_file_tree(cx);
+        }
+        if self.git_surface_visible && !self.status_loading && !self.file_mutation_pending {
+            self.load_git_status(cx);
+        }
     }
 
     fn sync_directory_watch(&mut self, cx: &mut Context<Self>) {
@@ -8446,24 +8647,149 @@ impl CodeWorkbench {
     /// directory: a page learns an origin it can resolve its own assets
     /// against, and nothing about where the project lives.
     fn local_page_url(&mut self, path: &str, cx: &App) -> Result<String, String> {
-        let Some(file) = self.local_page_path(path) else {
-            return Err(locale::text(
-                "This page is not on this machine.",
-                "这个页面不在本机上。",
-                "這個頁面不在本機上。",
-            )
-            .to_string());
-        };
-        if !gpui_tokio::Tokio::initialized(cx) {
-            return Err(locale::text(
-                "The local preview server is unavailable.",
-                "本地预览服务不可用。",
-                "本機預覽服務無法使用。",
-            )
-            .to_string());
+        if let Some(file) = self.local_page_path(path) {
+            if !gpui_tokio::Tokio::initialized(cx) {
+                return Err(locale::text(
+                    "The local preview server is unavailable.",
+                    "本地预览服务不可用。",
+                    "本機預覽服務無法使用。",
+                )
+                .to_string());
+            }
+            let runtime = gpui_tokio::Tokio::handle(cx);
+            return self.local_previews.url_for(&file, &runtime);
         }
+        if !self.is_local_authority
+            && !is_local_external_path(path)
+            && gpui_tokio::Tokio::initialized(cx)
+            && let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        {
+            return self.remote_workspace_page_url(backend, workspace.id, path, cx);
+        }
+        Err(locale::text(
+            "This page is not on this machine.",
+            "这个页面不在本机上。",
+            "這個頁面不在本機上。",
+        )
+        .to_string())
+    }
+
+    fn remote_workspace_page_url(
+        &mut self,
+        backend: BackendFacade,
+        workspace_id: WorkspaceId,
+        path: &str,
+        cx: &App,
+    ) -> Result<String, String> {
+        let rel = path.trim_start_matches('/');
+        if let Some((active_ws, port, token, _)) = self.remote_preview_server.as_ref()
+            && active_ws == &workspace_id
+        {
+            return Ok(format!("http://127.0.0.1:{port}/{token}/{rel}"));
+        }
+        let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|err| format!("remote preview bind failed: {err}"))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|err| format!("remote preview socket setup failed: {err}"))?;
+        let port = std_listener
+            .local_addr()
+            .map_err(|err| format!("remote preview addr failed: {err}"))?
+            .port();
+        let token = vibex_core::RequestId::new()
+            .as_str()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>();
+        let token_for_task = token.clone();
+        let ws_for_task = workspace_id.clone();
         let runtime = gpui_tokio::Tokio::handle(cx);
-        self.local_previews.url_for(&file, &runtime)
+        let handle = runtime.spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                return;
+            };
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let backend = backend.clone();
+                let ws_id = ws_for_task.clone();
+                let expected_prefix = format!("/{token_for_task}/");
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let head = String::from_utf8_lossy(&req_buf[..n]);
+                    let Some(first_line) = head.lines().next() else {
+                        return;
+                    };
+                    let mut parts = first_line.split_whitespace();
+                    let Some(method) = parts.next() else {
+                        return;
+                    };
+                    let Some(raw_target) = parts.next() else {
+                        return;
+                    };
+                    if method != "GET" && method != "HEAD" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let clean_target = raw_target.split(['?', '#']).next().unwrap_or("");
+                    let Some(raw_rel) = clean_target.strip_prefix(&expected_prefix) else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let decoded = percent_encoding::percent_decode_str(raw_rel)
+                        .decode_utf8_lossy()
+                        .into_owned();
+                    let target_rel = if decoded.is_empty() || decoded.ends_with('/') {
+                        format!("{decoded}index.html")
+                    } else {
+                        decoded
+                    };
+                    if target_rel
+                        .split('/')
+                        .any(|seg| seg == ".." || seg.contains('\\'))
+                    {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    match backend
+                        .file()
+                        .read_file_bytes(ws_id, target_rel.clone(), 16 * 1024 * 1024)
+                        .await
+                    {
+                        Ok(bytes) => {
+                            let mime = remote_preview_mime_for_path(&target_rel);
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            if method == "GET" {
+                                let _ = stream.write_all(&bytes).await;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/{token}/{rel}");
+        self.remote_preview_server = Some((workspace_id, port, token, AbortOnDropTask(handle)));
+        Ok(url)
     }
 
     /// Opens a local page in the embedded browser.
@@ -9319,7 +9645,16 @@ impl CodeWorkbench {
                 .with_open_url_handler(move |url, window, cx| {
                     workbench
                         .update(cx, |workbench, cx| {
-                            workbench.open_web_link(url.to_string(), window, cx)
+                            if workbench.open_web_link(url.to_string(), window, cx) {
+                                return true;
+                            }
+                            if !workbench.is_local_authority && is_loopback_http_url(url) {
+                                cx.emit(CodeWorkbenchEvent::OpenRemoteLocalhostUrl {
+                                    url: url.to_string(),
+                                });
+                                return true;
+                            }
+                            false
                         })
                         .unwrap_or(false)
                 })
@@ -10485,11 +10820,21 @@ impl CodeWorkbench {
         cx: &mut Context<Self>,
     ) {
         let is_ui_surface_preview = self.is_ui_surface_preview_path(preview_path.as_deref());
-        let Some(transport) = (if is_ui_surface_preview {
+        let is_local_loopback_remote_preview = !self.is_local_authority
+            && preview_path.is_some()
+            && url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("http://127.0.0.1:"));
+        let transport_choice = if is_ui_surface_preview || is_local_loopback_remote_preview {
             self.ui_surface_browser_transport()
         } else {
             self.browser_transport.clone()
-        }) else {
+        };
+        let Some(transport) = transport_choice else {
+            if is_local_loopback_remote_preview && let Some(open_url) = url.as_deref() {
+                cx.open_url(open_url);
+                return;
+            }
             self.pending_error = Some(
                 locale::text(
                     "The embedded browser needs a connected runtime.",
@@ -11183,8 +11528,21 @@ impl CodeWorkbench {
         {
             return false;
         }
-        let Some(workspace_root) = self.local_workspace_root.clone() else {
-            return false;
+        let workspace_root_opt = self.local_workspace_root.clone();
+        let remote_upload_ctx = if workspace_root_opt.is_none() {
+            match (self.backend.clone(), self.workspace.clone()) {
+                (Some(backend), Some(ws))
+                    if backend
+                        .capabilities()
+                        .file
+                        .supports(vibex_backend::BackendOperation::FileWriteBytes) =>
+                {
+                    Some((backend, ws.id))
+                }
+                _ => return false,
+            }
+        } else {
+            None
         };
         let Some(binding) = self.editor_bindings.get(path).cloned() else {
             return false;
@@ -11199,6 +11557,7 @@ impl CodeWorkbench {
 
         let mut insertions = Vec::<String>::new();
         let mut cached_images = Vec::<(String, String, Arc<Image>)>::new();
+        let mut remote_uploads = Vec::<(String, Vec<u8>)>::new();
 
         for entry in &clipboard.entries {
             match entry {
@@ -11209,18 +11568,22 @@ impl CodeWorkbench {
                     }
                     let ext = image.format().extension();
                     let filename = pasted_markdown_image_filename(bytes, ext);
-                    if write_pasted_markdown_asset_atomic(
-                        &workspace_root,
-                        &assets_dir_rel,
-                        &filename,
-                        bytes,
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
                     let markdown_rel = format!("assets/{filename}");
                     let workspace_rel = format!("{assets_dir_rel}/{filename}");
+                    if let Some(workspace_root) = workspace_root_opt.as_ref() {
+                        if write_pasted_markdown_asset_atomic(
+                            workspace_root,
+                            &assets_dir_rel,
+                            &filename,
+                            bytes,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                    } else {
+                        remote_uploads.push((workspace_rel.clone(), bytes.to_vec()));
+                    }
                     cached_images.push((
                         markdown_rel.clone(),
                         workspace_rel,
@@ -11249,9 +11612,11 @@ impl CodeWorkbench {
                             .unwrap_or("image")
                             .replace(['[', ']'], "");
 
-                        // If already inside the workspace, reference it directly relative
-                        // to the document; otherwise copy it into `<doc_dir>/assets/`.
-                        if let Ok(rel_in_ws) = src_path.strip_prefix(&workspace_root) {
+                        // If already inside the local workspace, reference it directly relative
+                        // to the document; otherwise copy/upload it into `<doc_dir>/assets/`.
+                        if let Some(workspace_root) = workspace_root_opt.as_ref()
+                            && let Ok(rel_in_ws) = src_path.strip_prefix(workspace_root)
+                        {
                             let ws_rel = rel_in_ws.to_string_lossy().replace('\\', "/");
                             let markdown_rel = relative_markdown_asset_path(&base_dir_rel, &ws_rel);
                             cached_images.push((
@@ -11263,18 +11628,22 @@ impl CodeWorkbench {
                         } else {
                             let ext = format.extension();
                             let filename = pasted_markdown_image_filename(&bytes, ext);
-                            if write_pasted_markdown_asset_atomic(
-                                &workspace_root,
-                                &assets_dir_rel,
-                                &filename,
-                                &bytes,
-                            )
-                            .is_err()
-                            {
-                                continue;
-                            }
                             let markdown_rel = format!("assets/{filename}");
                             let workspace_rel = format!("{assets_dir_rel}/{filename}");
+                            if let Some(workspace_root) = workspace_root_opt.as_ref() {
+                                if write_pasted_markdown_asset_atomic(
+                                    workspace_root,
+                                    &assets_dir_rel,
+                                    &filename,
+                                    &bytes,
+                                )
+                                .is_err()
+                                {
+                                    continue;
+                                }
+                            } else {
+                                remote_uploads.push((workspace_rel.clone(), bytes.clone()));
+                            }
                             cached_images.push((
                                 markdown_rel.clone(),
                                 workspace_rel,
@@ -11286,6 +11655,28 @@ impl CodeWorkbench {
                 }
                 gpui::ClipboardEntry::String(_) => {}
             }
+        }
+
+        if let Some((backend, workspace_id)) = remote_upload_ctx
+            && !remote_uploads.is_empty()
+        {
+            let dir_to_ensure = assets_dir_rel.clone();
+            gpui_tokio::Tokio::spawn(cx, async move {
+                let _ = backend
+                    .file()
+                    .create_directory(MutationRequest::new(FileMutationRequest {
+                        workspace_id: workspace_id.clone(),
+                        path: dir_to_ensure,
+                        new_path: None,
+                        recursive: true,
+                        overwrite: true,
+                    }))
+                    .await;
+                for (rel, data) in remote_uploads {
+                    let _ = write_bytes_chunked(&backend, &workspace_id, &rel, &data, true).await;
+                }
+            })
+            .detach();
         }
 
         if insertions.is_empty() {
@@ -12502,12 +12893,15 @@ impl CodeWorkbench {
                 .or_else(|| Some(language_for_path(&path).to_string()));
             let req_path = path.clone();
             let req_content = content.clone();
-            let runner = cx.background_spawn(async move {
-                formatter::format_code_content(&req_path, lang.as_deref(), &req_content)
+            let remote_fmt_ctx = (!self.is_local_authority)
+                .then(|| self.backend.clone().zip(self.workspace.as_ref().map(|w| w.id.clone())))
+                .flatten();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                format_code_with_remote_or_local(remote_fmt_ctx, req_path, lang, req_content).await
             });
             let task_path = path.clone();
             let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-                let result = runner.await;
+                let result = runner.await.unwrap_or_else(|e| Err(e.to_string()));
                 let _ = entity.update(cx, |this, cx| {
                     this.file_tasks.remove(&format!("format-save:{task_path}"));
                     if let Ok(formatted) = result
@@ -13422,7 +13816,81 @@ impl CodeWorkbench {
             .map(|w| w.root.clone())
             .or_else(|| self.local_workspace_root.clone())
         else {
-            self.delete_paths(paths, cx);
+            let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+            else {
+                return;
+            };
+            let normalized = prune_descendant_paths(paths);
+            if normalized.is_empty() {
+                return;
+            }
+            let apply_paths = normalized.clone();
+            let first_path = normalized[0].clone();
+            let workspace_id = workspace.id.clone();
+            self.start_file_mutation_with_apply(
+                FileMutationKind::Delete,
+                first_path,
+                None,
+                move || async move {
+                    match backend
+                        .file()
+                        .trash_paths(workspace_id.clone(), MutationRequest::new(normalized.clone()))
+                        .await
+                    {
+                        Ok(_) => Ok(()),
+                        Err(err)
+                            if err.kind == vibex_backend::BackendErrorKind::Unsupported
+                                || err.code == "remote_unsupported_operation" =>
+                        {
+                            for path in normalized {
+                                backend
+                                    .file()
+                                    .delete_path(MutationRequest::new(FileMutationRequest {
+                                        workspace_id: workspace_id.clone(),
+                                        path,
+                                        new_path: None,
+                                        recursive: true,
+                                        overwrite: false,
+                                    }))
+                                    .await?;
+                            }
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                },
+                move |this, cx| {
+                    let protected = this.protected_tab_ids();
+                    for apply_path in &apply_paths {
+                        let removed_tab_ids = this
+                            .preview
+                            .tabs
+                            .iter()
+                            .filter(|(tab_id, tab)| {
+                                !protected.contains(*tab_id)
+                                    && preview_target_references_path(&tab.target, apply_path)
+                            })
+                            .map(|(tab_id, _)| tab_id.clone())
+                            .collect::<Vec<_>>();
+                        this.file_tree.delete_path(apply_path);
+                        this.preview.delete_path_guarded(apply_path, &protected);
+                        this.update_parked_previews_of_current_workspace(|layout| {
+                            layout.delete_path_guarded(apply_path, &protected);
+                        });
+                        this.editors.delete_path(apply_path);
+                        this.git.delete_path(apply_path);
+                        this.sync_git_status_snapshot();
+                        for tab_id in removed_tab_ids {
+                            this.cleanup_closed_tab(&tab_id, true, cx);
+                        }
+                        this.presentations
+                            .retain(|path, _| !path_is_equal_or_descendant(path, apply_path));
+                        this.editor_bindings
+                            .retain(|path, _| !path_is_equal_or_descendant(path, apply_path));
+                    }
+                },
+                cx,
+            );
             return;
         };
         let normalized = prune_descendant_paths(paths);
@@ -14631,12 +15099,15 @@ impl CodeWorkbench {
             .or_else(|| Some(language_for_path(&path).to_string()));
         let req_path = path.clone();
         let req_content = content.clone();
-        let runner = cx.background_spawn(async move {
-            formatter::format_code_content(&req_path, lang.as_deref(), &req_content)
+        let remote_fmt_ctx = (!self.is_local_authority)
+            .then(|| self.backend.clone().zip(self.workspace.as_ref().map(|w| w.id.clone())))
+            .flatten();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            format_code_with_remote_or_local(remote_fmt_ctx, req_path, lang, req_content).await
         });
         let task_path = path.clone();
         let task = cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
-            let result = runner.await;
+            let result = runner.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = entity.update_in(cx, |this, window, cx| {
                 this.file_tasks.remove(&format!("format:{task_path}"));
                 match result {
@@ -22600,8 +23071,15 @@ impl CodeWorkbench {
             .as_ref()
             .is_some_and(ImageEditSession::can_redo);
         let is_svg = path.to_ascii_lowercase().ends_with(".svg");
-        let can_edit_raster =
-            !is_svg && !is_local_external_path(&path) && self.local_workspace_root.is_some();
+        let can_edit_raster = !is_svg
+            && !is_local_external_path(&path)
+            && (self.local_workspace_root.is_some()
+                || self.backend.as_ref().is_some_and(|backend| {
+                    backend
+                        .capabilities()
+                        .file
+                        .supports(vibex_backend::BackendOperation::FileWriteBytes)
+                }));
 
         let displayed_image = if editing {
             if let Some(session) = state.edit_session.as_ref() {
@@ -28166,7 +28644,9 @@ impl CodeRightRail {
         if paths.is_empty() {
             return;
         }
-        let can_trash = self.projection.files.is_local_authority && !permanent_default;
+        let can_trash = !permanent_default
+            && (self.projection.files.is_local_authority
+                || self.workbench.read(cx).backend.is_some());
         let workbench = self.workbench.downgrade();
         let count = paths.len();
         let summary_target = if count == 1 {
@@ -29010,10 +29490,16 @@ impl CodeRightRail {
                     .item(
                         PopupMenuItem::new(locale::text("Native Terminal", "本机终端", "本機終端"))
                             .icon(IconName::SquareTerminal)
-                            .disabled(!is_local_authority)
                             .on_click(move |_, _, cx| {
                                 let _ = native_controller.update(cx, |workbench, cx| {
-                                    workbench.open_native_terminal(native_path.clone(), cx)
+                                    if is_local_authority {
+                                        workbench.open_native_terminal(native_path.clone(), cx);
+                                    } else {
+                                        cx.emit(CodeWorkbenchEvent::OpenRemoteInExternalTool {
+                                            tool_id: "native-terminal".to_string(),
+                                            relative_path: native_path.clone(),
+                                        });
+                                    }
                                 });
                             }),
                     )
@@ -29039,14 +29525,45 @@ impl CodeRightRail {
                     let tool_controller = submenu_controller.clone();
                     let tool_path = submenu_path.clone();
                     let tool_id = tool.id.to_string();
+                    let remote_capable = supports_remote_external_open(tool.id);
                     submenu = submenu.item(
                         open_tool_menu_item(tool.id, tool.label)
-                            .disabled(!is_local_authority)
+                            .disabled(!is_local_authority && !remote_capable)
                             .on_click(move |_, _, cx| {
                                 let _ = tool_controller.update(cx, |workbench, cx| {
-                                    workbench.open_with_tool(tool_path.clone(), tool_id.clone(), cx)
+                                    if is_local_authority {
+                                        workbench.open_with_tool(
+                                            tool_path.clone(),
+                                            tool_id.clone(),
+                                            cx,
+                                        );
+                                    } else {
+                                        cx.emit(CodeWorkbenchEvent::OpenRemoteInExternalTool {
+                                            tool_id: tool_id.clone(),
+                                            relative_path: tool_path.clone(),
+                                        });
+                                    }
                                 });
                             }),
+                    );
+                }
+                if !is_local_authority {
+                    let copy_controller = submenu_controller.clone();
+                    let copy_path = submenu_path.clone();
+                    submenu = submenu.separator().item(
+                        PopupMenuItem::new(locale::text(
+                            "Copy Remote Path",
+                            "复制远程完整路径",
+                            "複製遠端完整路徑",
+                        ))
+                        .on_click(move |_, _, cx| {
+                            let _ = copy_controller.update(cx, |_, cx| {
+                                cx.emit(CodeWorkbenchEvent::OpenRemoteInExternalTool {
+                                    tool_id: "copy-remote-path".to_string(),
+                                    relative_path: copy_path.clone(),
+                                });
+                            });
+                        }),
                     );
                 }
                 if tools.is_empty() {
@@ -30050,7 +30567,7 @@ impl CodeRightRail {
                             workbench.move_paths_to_dir(sources, target_dir, cx);
                         });
                     })
-                    .when(is_local_authority, |this| {
+                    .when(true, |this| {
                         this.drag_over::<ExternalPaths>(|style, _, _, cx| {
                             style.border_color(cx.theme().primary.opacity(0.55))
                         })
@@ -30340,7 +30857,6 @@ impl CodeRightRail {
         if row_rename_active && !is_directory {
             return self.render_inline_file_row(row.depth, Some(row.icon.kind), cx);
         }
-        let is_local_authority = self.projection.files.is_local_authority;
         let directory_loading = row.load_state == FileTreeLoadState::Loading;
         let directory_error = matches!(row.load_state, FileTreeLoadState::Error { .. });
         let typeahead = self.file_typeahead.clone();
@@ -30574,7 +31090,7 @@ impl CodeRightRail {
                             });
                             cx.stop_propagation();
                         })
-                        .when(is_local_authority, |this| {
+                        .when(true, |this| {
                             this.on_drag_move(cx.listener(
                                 move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
                                     if !event.bounds.contains(&event.event.position) {
@@ -30785,7 +31301,7 @@ impl CodeRightRail {
                     workbench.move_paths_to_dir(sources, drop_directory.clone(), cx);
                 });
             })
-            .when(is_local_authority, |this| {
+            .when(true, |this| {
                 this.on_drag_move(cx.listener(
                     move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
                         if !event.bounds.contains(&event.event.position) {
@@ -35230,15 +35746,23 @@ impl CodeRightRail {
                                                 "本機終端",
                                             ))
                                             .icon(IconName::SquareTerminal)
-                                            .disabled(!is_local_authority)
                                             .on_click(move |_, _, cx| {
                                                 let _ =
                                                     native_terminal_view.update(cx, |this, cx| {
-                                                        this.select_and_open_workspace_tool(
-                                                            NATIVE_TERMINAL_OPEN_TOOL_ID
-                                                                .to_string(),
-                                                            cx,
-                                                        )
+                                                        if is_local_authority {
+                                                            this.select_and_open_workspace_tool(
+                                                                NATIVE_TERMINAL_OPEN_TOOL_ID
+                                                                    .to_string(),
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            this.workbench.update(cx, |_, cx| {
+                                                                cx.emit(CodeWorkbenchEvent::OpenRemoteInExternalTool {
+                                                                    tool_id: "native-terminal".to_string(),
+                                                                    relative_path: String::new(),
+                                                                });
+                                                            });
+                                                        }
                                                     });
                                             }),
                                         )
@@ -35249,15 +35773,25 @@ impl CodeRightRail {
                                 for tool in tools {
                                     let tool_view = menu_view.clone();
                                     let tool_id = tool.id.to_string();
+                                    let remote_capable = supports_remote_external_open(tool.id);
                                     menu = menu.item(
                                         open_tool_menu_item(tool.id, tool.label)
-                                            .disabled(!is_local_authority)
+                                            .disabled(!is_local_authority && !remote_capable)
                                             .on_click(move |_, _, cx| {
                                                 let _ = tool_view.update(cx, |this, cx| {
-                                                    this.select_and_open_workspace_tool(
-                                                        tool_id.clone(),
-                                                        cx,
-                                                    )
+                                                    if is_local_authority {
+                                                        this.select_and_open_workspace_tool(
+                                                            tool_id.clone(),
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        this.workbench.update(cx, |_, cx| {
+                                                            cx.emit(CodeWorkbenchEvent::OpenRemoteInExternalTool {
+                                                                tool_id: tool_id.clone(),
+                                                                relative_path: String::new(),
+                                                            });
+                                                        });
+                                                    }
                                                 });
                                             }),
                                     );
@@ -39697,6 +40231,84 @@ async fn write_bytes_chunked(
         offset = offset.saturating_add(chunk.len() as u64);
     }
     Ok(())
+}
+
+fn supports_remote_external_open(tool_id: &str) -> bool {
+    matches!(
+        tool_id,
+        "vscode" | "vscode-insiders" | "cursor" | "windsurf" | "zed"
+    )
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]" | "0.0.0.0")
+    )
+}
+
+fn remote_preview_mime_for_path(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" | "xhtml" | "shtml" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn format_code_with_remote_or_local(
+    remote_ctx: Option<(BackendFacade, WorkspaceId)>,
+    path: String,
+    language: Option<String>,
+    content: String,
+) -> Result<String, String> {
+    if let Some((backend, workspace_id)) = remote_ctx {
+        match backend
+            .file()
+            .format_file(vibex_core::FileFormatRequest {
+                workspace_id,
+                path: path.clone(),
+                language: language.clone(),
+                content: content.clone(),
+            })
+            .await
+        {
+            Ok(resp) => return Ok(resp.formatted),
+            Err(err)
+                if err.kind == vibex_backend::BackendErrorKind::Unsupported
+                    || err.code == "remote_unsupported_operation"
+                    || err.code == "file_format_failed" => {}
+            Err(err) => return Err(err.message),
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        formatter::format_code_content(&path, language.as_deref(), &content)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 async fn upload_external_paths_to_backend(

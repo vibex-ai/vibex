@@ -7641,13 +7641,18 @@ async fn handle_active_binary(
                     )
                 })?
                 .write_bytes(&terminal_id, &frame.payload);
-            audit_terminal_binary_input(
-                &connection,
-                &auth,
-                &terminal_id,
-                frame.header.request_id.clone(),
-                write_result.is_ok(),
-            )?;
+            if !write_result.is_ok()
+                || frame.header.request_id.is_some()
+                || should_audit_streaming_terminal_input(&auth.device_id, &terminal_id)
+            {
+                audit_terminal_binary_input(
+                    &connection,
+                    &auth,
+                    &terminal_id,
+                    frame.header.request_id.clone(),
+                    write_result.is_ok(),
+                )?;
+            }
             write_result?;
             sequences.insert(key, frame.header.sequence);
             if let Some(request_id) = frame.header.request_id {
@@ -7781,6 +7786,37 @@ async fn handle_active_binary(
             "remote_binary_direction_invalid",
             "client sent a server-only or unknown binary frame kind",
         )),
+    }
+}
+
+fn should_audit_streaming_terminal_input(
+    device_id: &vibex_core::DeviceId,
+    terminal_id: &TerminalId,
+) -> bool {
+    const WINDOW_MS: i64 = 15_000;
+    static WINDOWS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), i64>>,
+    > = std::sync::OnceLock::new();
+    let now_ms = unix_timestamp_ms();
+    let map = WINDOWS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, last| now_ms.saturating_sub(*last) < WINDOW_MS * 4);
+    }
+    let key = (
+        device_id.as_str().to_string(),
+        terminal_id.as_str().to_string(),
+    );
+    match guard.get_mut(&key) {
+        Some(last) if now_ms.saturating_sub(*last) < WINDOW_MS => false,
+        Some(last) => {
+            *last = now_ms;
+            true
+        }
+        None => {
+            guard.insert(key, now_ms);
+            true
+        }
     }
 }
 

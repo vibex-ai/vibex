@@ -7928,6 +7928,8 @@ async fn dispatch_agent_request(
         | RemoteAgentRequest::SetAgentToolEnabled(..)
         | RemoteAgentRequest::ScanLocalHistory(..)
         | RemoteAgentRequest::ImportLocalHistory(..)
+        | RemoteAgentRequest::SearchSessions(..)
+        | RemoteAgentRequest::StageAttachment(..)
         | RemoteAgentRequest::ResolveOpaqueLocator(..)
         | RemoteAgentRequest::ListRuntimeOptions(..)
         | RemoteAgentRequest::ListAuthContexts(..)
@@ -8957,6 +8959,53 @@ async fn dispatch_agent_request_part_2(
             }
             serde_json::to_value(vibex_core::RemoteAgentImportLocalHistoryResponse { result })
                 .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::SearchSessions(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let hits = search_sessions_in_database(
+                manager.database_path(),
+                &request.query,
+                request.limit.unwrap_or(40),
+            )?;
+            serde_json::to_value(vibex_core::RemoteAgentSearchSessionsResponse { hits })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::StageAttachment(request) => {
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::MutateAgentSession,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let outcome = stage_remote_attachment_chunk(
+                manager.database_path(),
+                &request.upload_id,
+                &request.filename,
+                request.offset,
+                request.total_bytes,
+                &request.bytes_base64,
+            );
+            if request.offset == 0 {
+                audit_agent_mutation(
+                    &manager,
+                    Some(auth.device_id),
+                    RemoteAuditTargetKind::AgentSession,
+                    request.upload_id,
+                    "Remote session attachment upload",
+                    outcome.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            let response = outcome?;
+            serde_json::to_value(response).map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::ResolveOpaqueLocator(request) => {
             authorize_agent_action(
@@ -10553,6 +10602,8 @@ async fn dispatch_workbench_request(
         | RemoteWorkbenchRequest::FileRename(..)
         | RemoteWorkbenchRequest::FileCreateDirectory(..)
         | RemoteWorkbenchRequest::FileCopy(..)
+        | RemoteWorkbenchRequest::FileTrash(..)
+        | RemoteWorkbenchRequest::FileFormat(..)
         | RemoteWorkbenchRequest::GitStatus(..)
         | RemoteWorkbenchRequest::GitDiff(..)
         | RemoteWorkbenchRequest::GitStage(..)
@@ -10614,6 +10665,7 @@ async fn dispatch_workbench_request(
         | RemoteWorkbenchRequest::TerminalSnapshot(..)
         | RemoteWorkbenchRequest::TerminalWrite(..)
         | RemoteWorkbenchRequest::TerminalResize(..)
+        | RemoteWorkbenchRequest::TerminalSwitchShell(..)
         | RemoteWorkbenchRequest::ProjectPortExportStart(..)
         | RemoteWorkbenchRequest::ProjectPortExportStatus(..)
         | RemoteWorkbenchRequest::ProjectPortDownloadChunk(..)
@@ -11041,6 +11093,55 @@ async fn dispatch_workbench_request_part_1(
             let entry = result?;
             serde_json::to_value(RemoteFileCopyResponse { entry })
                 .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::FileTrash(request) => {
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateFile,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let (_conn, service) =
+                file_service_for_workspace(&runtime.db_path, &request.workspace_id)?;
+            let result = service.trash_paths(&request.workspace_id, &request.paths);
+            audit_workbench_mutation(
+                runtime,
+                &auth,
+                RemoteAuditTargetKind::WorkspaceFile,
+                "file_trash",
+                format!("File move to trash ({} paths)", request.paths.len()),
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let trashed_count = result?;
+            serde_json::to_value(vibex_core::RemoteFileTrashResponse { trashed_count })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::FileFormat(request) => {
+            authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProject,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let (_conn, service) =
+                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+            let workspace_root = service.root().to_path_buf();
+            let req = request.request;
+            let formatted = format_remote_workspace_code(
+                &workspace_root,
+                &req.path,
+                req.language.as_deref(),
+                &req.content,
+            )?;
+            let changed = formatted != req.content;
+            serde_json::to_value(vibex_core::RemoteFileFormatResponse {
+                result: vibex_core::FileFormatResponse { formatted, changed },
+            })
+            .map_err(remote_payload_encode_error)
         }
         RemoteWorkbenchRequest::GitStatus(request) => {
             authorize_workbench_action(
@@ -11833,6 +11934,34 @@ async fn dispatch_workbench_request_part_3(
             let conn = open_migrated_database(&runtime.db_path)?;
             TerminalSessionRepository::upsert(&conn, &terminal)?;
             serde_json::to_value(RemoteTerminalResizeResponse { terminal })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::TerminalSwitchShell(request) => {
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateTerminal,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let terminal = runtime.terminals.switch_shell(&request.request);
+            audit_workbench_mutation(
+                runtime,
+                &auth,
+                RemoteAuditTargetKind::Terminal,
+                "terminal_switch_shell",
+                format!(
+                    "Terminal switch shell: {}",
+                    request.request.terminal_id.as_str()
+                ),
+                terminal.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let terminal = terminal?;
+            let conn = open_migrated_database(&runtime.db_path)?;
+            TerminalSessionRepository::upsert(&conn, &terminal)?;
+            serde_json::to_value(vibex_core::RemoteTerminalSwitchShellResponse { terminal })
                 .map_err(remote_payload_encode_error)
         }
         RemoteWorkbenchRequest::ProjectPortExportStart(request) => {
@@ -13257,6 +13386,393 @@ fn invalid_envelope_response() -> RemoteResponseEnvelope {
         )
         .with_recovery_hint("Send a JSON RemoteRequestEnvelope frame"),
     )
+}
+
+fn search_sessions_in_database(
+    database_path: &Path,
+    raw_query: &str,
+    limit: u32,
+) -> VibexResult<Vec<vibex_core::RemoteAgentSessionSearchHit>> {
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|term| !term.is_empty())
+        .take(8)
+        .collect();
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let capped_limit = (limit.clamp(1, 80)) as usize;
+    let conn = open_migrated_database(database_path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.session_id, t.sequence, t.payload_json
+             FROM agent_timeline_items t
+             INNER JOIN agent_sessions s ON s.session_id = t.session_id
+             WHERE s.deleted_at_ms IS NULL
+               AND s.archived_at_ms IS NULL
+               AND t.kind IN ('user_message', 'agent_message', 'tool_call', 'plan_update', 'command_output')
+               AND INSTR(LOWER(t.payload_json), ?1) > 0
+             ORDER BY s.last_message_at_ms DESC, t.sequence DESC
+             LIMIT 400",
+        )
+        .map_err(|err| VibexError::storage("session_search_query_failed", err.to_string()))?;
+    let mut rows = stmt
+        .query([terms[0].as_str()])
+        .map_err(|err| VibexError::storage("session_search_query_failed", err.to_string()))?;
+    let mut hits = Vec::new();
+    let mut per_session_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| VibexError::storage("session_search_query_failed", err.to_string()))?
+    {
+        let session_id_raw: String = row.get(0).unwrap_or_default();
+        let sequence: i64 = row.get(1).unwrap_or(0);
+        let payload_json: String = row.get(2).unwrap_or_default();
+        if per_session_counts.get(&session_id_raw).copied().unwrap_or(0) >= 3 {
+            continue;
+        }
+        let Some(text) = extract_searchable_timeline_text(&payload_json) else {
+            continue;
+        };
+        let lower = text.to_lowercase();
+        if !terms.iter().all(|term| lower.contains(term.as_str())) {
+            continue;
+        }
+        let Ok(session_id) = VibexSessionId::parse(session_id_raw.clone()) else {
+            continue;
+        };
+        let snippet = build_search_hit_snippet(&text, &terms[0], 180);
+        *per_session_counts.entry(session_id_raw).or_insert(0) += 1;
+        hits.push(vibex_core::RemoteAgentSessionSearchHit {
+            session_id,
+            sequence,
+            snippet,
+        });
+        if hits.len() >= capped_limit {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+fn extract_searchable_timeline_text(payload_json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    let mut parts = Vec::new();
+    for key in ["text", "content", "title", "summary", "command", "output"] {
+        if let Some(s) = val.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    if let Some(data) = val.get("data") {
+        for key in ["text", "content", "title", "summary", "command", "output"] {
+            if let Some(s) = data.get(key).and_then(serde_json::Value::as_str) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn build_search_hit_snippet(text: &str, first_term_lower: &str, max_chars: usize) -> String {
+    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = compact.to_lowercase();
+    let start_char = lower
+        .find(first_term_lower)
+        .map(|byte_idx| lower[..byte_idx].chars().count().saturating_sub(36))
+        .unwrap_or(0);
+    let chars: Vec<char> = compact.chars().collect();
+    let end_char = (start_char + max_chars).min(chars.len());
+    let mut out: String = chars[start_char..end_char].iter().collect();
+    if start_char > 0 {
+        out.insert(0, '…');
+    }
+    if end_char < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn stage_remote_attachment_chunk(
+    database_path: &Path,
+    upload_id: &str,
+    filename: &str,
+    offset: u64,
+    total_bytes: u64,
+    bytes_base64: &str,
+) -> VibexResult<vibex_core::RemoteAgentStageAttachmentResponse> {
+    use base64::Engine as _;
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    const MAX_STAGED_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_STAGED_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+    let clean_id = upload_id.trim();
+    if clean_id.is_empty()
+        || clean_id.len() > 64
+        || !clean_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(VibexError::validation(
+            "remote_attachment_upload_id_invalid",
+            "attachment upload id contains invalid characters",
+        ));
+    }
+    if total_bytes == 0 || total_bytes > MAX_STAGED_ATTACHMENT_BYTES || offset > total_bytes {
+        return Err(VibexError::validation(
+            "remote_attachment_size_invalid",
+            "staged attachment size exceeds the 64 MiB limit or offset is out of range",
+        ));
+    }
+    if bytes_base64.len() > MAX_STAGED_CHUNK_BYTES * 4 / 3 + 16 {
+        return Err(VibexError::validation(
+            "remote_attachment_chunk_too_large",
+            "attachment upload chunk exceeds maximum frame budget",
+        ));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(bytes_base64.trim())
+        .map_err(|_| {
+            VibexError::validation(
+                "remote_attachment_base64_invalid",
+                "attachment chunk base64 could not be decoded",
+            )
+        })?;
+    if decoded.len() > MAX_STAGED_CHUNK_BYTES
+        || offset.saturating_add(decoded.len() as u64) > total_bytes
+    {
+        return Err(VibexError::validation(
+            "remote_attachment_chunk_bounds_invalid",
+            "attachment chunk exceeds declared total_bytes",
+        ));
+    }
+
+    let safe_name: String = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    let safe_name = if safe_name.trim_matches('.').is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        safe_name
+    };
+
+    let home_dir = database_path
+        .parent()
+        .ok_or_else(|| VibexError::storage("remote_home_unavailable", "runtime home unavailable"))?;
+    let stage_dir = home_dir.join("staged-attachments");
+    std::fs::create_dir_all(&stage_dir)
+        .map_err(|err| VibexError::storage("remote_attachment_dir_failed", err.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let target_path = stage_dir.join(format!("{clean_id}-{safe_name}"));
+    let mut file = if offset == 0 {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&target_path)
+    } else {
+        std::fs::OpenOptions::new()
+            .create(false)
+            .write(true)
+            .open(&target_path)
+    }
+    .map_err(|err| VibexError::storage("remote_attachment_open_failed", err.to_string()))?;
+    #[cfg(unix)]
+    if offset == 0 {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|err| VibexError::storage("remote_attachment_seek_failed", err.to_string()))?;
+    file.write_all(&decoded)
+        .map_err(|err| VibexError::storage("remote_attachment_write_failed", err.to_string()))?;
+    let canonical = target_path.canonicalize().unwrap_or(target_path);
+    let remote_path = canonical.to_string_lossy().into_owned();
+    let file_uri = url::Url::from_file_path(&canonical)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| format!("file://{remote_path}"));
+    Ok(vibex_core::RemoteAgentStageAttachmentResponse {
+        remote_path,
+        file_uri,
+        written_bytes: offset + decoded.len() as u64,
+    })
+}
+
+fn format_remote_workspace_code(
+    workspace_root: &Path,
+    relative_path: &str,
+    language: Option<&str>,
+    content: &str,
+) -> VibexResult<String> {
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+
+    const MAX_FMT_BYTES: usize = 16 * 1024 * 1024;
+    if content.len() > MAX_FMT_BYTES {
+        return Err(VibexError::validation(
+            "file_format_too_large",
+            "file exceeds formatting size limit",
+        ));
+    }
+    let lang = language
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if (lang == "json" || relative_path.to_ascii_lowercase().ends_with(".json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(content)
+        && let Ok(mut pretty) = serde_json::to_string_pretty(&val)
+    {
+        pretty.push('\n');
+        return Ok(pretty);
+    }
+
+    let file_arg = Path::new(relative_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.txt")
+        .to_string();
+    let candidates: Vec<(&str, Vec<String>)> = match lang.as_str() {
+        "rust" => vec![
+            (
+                "rustfmt",
+                vec!["--emit".into(), "stdout".into(), "--edition".into(), "2024".into()],
+            ),
+            (
+                "rustfmt",
+                vec!["--emit".into(), "stdout".into(), "--edition".into(), "2021".into()],
+            ),
+        ],
+        "typescript" | "tsx" | "javascript" | "jsx" | "css" | "scss" | "html" | "markdown"
+        | "yaml" | "json" => vec![
+            (
+                "biome",
+                vec!["format".into(), "--stdin-file-path".into(), relative_path.to_string()],
+            ),
+            ("prettier", vec!["--stdin-filepath".into(), relative_path.to_string()]),
+        ],
+        "go" => vec![("gofmt", vec![])],
+        "python" => vec![
+            (
+                "ruff",
+                vec![
+                    "format".into(),
+                    "--stdin-filename".into(),
+                    relative_path.to_string(),
+                    "-".into(),
+                ],
+            ),
+            ("black", vec!["-q".into(), "-".into()]),
+        ],
+        "c" | "cpp" | "csharp" | "java" => vec![(
+            "clang-format",
+            vec![format!("--assume-filename={file_arg}")],
+        )],
+        "bash" | "sh" => vec![("shfmt", vec![])],
+        "toml" => vec![("taplo", vec!["fmt".into(), "-".into()])],
+        "zig" => vec![("zig", vec!["fmt".into(), "--stdin".into()])],
+        _ => Vec::new(),
+    };
+    if candidates.is_empty() {
+        return Err(VibexError::capability(
+            "file_format_unsupported_language",
+            "no formatter configured for this language on remote runtime",
+        ));
+    }
+
+    let mut last_err = String::new();
+    for (program, args) in candidates {
+        let mut cmd = Command::new(program);
+        cmd.args(&args)
+            .current_dir(workspace_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let Ok(mut child) = cmd.spawn() else {
+            last_err = format!("formatter '{program}' is not installed on remote host");
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let bytes = content.as_bytes().to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            });
+        }
+        let mut out = Vec::new();
+        let mut err_out = Vec::new();
+        let stdout_handle = child.stdout.take().map(|mut s| {
+            std::thread::spawn(move || {
+                let _ = (&mut s).take(MAX_FMT_BYTES as u64).read_to_end(&mut out);
+                out
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut s| {
+            std::thread::spawn(move || {
+                let _ = (&mut s).take(64 * 1024).read_to_end(&mut err_out);
+                err_out
+            })
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let stdout_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        if status.is_some_and(|st| st.success())
+            && let Ok(formatted) = String::from_utf8(stdout_bytes)
+        {
+            return Ok(formatted);
+        }
+        last_err = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    }
+    Err(VibexError::process(
+        "file_format_failed",
+        if last_err.is_empty() {
+            "remote code formatter failed".to_string()
+        } else {
+            last_err
+        },
+    ))
 }
 
 #[cfg(test)]

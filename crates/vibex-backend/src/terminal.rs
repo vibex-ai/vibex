@@ -3,10 +3,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use vibex_core::{
     TerminalCreateRequest, TerminalId, TerminalResizeRequest, TerminalSession, TerminalSnapshot,
-    TerminalWriteRequest, WorkspaceId,
+    TerminalSwitchShellRequest, TerminalWriteRequest, WorkspaceId,
 };
 
-use crate::{BackendBound, BackendFuture, BackendResult, MutationRequest};
+use crate::{BackendBound, BackendError, BackendFuture, BackendResult, MutationRequest};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +82,18 @@ pub trait TerminalBackend: BackendBound {
         &self,
         request: MutationRequest<TerminalId>,
     ) -> BackendFuture<'_, TerminalSession>;
+
+    fn switch_shell(
+        &self,
+        _request: MutationRequest<TerminalSwitchShellRequest>,
+    ) -> BackendFuture<'_, TerminalSession> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "terminal_switch_shell_unavailable",
+                "In-place terminal shell switching is unavailable on this backend",
+            ))
+        })
+    }
 }
 
 #[cfg(test)]

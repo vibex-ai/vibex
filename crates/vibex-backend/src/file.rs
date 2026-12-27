@@ -1,7 +1,7 @@
 use vibex_core::{
-    FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
-    FileTreeEntry, FileTreeRequest, FileWriteBytesRequest, FileWriteBytesResponse,
-    FileWriteRequest, WorkspaceId,
+    FileFormatRequest, FileFormatResponse, FileMutationRequest, FileReadRequest, FileReadResponse,
+    FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteBytesRequest,
+    FileWriteBytesResponse, FileWriteRequest, WorkspaceId,
 };
 
 use crate::{BackendBound, BackendError, BackendFuture, MutationRequest};
@@ -72,4 +72,26 @@ pub trait FileBackend: BackendBound {
     ) -> BackendFuture<'_, FileTreeEntry>;
 
     fn delete_path(&self, request: MutationRequest<FileMutationRequest>) -> BackendFuture<'_, ()>;
+
+    fn trash_paths(
+        &self,
+        _workspace_id: WorkspaceId,
+        _request: MutationRequest<Vec<String>>,
+    ) -> BackendFuture<'_, usize> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_trash_unavailable",
+                "Moving workspace files to Trash is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn format_file(&self, _request: FileFormatRequest) -> BackendFuture<'_, FileFormatResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_format_unavailable",
+                "Remote code formatting is unavailable on this backend",
+            ))
+        })
+    }
 }

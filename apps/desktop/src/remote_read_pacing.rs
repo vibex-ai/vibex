@@ -39,10 +39,10 @@ pub(super) const REMOTE_OVERVIEW_MIN_INTERVAL_DIRECT: Duration = Duration::from_
 pub(super) const REMOTE_OVERVIEW_MIN_INTERVAL_RELAY: Duration = Duration::from_secs(3);
 /// Minimum spacing between background sidebar mirror refreshes over a Direct
 /// (LAN or Tailnet) route.
-pub(super) const SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT: Duration = Duration::from_secs(2);
+pub(super) const SIDEBAR_MIRROR_MIN_INTERVAL_DIRECT: Duration = Duration::from_millis(500);
 /// Minimum spacing between background sidebar mirror refreshes while the
 /// pooled runtime is reached through the Relay.
-pub(super) const SIDEBAR_MIRROR_MIN_INTERVAL_RELAY: Duration = Duration::from_secs(5);
+pub(super) const SIDEBAR_MIRROR_MIN_INTERVAL_RELAY: Duration = Duration::from_millis(1500);
 /// Minimum spacing between two delegated-tree passes against a paired runtime.
 ///
 /// A pass is one `GetSessionTree` for the root page plus one per expanded

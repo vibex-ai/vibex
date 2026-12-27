@@ -216,6 +216,39 @@ impl RuntimeConnectionPool {
             .count()
     }
 
+    pub fn online_clients(&self) -> Vec<(String, DesktopRemoteClient)> {
+        self.remotes
+            .iter()
+            .filter_map(|(id, slot)| {
+                slot.state
+                    .is_online()
+                    .then(|| slot.client.clone().map(|c| (id.clone(), c)))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    pub fn reconnecting_runtime_ids(&self) -> Vec<String> {
+        self.remotes
+            .iter()
+            .filter(|(_, slot)| {
+                matches!(
+                    slot.state,
+                    RuntimeConnectionState::Reconnecting { .. }
+                        | RuntimeConnectionState::Offline { .. }
+                )
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn reset_reconnect_backoff(&mut self, runtime_id: &str) {
+        if let Some(slot) = self.remotes.get_mut(runtime_id) {
+            slot.reconnect_attempt = 0;
+            slot.reconnect_task = None;
+        }
+    }
+
     pub fn pending_home_conflict(
         &self,
         runtime_id: &str,

@@ -764,6 +764,22 @@ pub trait AgentBackend: BackendBound {
 
     fn delete_session(&self, request: MutationRequest<VibexSessionId>) -> BackendFuture<'_, ()>;
 
+    /// Server-side full-text timeline search across active sessions so remote
+    /// clients can receive ranked snippets in a single compact RPC without
+    /// downloading every session's raw history over the wire.
+    fn search_sessions(
+        &self,
+        _query: String,
+        _limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::RemoteAgentSessionSearchHit>> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "agent_session_search_unavailable",
+                "Server-side session search is unavailable on this backend",
+            ))
+        })
+    }
+
     fn list_runtime_options(&self) -> BackendFuture<'_, SessionRuntimeOptionCatalog>;
 
     /// Runs the one-time Agent-owned runtime option probe that populates the

@@ -81,6 +81,11 @@ pub type TerminalTransportFuture<'a, T> =
 /// surface's existing synchronous transitions stay synchronous when the
 /// in-process manager owns the terminal.
 pub trait TerminalTransport: Send + Sync + 'static {
+    /// Whether this transport talks to a remote runtime over a network link.
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     /// Starts a terminal inside `workspace_root`.
     fn create_terminal(
         &self,
@@ -300,7 +305,20 @@ pub struct RemoteTerminalTransport {
     backend: Arc<dyn TerminalBackend>,
     runtime: Handle,
     terminals: Arc<Mutex<BTreeMap<String, Arc<RemoteTerminal>>>>,
+    input_queues: Arc<Mutex<BTreeMap<String, RemoteTerminalInputSender>>>,
 }
+
+type RemoteTerminalInputItem = (
+    String,
+    tokio::sync::oneshot::Sender<TerminalTransportResult<()>>,
+);
+type RemoteTerminalInputSender = tokio::sync::mpsc::UnboundedSender<RemoteTerminalInputItem>;
+
+/// Micro-batch window used to coalesce rapid keystrokes while a write is about
+/// to leave for a remote terminal, eliminating per-character RPC storms and
+/// out-of-order writes under network jitter.
+const REMOTE_TERMINAL_INPUT_COALESCE_WINDOW: Duration = Duration::from_millis(2);
+const REMOTE_TERMINAL_INPUT_MAX_BATCH_BYTES: usize = 64 * 1024;
 
 impl RemoteTerminalTransport {
     pub fn new(backend: Arc<dyn TerminalBackend>, runtime: Handle) -> Self {
@@ -308,7 +326,67 @@ impl RemoteTerminalTransport {
             backend,
             runtime,
             terminals: Arc::new(Mutex::new(BTreeMap::new())),
+            input_queues: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    fn enqueue_coalesced_write(
+        &self,
+        terminal_id: &TerminalId,
+        mut data: String,
+    ) -> tokio::sync::oneshot::Receiver<TerminalTransportResult<()>> {
+        let key = terminal_id.as_str().to_string();
+        let mut queues = lock_unpoisoned(&self.input_queues);
+        if let Some(existing) = queues.get(&key)
+            && !existing.is_closed()
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            match existing.send((data, tx)) {
+                Ok(()) => return rx,
+                Err(err) => {
+                    data = err.0.0;
+                }
+            }
+        }
+        let (item_tx, mut item_rx) =
+            tokio::sync::mpsc::unbounded_channel::<RemoteTerminalInputItem>();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = item_tx.send((data, tx));
+        queues.insert(key, item_tx);
+        drop(queues);
+
+        let backend = self.backend.clone();
+        let tid = terminal_id.clone();
+        self.runtime.spawn(async move {
+            while let Some((first_chunk, first_waiter)) = item_rx.recv().await {
+                let mut merged = first_chunk;
+                let mut waiters = vec![first_waiter];
+                // Briefly yield / coalesce any keystrokes typed in the same burst.
+                if merged.len() < REMOTE_TERMINAL_INPUT_MAX_BATCH_BYTES {
+                    tokio::time::sleep(REMOTE_TERMINAL_INPUT_COALESCE_WINDOW).await;
+                    while merged.len() < REMOTE_TERMINAL_INPUT_MAX_BATCH_BYTES {
+                        match item_rx.try_recv() {
+                            Ok((chunk, waiter)) => {
+                                merged.push_str(&chunk);
+                                waiters.push(waiter);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let result: TerminalTransportResult<()> = backend
+                    .write_terminal(MutationRequest::new(TerminalWriteRequest {
+                        terminal_id: tid.clone(),
+                        data: merged,
+                    }))
+                    .await
+                    .map_err(Into::into);
+                for waiter in waiters {
+                    let _ = waiter.send(result.clone());
+                }
+            }
+        });
+        rx
     }
 
     fn run<'a, T: 'a>(
@@ -320,6 +398,10 @@ impl RemoteTerminalTransport {
 }
 
 impl TerminalTransport for RemoteTerminalTransport {
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn create_terminal(
         &self,
         _workspace_root: &Path,
@@ -399,7 +481,33 @@ impl TerminalTransport for RemoteTerminalTransport {
     ) -> TerminalTransportFuture<'_, TerminalSession> {
         let backend = self.backend.clone();
         let terminals = self.terminals.clone();
+        let input_queues = self.input_queues.clone();
         Box::pin(self.run(async move {
+            match backend
+                .switch_shell(MutationRequest::new(request.clone()))
+                .await
+            {
+                Ok(session) => {
+                    if let Some(terminal) = lock_unpoisoned(&terminals)
+                        .get(session.id.as_str())
+                        .cloned()
+                    {
+                        terminal.set_session(session.clone());
+                    } else {
+                        lock_unpoisoned(&terminals).insert(
+                            session.id.as_str().to_string(),
+                            Arc::new(RemoteTerminal::new(session.clone())),
+                        );
+                    }
+                    return Ok(session);
+                }
+                Err(err)
+                    if err.kind == BackendErrorKind::Unsupported
+                        || err.code == "remote_unsupported_operation"
+                        || err.code == "remote_invalid_envelope" => {}
+                Err(err) => return Err(err.into()),
+            }
+
             let cached = lock_unpoisoned(&terminals)
                 .get(request.terminal_id.as_str())
                 .cloned();
@@ -412,8 +520,8 @@ impl TerminalTransport for RemoteTerminalTransport {
                         .session
                 }
             };
-            // `TerminalBackend` has no shell mutation, so the requested shell
-            // becomes the successor session and the previous one is retired.
+            // Fallback for older servers without `TerminalSwitchShell`: create
+            // a successor session and retire the previous one.
             let session = backend
                 .create_terminal(MutationRequest::new(TerminalCreateRequest {
                     workspace_id: previous.workspace_id.clone(),
@@ -427,6 +535,7 @@ impl TerminalTransport for RemoteTerminalTransport {
             let _ = backend
                 .close_terminal(MutationRequest::new(previous.id.clone()))
                 .await;
+            lock_unpoisoned(&input_queues).remove(previous.id.as_str());
             let mut terminals = lock_unpoisoned(&terminals);
             terminals.remove(previous.id.as_str());
             terminals.insert(
@@ -443,8 +552,6 @@ impl TerminalTransport for RemoteTerminalTransport {
         terminal_id: &TerminalId,
         bytes: &[u8],
     ) -> TerminalTransportFuture<'_, ()> {
-        let backend = self.backend.clone();
-        let terminal_id = terminal_id.clone();
         // The remote write contract carries text; every byte the surface
         // produces (text, key, mouse and paste encodings) is UTF-8.
         let Ok(data) = std::str::from_utf8(bytes) else {
@@ -455,16 +562,15 @@ impl TerminalTransport for RemoteTerminalTransport {
                 ))
             });
         };
-        let data = data.to_string();
-        Box::pin(self.run(async move {
-            backend
-                .write_terminal(MutationRequest::new(TerminalWriteRequest {
-                    terminal_id,
-                    data,
-                }))
-                .await?;
-            Ok(())
-        }))
+        let rx = self.enqueue_coalesced_write(terminal_id, data.to_string());
+        Box::pin(async move {
+            rx.await.unwrap_or_else(|_| {
+                Err(TerminalTransportError::new(
+                    "terminal_write_cancelled",
+                    "remote terminal input queue closed before delivery",
+                ))
+            })
+        })
     }
 
     fn resize_terminal(
@@ -495,11 +601,13 @@ impl TerminalTransport for RemoteTerminalTransport {
     ) -> TerminalTransportFuture<'_, TerminalSession> {
         let backend = self.backend.clone();
         let terminals = self.terminals.clone();
+        let input_queues = self.input_queues.clone();
         let terminal_id = terminal_id.clone();
         Box::pin(self.run(async move {
             let session = backend
                 .close_terminal(MutationRequest::new(terminal_id.clone()))
                 .await?;
+            lock_unpoisoned(&input_queues).remove(terminal_id.as_str());
             // Dropping the entry cancels the frame pump with it.
             lock_unpoisoned(&terminals).remove(terminal_id.as_str());
             Ok(session)

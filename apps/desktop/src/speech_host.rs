@@ -46,6 +46,15 @@ pub(super) struct DesktopSpeechState {
     pub(super) pending_live_model_download: Option<String>,
     pub(super) event_task: Option<Task<()>>,
     pub(super) action_task: Option<Task<()>>,
+    pub(super) remote_stt_proxy: Option<(String, u16, String, RemoteSpeechProxyAbort)>,
+}
+
+pub(super) struct RemoteSpeechProxyAbort(tokio::task::JoinHandle<()>);
+
+impl Drop for RemoteSpeechProxyAbort {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl VibexWorkbench {
@@ -422,7 +431,7 @@ impl VibexWorkbench {
             self.queue_ui_state();
         }
 
-        let source = match self.resolve_client_speech_transcription_source() {
+        let source = match self.resolve_client_speech_transcription_source(cx) {
             Ok(Some(src)) => src,
             Ok(None) => return,
             Err(err) => {
@@ -462,9 +471,10 @@ impl VibexWorkbench {
     }
 
     fn resolve_client_speech_transcription_source(
-        &self,
+        &mut self,
+        cx: &mut Context<Self>,
     ) -> Result<Option<vibex_speech::SpeechTranscriptionSource>, String> {
-        let state = &self.ui_state.speech;
+        let state = self.ui_state.speech.clone();
         if !state.enabled {
             return Ok(None);
         }
@@ -491,31 +501,192 @@ impl VibexWorkbench {
                 )))
             }
             SpeechSttSource::Provider => {
-                if let Some(runtime) = self.local_authority().or_else(|| self.runtime.clone()) {
-                    runtime
-                        .resolve_speech_transcription_source(state)
-                        .map_err(|err| {
-                            if self.remote_client.is_some() {
-                                locale::text(
-                                    "Provider STT uses providers stored on this machine. Switch Speech to Built-in offline or Local Whisper while connected to a remote runtime.",
-                                    "服务商语音识别仅支持本机已保存的服务商配置。连接远程实例时，请切换为「内置离线模型」或「本机 Whisper」。",
-                                    "服務商語音辨識僅支援本機已儲存的服務商設定。連線遠端執行階段時，請切換為「內建離線模型」或「本機 Whisper」。",
-                                )
-                                .to_string()
-                            } else {
-                                err.message
-                            }
-                        })
-                } else {
-                    Err(locale::text(
-                        "Provider STT requires a local runtime provider profile. Switch Speech to Built-in offline or Local Whisper.",
-                        "服务商语音识别依赖本机服务商配置，请切换为「内置离线模型」或「本机 Whisper」。",
-                        "服務商語音辨識依賴本機服務商設定，請切換為「內建離線模型」或「本機 Whisper」。",
-                    )
-                    .to_string())
+                if let Some(runtime) = self.local_authority().or_else(|| self.runtime.clone())
+                    && let Ok(resolved) = runtime.resolve_speech_transcription_source(&state)
+                {
+                    return Ok(resolved);
                 }
+                if self.remote_client.is_some()
+                    && let Some(proxy_endpoint) =
+                        self.ensure_remote_speech_stt_loopback_proxy(&state, cx)
+                {
+                    return Ok(Some(vibex_speech::SpeechTranscriptionSource::HttpEndpoint(
+                        proxy_endpoint,
+                    )));
+                }
+                Err(locale::text(
+                    "Provider STT requires a configured Provider Profile on this machine or the connected remote runtime. You can also switch Speech to Built-in offline.",
+                    "本机与当前远程实例均未配置可用的语音识别服务商，也可在语音设置中切换为「内置离线模型」。",
+                    "本機與目前遠端執行階段均未設定可用的語音辨識服務商，也可在語音設定中切換為「內建離線模型」。",
+                )
+                .to_string())
             }
         }
+    }
+
+    /// Starts or reuses a loopback `/v1/audio/transcriptions` bridge that
+    /// forwards recorded dictation WAV audio over Remote v2 to the active
+    /// remote runtime's configured Provider Profile without exposing secrets.
+    fn ensure_remote_speech_stt_loopback_proxy(
+        &mut self,
+        state: &vibex_desktop_model::SpeechUiState,
+        cx: &mut Context<Self>,
+    ) -> Option<vibex_realtime::ComposedSttEndpoint> {
+        let client = self.remote_client.as_ref()?.clone();
+        if !gpui_tokio::Tokio::initialized(cx) {
+            return None;
+        }
+        let language_opt = {
+            let trimmed = state.language.as_deref().unwrap_or("").trim();
+            (!trimmed.is_empty() && trimmed != "auto").then(|| trimmed.to_string())
+        };
+        if let Some((rt_id, port, token, _)) = self.speech_state.remote_stt_proxy.as_ref()
+            && rt_id == &client.runtime_id
+        {
+            return Some(vibex_realtime::ComposedSttEndpoint {
+                base_url: format!("http://127.0.0.1:{port}/v1"),
+                model: state.provider_model.clone(),
+                language: language_opt,
+                bearer_token: Some(token.clone()),
+                local_loopback_only: true,
+                timeout: std::time::Duration::from_secs(35),
+            });
+        }
+        let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+        std_listener.set_nonblocking(true).ok()?;
+        let port = std_listener.local_addr().ok()?.port();
+        let token = vibex_core::RequestId::new().as_str().to_string();
+        let expected_auth = format!("Bearer {token}");
+        let backend = client.backend.facade();
+        let provider_profile_id = state.provider_profile_id.clone();
+        let fallback_lang = state.language.clone().unwrap_or_else(|| "auto".to_string());
+        let fallback_model = state.provider_model.clone();
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let join = tokio.spawn(async move {
+            use base64::Engine as _;
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                return;
+            };
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let backend = backend.clone();
+                let expected_auth = expected_auth.clone();
+                let provider_profile_id = provider_profile_id.clone();
+                let fallback_lang = fallback_lang.clone();
+                let fallback_model = fallback_model.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(64 * 1024);
+                    let mut chunk = [0u8; 16 * 1024];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.len() > 26 * 1024 * 1024 {
+                            return;
+                        }
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let head_str = String::from_utf8_lossy(&buf[..end]);
+                            let authed = head_str.lines().any(|line| {
+                                line.to_ascii_lowercase().starts_with("authorization:")
+                                    && line[14..].trim() == expected_auth
+                            });
+                            if !authed {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                                return;
+                            }
+                            for line in head_str.lines() {
+                                if line.to_ascii_lowercase().starts_with("content-length:") {
+                                    content_len = line[15..].trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && buf.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let Some(end) = header_end else {
+                        return;
+                    };
+                    let body = &buf[end..(end + content_len).min(buf.len())];
+                    let Some(wav_start) = body.windows(4).position(|w| w == b"RIFF") else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let wav_slice = if wav_start + 8 <= body.len() {
+                        let riff_size = u32::from_le_bytes([
+                            body[wav_start + 4],
+                            body[wav_start + 5],
+                            body[wav_start + 6],
+                            body[wav_start + 7],
+                        ]) as usize;
+                        let total = (riff_size + 8).min(body.len() - wav_start);
+                        &body[wav_start..wav_start + total]
+                    } else {
+                        &body[wav_start..]
+                    };
+                    let wav_base64 = base64::engine::general_purpose::STANDARD.encode(wav_slice);
+                    match backend
+                        .management()
+                        .transcribe_audio(vibex_core::TranscribeAudioRequest {
+                            wav_base64,
+                            model: Some(fallback_model),
+                            language: fallback_lang,
+                            provider_profile_id,
+                        })
+                        .await
+                    {
+                        Ok(resp) => {
+                            let json = serde_json::json!({ "text": resp.text }).to_string();
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                json.len(),
+                                json
+                            );
+                            let _ = stream.write_all(reply.as_bytes()).await;
+                        }
+                        Err(err) => {
+                            let json = serde_json::json!({ "error": err.message }).to_string();
+                            let reply = format!(
+                                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                json.len(),
+                                json
+                            );
+                            let _ = stream.write_all(reply.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+        self.speech_state.remote_stt_proxy = Some((
+            client.runtime_id,
+            port,
+            token.clone(),
+            RemoteSpeechProxyAbort(join),
+        ));
+        Some(vibex_realtime::ComposedSttEndpoint {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: state.provider_model.clone(),
+            language: language_opt,
+            bearer_token: Some(token),
+            local_loopback_only: true,
+            timeout: std::time::Duration::from_secs(35),
+        })
     }
 
     pub(super) fn stop_speech_dictation(&mut self, auto_send: bool, cx: &mut Context<Self>) {
