@@ -708,6 +708,20 @@ pub struct PluginAutoUpdatePollResult {
     pub failed_updates: BTreeMap<String, String>,
 }
 
+fn market_entry_matches_category(entry: &PluginMarketEntry, category: PluginCategory) -> bool {
+    match category {
+        PluginCategory::All => true,
+        PluginCategory::NativeUi => {
+            entry.category == PluginCategory::NativeUi || entry.has_native_ui
+        }
+        PluginCategory::Theme => entry.category == PluginCategory::Theme || entry.has_themes,
+        PluginCategory::McpBundle => {
+            entry.category == PluginCategory::McpBundle || entry.has_mcp_servers
+        }
+        other => entry.category == other,
+    }
+}
+
 impl PluginConfigService {
     // -----------------------------------------------------------------------
     // Marketplace Search, Detail & Icon Proxy
@@ -748,8 +762,7 @@ impl PluginConfigService {
                     return false;
                 }
                 if let Some(cat) = req.category
-                    && cat != PluginCategory::All
-                    && item.entry.category != cat
+                    && !market_entry_matches_category(&item.entry, cat)
                 {
                     return false;
                 }
@@ -6306,5 +6319,55 @@ mod tests {
         // Forged blocklist hiding `good` was rejected; inline signed blocklist hiding `troll` applied!
         assert_eq!(search.total_matches, 1);
         assert_eq!(search.entries[0].plugin_id, m1.id);
+    }
+
+    #[test]
+    fn market_entry_matches_category_supports_hybrid_connector_plugins() {
+        let notion = PluginMarketEntry {
+            plugin_id: PluginId::parse("vibex-ai.notion-connector").unwrap(),
+            slug: "notion-connector".to_owned(),
+            name: "Notion Connector".to_owned(),
+            name_locales: BTreeMap::new(),
+            publisher: "vibex-ai".to_owned(),
+            trust_tier: PluginTrustTier::Official,
+            category: PluginCategory::Connector,
+            description: "Notion connector".to_owned(),
+            description_locales: BTreeMap::new(),
+            latest_version: "0.1.3".to_owned(),
+            compatible_version: Some("0.1.3".to_owned()),
+            min_vibex_version: "0.2.0".to_owned(),
+            repository_url: None,
+            homepage_url: None,
+            license: Some("MIT".to_owned()),
+            stars: 0,
+            downloads: 5,
+            has_native_ui: true,
+            has_themes: false,
+            has_mcp_servers: true,
+            theme_swatch: None,
+            updated_at_ms: 0,
+        };
+
+        assert!(market_entry_matches_category(&notion, PluginCategory::All));
+        assert!(market_entry_matches_category(
+            &notion,
+            PluginCategory::Connector
+        ));
+        assert!(market_entry_matches_category(
+            &notion,
+            PluginCategory::NativeUi
+        ));
+        assert!(market_entry_matches_category(
+            &notion,
+            PluginCategory::McpBundle
+        ));
+        assert!(!market_entry_matches_category(
+            &notion,
+            PluginCategory::Theme
+        ));
+        assert!(!market_entry_matches_category(
+            &notion,
+            PluginCategory::Other
+        ));
     }
 }

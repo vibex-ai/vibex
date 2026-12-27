@@ -1086,6 +1086,9 @@ fn render_discover_card(
     );
 
     let mut chips: Vec<&'static str> = Vec::new();
+    if entry.category == PluginCategory::Connector {
+        chips.push(locale.tr("Connector", "连接器", "連接器"));
+    }
     if entry.has_native_ui {
         chips.push(locale.tr("Panel", "原生面板", "原生面板"));
     }
