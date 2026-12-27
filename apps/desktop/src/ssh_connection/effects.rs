@@ -494,12 +494,7 @@ mod tests {
             &path,
             &format!("#!/bin/sh\n{body}\n"),
         );
-        SshCommand {
-            program: path,
-            args: Vec::new(),
-            stdin: None,
-            remote_arg_start: None,
-        }
+        SshCommand::new(path)
     }
 
     #[cfg(unix)]

@@ -13417,7 +13417,7 @@ fn search_sessions_in_database(
                AND s.archived_at_ms IS NULL
                AND t.kind IN ('user_message', 'agent_message', 'tool_call', 'plan_update', 'command_output')
                AND INSTR(LOWER(t.payload_json), ?1) > 0
-             ORDER BY s.last_message_at_ms DESC, t.sequence DESC
+             ORDER BY s.updated_at_ms DESC, t.sequence DESC
              LIMIT 400",
         )
         .map_err(|err| VibexError::storage("session_search_query_failed", err.to_string()))?;
@@ -21052,5 +21052,80 @@ mod tests {
             7,
             "directory scan cap must stop reading entries after max_scan_entries"
         );
+    }
+
+    #[test]
+    fn search_sessions_in_database_ranks_recent_matches_excludes_archived_and_caps_per_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("search-test.db");
+        let conn = open_migrated_database(&db_path).expect("migrate search db");
+        conn.execute_batch(
+            "INSERT INTO projects (project_id, name, root_path, created_at_ms, updated_at_ms)
+             VALUES ('project_srch', 'SearchProj', '/tmp/srch', 1, 1);
+             INSERT INTO workspaces (
+                workspace_id, project_id, root_path, mode, created_at_ms, updated_at_ms
+             ) VALUES ('workspace_srch', 'project_srch', '/tmp/srch', 'current_checkout', 1, 1);
+             INSERT INTO agent_sessions (
+                session_id, title, project_id, workspace_id, workspace_root, workspace_mode,
+                state, permission_mode, ask_on_risk, bypass_all_permissions,
+                created_at_ms, updated_at_ms, archived_at_ms, deleted_at_ms
+             ) VALUES
+             ('session_recent', 'Recent SSH', 'project_srch', 'workspace_srch', '/tmp/srch',
+              'current_checkout', 'idle', 'workspace_write', 1, 0, 100, 2000, NULL, NULL),
+             ('session_older', 'Older SSH', 'project_srch', 'workspace_srch', '/tmp/srch',
+              'current_checkout', 'idle', 'workspace_write', 1, 0, 100, 1000, NULL, NULL),
+             ('session_archived', 'Archived SSH', 'project_srch', 'workspace_srch', '/tmp/srch',
+              'current_checkout', 'archived', 'workspace_write', 1, 0, 100, 3000, 2500, NULL);
+             INSERT INTO agent_timeline_items (
+                session_id, sequence, timeline_item_id, kind, source, timestamp_ms,
+                payload_json, redaction_state, created_at_ms
+             ) VALUES
+             ('session_recent', 1, 'ti_r1', 'user_message', 'user', 1100,
+              '{\"text\":\"Enable ControlMaster over slow jump host\"}', 'none', 1100),
+             ('session_recent', 2, 'ti_r2', 'agent_message', 'agent', 1200,
+              '{\"text\":\"Configured ControlMaster auto for jump host multiplexing\"}', 'none', 1200),
+             ('session_recent', 3, 'ti_r3', 'agent_message', 'agent', 1300,
+              '{\"text\":\"Verified ControlMaster socket on jump host\"}', 'none', 1300),
+             ('session_recent', 4, 'ti_r4', 'agent_message', 'agent', 1400,
+              '{\"text\":\"Fourth ControlMaster mention on jump host (capped)\"}', 'none', 1400),
+             ('session_recent', 5, 'ti_r5', 'agent_message', 'agent', 1500,
+              '{\"text\":\"Only mentions ControlMaster without second keyword\"}', 'none', 1500),
+             ('session_older', 1, 'ti_o1', 'user_message', 'user', 900,
+              '{\"data\":{\"text\":\"Earlier ControlMaster jump host debugging notes\"}}', 'none', 900),
+             ('session_archived', 1, 'ti_a1', 'user_message', 'user', 2400,
+              '{\"text\":\"Archived ControlMaster jump host thread\"}', 'none', 2400);",
+        )
+        .expect("seed search fixtures");
+        drop(conn);
+
+        assert!(
+            search_sessions_in_database(&db_path, "   ", 20)
+                .unwrap()
+                .is_empty(),
+            "blank queries must return no hits"
+        );
+
+        let hits = search_sessions_in_database(&db_path, "controlmaster JUMP", 20)
+            .expect("run multi-term search");
+        // Archived session excluded; session_recent capped at 3 hits; item 5 lacks 'jump';
+        // session_older contributes 1 hit after session_recent.
+        assert_eq!(hits.len(), 4, "hits={hits:?}");
+        assert_eq!(hits[0].session_id.as_str(), "session_recent");
+        assert_eq!(hits[1].session_id.as_str(), "session_recent");
+        assert_eq!(hits[2].session_id.as_str(), "session_recent");
+        assert_eq!(hits[3].session_id.as_str(), "session_older");
+        assert!(
+            hits.iter()
+                .all(|hit| hit.session_id.as_str() != "session_archived"),
+            "archived sessions must not leak into active search hits"
+        );
+        assert!(
+            hits.iter()
+                .all(|hit| hit.snippet.to_lowercase().contains("controlmaster")),
+            "every hit must carry a focused snippet around the query"
+        );
+
+        let capped = search_sessions_in_database(&db_path, "controlmaster", 2).unwrap();
+        assert_eq!(capped.len(), 2, "explicit limit must cap returned hits");
     }
 }

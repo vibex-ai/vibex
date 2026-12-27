@@ -1298,4 +1298,180 @@ mod tests {
         });
         runtime.shutdown_background();
     }
+
+    #[test]
+    fn remote_terminal_transport_coalesces_burst_writes_and_handles_switch_shell() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct RecordingTerminalBackend {
+            session: Mutex<TerminalSession>,
+            writes: Arc<Mutex<Vec<String>>>,
+            supports_switch_shell: Arc<AtomicBool>,
+            create_count: Arc<AtomicUsize>,
+            close_count: Arc<AtomicUsize>,
+        }
+
+        impl TerminalBackend for RecordingTerminalBackend {
+            fn list_terminals(
+                &self,
+                _workspace_id: WorkspaceId,
+            ) -> vibex_backend::BackendFuture<'_, Vec<TerminalSession>> {
+                let s = lock_unpoisoned(&self.session).clone();
+                Box::pin(async move { Ok(vec![s]) })
+            }
+
+            fn create_terminal(
+                &self,
+                request: MutationRequest<TerminalCreateRequest>,
+            ) -> vibex_backend::BackendFuture<'_, TerminalSession> {
+                self.create_count.fetch_add(1, Ordering::SeqCst);
+                let mut next = lock_unpoisoned(&self.session).clone();
+                next.id = TerminalId::new();
+                if let Some(shell) = request.payload.shell {
+                    next.shell = shell;
+                }
+                *lock_unpoisoned(&self.session) = next.clone();
+                Box::pin(async move { Ok(next) })
+            }
+
+            fn terminal_snapshot(
+                &self,
+                _terminal_id: TerminalId,
+            ) -> vibex_backend::BackendFuture<'_, vibex_core::TerminalSnapshot> {
+                let s = lock_unpoisoned(&self.session).clone();
+                Box::pin(async move {
+                    Ok(vibex_core::TerminalSnapshot {
+                        session: s,
+                        chunks: Vec::new(),
+                        next_sequence: 1,
+                    })
+                })
+            }
+
+            fn subscribe_terminal(
+                &self,
+                terminal_id: TerminalId,
+                _next_sequence: i64,
+            ) -> vibex_backend::BackendResult<Box<dyn vibex_backend::TerminalFrameSubscription>>
+            {
+                Ok(Box::new(ReactorRequiringTerminalSubscription {
+                    terminal_id,
+                    sent: true,
+                }))
+            }
+
+            fn write_terminal(
+                &self,
+                request: MutationRequest<TerminalWriteRequest>,
+            ) -> vibex_backend::BackendFuture<'_, ()> {
+                let writes = self.writes.clone();
+                Box::pin(async move {
+                    writes.lock().unwrap().push(request.payload.data);
+                    Ok(())
+                })
+            }
+
+            fn resize_terminal(
+                &self,
+                _request: MutationRequest<TerminalResizeRequest>,
+            ) -> vibex_backend::BackendFuture<'_, TerminalSession> {
+                let s = lock_unpoisoned(&self.session).clone();
+                Box::pin(async move { Ok(s) })
+            }
+
+            fn close_terminal(
+                &self,
+                _request: MutationRequest<TerminalId>,
+            ) -> vibex_backend::BackendFuture<'_, TerminalSession> {
+                self.close_count.fetch_add(1, Ordering::SeqCst);
+                let mut s = lock_unpoisoned(&self.session).clone();
+                s.status = TerminalStatus::Killed;
+                Box::pin(async move { Ok(s) })
+            }
+
+            fn switch_shell(
+                &self,
+                request: MutationRequest<TerminalSwitchShellRequest>,
+            ) -> vibex_backend::BackendFuture<'_, TerminalSession> {
+                if !self.supports_switch_shell.load(Ordering::SeqCst) {
+                    return Box::pin(async {
+                        Err(BackendError::unsupported(
+                            "terminal_switch_shell_unavailable",
+                            "unsupported",
+                        ))
+                    });
+                }
+                let mut s = lock_unpoisoned(&self.session).clone();
+                s.shell = request.payload.shell;
+                *lock_unpoisoned(&self.session) = s.clone();
+                Box::pin(async move { Ok(s) })
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+        let tid = TerminalId::new();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let supports_switch_shell = Arc::new(AtomicBool::new(true));
+        let create_count = Arc::new(AtomicUsize::new(0));
+        let close_count = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn TerminalBackend> = Arc::new(RecordingTerminalBackend {
+            session: Mutex::new(session(tid.clone())),
+            writes: writes.clone(),
+            supports_switch_shell: supports_switch_shell.clone(),
+            create_count: create_count.clone(),
+            close_count: close_count.clone(),
+        });
+        let transport = RemoteTerminalTransport::new(backend, runtime.handle().clone());
+        assert!(transport.is_remote());
+
+        runtime.block_on(async {
+            // Burst of 6 single-token writes must coalesce in exact FIFO order.
+            let chunks = ["e", "c", "h", "o", " ", "ok\n"];
+            let rxs: Vec<_> = chunks
+                .iter()
+                .map(|c| transport.enqueue_coalesced_write(&tid, (*c).to_string()))
+                .collect();
+            for rx in rxs {
+                rx.await.expect("oneshot").expect("write ok");
+            }
+            let recorded = writes.lock().unwrap().clone();
+            assert_eq!(recorded.concat(), "echo ok\n");
+            assert!(
+                recorded.len() < chunks.len(),
+                "burst writes should coalesce into fewer RPCs, got {recorded:?}"
+            );
+
+            // 1. In-place shell switch when server supports `TerminalSwitchShell`.
+            let switched = transport
+                .switch_shell(TerminalSwitchShellRequest {
+                    terminal_id: tid.clone(),
+                    shell: "/bin/zsh".to_string(),
+                })
+                .await
+                .expect("in-place switch_shell");
+            assert_eq!(switched.id, tid);
+            assert_eq!(switched.shell, "/bin/zsh");
+            assert_eq!(create_count.load(Ordering::SeqCst), 0);
+            assert_eq!(close_count.load(Ordering::SeqCst), 0);
+
+            // 2. Fallback to create+close for older servers returning Unsupported.
+            supports_switch_shell.store(false, Ordering::SeqCst);
+            let fallback = transport
+                .switch_shell(TerminalSwitchShellRequest {
+                    terminal_id: tid.clone(),
+                    shell: "/bin/bash".to_string(),
+                })
+                .await
+                .expect("fallback switch_shell");
+            assert_ne!(fallback.id, tid);
+            assert_eq!(fallback.shell, "/bin/bash");
+            assert_eq!(create_count.load(Ordering::SeqCst), 1);
+            assert_eq!(close_count.load(Ordering::SeqCst), 1);
+        });
+        runtime.shutdown_background();
+    }
 }

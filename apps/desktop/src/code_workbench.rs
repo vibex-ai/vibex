@@ -5621,8 +5621,7 @@ impl CodeWorkbench {
             } else {
                 ParkedStateLayout::default()
             };
-            let matches_workspace =
-                parked.workspace_id.as_deref() == Some(workspace_id.as_str());
+            let matches_workspace = parked.workspace_id.as_deref() == Some(workspace_id.as_str());
             self.preview = parked.preview;
             adopted_panel = Some(parked.panel);
             if matches_workspace {
@@ -6361,8 +6360,11 @@ impl CodeWorkbench {
                         if this.files_surface_visible {
                             if this.dir_watch.is_some() && this.local_workspace_root.is_some() {
                                 watched_fallback_interval
-                            } else if !this.is_local_authority && this.remote_unchanged_tree_polls > 0 {
-                                file_tree_interval.saturating_mul(u32::from(this.remote_unchanged_tree_polls) + 1)
+                            } else if !this.is_local_authority
+                                && this.remote_unchanged_tree_polls > 0
+                            {
+                                file_tree_interval
+                                    .saturating_mul(u32::from(this.remote_unchanged_tree_polls) + 1)
                             } else {
                                 file_tree_interval
                             }
@@ -6575,9 +6577,7 @@ impl CodeWorkbench {
             .tabs
             .values()
             .filter_map(|tab| match &tab.target {
-                PreviewTarget::File { path } if !is_local_external_path(path) => {
-                    Some(path.clone())
-                }
+                PreviewTarget::File { path } if !is_local_external_path(path) => Some(path.clone()),
                 _ => None,
             })
             .collect();
@@ -12894,7 +12894,11 @@ impl CodeWorkbench {
             let req_path = path.clone();
             let req_content = content.clone();
             let remote_fmt_ctx = (!self.is_local_authority)
-                .then(|| self.backend.clone().zip(self.workspace.as_ref().map(|w| w.id.clone())))
+                .then(|| {
+                    self.backend
+                        .clone()
+                        .zip(self.workspace.as_ref().map(|w| w.id.clone()))
+                })
                 .flatten();
             let runner = gpui_tokio::Tokio::spawn(cx, async move {
                 format_code_with_remote_or_local(remote_fmt_ctx, req_path, lang, req_content).await
@@ -13834,7 +13838,10 @@ impl CodeWorkbench {
                 move || async move {
                     match backend
                         .file()
-                        .trash_paths(workspace_id.clone(), MutationRequest::new(normalized.clone()))
+                        .trash_paths(
+                            workspace_id.clone(),
+                            MutationRequest::new(normalized.clone()),
+                        )
                         .await
                     {
                         Ok(_) => Ok(()),
@@ -15100,7 +15107,11 @@ impl CodeWorkbench {
         let req_path = path.clone();
         let req_content = content.clone();
         let remote_fmt_ctx = (!self.is_local_authority)
-            .then(|| self.backend.clone().zip(self.workspace.as_ref().map(|w| w.id.clone())))
+            .then(|| {
+                self.backend
+                    .clone()
+                    .zip(self.workspace.as_ref().map(|w| w.id.clone()))
+            })
             .flatten();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             format_code_with_remote_or_local(remote_fmt_ctx, req_path, lang, req_content).await
@@ -46382,6 +46393,7 @@ mod tests {
                         layout
                     },
                     panel: PanelPresentationState::default(),
+                    ..ParkedStateLayout::default()
                 },
             );
             this.update_parked_previews_of_current_workspace(|layout| {
@@ -46769,6 +46781,7 @@ mod tests {
                     workspace_id: Some(original_workspace_id.as_str().to_string()),
                     preview: PreviewState::default(),
                     panel: PanelPresentationState::default(),
+                    ..ParkedStateLayout::default()
                 },
             );
             assert!(!this.detach_workspace_if(|id| id == "other-workspace", cx));

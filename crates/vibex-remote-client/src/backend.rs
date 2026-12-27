@@ -18460,4 +18460,179 @@ mod tests {
             0
         );
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn write_terminal_streams_binary_input_and_falls_back_to_rpc_on_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Clone)]
+        struct BinaryTerminalMockTransport {
+            epoch: u64,
+            fail_binary: Arc<AtomicBool>,
+            binary_frames: Arc<Mutex<Vec<vibex_core::RemoteBinaryFrame>>>,
+            rpc_requests: Arc<Mutex<Vec<vibex_core::RemoteRpcRequestV2>>>,
+        }
+
+        impl RemoteTransport for BinaryTerminalMockTransport {
+            fn state(&self) -> crate::transport::RemoteConnectionSnapshot {
+                crate::transport::RemoteConnectionSnapshot {
+                    state: RemoteConnectionState::Online,
+                    session_epoch: Some(self.epoch),
+                    ..Default::default()
+                }
+            }
+
+            fn server_info(&self) -> Option<vibex_core::RemoteServerInfoV2> {
+                Some(full_control_server_info(&["terminal"]))
+            }
+
+            fn gateway_info(&self) -> Option<crate::transport::RemoteGatewayInfo> {
+                None
+            }
+
+            fn connect(&self) -> BackendFuture<'_, vibex_core::RemoteServerInfoV2> {
+                MockTransport::unavailable()
+            }
+
+            fn disconnect(&self) -> BackendFuture<'_, ()> {
+                MockTransport::unavailable()
+            }
+
+            fn request(
+                &self,
+                request: vibex_core::RemoteRpcRequestV2,
+            ) -> BackendFuture<'_, vibex_core::RemoteRpcResponseV2> {
+                let req_id = request.request_id.clone();
+                self.rpc_requests.lock().unwrap().push(request);
+                Box::pin(async move {
+                    Ok(vibex_core::RemoteRpcResponseV2 {
+                        request_id: req_id,
+                        correlation_id: None,
+                        payload: Some(
+                            serde_json::to_value(RemoteTerminalWriteResponse { written: true })
+                                .unwrap(),
+                        ),
+                        error: None,
+                        metadata: vibex_core::RemoteRpcResultMetadata::default(),
+                        completed_at_ms: unix_timestamp_ms(),
+                    })
+                })
+            }
+
+            fn subscribe(
+                &self,
+                _request: vibex_core::RemoteSubscribeRequestV2,
+            ) -> BackendFuture<'_, vibex_core::RemoteSubscriptionAcceptedV2> {
+                MockTransport::unavailable()
+            }
+
+            fn attach(
+                &self,
+                _request: vibex_core::RemoteAttachRequestV2,
+            ) -> BackendFuture<'_, vibex_core::RemoteAttachmentAcceptedV2> {
+                MockTransport::unavailable()
+            }
+
+            fn detach(&self, _attachment_id: String) -> BackendFuture<'_, ()> {
+                MockTransport::unavailable()
+            }
+
+            fn send_binary(&self, frame: vibex_core::RemoteBinaryFrame) -> BackendFuture<'_, ()> {
+                if self.fail_binary.load(Ordering::SeqCst) {
+                    return Box::pin(async {
+                        Err(BackendError::offline("binary_down", "binary channel closed"))
+                    });
+                }
+                self.binary_frames.lock().unwrap().push(frame);
+                Box::pin(async { Ok(()) })
+            }
+
+            fn next_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn heartbeat(&self) -> BackendFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn apply_lifecycle_signal(&self, _signal: RemoteLifecycleSignal) {}
+
+            fn cursors(&self) -> Vec<vibex_core::RemoteStreamCursor> {
+                Vec::new()
+            }
+        }
+
+        let transport = Arc::new(BinaryTerminalMockTransport {
+            epoch: 7,
+            fail_binary: Arc::new(AtomicBool::new(false)),
+            binary_frames: Arc::new(Mutex::new(Vec::new())),
+            rpc_requests: Arc::new(Mutex::new(Vec::new())),
+        });
+        let backend = WebRemoteBackend::new(
+            transport.clone(),
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "tok".into(),
+            },
+        );
+        let tid = vibex_core::TerminalId::new();
+
+        backend
+            .write_terminal(MutationRequest::new(TerminalWriteRequest {
+                terminal_id: tid.clone(),
+                data: "ls ".to_string(),
+            }))
+            .await
+            .expect("first binary write");
+        backend
+            .write_terminal(MutationRequest::new(TerminalWriteRequest {
+                terminal_id: tid.clone(),
+                data: "-la\n".to_string(),
+            }))
+            .await
+            .expect("second binary write");
+
+        {
+            let frames = transport.binary_frames.lock().unwrap();
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].header.kind, vibex_core::RemoteBinaryFrameKind::TerminalInput);
+            assert_eq!(frames[0].header.stream_id, tid.as_str());
+            assert_eq!(frames[0].header.generation, 7);
+            assert_eq!(frames[0].header.sequence, 1);
+            assert!(frames[0].header.request_id.is_none());
+            assert_eq!(frames[0].payload, b"ls ");
+            assert_eq!(frames[1].header.sequence, 2);
+            assert_eq!(frames[1].payload, b"-la\n");
+            assert!(transport.rpc_requests.lock().unwrap().is_empty());
+        }
+
+        // Simulate transient binary error: must fall back to JSON-RPC and roll
+        // back the unused sequence so the next binary frame stays contiguous.
+        transport.fail_binary.store(true, Ordering::SeqCst);
+        backend
+            .write_terminal(MutationRequest::new(TerminalWriteRequest {
+                terminal_id: tid.clone(),
+                data: "pwd\n".to_string(),
+            }))
+            .await
+            .expect("rpc fallback write");
+        assert_eq!(transport.rpc_requests.lock().unwrap().len(), 1);
+
+        transport.fail_binary.store(false, Ordering::SeqCst);
+        backend
+            .write_terminal(MutationRequest::new(TerminalWriteRequest {
+                terminal_id: tid.clone(),
+                data: "id\n".to_string(),
+            }))
+            .await
+            .expect("resumed binary write");
+        let frames = transport.binary_frames.lock().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            frames[2].header.sequence, 3,
+            "failed binary send must roll back its sequence so subsequent frames remain contiguous"
+        );
+        assert_eq!(frames[2].payload, b"id\n");
+    }
 }

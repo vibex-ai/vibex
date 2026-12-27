@@ -662,4 +662,24 @@ mod tests {
             "stderr_tail should preserve trailing UTF-8 output"
         );
     }
+
+    #[test]
+    fn tunnel_command_uses_tight_keepalive_and_managed_control_master() {
+        let spec = spec(PathBuf::from("ssh"));
+        let command = spec.command().unwrap();
+        let args = command
+            .args
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(args.contains(&"ServerAliveInterval=5".to_string()));
+        assert!(args.contains(&"ServerAliveCountMax=2".to_string()));
+        assert!(!args.contains(&"ServerAliveInterval=15".to_string()));
+        assert!(args.contains(&"ClearAllForwardings=no".to_string()));
+        #[cfg(unix)]
+        {
+            assert!(args.contains(&"ControlMaster=auto".to_string()));
+            assert!(args.contains(&"ControlPersist=60".to_string()));
+        }
+    }
 }

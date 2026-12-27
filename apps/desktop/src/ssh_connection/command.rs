@@ -70,6 +70,14 @@ pub fn run_ssh_askpass_helper_from_env(prompt: &str) -> Result<String, String> {
         .map_err(|_| "invalid VIBEX_SSH_ASKPASS_PORT".to_string())?;
     let token = std::env::var(ASKPASS_TOKEN_ENV)
         .map_err(|_| "missing VIBEX_SSH_ASKPASS_TOKEN".to_string())?;
+    run_ssh_askpass_helper_against(port, &token, prompt)
+}
+
+fn run_ssh_askpass_helper_against(
+    port: u16,
+    token: &str,
+    prompt: &str,
+) -> Result<String, String> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .map_err(|e| format!("failed to connect to askpass bridge: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
@@ -455,9 +463,7 @@ impl SshCommand {
                     has_persist = true;
                 }
             }
-            if !has_persist
-                && let Some(pos) = self.args.iter().position(|a| a == "-p")
-            {
+            if !has_persist && let Some(pos) = self.args.iter().position(|a| a == "-p") {
                 self.args.splice(
                     pos..pos,
                     [OsString::from("-o"), OsString::from("ControlPersist=60")],
@@ -1152,5 +1158,95 @@ mod tests {
         assert_eq!(output.stdout_lossy(), "done\n");
         assert_eq!(output.stderr.len(), MAX_SSH_STDERR_BYTES);
         assert!(output.stderr.iter().all(|&byte| byte == b'e'));
+    }
+
+    #[test]
+    fn managed_control_master_and_interactive_askpass_preserve_remote_arg_alignment() {
+        let mut command = SshCommand::for_destination(Path::new("ssh"), &destination("host"), None)
+            .unwrap()
+            .with_remote_script("echo ok")
+            .unwrap()
+            .with_managed_control_master();
+        assert!(command.allow_interactive_retry);
+        let args = command
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        #[cfg(unix)]
+        {
+            assert!(has_pair(&args, "-o", "ControlMaster=auto"));
+            assert!(has_pair(&args, "-o", "ControlPersist=60"));
+            assert!(!has_pair(&args, "-o", "ControlMaster=no"));
+            let control_path = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("ControlPath="))
+                .expect("ControlPath must be set");
+            assert!(control_path.ends_with("/%C"), "path={control_path}");
+            assert!(
+                control_path.len() + 40 <= 98,
+                "control socket path must stay within Unix sun_path limit: {control_path}"
+            );
+        }
+        assert_eq!(
+            command.remote_arg_start,
+            Some(command.args.len()),
+            "remote_arg_start must stay shifted past 'sh -s' after inserting ControlPersist"
+        );
+
+        command.enable_interactive_askpass();
+        command.enable_interactive_askpass();
+        let interactive_args = command
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(has_pair(&interactive_args, "-o", "BatchMode=no"));
+        assert!(!has_pair(&interactive_args, "-o", "BatchMode=yes"));
+        assert_eq!(
+            interactive_args
+                .iter()
+                .filter(|arg| arg.as_str() == "NumberOfPasswordPrompts=1")
+                .count(),
+            1,
+            "enable_interactive_askpass must be idempotent"
+        );
+        assert_eq!(command.remote_arg_start, Some(command.args.len()));
+    }
+
+    #[test]
+    fn askpass_helper_round_trips_secret_and_rejects_invalid_token_over_loopback() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_token = "one-time-askpass-token";
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if let Some((tok, prompt)) = trimmed.split_once('\t')
+                    && tok == expected_token
+                    && prompt.contains("Enter passphrase")
+                {
+                    writeln!(stream, "OK\tsuper-secret-otp").unwrap();
+                } else {
+                    writeln!(stream, "CANCEL").unwrap();
+                }
+            }
+        });
+
+        let secret = run_ssh_askpass_helper_against(
+            port,
+            expected_token,
+            "Enter passphrase for key '/home/dev/.ssh/id_ed25519':\n",
+        )
+        .expect("valid token must receive secret");
+        assert_eq!(secret, "super-secret-otp");
+
+        let denied = run_ssh_askpass_helper_against(port, "wrong-token", "Enter passphrase:");
+        assert!(denied.is_err(), "wrong token must be rejected");
+        server.join().unwrap();
     }
 }

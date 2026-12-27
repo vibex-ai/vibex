@@ -2310,4 +2310,64 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn live_activity_hints_survive_disk_reload_and_patch_session_live_updates_immediately() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut registry = SidebarMirrorRegistry::new(Some(temp.path()));
+        let running = sample_session("run1", 500, true, false);
+        let attention = sample_session("attn1", 400, false, true);
+        let run_id = running.id.clone();
+        let attn_id = attention.id.clone();
+        registry.upsert(sample_mirror("ssh-live", vec![running, attention]));
+        registry.flush_on_exit();
+
+        // Fresh process reload restores recent live activity hints so the
+        // sidebar does not briefly show running remote tasks as idle.
+        let mut reloaded = SidebarMirrorRegistry::new(Some(temp.path()));
+        let cached = reloaded.get("ssh-live").expect("reloaded mirror");
+        assert!(!cached.is_live);
+        assert_eq!(cached.running_session_count, 1);
+        assert!(cached.attention_session_ids.contains(&attn_id));
+        assert!(
+            cached
+                .sessions
+                .iter()
+                .find(|s| s.id == run_id)
+                .is_some_and(|s| s.is_running)
+        );
+        // `strip_transient_for_cache()` itself remains pure and still strips
+        // transient fields so streaming never causes disk-write storms.
+        assert_eq!(cached.strip_transient_for_cache().running_session_count, 0);
+
+        // Live WebSocket `SessionUpdated` patch flips running -> idle in place.
+        let before_rev = reloaded.revision();
+        let now_idle = AgentSession {
+            id: run_id.clone(),
+            title: "Session run1 updated".to_string(),
+            project_id: ProjectId::parse("project_1").unwrap(),
+            workspace_id: WorkspaceId::parse("workspace_1").unwrap(),
+            workspace_root: "/home/dev/vibex".to_string(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 100,
+            updated_at_ms: 900,
+            last_message_at_ms: 900,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: SessionToolSettings::default(),
+            transport: Default::default(),
+            terminal: None,
+        };
+        assert!(reloaded.patch_session_live("ssh-live", &now_idle));
+        assert_ne!(reloaded.revision(), before_rev);
+        assert!(reloaded.is_dirty());
+        let updated = reloaded.get("ssh-live").unwrap();
+        assert_eq!(updated.running_session_count, 0);
+        let row = updated.sessions.iter().find(|s| s.id == run_id).unwrap();
+        assert!(!row.is_running);
+        assert_eq!(row.title, "Session run1 updated");
+    }
 }

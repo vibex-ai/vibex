@@ -18570,4 +18570,33 @@ mod tests {
             "stop_zero_config_listener must clear zero_config_lan_sessions even when poisoned"
         );
     }
+
+    #[test]
+    fn streaming_terminal_input_audit_is_throttled_per_device_and_terminal() {
+        let dev_a = vibex_core::DeviceId::new();
+        let dev_b = vibex_core::DeviceId::new();
+        let term_1 = TerminalId::new();
+        let term_2 = TerminalId::new();
+
+        assert!(
+            should_audit_streaming_terminal_input(&dev_a, &term_1),
+            "first keystroke on a (device, terminal) pair must be audited"
+        );
+        assert!(
+            !should_audit_streaming_terminal_input(&dev_a, &term_1),
+            "burst keystrokes inside the 15s window must skip redundant SQLite audit rows"
+        );
+        assert!(
+            !should_audit_streaming_terminal_input(&dev_a, &term_1),
+            "subsequent burst keystrokes must stay throttled"
+        );
+        assert!(
+            should_audit_streaming_terminal_input(&dev_a, &term_2),
+            "a different terminal on the same device must track its own audit window"
+        );
+        assert!(
+            should_audit_streaming_terminal_input(&dev_b, &term_1),
+            "a different device on the same terminal must track its own audit window"
+        );
+    }
 }

@@ -432,12 +432,7 @@ mod tests {
                 payload_json()
             ),
         );
-        let command = SshCommand {
-            program: ssh,
-            args: Vec::new(),
-            stdin: None,
-            remote_arg_start: None,
-        };
+        let command = SshCommand::new(ssh);
         let payload = fetch_pairing_code(&command, &config(), 1000).unwrap();
         assert_eq!(payload.endpoint, "https://127.0.0.1:8765");
     }

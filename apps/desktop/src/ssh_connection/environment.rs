@@ -811,12 +811,7 @@ runtime=present\n";
             "#!/bin/sh\ncat >/dev/null\ncat <<'OUT'\nprobe=ok\nos=Linux\narch=x86_64\nhome=/home/dev\nshell=/bin/bash\ngit=yes\nsha256sum=yes\nfree_kb=1048576\nglibc=2.36\nhome_writable=yes\nport=free\nruntime=absent\nOUT\n",
         );
 
-        let command = SshCommand {
-            program: ssh,
-            args: Vec::new(),
-            stdin: None,
-            remote_arg_start: None,
-        };
+        let command = SshCommand::new(ssh);
         let environment = probe(&command, 8765, MIN_FREE_KB).unwrap();
         assert_eq!(environment.arch, RemoteArch::X86_64);
         assert_eq!(environment.port_state, PortState::Free);
@@ -838,12 +833,7 @@ runtime=present\n";
             &ssh,
             "#!/bin/sh\ncat >/dev/null\nprintf 'dev@10.0.0.5: Permission denied (publickey).\\n' >&2\nexit 255\n",
         );
-        let command = SshCommand {
-            program: ssh,
-            args: Vec::new(),
-            stdin: None,
-            remote_arg_start: None,
-        };
+        let command = SshCommand::new(ssh);
         let error = probe(&command, 8765, MIN_FREE_KB).unwrap_err();
         assert_eq!(error.code(), "ssh_auth_failed");
         assert!(
