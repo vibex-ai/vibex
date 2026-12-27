@@ -500,9 +500,9 @@ use crate::runtime_pool::{
     select_auto_connect_candidates,
 };
 use crate::sidebar_aggregate::{
-    AggregatedSidebarModel, RuntimeDescriptor, RuntimeShortcutAction,
-    build_aggregated_sidebar_model, format_offline_relative_age, resolve_runtime_shortcut,
-    scoped_element_id,
+    AggregatedSidebarModel, CrossInstanceAttentionItem, FocalSidebarSummary, RuntimeDescriptor,
+    RuntimeShortcutAction, ScopedId, build_aggregated_sidebar_summary_model,
+    format_offline_relative_age, resolve_runtime_shortcut, scoped_element_id,
 };
 use crate::sidebar_mirror::{
     BotRuntimeMirror, CACHE_FLUSH_DEBOUNCE, RuntimeSidebarMirror, SidebarMirrorRegistry,
@@ -14134,6 +14134,7 @@ struct SidebarShellSnapshot {
     bot_mode: bool,
     frosted_glass: bool,
     header_view: Entity<SidebarHeaderView>,
+    hover_backdrop_view: Entity<SidebarHoverBackdropView>,
     list_view: Entity<SidebarListView>,
     sidebar_scroll: ScrollHandle,
 }
@@ -14241,6 +14242,13 @@ impl Render for SidebarView {
                         .flex_1()
                         .min_h_0()
                         .relative()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .child(snapshot.hover_backdrop_view.clone()),
+                        )
                         .child(
                             snapshot
                                 .list_view
@@ -14294,6 +14302,40 @@ impl Render for SidebarListView {
         let owner = cx.entity_id();
         let element = motion::with_hover_owner(owner, || {
             workbench.update(cx, |this, cx| this.render_sidebar_session_list(window, cx))
+        });
+        motion::schedule_hover_frames_for(owner, window);
+        element
+    }
+}
+
+/// Dedicated lightweight backdrop view for [`SIDEBAR_SESSION_LIST_HOVER_TRACK`].
+///
+/// Mounted as a sibling behind [`SidebarListView`] inside
+/// `sidebar-session-list-container` so hover row transitions and their 180ms
+/// 60fps glide frames repaint only this single pill quad instead of busting
+/// [`SidebarListView`]'s `.cached()` subtree and rebuilding every sidebar row.
+struct SidebarHoverBackdropView;
+
+impl SidebarHoverBackdropView {
+    fn new(cx: &mut Context<Self>) -> Self {
+        motion::register_hover_track_backdrop_owner(
+            SIDEBAR_SESSION_LIST_HOVER_TRACK,
+            cx.entity_id(),
+        );
+        Self
+    }
+}
+
+impl Render for SidebarHoverBackdropView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let owner = cx.entity_id();
+        motion::register_hover_track_backdrop_owner(SIDEBAR_SESSION_LIST_HOVER_TRACK, owner);
+        let element = motion::with_hover_owner(owner, || {
+            motion::hover_track_backdrop(
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                theme::hover_wash(cx.theme().is_dark()),
+                cx.has_active_drag(),
+            )
         });
         motion::schedule_hover_frames_for(owner, window);
         element
@@ -17244,6 +17286,9 @@ pub struct VibexWorkbench {
     /// The sidebar session list's own cached render boundary, created on first
     /// render. See [`SidebarListView`]; `None` only before the first frame.
     sidebar_list_view: Option<Entity<SidebarListView>>,
+    /// Dedicated lightweight backdrop view painting
+    /// [`SIDEBAR_SESSION_LIST_HOVER_TRACK`] behind [`SidebarListView`].
+    sidebar_hover_backdrop_view: Option<Entity<SidebarHoverBackdropView>>,
     /// Last timestamp (ms) at which a rapid non-delta tool/command burst
     /// triggered a sidebar timestamp repaint for each session, throttling
     /// sub-second sidebar projection churn during tool bursts.
@@ -18828,7 +18873,6 @@ impl VibexWorkbench {
                     | InputEvent::PressEnter { shift: true, .. } => {}
                 },
             ),
-            subscribe_composer_input(&composer_input, selected_session_id.clone(), window, cx),
             cx.subscribe(&image_editor_text_input, |_, _, _: &InputEvent, cx| {
                 cx.notify()
             }),
@@ -19457,6 +19501,12 @@ impl VibexWorkbench {
         let initial_content_width = ui_state.session.content_width;
         let mut initial_view = SessionView::new(initial_content_width);
         initial_view.composer_input = Some(composer_input.clone());
+        initial_view.composer_subscription = Some(subscribe_composer_input(
+            &composer_input,
+            selected_session_id.clone(),
+            window,
+            cx,
+        ));
         let mut new_session_workspace = NewSessionWorkspaceState::default();
         new_session_workspace.clear(
             RequestId::new().to_string(),
@@ -19969,6 +20019,7 @@ impl VibexWorkbench {
             sidebar_view: None,
             sidebar_header_view: None,
             sidebar_list_view: None,
+            sidebar_hover_backdrop_view: None,
             sidebar_last_timestamp_repaint_ms: BTreeMap::new(),
             composer_skip_floating_companion: false,
             timeline_view: None,
@@ -35295,9 +35346,11 @@ impl VibexWorkbench {
         }
         self.session_view_lru.clear();
         self.view_session_id = None;
-        let composer_input = self.view.composer_input.clone();
-        let mut fresh_view = SessionView::new(self.ui_state.session.content_width);
-        fresh_view.composer_input = composer_input;
+        // Never carry a session's textarea across an authority reset without
+        // its subscription: each session creates and subscribes its own
+        // `TextareaState` on demand in `ensure_composer_input` and restores
+        // any unsent text from `self.composer_drafts`.
+        let fresh_view = SessionView::new(self.ui_state.session.content_width);
         let mut previous_view = std::mem::replace(&mut self.view, fresh_view);
         self.release_session_view_image_resources(&mut previous_view, Some(cx));
         let child_retired = self.child_agent_thumbnail_cache.clear();
@@ -35347,12 +35400,9 @@ impl VibexWorkbench {
             view.composer_input = None;
             view.composer_subscription = None;
         }
+        self.remember_composer_draft(cx);
         let active_view = if self.view_session_id.is_some() {
-            let composer_input = self.view.composer_input.clone();
-            let composer_subscription = self.view.composer_subscription.take();
-            let mut fresh = SessionView::new(self.ui_state.session.content_width);
-            fresh.composer_input = composer_input;
-            fresh.composer_subscription = composer_subscription;
+            let fresh = SessionView::new(self.ui_state.session.content_width);
             let mut parked_active = std::mem::replace(&mut self.view, fresh);
             parked_active.timeline.mark_lagged();
             parked_active.composer_input = None;
@@ -35423,10 +35473,12 @@ impl VibexWorkbench {
         self.session_view_lru = cached.session_view_lru;
         self.sessions_loaded = !self.sessions.is_empty() || !self.workspaces.is_empty();
         if let Some(mut restored_view) = cached.active_view {
-            let composer_input = self.view.composer_input.clone();
-            let composer_subscription = self.view.composer_subscription.take();
-            restored_view.composer_input = composer_input;
-            restored_view.composer_subscription = composer_subscription;
+            // Never transplant another authority's textarea or dropped
+            // subscription onto the restored view: `ensure_composer_input`
+            // creates and subscribes a fresh textarea bound to the restored
+            // session id and hydrates its unsent draft from `composer_drafts`.
+            restored_view.composer_input = None;
+            restored_view.composer_subscription = None;
             self.view = restored_view;
             self.view_session_id = cached.view_session_id;
         }
@@ -40624,17 +40676,82 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    /// Computes focal sidebar summary counts and attention items directly from
+    /// live workbench state without deep-cloning all workspaces, projects, and
+    /// sessions into a throwaway [`RuntimeSidebarMirror`].
+    fn summarize_focal_sidebar(&self, active_id: &str) -> FocalSidebarSummary {
+        let is_local = active_id == LOCAL_RUNTIME_ID;
+        let runtime_name = if is_local {
+            self.local_runtime_label()
+        } else {
+            self.runtime_registry
+                .remote(active_id)
+                .map(RegisteredRuntime::display_label)
+                .unwrap_or_else(|| active_id.to_string())
+        };
+        let mut visible_projects: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(self.workspaces.len());
+        for (project, ws) in &self.workspaces {
+            if self.is_bot_home_workspace_record(ws)
+                || self.is_bot_home_root_path(&project.root_path)
+            {
+                continue;
+            }
+            visible_projects.insert(project.id.as_str());
+        }
+        let mut summary = FocalSidebarSummary::default();
+        for session in &self.sessions {
+            if !session_belongs_on_sidebar(session)
+                || self.is_side_chat_session_id(session.id.as_str())
+                || self.is_bot_session_record(session)
+                || !visible_projects.contains(session.project_id.as_str())
+                || session.archived_at_ms.is_some()
+                || session.deleted_at_ms.is_some()
+            {
+                continue;
+            }
+            let row_state = self.sidebar_session_row_state(session);
+            if row_state == AgentSessionState::Archived {
+                continue;
+            }
+            summary.total_session_count += 1;
+            if matches!(
+                row_state,
+                AgentSessionState::Running | AgentSessionState::Initializing
+            ) {
+                summary.running_count += 1;
+            }
+            if matches!(
+                row_state,
+                AgentSessionState::NeedsInput | AgentSessionState::Error
+            ) {
+                summary.attention_count += 1;
+                summary.attention_items.push(CrossInstanceAttentionItem {
+                    scoped_session_id: ScopedId::new(active_id.to_string(), session.id.clone()),
+                    workspace_id: session.workspace_id.clone(),
+                    project_id: session.project_id.clone(),
+                    runtime_name: runtime_name.clone(),
+                    is_local,
+                    title: session.title.clone(),
+                    agent_id: session.agent_id.to_string(),
+                    is_error: row_state == AgentSessionState::Error,
+                    updated_at_ms: session.updated_at_ms,
+                    is_selected: self.selected_session_id.as_ref() == Some(&session.id),
+                });
+            }
+        }
+        summary
+    }
+
     /// Builds the pure Phase 3 aggregated sidebar projection across local and
     /// all registered remote runtimes.
     fn build_aggregated_sidebar_model_for_render(&self) -> AggregatedSidebarModel {
         let active_id = self.runtime_registry.active_runtime_id();
-        let focal_mirror = if self.sessions_loaded {
-            self.snapshot_focal_sidebar_mirror()
+        let focal_summary = if self.sessions_loaded || self.sidebar_mirrors.get(active_id).is_none()
+        {
+            Some(self.summarize_focal_sidebar(active_id))
         } else {
-            self.sidebar_mirrors
-                .get(active_id)
-                .cloned()
-                .unwrap_or_else(|| self.snapshot_focal_sidebar_mirror())
+            None
         };
         let mut descriptors = Vec::with_capacity(1 + self.runtime_registry.runtimes.len());
         descriptors.push(RuntimeDescriptor {
@@ -40704,12 +40821,12 @@ impl VibexWorkbench {
                 last_online_at_ms,
             });
         }
-        build_aggregated_sidebar_model(
+        build_aggregated_sidebar_summary_model(
             &self.ui_state.sidebar.runtime_scope,
             &descriptors,
             active_id,
             self.selected_session_id.as_ref(),
-            &focal_mirror,
+            focal_summary.as_ref(),
             &self.sidebar_mirrors,
             &self.ui_state.sidebar,
             unix_timestamp_ms(),
@@ -52508,8 +52625,13 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
-        if let Some(input) = self.composer_input.as_ref() {
-            return input.clone();
+        if let Some(input) = self.composer_input.clone() {
+            if self.composer_subscription.is_none() {
+                let session_id = self.view_session_id.clone();
+                self.composer_subscription =
+                    Some(subscribe_composer_input(&input, session_id, window, cx));
+            }
+            return input;
         }
         let placeholder = self.strings().message_agent;
         // One row, for the reason given where the first composer input is built.
@@ -88951,11 +89073,13 @@ impl VibexWorkbench {
         let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
         let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
         let header_view = self.ensure_sidebar_header_view(cx);
+        let hover_backdrop_view = self.ensure_sidebar_hover_backdrop_view(cx);
         let list_view = self.ensure_sidebar_list_view(cx);
         SidebarShellSnapshot {
             bot_mode,
             frosted_glass,
             header_view,
+            hover_backdrop_view,
             list_view,
             sidebar_scroll: self.sidebar_scroll.clone(),
         }
@@ -88996,6 +89120,13 @@ impl VibexWorkbench {
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(self.ensure_sidebar_hover_backdrop_view(cx)),
+                    )
                     .child(
                         self.ensure_sidebar_list_view(cx)
                             .cached(StyleRefinement::default().size_full()),
@@ -90291,6 +90422,10 @@ impl VibexWorkbench {
             }))
             .px_4()
             .py_3()
+            .child(motion::hover_track_rows_prepaint_marker(
+                cx.entity_id(),
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+            ))
             .when(!is_aggregated && group_elements.is_empty(), |this| {
                 // A narrowed column says so instead of claiming
                 // there are no sessions: the reader can see the
@@ -90477,11 +90612,6 @@ impl VibexWorkbench {
             .on_hover(motion::hover_track_container_listener(
                 cx.entity_id(),
                 SIDEBAR_SESSION_LIST_HOVER_TRACK,
-            ))
-            .child(motion::hover_track_backdrop(
-                SIDEBAR_SESSION_LIST_HOVER_TRACK,
-                theme::hover_wash(cx.theme().is_dark()),
-                cx.has_active_drag(),
             ))
             .child(list)
             .into_any_element()
@@ -91343,9 +91473,6 @@ impl VibexWorkbench {
         depth: usize,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        if depth > 32 {
-            return Vec::new();
-        }
         let group = &groups[project_index];
         let project_id = group.project.id.as_str().to_string();
         let session_ids = group
@@ -91353,15 +91480,79 @@ impl VibexWorkbench {
             .iter()
             .map(|session| session.id.as_str().to_string())
             .collect::<Vec<_>>();
+        let group_ids = legacy_project_folders_only.then(|| rt.group_ids_for_project(&project_id));
+        // Rows resolve their session by index, so the band never rescans the
+        // project's sessions once per row or per nested folder.
+        let session_indices = group
+            .compact_sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| (session.id.as_str(), index))
+            .collect::<HashMap<_, _>>();
+        let rename_target = self
+            .sidebar_renaming_session_id_for_runtime(&rt.runtime_id)
+            .map(str::to_string);
+        let selected_session = rt
+            .is_focal
+            .then(|| {
+                self.selected_session_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_string())
+            })
+            .flatten();
+        self.render_sidebar_project_children_inner(
+            rt,
+            groups,
+            project_index,
+            &project_id,
+            &session_ids,
+            &session_indices,
+            group_ids.as_deref(),
+            rename_target.as_deref(),
+            selected_session.as_deref(),
+            parent_folder_id,
+            include_root_sessions,
+            legacy_project_folders_only,
+            reorder_enabled,
+            strings,
+            depth,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar_project_children_inner(
+        &mut self,
+        rt: &Rc<SidebarRuntimeRenderContext>,
+        groups: &Rc<Vec<SidebarProjectProjection>>,
+        project_index: usize,
+        project_id: &str,
+        session_ids: &[String],
+        session_indices: &HashMap<&str, usize>,
+        group_ids: Option<&[String]>,
+        rename_target: Option<&str>,
+        selected_session: Option<&str>,
+        parent_folder_id: Option<String>,
+        include_root_sessions: bool,
+        legacy_project_folders_only: bool,
+        reorder_enabled: bool,
+        strings: &'static Strings,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if depth > 32 {
+            return Vec::new();
+        }
+        let group = &groups[project_index];
         let mut items = if legacy_project_folders_only {
             sidebar_project_items_for_workspace_with_sort(
                 &rt.org_view.organization,
-                &project_id,
+                project_id,
                 None,
                 true,
                 false,
-                &session_ids,
-                &rt.group_ids_for_project(&project_id),
+                session_ids,
+                group_ids.unwrap_or(&[]),
                 &rt.org_view.pinned_session_ids,
                 parent_folder_id.as_deref(),
                 self.ui_state.sidebar.session_sort,
@@ -91369,8 +91560,8 @@ impl VibexWorkbench {
         } else {
             sidebar_project_items_with_sort(
                 &rt.org_view.organization,
-                &project_id,
-                &session_ids,
+                project_id,
+                session_ids,
                 &rt.org_view.pinned_session_ids,
                 parent_folder_id.as_deref(),
                 self.ui_state.sidebar.session_sort,
@@ -91390,28 +91581,7 @@ impl VibexWorkbench {
                 .collect::<Vec<_>>();
             items = sidebar_organization_items_with_drag_preview(&items, &preview_items);
         }
-        // Rows resolve their session by index, so the band never rescans the
-        // project's sessions once per row.
-        let session_indices = group
-            .compact_sessions
-            .iter()
-            .enumerate()
-            .map(|(index, session)| (session.id.as_str(), index))
-            .collect::<HashMap<_, _>>();
         let entity = cx.weak_entity();
-        // Owned, not borrowed: the row builders below take `&mut self`, so a
-        // borrow of the workbench could not stay live across them.
-        let rename_target = self
-            .sidebar_renaming_session_id_for_runtime(&rt.runtime_id)
-            .map(str::to_string);
-        let selected_session = rt
-            .is_focal
-            .then(|| {
-                self.selected_session_id
-                    .as_ref()
-                    .map(|id| id.as_str().to_string())
-            })
-            .flatten();
         let mut run = Vec::new();
         let mut elements = Vec::with_capacity(items.len());
         for item in items {
@@ -91425,11 +91595,11 @@ impl VibexWorkbench {
                         groups,
                         project_index,
                         None,
-                        &project_id,
+                        project_id,
                         reorder_enabled,
                         true,
-                        rename_target.as_deref(),
-                        selected_session.as_deref(),
+                        rename_target,
+                        selected_session,
                         strings,
                     );
                     let collapsed = rt
@@ -91440,10 +91610,16 @@ impl VibexWorkbench {
                     let children = if collapsed {
                         Vec::new()
                     } else {
-                        self.render_sidebar_project_children(
+                        self.render_sidebar_project_children_inner(
                             rt,
                             groups,
                             project_index,
+                            project_id,
+                            session_ids,
+                            session_indices,
+                            group_ids,
+                            rename_target,
+                            selected_session,
                             Some(folder_id.clone()),
                             true,
                             legacy_project_folders_only,
@@ -91475,11 +91651,11 @@ impl VibexWorkbench {
                         groups,
                         project_index,
                         None,
-                        &project_id,
+                        project_id,
                         reorder_enabled,
                         true,
-                        rename_target.as_deref(),
-                        selected_session.as_deref(),
+                        rename_target,
+                        selected_session,
                         strings,
                     );
                     let collapsed = rt.org_view.organization.group_is_collapsed(&group_id);
@@ -91523,11 +91699,11 @@ impl VibexWorkbench {
                                 groups,
                                 project_index,
                                 None,
-                                &project_id,
+                                project_id,
                                 reorder_enabled,
                                 true,
-                                rename_target.as_deref(),
-                                selected_session.as_deref(),
+                                rename_target,
+                                selected_session,
                                 strings,
                             );
                             elements.extend(children);
@@ -91547,11 +91723,11 @@ impl VibexWorkbench {
             groups,
             project_index,
             None,
-            &project_id,
+            project_id,
             reorder_enabled,
             true,
-            rename_target.as_deref(),
-            selected_session.as_deref(),
+            rename_target,
+            selected_session,
             strings,
         );
         elements
@@ -91656,7 +91832,7 @@ impl VibexWorkbench {
                     elements.push(self.render_sidebar_folder(
                         rt,
                         folder_id,
-                        Some(project_id.clone()),
+                        Some(project_id.to_string()),
                         children,
                         reorder_enabled,
                         cx,
@@ -125665,6 +125841,18 @@ impl VibexWorkbench {
         view
     }
 
+    fn ensure_sidebar_hover_backdrop_view(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SidebarHoverBackdropView> {
+        if let Some(view) = self.sidebar_hover_backdrop_view.as_ref() {
+            return view.clone();
+        }
+        let view = cx.new(SidebarHoverBackdropView::new);
+        self.sidebar_hover_backdrop_view = Some(view.clone());
+        view
+    }
+
     /// The cached view that renders the child Agent rail.
     ///
     /// Created on first use and kept, so the rail's element tree survives a
@@ -132050,8 +132238,10 @@ fn sidebar_empty_sessions(strings: &'static Strings, cx: &App) -> AnyElement {
 /// while 160 leaves too little for a dragged scrollbar.
 const SIDEBAR_SESSION_RUN_OVERSCAN_PX: f32 = 240.0;
 /// Rows a run lays out in flow rather than windowing. Below this the run costs
-/// less to build outright than to place row by row.
-const SIDEBAR_SESSION_RUN_FLOW_LIMIT: usize = 24;
+/// less to build outright than to place row by row; keeping the limit compact
+/// ensures multi-folder projects (where several folders hold 10-25 sessions
+/// each) still window off-screen rows instead of rebuilding all of them.
+const SIDEBAR_SESSION_RUN_FLOW_LIMIT: usize = 8;
 /// The vertical pitch of one session row: the row plus the gap its container
 /// inserts between it and the next row.
 const SIDEBAR_SESSION_ROW_STRIDE: f32 = SIDEBAR_SESSION_ROW_HEIGHT + SIDEBAR_SESSION_CONTENT_GAP;
@@ -159456,16 +159646,28 @@ mod tests {
             "sidebar top nav should share a sliding hover highlight track"
         );
 
+        let backdrop = source
+            .split_once("impl Render for SidebarHoverBackdropView {")
+            .and_then(|(_, tail)| tail.split_once("\n/// The terminal-mode"))
+            .map(|(body, _)| body)
+            .expect("sidebar hover backdrop view should remain inspectable");
+        assert!(
+            backdrop.contains("motion::hover_track_backdrop(")
+                && backdrop.contains("SIDEBAR_SESSION_LIST_HOVER_TRACK")
+                && backdrop.contains("theme::hover_wash(cx.theme().is_dark())"),
+            "sidebar hover backdrop view should mount the shared sliding hover backdrop"
+        );
+
         let list = source
             .split_once("    fn render_sidebar_session_list(")
             .and_then(|(_, tail)| tail.split_once("\n    fn "))
             .map(|(body, _)| body)
             .expect("sidebar session list should remain inspectable");
         assert!(
-            list.contains("motion::hover_track_backdrop(")
-                && list.contains("SIDEBAR_SESSION_LIST_HOVER_TRACK")
-                && list.contains("theme::hover_wash(cx.theme().is_dark())"),
-            "sidebar session list should mount the shared sliding hover backdrop"
+            list.contains("motion::hover_track_rows_prepaint_marker(")
+                && list.contains("motion::hover_track_container_listener(")
+                && list.contains("SIDEBAR_SESSION_LIST_HOVER_TRACK"),
+            "sidebar session list should feed the decoupled sliding hover track"
         );
 
         for (name, start, end, key_ns) in [
@@ -165939,6 +166141,142 @@ mod tests {
         // Deleting a session takes its draft with it.
         drafts.retain(|session_id| session_id != "session-two");
         assert!(drafts.get("session-two").is_none());
+    }
+
+    #[gpui::test]
+    fn composer_subscription_survives_authority_switch_roundtrip(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let make_session = |sid: &VibexSessionId, proj: &str, ws: &str, title: &str| AgentSession {
+            id: sid.clone(),
+            title: title.into(),
+            project_id: ProjectId::parse(proj).unwrap(),
+            workspace_id: vibex_core::WorkspaceId::parse(ws).unwrap(),
+            workspace_root: "/workspace/vibex".into(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_message_at_ms: 250,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        let local_sid = VibexSessionId::parse("session_local_roundtrip").unwrap();
+        let remote_sid = VibexSessionId::parse("session_remote_roundtrip").unwrap();
+
+        // 1. Seed a local session with an unsent draft in its composer textarea.
+        let local_input = workbench.update_in(cx, |this, window, cx| {
+            this.sessions = vec![make_session(
+                &local_sid,
+                "project_local",
+                "workspace_local",
+                "Local Session",
+            )];
+            this.sessions_loaded = true;
+            this.selected_session_id = Some(local_sid.clone());
+            this.view_session_id = Some(local_sid.clone());
+            this.view.composer_input = None;
+            this.view.composer_subscription = None;
+            let input = this.ensure_composer_input(window, cx);
+            assert!(this.view.composer_subscription.is_some());
+            input
+        });
+        local_input.update_in(cx, |input, window, cx| {
+            input.replace("local hello", window, cx);
+        });
+        cx.run_until_parked();
+
+        // 2. Switch Local -> Remote: authority reset must not retain an orphan
+        //    textarea without its subscription.
+        workbench.update_in(cx, |this, window, cx| {
+            this.reset_authority_state(cx);
+            assert!(
+                this.view.composer_input.is_none(),
+                "reset_authority_state must not carry a textarea across authorities"
+            );
+            assert!(
+                this.view.composer_subscription.is_none(),
+                "reset_authority_state must clear composer_subscription with composer_input"
+            );
+
+            // Simulate opening a remote session and typing into its composer.
+            this.activate_sidebar_authority("server:dev-roundtrip", cx);
+            this.sessions = vec![make_session(
+                &remote_sid,
+                "project_remote",
+                "workspace_remote",
+                "Remote Session",
+            )];
+            this.sessions_loaded = true;
+            this.selected_session_id = Some(remote_sid.clone());
+            this.view_session_id = Some(remote_sid.clone());
+            let remote_input = this.ensure_composer_input(window, cx);
+            remote_input.update(cx, |input, cx| input.replace("remote text", window, cx));
+        });
+        cx.run_until_parked();
+
+        // 3. Switch Remote -> Local: restoring the parked local workbench must
+        //    give the local session a fresh subscribed textarea with its own
+        //    draft (never the remote textarea with a dropped subscription).
+        let restored_input = workbench.update_in(cx, |this, window, cx| {
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+            assert!(this.restore_authority_workbench_state(SidebarUiState::LOCAL_AUTHORITY, cx));
+            assert_eq!(this.view_session_id.as_ref(), Some(&local_sid));
+            assert!(
+                this.view.composer_input.is_none(),
+                "restored view must recreate its textarea on demand"
+            );
+            let input = this.ensure_composer_input(window, cx);
+            assert!(
+                this.view.composer_subscription.is_some(),
+                "restored local composer must have a live InputEvent subscription"
+            );
+            assert_eq!(input.read(cx).value(), "local hello");
+            input
+        });
+
+        // 4. Typing into the restored local composer must drive the live
+        //    subscription and persist the updated draft under the local session.
+        restored_input.update_in(cx, |input, window, cx| {
+            input.replace(" world", window, cx);
+        });
+        cx.run_until_parked();
+
+        workbench.read_with(cx, |this, _| {
+            assert_eq!(
+                this.composer_drafts
+                    .get(local_sid.as_str())
+                    .map(|draft| draft.content.text().to_string()),
+                Some("local hello world".to_string()),
+                "live subscription on restored local composer must handle InputEvent::Change"
+            );
+        });
     }
 
     /// A picked reference is an atomic token, not plain text: the draft keeps

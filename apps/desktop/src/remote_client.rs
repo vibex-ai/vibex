@@ -206,6 +206,12 @@ impl DesktopRemoteCredential {
             .is_some_and(|relay| relay.url == self.record.server_url)
     }
 
+    /// True when the runtime has a direct loopback endpoint (such as an SSH
+    /// or WSL tunnel) rather than being reachable only via Relay.
+    pub fn is_loopback_direct(&self) -> bool {
+        !self.is_relay_only() && is_loopback_server_url(&self.record.server_url)
+    }
+
     /// The address a reader is shown for this runtime, or `None` when the
     /// only address is the built-in Relay. That origin is the same for every
     /// user, so it identifies nothing and must not read as the peer's host.
@@ -272,6 +278,9 @@ impl DesktopRemoteCredential {
                 }
                 let mut relay_config = config.clone();
                 relay_config.base_url = relay.url.clone();
+                // The pinned certificate belongs to the host's direct LAN/SSH
+                // listener, never to the Relay origin.
+                relay_config.pinned_tls_certificate_der = None;
                 relay_config.validate()?;
                 Ok(RelayClientConfig {
                     relay_url: relay.url.clone(),
@@ -279,7 +288,7 @@ impl DesktopRemoteCredential {
                     local_peer_id: relay.local_peer_id.clone(),
                     pc_peer_id: relay.pc_peer_id.clone(),
                     pc_public_key: Some(relay.pc_public_key.clone()),
-                    remote: config.clone(),
+                    remote: relay_config,
                 })
             })
             .transpose()?;
@@ -976,11 +985,24 @@ impl DesktopRuntimeRegistry {
     /// Adds a freshly paired runtime, or refreshes the grant of one that is
     /// already registered. Returns the runtime id either way so the caller can
     /// switch to it.
-    pub fn upsert(&mut self, credential: DesktopRemoteCredential, now_ms: i64) -> String {
+    pub fn upsert(&mut self, mut credential: DesktopRemoteCredential, now_ms: i64) -> String {
         let id = credential.expected_server_id.clone();
         match self.remote_mut(&id) {
             Some(existing) => {
                 // Keep the operator's rename across a re-pair.
+                //
+                // If this server already has a loopback direct route (such as an
+                // SSH tunnel with a pinned TLS certificate) and a relay-only
+                // pairing arrives for the same `server_id`, preserve the direct
+                // loopback URL and pin while adopting the fresh device grant and
+                // adding the Relay route as fallback.
+                if existing.credential.is_loopback_direct() && credential.is_relay_only() {
+                    credential.record.server_url = existing.credential.record.server_url.clone();
+                    credential.pinned_tls_certificate_der =
+                        existing.credential.pinned_tls_certificate_der.clone();
+                    credential.allow_insecure_local_dev =
+                        existing.credential.allow_insecure_local_dev;
+                }
                 existing.credential = credential;
             }
             None => self.runtimes.push(RegisteredRuntime {
@@ -2383,4 +2405,88 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn upsert_relay_only_preserves_existing_loopback_direct_ssh_route_and_pin() {
+        let mut registry = DesktopRuntimeRegistry::default();
+        let (mut ssh_cred, _) = sample_record();
+        ssh_cred.expected_server_id = "srv-dev".to_string();
+        ssh_cred.record.server_url = "https://127.0.0.1:43883".to_string();
+        ssh_cred.pinned_tls_certificate_der = Some(base64_url(&certificate_envelope()));
+        ssh_cred.relay = None;
+
+        registry.upsert(ssh_cred.clone(), 1_000);
+
+        let (mut relay_cred, _) = sample_record();
+        relay_cred.expected_server_id = "srv-dev".to_string();
+        relay_cred.record.server_url = vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string();
+        relay_cred.pinned_tls_certificate_der = None;
+        relay_cred.relay = Some(DesktopRemoteRelay {
+            url: vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string(),
+            room_id: vibex_core::RelayRoomId::new(),
+            local_peer_id: vibex_core::RelayPeerId::new(),
+            pc_peer_id: vibex_core::RelayPeerId::new(),
+            pc_public_key: "host-relay-pub".to_string(),
+        });
+        assert!(relay_cred.is_relay_only());
+
+        registry.upsert(relay_cred.clone(), 2_000);
+
+        let merged = &registry.remote("srv-dev").expect("runtime").credential;
+        assert!(
+            !merged.is_relay_only(),
+            "loopback SSH runtime must not become relay-only when relay pairing arrives"
+        );
+        assert_eq!(merged.record.server_url, "https://127.0.0.1:43883");
+        assert_eq!(
+            merged.pinned_tls_certificate_der,
+            ssh_cred.pinned_tls_certificate_der
+        );
+        assert_eq!(merged.record.auth, relay_cred.record.auth);
+        assert_eq!(merged.relay, relay_cred.relay);
+
+        let transport = merged
+            .transport_config()
+            .expect("merged SSH direct + Relay fallback credential must validate");
+        assert_eq!(transport.direct_candidates.len(), 1);
+        assert_eq!(
+            transport.direct_candidates[0].url,
+            "https://127.0.0.1:43883"
+        );
+        assert!(transport.direct_candidates[0].tls_certificate_der.is_some());
+        let relay_cfg = transport.relay.expect("relay fallback preserved");
+        assert_eq!(
+            relay_cfg.relay_url,
+            vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN
+        );
+        assert!(
+            relay_cfg.remote.pinned_tls_certificate_der.is_none(),
+            "relay fallback transport must not inherit the direct loopback TLS pin"
+        );
+    }
+}
+
+/// Returns `true` when `server_url` addresses a loopback host (`127.0.0.1`,
+/// `localhost`, or `[::1]`), such as an SSH or WSL tunnel endpoint.
+pub(crate) fn is_loopback_server_url(server_url: &str) -> bool {
+    let Some((_, rest)) = server_url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|end| &host_port[..=end])
+            .unwrap_or(host_port)
+    } else {
+        host_port
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
 }

@@ -271,6 +271,16 @@ impl RemoteConnectivityStore {
     }
 
     pub fn load(&self) -> VibexResult<Option<RemoteConnectivitySettingsV1>> {
+        self.load_inner(false)
+    }
+
+    /// Reads persisted connectivity settings without modifying file permissions,
+    /// quarantining unsupported schemas, or rewriting legacy origins on disk.
+    fn load_read_only(&self) -> Option<RemoteConnectivitySettingsV1> {
+        self.load_inner(true).ok().flatten()
+    }
+
+    fn load_inner(&self, read_only: bool) -> VibexResult<Option<RemoteConnectivitySettingsV1>> {
         #[cfg(not(unix))]
         {
             let metadata = match fs::symlink_metadata(&self.path) {
@@ -343,7 +353,9 @@ impl RemoteConnectivityStore {
                 "remote connectivity settings file exceeds the maximum allowed size",
             ));
         }
-        enforce_private_file_handle_permissions(&file, &metadata)?;
+        if !read_only {
+            enforce_private_file_handle_permissions(&file, &metadata)?;
+        }
 
         let initial_cap = usize::try_from(
             metadata
@@ -387,6 +399,7 @@ impl RemoteConnectivityStore {
         })?;
         if let Some(origin) = settings.relay.origin.as_mut()
             && vibex_core::migrate_official_relay_origin(origin)
+            && !read_only
         {
             // Persist the migrated origin on a best-effort basis; even when
             // the file cannot be rewritten right now, callers immediately see
@@ -1847,13 +1860,24 @@ impl RemoteConnectivityController {
             // through explicit `VIBEX_*` deployment configuration rather than
             // the desktop Remote Access page. When adopting an existing desktop
             // home directory (for example `~/.vibex/desktop-rc` over SSH),
-            // leave the desktop's `remote-access.json` untouched on disk.
+            // leave `remote-access.json` untouched on disk (never write or
+            // quarantine), and only adopt its persisted Relay configuration so
+            // an operator-enabled Relay room reconnects automatically on boot.
+            let mut settings = RemoteConnectivitySettingsV1 {
+                local_clients_enabled: false,
+                updated_at_ms: vibex_core::unix_timestamp_ms(),
+                ..RemoteConnectivitySettingsV1::default()
+            };
+            if let Some(persisted) = store.load_read_only()
+                && persisted.desired_enabled
+                && persisted.relay.desired_enabled
+                && persisted.relay.origin.is_some()
+            {
+                settings.desired_enabled = true;
+                settings.relay = persisted.relay;
+            }
             RemoteConnectivityLoad {
-                settings: RemoteConnectivitySettingsV1 {
-                    local_clients_enabled: false,
-                    updated_at_ms: vibex_core::unix_timestamp_ms(),
-                    ..RemoteConnectivitySettingsV1::default()
-                },
+                settings,
                 recovered_corrupt_state: false,
                 corrupt_backup_path: None,
             }
@@ -2538,14 +2562,33 @@ impl RemoteConnectivityController {
             // (`VIBEX_PUBLIC_HOST`) directly through `RemoteGatewayConfig`.
             // Do not bind the desktop local-client/LAN port or let an adopted
             // desktop `remote-access.json` reconfigure or stop the headless
-            // gateway.
+            // gateway. When Relay is explicitly enabled in persisted settings,
+            // bring the Relay client online and merge its route without
+            // disturbing the headless listener or configured direct routes.
             let mut state = self.inner.state.lock().await;
             for runtime in state.methods.values_mut() {
                 *runtime = MethodRuntime::disabled();
             }
             let configured = self.inner.gateway.configured_pairing_routes();
             self.inner.gateway.set_pairing_routes(configured)?;
+            let relay_settings = (state.settings.desired_enabled
+                && state.settings.relay.desired_enabled
+                && state.settings.relay.origin.is_some())
+            .then(|| state.settings.relay.clone());
+            if relay_settings.is_some() {
+                let runtime = state
+                    .methods
+                    .get_mut(&RemoteConnectivityMethod::SelfHostedRelay)
+                    .expect("all methods initialized");
+                runtime.state = RemoteMethodState::Checking;
+                runtime.error_code = None;
+                runtime.recovery_action = RemoteRecoveryAction::Retry;
+            }
             drop(state);
+            if let Some(relay_settings) = relay_settings {
+                self.reconcile_relay(relay_settings).await;
+                self.apply_routes().await?;
+            }
             return Ok(self.snapshot().await);
         }
         // Reconciled before the master switch is consulted: same-machine client
@@ -3836,12 +3879,14 @@ impl RemoteConnectivityController {
                     runtime.last_validated_at_ms = Some(vibex_core::unix_timestamp_ms());
                     runtime.error_code = None;
                     runtime.recovery_action = RemoteRecoveryAction::None;
-                    state.settings.relay.transition = None;
-                    let _ = persist_reconciled_state(
-                        &self.inner.store,
-                        &mut state,
-                        RemoteConnectivityMethod::SelfHostedRelay,
-                    );
+                    let transition_cleared = state.settings.relay.transition.take().is_some();
+                    if !self.is_headless() || transition_cleared {
+                        let _ = persist_reconciled_state(
+                            &self.inner.store,
+                            &mut state,
+                            RemoteConnectivityMethod::SelfHostedRelay,
+                        );
+                    }
                 }
                 Err(error) => {
                     let recovery = if error.code == RelayErrorCode::TrafficLimitExceeded.as_str() {
@@ -3928,12 +3973,18 @@ impl RemoteConnectivityController {
             runtime.recovery_action = recovery;
             runtime.candidate = None;
         }
-        match method {
-            RemoteConnectivityMethod::TailscaleServe => state.settings.tailscale.transition = None,
-            RemoteConnectivityMethod::Direct => state.settings.direct.transition = None,
-            RemoteConnectivityMethod::SelfHostedRelay => state.settings.relay.transition = None,
-        }
-        if let Err(persist_error) = persist_state(&self.inner.store, &state.settings) {
+        let transition_cleared = match method {
+            RemoteConnectivityMethod::TailscaleServe => {
+                state.settings.tailscale.transition.take().is_some()
+            }
+            RemoteConnectivityMethod::Direct => state.settings.direct.transition.take().is_some(),
+            RemoteConnectivityMethod::SelfHostedRelay => {
+                state.settings.relay.transition.take().is_some()
+            }
+        };
+        if (!self.is_headless() || transition_cleared)
+            && let Err(persist_error) = persist_state(&self.inner.store, &state.settings)
+        {
             tracing::warn!(
                 target: "vibex_desktop",
                 error_code = %persist_error.code,
@@ -6393,6 +6444,109 @@ mod tests {
             future_json,
             "headless startup must not quarantine or modify desktop remote-access.json"
         );
+    }
+
+    #[tokio::test]
+    async fn headless_reconcile_on_startup_reconciles_enabled_relay_while_preserving_gateway() {
+        let _guard = CONTROLLER_TEST_LOCK.lock().await;
+        let directory = tempdir().unwrap();
+
+        let mut settings = RemoteConnectivitySettingsV1 {
+            desired_enabled: true,
+            local_network_enabled: false,
+            local_clients_enabled: true,
+            generation: 3,
+            ..RemoteConnectivitySettingsV1::default()
+        };
+        settings.relay.desired_enabled = true;
+        settings.relay.origin = Some(vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string());
+        let store = RemoteConnectivityStore::for_home(directory.path());
+        store.save(&settings).unwrap();
+        let raw_before = fs::read_to_string(store.path()).unwrap();
+
+        let dispatcher = vibex_remote::RemoteDispatcher::new(
+            vibex_remote::RemoteServiceConfig::loopback_disabled(),
+        );
+        let mut gateway_config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:0");
+        gateway_config.server_kind = vibex_core::RemoteServerKind::Headless;
+        gateway_config.tls_policy = RemoteGatewayTlsPolicy::PinnedCertificate;
+        gateway_config
+            .pairing_routes
+            .direct_candidates
+            .push(RemotePairingCandidate {
+                transport: RemotePairingTransport::Direct,
+                url: "https://headless.example:8765".to_string(),
+                relay_room_id: None,
+                relay_pc_peer_id: None,
+                relay_pc_public_key: None,
+            });
+        let gateway = RemoteGateway::new(
+            gateway_config,
+            dispatcher.clone(),
+            directory.path().join("vibex.db"),
+            directory.path().join("relay/desktop-identity.json"),
+        );
+        let bound_before = gateway
+            .start()
+            .await
+            .unwrap()
+            .expect("headless gateway must bind");
+        let relay = RelayClientRuntime::with_remote_gateway(dispatcher, gateway.clone()).unwrap();
+        let relay_probe = Arc::new(FakeRelayProbe::default());
+        let controller = RemoteConnectivityController::with_publication_adapters(
+            directory.path(),
+            gateway.clone(),
+            relay,
+            Arc::new(FakeTailscale::default()),
+            Arc::new(FakeDirectProbe::default()),
+            relay_probe.clone(),
+        )
+        .unwrap();
+
+        let snapshot = controller.reconcile_on_startup().await.unwrap();
+
+        assert_eq!(
+            relay_probe.calls.load(Ordering::SeqCst),
+            1,
+            "headless startup must reconcile Relay when desired_enabled and origin are configured"
+        );
+        let relay_method = snapshot
+            .method(RemoteConnectivityMethod::SelfHostedRelay)
+            .expect("relay method snapshot");
+        assert_eq!(
+            relay_method.state,
+            RemoteMethodState::RepairRequired,
+            "unconfigured fake relay probe should transition relay out of Disabled via reconcile_relay"
+        );
+        assert_eq!(
+            relay_method.error_code.as_deref(),
+            Some("fake_relay_probe_unconfigured")
+        );
+
+        let status = gateway.status();
+        assert!(status.running);
+        assert_eq!(status.bound_addr, Some(bound_before));
+        assert_eq!(
+            gateway.current_config().tls_policy,
+            RemoteGatewayTlsPolicy::PinnedCertificate
+        );
+        assert!(gateway.local_lan_gateway_info().is_none());
+        assert_eq!(
+            gateway
+                .current_config()
+                .pairing_routes
+                .direct_candidates
+                .len(),
+            1,
+            "configured headless direct routes must survive relay reconciliation"
+        );
+        assert_eq!(
+            fs::read_to_string(store.path()).unwrap(),
+            raw_before,
+            "headless relay startup without a transition must leave remote-access.json untouched"
+        );
+
+        gateway.stop().await.unwrap();
     }
 
     #[test]

@@ -667,9 +667,17 @@ impl HoverTrackRect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct KnownHoverTrackRow {
+    rect: HoverTrackRect,
+    owns_fill: bool,
+    epoch: u64,
+}
+
 #[derive(Debug, Clone)]
 struct HoverTrackEntry {
     owner: EntityId,
+    backdrop_owner: Option<EntityId>,
     active_row: Option<String>,
     container_hovered: bool,
     in_zone: bool,
@@ -686,6 +694,9 @@ struct HoverTrackEntry {
     reduced: bool,
     frame_epoch: u64,
     measured_epoch: u64,
+    rows_epoch: u64,
+    decoupled_rows: bool,
+    known_rows: HashMap<String, KnownHoverTrackRow>,
     frame_scheduled: bool,
     seen: Instant,
 }
@@ -694,6 +705,7 @@ impl HoverTrackEntry {
     fn new(owner: EntityId, now: Instant) -> Self {
         Self {
             owner,
+            backdrop_owner: None,
             active_row: None,
             container_hovered: false,
             in_zone: false,
@@ -710,9 +722,82 @@ impl HoverTrackEntry {
             reduced: false,
             frame_epoch: 0,
             measured_epoch: 0,
+            rows_epoch: 0,
+            decoupled_rows: false,
+            known_rows: HashMap::new(),
             frame_scheduled: false,
             seen: now,
         }
+    }
+
+    fn target_owner(&self) -> EntityId {
+        self.backdrop_owner.unwrap_or(self.owner)
+    }
+
+    fn apply_row_bounds(
+        &mut self,
+        row_key: &str,
+        rect: HoverTrackRect,
+        owns_fill: bool,
+        reduced: bool,
+        now: Instant,
+    ) {
+        self.measured_epoch = if self.decoupled_rows {
+            self.rows_epoch
+        } else {
+            self.frame_epoch
+        };
+        self.reduced = reduced;
+        self.seen = now;
+
+        if self.owns_fill != owns_fill {
+            self.owns_fill = owns_fill;
+            if self.in_zone && self.leave_grace_since.is_none() {
+                let target = if owns_fill { 0.0 } else { 1.0 };
+                self.set_opacity_target(target, reduced, now);
+            }
+        }
+
+        let same_row = self.rect_row.as_deref() == Some(row_key);
+        if same_row {
+            if self.snap_next_rect || reduced {
+                self.rect_from = Some(rect);
+                self.rect_to = Some(rect);
+                self.rect_started = now;
+                self.snap_next_rect = false;
+                return;
+            }
+            // Same row shifted by scroll or resize: follow immediately without
+            // restarting a slide transition.
+            if let Some(prev_to) = self.rect_to
+                && prev_to != rect
+            {
+                let dx = rect.x - prev_to.x;
+                let dy = rect.y - prev_to.y;
+                if let Some(from) = self.rect_from.as_mut() {
+                    from.x += dx;
+                    from.y += dy;
+                    from.width = rect.width;
+                    from.height = rect.height;
+                    from.radius = rect.radius;
+                }
+                self.rect_to = Some(rect);
+            }
+            return;
+        }
+
+        if self.snap_next_rect || reduced || self.rect_to.is_none() {
+            self.rect_from = Some(rect);
+            self.rect_to = Some(rect);
+            self.rect_started = now;
+            self.snap_next_rect = false;
+        } else {
+            let current = self.sample_rect(now).unwrap_or(rect);
+            self.rect_from = Some(current);
+            self.rect_to = Some(rect);
+            self.rect_started = now;
+        }
+        self.rect_row = Some(row_key.to_string());
     }
 
     fn slide_duration() -> Duration {
@@ -820,6 +905,46 @@ pub struct HoverTracks {
 }
 
 impl HoverTracks {
+    /// Pins a dedicated lightweight backdrop view as the sole notification
+    /// owner for `track` and enables decoupled row-bounds caching so hover
+    /// transitions glide without rebuilding the surrounding list view.
+    pub fn register_backdrop_owner_at(
+        &mut self,
+        track: &str,
+        backdrop_owner: EntityId,
+        now: Instant,
+    ) {
+        let entry = self
+            .entries
+            .entry(track.to_string())
+            .or_insert_with(|| HoverTrackEntry::new(backdrop_owner, now));
+        entry.backdrop_owner = Some(backdrop_owner);
+        entry.decoupled_rows = true;
+        entry.seen = now;
+    }
+
+    /// Marks the start of a row-list prepaint pass for a decoupled track so
+    /// row bounds recorded during this pass belong to a fresh `rows_epoch`.
+    pub fn begin_rows_frame_at(
+        &mut self,
+        track: &str,
+        owner: EntityId,
+        reduced: bool,
+        now: Instant,
+    ) {
+        let entry = self
+            .entries
+            .entry(track.to_string())
+            .or_insert_with(|| HoverTrackEntry::new(owner, now));
+        entry.decoupled_rows = true;
+        entry.rows_epoch = entry.rows_epoch.wrapping_add(1);
+        if entry.rows_epoch == 0 {
+            entry.rows_epoch = 1;
+        }
+        entry.reduced = reduced;
+        entry.seen = now;
+    }
+
     pub fn set_container_hovered_at(
         &mut self,
         track: &str,
@@ -848,7 +973,7 @@ impl HoverTracks {
         entry.frame_scheduled = false;
         entry.seen = now;
         entry.set_opacity_target(0.0, reduced, now);
-        Some(entry.owner)
+        Some(entry.target_owner())
     }
 
     pub fn enter_row_at(
@@ -880,7 +1005,13 @@ impl HoverTracks {
         }
         let target_opacity = if owns_fill { 0.0 } else { 1.0 };
         entry.set_opacity_target(target_opacity, reduced, now);
-        entry.owner
+        if entry.decoupled_rows
+            && let Some(known) = entry.known_rows.get(row_key).copied()
+            && known.epoch == entry.rows_epoch
+        {
+            entry.apply_row_bounds(row_key, known.rect, owns_fill, reduced, now);
+        }
+        entry.target_owner()
     }
 
     pub fn leave_row_at(
@@ -907,12 +1038,14 @@ impl HoverTracks {
             entry.in_zone = false;
             entry.set_opacity_target(0.0, reduced, now);
         }
-        Some(entry.owner)
+        Some(entry.target_owner())
     }
 
     pub fn begin_frame_at(&mut self, track: &str, reduced: bool, now: Instant) {
         if let Some(entry) = self.entries.get_mut(track) {
-            entry.frame_epoch = entry.frame_epoch.wrapping_add(1);
+            if !entry.decoupled_rows {
+                entry.frame_epoch = entry.frame_epoch.wrapping_add(1);
+            }
             entry.frame_scheduled = false;
             entry.reduced = reduced;
             entry.seen = now;
@@ -931,61 +1064,20 @@ impl HoverTracks {
         let Some(entry) = self.entries.get_mut(track) else {
             return;
         };
+        if entry.decoupled_rows {
+            entry.known_rows.insert(
+                row_key.to_string(),
+                KnownHoverTrackRow {
+                    rect,
+                    owns_fill,
+                    epoch: entry.rows_epoch,
+                },
+            );
+        }
         if entry.active_row.as_deref() != Some(row_key) {
             return;
         }
-        entry.measured_epoch = entry.frame_epoch;
-        entry.reduced = reduced;
-        entry.seen = now;
-
-        if entry.owns_fill != owns_fill {
-            entry.owns_fill = owns_fill;
-            if entry.in_zone && entry.leave_grace_since.is_none() {
-                let target = if owns_fill { 0.0 } else { 1.0 };
-                entry.set_opacity_target(target, reduced, now);
-            }
-        }
-
-        let same_row = entry.rect_row.as_deref() == Some(row_key);
-        if same_row {
-            if entry.snap_next_rect || reduced {
-                entry.rect_from = Some(rect);
-                entry.rect_to = Some(rect);
-                entry.rect_started = now;
-                entry.snap_next_rect = false;
-                return;
-            }
-            // Same row shifted by scroll or resize: follow immediately without
-            // restarting a slide transition.
-            if let Some(prev_to) = entry.rect_to
-                && prev_to != rect
-            {
-                let dx = rect.x - prev_to.x;
-                let dy = rect.y - prev_to.y;
-                if let Some(from) = entry.rect_from.as_mut() {
-                    from.x += dx;
-                    from.y += dy;
-                    from.width = rect.width;
-                    from.height = rect.height;
-                    from.radius = rect.radius;
-                }
-                entry.rect_to = Some(rect);
-            }
-            return;
-        }
-
-        if entry.snap_next_rect || reduced || entry.rect_to.is_none() {
-            entry.rect_from = Some(rect);
-            entry.rect_to = Some(rect);
-            entry.rect_started = now;
-            entry.snap_next_rect = false;
-        } else {
-            let current = entry.sample_rect(now).unwrap_or(rect);
-            entry.rect_from = Some(current);
-            entry.rect_to = Some(rect);
-            entry.rect_started = now;
-        }
-        entry.rect_row = Some(row_key.to_string());
+        entry.apply_row_bounds(row_key, rect, owns_fill, reduced, now);
     }
 
     /// Resolves `(rect, opacity, keep_animating_owner)` for painting `track`.
@@ -999,13 +1091,26 @@ impl HoverTracks {
         entry.seen = now;
         entry.expire_grace(now);
 
+        if entry.decoupled_rows && entry.rows_epoch != 0 {
+            let current_epoch = entry.rows_epoch;
+            entry.known_rows.retain(|_, row| row.epoch == current_epoch);
+        }
+
         // If the hovered row was unmounted or scrolled out of a windowed run
-        // without reporting prepaint this frame, fade out cleanly rather than
-        // painting a ghost rectangle.
-        if entry.active_row.is_some()
-            && entry.frame_epoch != 0
-            && entry.measured_epoch != entry.frame_epoch
-        {
+        // without reporting prepaint on the latest row-list pass, fade out
+        // cleanly rather than painting a ghost rectangle.
+        let missing_active_row = if entry.decoupled_rows {
+            entry.rows_epoch != 0
+                && entry
+                    .active_row
+                    .as_deref()
+                    .is_some_and(|key| !entry.known_rows.contains_key(key))
+        } else {
+            entry.active_row.is_some()
+                && entry.frame_epoch != 0
+                && entry.measured_epoch != entry.frame_epoch
+        };
+        if missing_active_row {
             entry.active_row = None;
             entry.leave_grace_since = None;
             entry.in_zone = false;
@@ -1014,7 +1119,7 @@ impl HoverTracks {
 
         let next_owner = if entry.is_animating(now) && !entry.frame_scheduled {
             entry.frame_scheduled = true;
-            Some(entry.owner)
+            Some(entry.target_owner())
         } else {
             None
         };
@@ -1040,16 +1145,19 @@ impl HoverTracks {
         let mut active: Vec<EntityId> = Vec::new();
         self.entries.retain(|_, entry| {
             entry.expire_grace(now);
-            if now.saturating_duration_since(entry.seen) > HOVER_TRACK_LEASE {
+            if !entry.decoupled_rows
+                && now.saturating_duration_since(entry.seen) > HOVER_TRACK_LEASE
+            {
                 return false;
             }
+            let target = entry.target_owner();
             if entry.is_animating(now) && !entry.frame_scheduled {
                 entry.frame_scheduled = true;
-                if !active.contains(&entry.owner) {
-                    active.push(entry.owner);
+                if !active.contains(&target) {
+                    active.push(target);
                 }
             }
-            !entry.is_idle_at_rest(now)
+            entry.decoupled_rows || !entry.is_idle_at_rest(now)
         });
         for owner in active {
             schedule(owner);
@@ -1064,18 +1172,21 @@ impl HoverTracks {
     ) {
         let mut active = false;
         self.entries.retain(|_, entry| {
-            if entry.owner != owner {
+            let target = entry.target_owner();
+            if target != owner {
                 return true;
             }
             entry.expire_grace(now);
-            if now.saturating_duration_since(entry.seen) > HOVER_TRACK_LEASE {
+            if !entry.decoupled_rows
+                && now.saturating_duration_since(entry.seen) > HOVER_TRACK_LEASE
+            {
                 return false;
             }
             if entry.is_animating(now) && !entry.frame_scheduled {
                 entry.frame_scheduled = true;
                 active = true;
             }
-            !entry.is_idle_at_rest(now)
+            entry.decoupled_rows || !entry.is_idle_at_rest(now)
         });
         if active {
             schedule(owner);
@@ -1245,6 +1356,92 @@ impl Element for HoverTrackBackdropElement {
             window.on_next_frame(move |_, cx| cx.notify(owner));
         }
     }
+}
+
+/// Registers a lightweight backdrop view as the sole notification target for
+/// `track_id`, decoupling sliding hover animations from the row list view.
+pub fn register_hover_track_backdrop_owner(track_id: &str, backdrop_owner: EntityId) {
+    HOVER_TRACKS.with(|tracks| {
+        tracks
+            .borrow_mut()
+            .register_backdrop_owner_at(track_id, backdrop_owner, Instant::now());
+    });
+}
+
+struct HoverTrackRowsPrepaintMarkerElement {
+    track_id: SharedString,
+    owner: EntityId,
+}
+
+impl Element for HoverTrackRowsPrepaintMarkerElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (window.request_layout(Style::default(), [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        cx: &mut App,
+    ) {
+        HOVER_TRACKS.with(|tracks| {
+            tracks.borrow_mut().begin_rows_frame_at(
+                &self.track_id,
+                self.owner,
+                cx.reduce_motion(),
+                Instant::now(),
+            );
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+/// Zero-size prepaint marker mounted at the start of a decoupled row list so
+/// row bounds recorded during a list prepaint pass are tagged with a fresh
+/// epoch without invalidating cached row bounds on backdrop-only frames.
+pub fn hover_track_rows_prepaint_marker(
+    owner: EntityId,
+    track_id: impl Into<SharedString>,
+) -> AnyElement {
+    let owner = scoped_hover_owner().unwrap_or(owner);
+    div()
+        .absolute()
+        .child(HoverTrackRowsPrepaintMarkerElement {
+            track_id: track_id.into(),
+            owner,
+        })
+        .into_any_element()
 }
 
 /// Paints the shared sliding hover pill behind a container's rows.
@@ -2756,5 +2953,89 @@ mod tests {
             "re-entering the same row must still glide to the next row: y={}",
             rect.y
         );
+    }
+
+    #[test]
+    fn decoupled_hover_track_glides_from_known_rows_notifying_only_backdrop_owner() {
+        let mut tracks = HoverTracks::default();
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        let list_owner = EntityId::from(10_u64);
+        let backdrop_owner = EntityId::from(20_u64);
+        let row_a = HoverTrackRect {
+            x: 12.0,
+            y: 40.0,
+            width: 220.0,
+            height: 32.0,
+            radius: 8.0,
+        };
+        let row_b = HoverTrackRect {
+            x: 12.0,
+            y: 74.0,
+            width: 220.0,
+            height: 32.0,
+            radius: 8.0,
+        };
+
+        tracks.register_backdrop_owner_at("sidebar", backdrop_owner, t0);
+
+        // Initial list prepaint measures every visible row once.
+        tracks.begin_rows_frame_at("sidebar", list_owner, false, t0);
+        tracks.record_row_bounds_at("sidebar", "a", row_a, false, false, t0);
+        tracks.record_row_bounds_at("sidebar", "b", row_b, false, false, t0);
+
+        // Hovering row_a while the list remains cached notifies only backdrop_owner
+        // and snaps directly to row_a from cached bounds.
+        let notified = tracks.enter_row_at("sidebar", "a", false, false, list_owner, ms(10));
+        assert_eq!(notified, backdrop_owner);
+        tracks.begin_frame_at("sidebar", false, ms(10));
+        let sample = tracks.sample_paint_at("sidebar", false, ms(200)).unwrap();
+        assert_eq!(sample.painted.unwrap().0, row_a);
+        assert_eq!(sample.next_owner, None);
+
+        // Moving to row_b without rebuilding/prepainting the list notifies only
+        // backdrop_owner and glides smoothly across backdrop-only frames.
+        let notified = tracks.enter_row_at("sidebar", "b", false, false, list_owner, ms(210));
+        assert_eq!(notified, backdrop_owner);
+        tracks.begin_frame_at("sidebar", false, ms(250));
+        let sample = tracks.sample_paint_at("sidebar", false, ms(250)).unwrap();
+        let (rect, alpha) = sample.painted.expect("gliding pill must remain visible");
+        assert!(
+            rect.y > row_a.y && rect.y < row_b.y,
+            "decoupled glide should interpolate between cached rows: y={}",
+            rect.y
+        );
+        assert!((alpha - 1.0).abs() < 1e-4);
+        assert_eq!(sample.next_owner, Some(backdrop_owner));
+
+        // Leaving container and sitting idle past lease preserves backdrop_owner
+        // and cached row bounds for the next hover entry.
+        let notified =
+            tracks.set_container_hovered_at("sidebar", false, false, list_owner, ms(500));
+        assert_eq!(notified, Some(backdrop_owner));
+        let mut scheduled = Vec::new();
+        tracks.tick_at(ms(60_000), |id| scheduled.push(id));
+        assert!(scheduled.is_empty());
+        let notified = tracks.enter_row_at("sidebar", "a", false, false, list_owner, ms(60_010));
+        assert_eq!(notified, backdrop_owner);
+        let sample = tracks
+            .sample_paint_at("sidebar", false, ms(60_200))
+            .unwrap();
+        assert_eq!(sample.painted.unwrap().0, row_a);
+
+        // If a subsequent list prepaint scrolls row_a out of view, the pill
+        // detects the missing row on paint and fades out over subsequent frames.
+        tracks.begin_rows_frame_at("sidebar", list_owner, false, ms(60_300));
+        tracks.record_row_bounds_at("sidebar", "b", row_b, false, false, ms(60_300));
+        let start_fade = tracks
+            .sample_paint_at("sidebar", false, ms(60_300))
+            .unwrap();
+        assert_eq!(start_fade.next_owner, Some(backdrop_owner));
+        tracks.begin_frame_at("sidebar", false, ms(60_360));
+        let sample = tracks
+            .sample_paint_at("sidebar", false, ms(60_360))
+            .unwrap();
+        assert!(sample.painted.unwrap().1 < 1.0);
+        assert_eq!(sample.next_owner, Some(backdrop_owner));
     }
 }

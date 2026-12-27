@@ -6130,6 +6130,10 @@ fn map_relay_error(error: RelayError) -> BackendError {
         RelayErrorCode::TrafficLimitExceeded => {
             BackendError::offline(error.code.as_str(), "relay traffic limit has been reached")
         }
+        RelayErrorCode::InvalidRoom => BackendError::offline(
+            error.code.as_str(),
+            "remote host is offline or not connected to this relay room",
+        ),
         RelayErrorCode::RateLimit
         | RelayErrorCode::BandwidthLimit
         | RelayErrorCode::QueueLimit
@@ -8690,6 +8694,19 @@ mod tests {
             );
             assert!(!limited.message.contains("self-hosted"));
         }
+    }
+
+    #[test]
+    fn relay_invalid_room_reports_host_not_connected_to_room() {
+        let mapped = map_relay_error(RelayError::new(
+            RelayErrorCode::InvalidRoom,
+            "room does not exist",
+        ));
+        assert_eq!(mapped.code, RelayErrorCode::InvalidRoom.as_str());
+        assert_eq!(
+            mapped.message,
+            "remote host is offline or not connected to this relay room"
+        );
     }
 
     /// Every backend on one connection must draw from one gate: clones of a

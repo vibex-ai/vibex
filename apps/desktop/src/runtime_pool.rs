@@ -721,13 +721,18 @@ pub fn rewrite_url_port(server_url: &str, new_port: u16) -> String {
 }
 
 /// Returns a cloned credential whose direct `server_url` points at
-/// `actual_local_port`, leaving server identity keys and relay routing intact.
+/// `actual_local_port`, leaving server identity keys, non-loopback/relay-only
+/// URLs, and relay routing intact.
 pub fn credential_with_local_port(
     credential: &DesktopRemoteCredential,
     actual_local_port: u16,
 ) -> DesktopRemoteCredential {
     let mut cloned = credential.clone();
-    cloned.record.server_url = rewrite_url_port(&cloned.record.server_url, actual_local_port);
+    if !cloned.is_relay_only()
+        && crate::remote_client::is_loopback_server_url(&cloned.record.server_url)
+    {
+        cloned.record.server_url = rewrite_url_port(&cloned.record.server_url, actual_local_port);
+    }
     cloned
 }
 
@@ -832,6 +837,21 @@ mod tests {
         let rewritten = credential_with_local_port(&rt.credential, 45678);
         assert_eq!(rewritten.record.server_url, "http://127.0.0.1:45678");
         assert_eq!(rewritten.expected_server_id, "srv-1");
+
+        let mut relay_only = rt.credential.clone();
+        relay_only.record.server_url = vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string();
+        relay_only.relay = Some(crate::remote_client::DesktopRemoteRelay {
+            url: vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string(),
+            room_id: vibex_core::RelayRoomId::new(),
+            local_peer_id: vibex_core::RelayPeerId::new(),
+            pc_peer_id: vibex_core::RelayPeerId::new(),
+            pc_public_key: "pub".to_string(),
+        });
+        let untouched = credential_with_local_port(&relay_only, 45678);
+        assert_eq!(
+            untouched.record.server_url,
+            vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN
+        );
     }
 
     #[test]
