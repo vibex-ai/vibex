@@ -384,6 +384,8 @@ const MOBILE_TIMELINE_DELTA_MAX_ITEMS: usize = 600;
 #[serde(rename_all = "camelCase")]
 struct CachedTimeline {
     saved_at_ms: i64,
+    #[serde(default)]
+    synced_updated_at_ms: Option<i64>,
     has_older: bool,
     #[serde(default)]
     leading_turn_start: Option<vibex_core::TimelineTurnStart>,
@@ -448,6 +450,7 @@ struct RestoredSessionCache {
     from_memory: bool,
     timeline_fresh: bool,
     runtime_fresh: bool,
+    synced_updated_at_ms: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -1137,6 +1140,8 @@ pub struct SessionService {
     /// Whether the transcript has older history, and a read of it is running.
     has_older: Signal<bool>,
     loading_older: Signal<bool>,
+    /// Whether cached transcript rows are shown while newer authoritative history is still loading.
+    timeline_syncing: Signal<bool>,
     /// The service lives until its runtime is replaced.
     alive: Rc<Cell<bool>>,
     /// A retry asked for by the page, consumed by the connection loop.
@@ -1186,6 +1191,10 @@ pub struct SessionService {
     reload_full_pending: Rc<Cell<bool>>,
     /// Whether the active session observed a live timeline sequence gap.
     active_has_live_gap: Rc<Cell<bool>>,
+    /// Whether the displayed timeline has not yet been confirmed against the authority.
+    timeline_unverified: Rc<Cell<bool>>,
+    /// Authoritative settled `updated_at_ms` corresponding to the currently held timeline.
+    active_synced_updated_at_ms: Rc<Cell<Option<i64>>>,
     /// Bounded in-memory cache of visited sessions (timeline, row details,
     /// runtime state, token usage).
     session_cache: Rc<RefCell<BTreeMap<String, CachedSessionState>>>,
@@ -1387,9 +1396,9 @@ pub struct SessionService {
 
 type ActivityDetailsCache = BTreeMap<String, (i64, Vec<ActivityDetail>)>;
 
-/// `(last sequence, item count, has older)` of the transcript last written to
-/// the on-disk cache for one key.
-type TimelineCacheFingerprint = (i64, usize, bool);
+/// `(last sequence, item count, has older, synced updated_at_ms)` of the
+/// transcript last written to the on-disk cache for one key.
+type TimelineCacheFingerprint = (i64, usize, bool, Option<i64>);
 
 impl SessionService {
     /// Builds the service for a connected runtime and loads its sessions.
@@ -1671,6 +1680,7 @@ impl SessionService {
             connection_error: signal(None),
             has_older: signal(false),
             loading_older: signal(false),
+            timeline_syncing: signal(false),
             alive,
             retry_now: Rc::new(Cell::new(false)),
             probe_now: Rc::new(Cell::new(false)),
@@ -1695,6 +1705,8 @@ impl SessionService {
             reload_dirty: Rc::new(Cell::new(false)),
             reload_full_pending: Rc::new(Cell::new(false)),
             active_has_live_gap: Rc::new(Cell::new(false)),
+            timeline_unverified: Rc::new(Cell::new(false)),
+            active_synced_updated_at_ms: Rc::new(Cell::new(None)),
             session_cache: Rc::new(RefCell::new(BTreeMap::new())),
             workspace_cache: Rc::new(RefCell::new(BTreeMap::new())),
             file_preview_cache: Rc::new(RefCell::new(BTreeMap::new())),
@@ -2078,6 +2090,7 @@ impl SessionService {
             connection_error: self.connection_error,
             has_older: self.has_older,
             loading_older: self.loading_older,
+            timeline_syncing: self.timeline_syncing,
             on_retry: {
                 let service = self.clone();
                 Rc::new(move || service.retry())
@@ -2466,6 +2479,7 @@ impl SessionService {
                         if force_full {
                             service.reload_full(&id);
                         } else {
+                            service.timeline_unverified.set(true);
                             service.reload(&id);
                         }
                         service.refresh_runtime_forced(&id, true);
@@ -3386,6 +3400,7 @@ impl SessionService {
                     // Start catching up the open conversation in parallel with
                     // the session/sidebar listing so the visible chat updates
                     // as soon as the socket reconnects.
+                    self.timeline_unverified.set(true);
                     self.reload(&session_id);
                     kicked_active_reload = true;
                 }
@@ -3485,7 +3500,8 @@ impl SessionService {
                 self.sync_live_subscription();
                 // A session opened from the kept catalogue reads the metadata
                 // an ordinary open would have, and clears its unread flag.
-                if self.opened_from_cache.replace(false)
+                let was_opened_from_cache = self.opened_from_cache.replace(false);
+                if was_opened_from_cache
                     && let Some(active) = self.active.get_untracked()
                     && let Ok(session_id) = VibexSessionId::parse(&active)
                 {
@@ -3494,6 +3510,32 @@ impl SessionService {
                     if !self.is_bot_session(&active) {
                         self.refresh_token_usage(&session_id);
                     }
+                }
+                if replayed && !kicked_active_reload && !self.lag_plan.borrow().timeline {
+                    let was_unverified = self.timeline_unverified.replace(false);
+                    if let Some(active) = self.active.get_untracked() {
+                        let session_is_live = self
+                            .session_states
+                            .borrow()
+                            .get(active.as_str())
+                            .is_some_and(|state| {
+                                matches!(
+                                    state,
+                                    AgentSessionState::Running | AgentSessionState::Initializing
+                                )
+                            });
+                        self.active_synced_updated_at_ms.set(
+                            (!session_is_live)
+                                .then(|| self.session_updated_at_ms(&active))
+                                .flatten(),
+                        );
+                    }
+                    self.update_timeline_syncing();
+                    if was_opened_from_cache || was_unverified {
+                        self.publish();
+                    }
+                } else {
+                    self.update_timeline_syncing();
                 }
                 // On reconnect, incrementally catch up the open session if it
                 // remained active across the disconnect and was not already
@@ -3908,8 +3950,12 @@ impl SessionService {
                         || self.bots.is_known_direct_topic(&active)
                 });
                 self.sessions.set(rows);
-                {
+                let previous_active_state = {
                     let mut states = self.session_states.borrow_mut();
+                    let previous_active = self
+                        .active
+                        .get_untracked()
+                        .and_then(|id| states.get(&id).copied());
                     let mut paused_turns = self.auto_continue_paused_turn_sessions.borrow_mut();
                     for session in &sessions {
                         if states.get(session.id.as_str()).is_some_and(|prev| {
@@ -3922,9 +3968,56 @@ impl SessionService {
                         .iter()
                         .map(|session| (session.id.as_str().to_owned(), session.state))
                         .collect();
-                }
+                    previous_active
+                };
                 self.session_records.set(sessions.clone());
                 self.bots.sync_sessions_and_unread();
+                if let Some(active_id) = self.active.get_untracked()
+                    && let Some(active_session) = sessions
+                        .iter()
+                        .find(|session| session.id.as_str() == active_id && !session.is_terminal())
+                    && !pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.session_id == active_id)
+                {
+                    let scope_missed_active = self
+                        .live_scope_applied
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|scope| !scope.includes_session(active_session.id.as_str()))
+                        && self.active_synced_updated_at_ms.get()
+                            != Some(active_session.updated_at_ms);
+                    let settled_with_unfinished_tail = matches!(
+                        previous_active_state,
+                        Some(AgentSessionState::Running | AgentSessionState::Initializing)
+                    ) && active_session.state
+                        == AgentSessionState::Idle
+                        && vibex_core::latest_timeline_turn_ended_normally(
+                            &self.model.borrow().items,
+                        ) == Some(false);
+                    if scope_missed_active || settled_with_unfinished_tail {
+                        if scope_missed_active {
+                            self.model.borrow_mut().mark_lagged();
+                        }
+                        self.timeline_unverified.set(true);
+                        self.reload(&active_session.id);
+                        self.update_timeline_syncing();
+                    } else if !matches!(
+                        active_session.state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    ) && !self.timeline_unverified.get()
+                        && !self.active_has_live_gap.get()
+                        && !self.model.borrow().needs_authoritative_refetch
+                        && self.reload_in_flight.borrow().as_deref()
+                            != Some(active_session.id.as_str())
+                        && vibex_core::latest_timeline_turn_ended_normally(
+                            &self.model.borrow().items,
+                        ) == Some(true)
+                    {
+                        self.active_synced_updated_at_ms
+                            .set(Some(active_session.updated_at_ms));
+                    }
+                }
                 // The transcript is projected from these records (the Agent
                 // that ran a turn is one of them), and it was projected before
                 // the first listing arrived: project it again so a turn's
@@ -4085,9 +4178,7 @@ impl SessionService {
             if let Some(active) = service.active.get_untracked()
                 && let Ok(session_id) = VibexSessionId::parse(active)
             {
-                service
-                    .save_cached_timeline_async(&session_id, service.has_older.get_untracked())
-                    .await;
+                service.save_cached_timeline(&session_id, service.has_older.get_untracked());
             }
         });
     }
@@ -4208,19 +4299,17 @@ impl SessionService {
         if self.active.get_untracked().as_deref() != Some(id) || self.is_terminal_session(id) {
             return;
         }
-        let restored = self.restore_cached_session(&session_id);
+        let _restored = self.restore_cached_session(&session_id);
         let empty = self.model.borrow().items.is_empty();
         self.conversation.set(if empty {
             ConversationState::Loading
         } else {
             ConversationState::Ready
         });
-        // `restore_cached_session` and `load_cached_timeline` both publish
-        // whenever items were loaded; only publish here when neither had any.
-        if !restored.from_memory && empty {
-            self.publish();
-        }
         self.opened_from_cache.set(true);
+        self.timeline_unverified.set(true);
+        self.update_timeline_syncing();
+        self.publish();
     }
 
     /// Where the open transcript continues from, for a handshake to replay
@@ -4690,6 +4779,14 @@ impl SessionService {
                     } else {
                         if live_state {
                             self.sending.set(false);
+                        } else if !self.timeline_unverified.get()
+                            && !self.active_has_live_gap.get()
+                            && !self.model.borrow().needs_authoritative_refetch
+                            && self.reload_in_flight.borrow().as_deref()
+                                != Some(session.id.as_str())
+                        {
+                            self.active_synced_updated_at_ms
+                                .set(Some(session.updated_at_ms));
                         }
                         self.publish();
                         if !live_state || self.token_usage.get_untracked().is_none() {
@@ -5299,17 +5396,24 @@ impl SessionService {
         } else {
             self.conversation.set(ConversationState::Loading);
         }
-        if self
-            .pending_turn
-            .get_untracked()
-            .is_some_and(|pending| pending.session_id == session_id.as_str())
-        {
-            self.publish();
-        }
         // Skip redundant remote RPCs when switching to a warm, settled session
         // whose authoritative `updated_at_ms` has not moved since its last sync.
-        if !restored.timeline_fresh {
+        if restored.timeline_fresh {
+            self.timeline_unverified.set(false);
+            self.active_synced_updated_at_ms
+                .set(restored.synced_updated_at_ms);
+        } else {
+            self.timeline_unverified.set(true);
             self.reload(&session_id);
+        }
+        self.update_timeline_syncing();
+        if has_cached_items
+            || self
+                .pending_turn
+                .get_untracked()
+                .is_some_and(|pending| pending.session_id == session_id.as_str())
+        {
+            self.publish();
         }
         if !restored.runtime_fresh {
             self.refresh_runtime(&session_id);
@@ -5345,6 +5449,9 @@ impl SessionService {
             .set(self.timeline_generation.get().wrapping_add(1));
         self.pending_live_events.borrow_mut().clear();
         self.active_has_live_gap.set(false);
+        self.timeline_unverified.set(false);
+        self.timeline_syncing.set(false);
+        self.active_synced_updated_at_ms.set(None);
         *self.model.borrow_mut() = TimelineModel::default();
         self.adopted_turn_keys.borrow_mut().clear();
         self.turn_disclosures.borrow_mut().clear();
@@ -8577,6 +8684,25 @@ impl SessionService {
         }
         self.active_has_live_gap.set(live_tail_has_gap);
         self.has_older.set(effective_has_older);
+        if !live_tail_has_gap {
+            self.timeline_unverified.set(false);
+            let session_is_live = self
+                .session_states
+                .borrow()
+                .get(session_id.as_str())
+                .is_some_and(|state| {
+                    matches!(
+                        state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    )
+                });
+            self.active_synced_updated_at_ms.set(
+                (!session_is_live)
+                    .then(|| self.session_updated_at_ms(session_id.as_str()))
+                    .flatten(),
+            );
+        }
+        self.update_timeline_syncing();
         let settled_replace_token = {
             let mut slot = self.optimistic_replace.borrow_mut();
             if slot
@@ -8617,7 +8743,25 @@ impl SessionService {
             Ok(changed) => {
                 self.conversation.set(ConversationState::Ready);
                 self.active_has_live_gap.set(false);
-                if changed {
+                let was_unverified = self.timeline_unverified.replace(false);
+                let was_syncing = self.timeline_syncing.get_untracked();
+                let session_is_live = self
+                    .session_states
+                    .borrow()
+                    .get(session_id.as_str())
+                    .is_some_and(|state| {
+                        matches!(
+                            state,
+                            AgentSessionState::Running | AgentSessionState::Initializing
+                        )
+                    });
+                self.active_synced_updated_at_ms.set(
+                    (!session_is_live)
+                        .then(|| self.session_updated_at_ms(session_id.as_str()))
+                        .flatten(),
+                );
+                self.update_timeline_syncing();
+                if changed || was_unverified || was_syncing {
                     self.publish();
                     self.save_cached_timeline(session_id, self.has_older.get_untracked());
                     self.refresh_token_usage(session_id);
@@ -8694,14 +8838,32 @@ impl SessionService {
         if !items.is_empty() {
             self.save_cached_timeline(&session_id, has_older);
         }
+        let reload_pending = self.reload_in_flight.borrow().as_deref() == Some(session_id.as_str());
+        let session_is_live = self
+            .session_states
+            .borrow()
+            .get(session_id.as_str())
+            .is_some_and(|state| {
+                matches!(
+                    state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+            });
+        let authoritative = !needs_refetch
+            && !self.active_has_live_gap.get()
+            && !self.timeline_unverified.get()
+            && !reload_pending;
+        let synced_updated_at_ms = (authoritative && !session_is_live)
+            .then(|| self.active_synced_updated_at_ms.get())
+            .flatten();
         let entry = CachedSessionState {
             touched_at_ms: unix_timestamp_ms(),
             has_older,
             leading_turn_start,
             items,
-            needs_authoritative_refetch: needs_refetch,
+            needs_authoritative_refetch: !authoritative,
             has_live_gap: self.active_has_live_gap.get(),
-            synced_updated_at_ms: self.session_updated_at_ms(session_id.as_str()),
+            synced_updated_at_ms,
             row_details: self.row_details.borrow().clone(),
             expanded_rows: self.expanded_rows.borrow().clone(),
             turn_disclosures: self.turn_disclosures.borrow().clone(),
@@ -8778,11 +8940,13 @@ impl SessionService {
                     self.rebuild_runtime_summary(&runtime_state.desired, &[]);
                 }
             }
-            self.publish();
             return RestoredSessionCache {
                 from_memory: true,
                 timeline_fresh,
                 runtime_fresh,
+                synced_updated_at_ms: timeline_fresh
+                    .then_some(cached.synced_updated_at_ms)
+                    .flatten(),
             };
         }
         self.load_cached_timeline(session_id);
@@ -8910,6 +9074,8 @@ impl SessionService {
     /// have missed live items (Files, Git, and Runtime lag on their own topics).
     fn mark_timeline_caches_stale_after_lag(&self) {
         self.model.borrow_mut().mark_lagged();
+        self.timeline_unverified.set(true);
+        self.update_timeline_syncing();
         for entry in self.session_cache.borrow_mut().values_mut() {
             entry.needs_authoritative_refetch = true;
         }
@@ -9050,7 +9216,12 @@ impl SessionService {
         if let Some(last_seq) = cached.items.last().map(|item| item.sequence) {
             self.disk_timeline_fingerprints.borrow_mut().insert(
                 self.cache_key(session_id),
-                (last_seq, cached.items.len(), cached.has_older),
+                (
+                    last_seq,
+                    cached.items.len(),
+                    cached.has_older,
+                    cached.synced_updated_at_ms,
+                ),
             );
         }
         self.has_older.set(cached.has_older);
@@ -9061,61 +9232,78 @@ impl SessionService {
                 cached.items,
                 cached.leading_turn_start,
             );
-        self.publish();
     }
 
     fn save_cached_timeline(&self, session_id: &VibexSessionId, has_older: bool) {
-        let service = self.clone();
-        let session_id = session_id.clone();
-        detach(async move {
-            service
-                .save_cached_timeline_async(&session_id, has_older)
-                .await;
-        });
-    }
-
-    async fn save_cached_timeline_async(&self, session_id: &VibexSessionId, has_older: bool) {
-        if self.active.get_untracked().as_deref() != Some(session_id.as_str()) {
-            return;
-        }
-        let (items, leading_turn_start) = {
-            let model = self.model.borrow();
-            (model.items.clone(), model.leading_turn_start)
-        };
-        let Some(last_seq) = items.last().map(|item| item.sequence) else {
-            return;
-        };
-        let key = self.cache_key(session_id);
-        let fingerprint = (last_seq, items.len(), has_older);
-        if self.disk_timeline_fingerprints.borrow().get(&key).copied() == Some(fingerprint) {
-            return;
-        }
         let Some(cache) = self.remote_cache.clone() else {
             return;
         };
+        let (items, leading_turn_start, needs_refetch) = {
+            let model = self.model.borrow();
+            if model.session_id.as_ref() != Some(session_id) {
+                return;
+            }
+            (
+                model.items.clone(),
+                model.leading_turn_start,
+                model.needs_authoritative_refetch,
+            )
+        };
+        if needs_refetch || self.active_has_live_gap.get() {
+            return;
+        }
+        let Some(last_seq) = items.last().map(|item| item.sequence) else {
+            return;
+        };
+        let session_is_live = self
+            .session_states
+            .borrow()
+            .get(session_id.as_str())
+            .is_some_and(|state| {
+                matches!(
+                    state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+            });
+        let reload_blocks_sync = self.reload_in_flight.borrow().as_deref()
+            == Some(session_id.as_str())
+            && self.reload_dirty.get();
+        let synced_updated_at_ms =
+            (!session_is_live && !self.timeline_unverified.get() && !reload_blocks_sync)
+                .then(|| self.active_synced_updated_at_ms.get())
+                .flatten();
+        let key = self.cache_key(session_id);
+        let fingerprint = (last_seq, items.len(), has_older, synced_updated_at_ms);
+        if self.disk_timeline_fingerprints.borrow().get(&key).copied() == Some(fingerprint) {
+            return;
+        }
         let sid_str = session_id.as_str().to_owned();
         let payload = CachedTimeline {
             saved_at_ms: unix_timestamp_ms(),
+            synced_updated_at_ms,
             has_older,
             leading_turn_start,
             items,
         };
-        let saved = crate::runtime::handle()
-            .spawn_blocking(move || cache.save_timeline(&sid_str, &payload))
-            .await;
-        let Ok(Ok(evicted)) = saved else {
-            return;
-        };
-        if !self.alive.get() {
-            return;
-        }
-        let mut fingerprints = self.disk_timeline_fingerprints.borrow_mut();
-        for evicted in evicted {
-            if let Ok(evicted) = VibexSessionId::parse(evicted) {
-                fingerprints.remove(&self.cache_key(&evicted));
+        let service = self.clone();
+        detach(async move {
+            let saved = crate::runtime::handle()
+                .spawn_blocking(move || cache.save_timeline(&sid_str, &payload))
+                .await;
+            let Ok(Ok(evicted)) = saved else {
+                return;
+            };
+            if !service.alive.get() {
+                return;
             }
-        }
-        fingerprints.insert(key, fingerprint);
+            let mut fingerprints = service.disk_timeline_fingerprints.borrow_mut();
+            for evicted in evicted {
+                if let Ok(evicted) = VibexSessionId::parse(evicted) {
+                    fingerprints.remove(&service.cache_key(&evicted));
+                }
+            }
+            fingerprints.insert(key, fingerprint);
+        });
     }
 
     /// Reads the session's live token counters when the display toggle is on.
@@ -9392,13 +9580,17 @@ impl SessionService {
                 is_working,
                 has_active_streaming,
             );
-            let predicted_input = vibex_desktop_model::predicted_session_input_from_items(
-                &model.items,
-            )
-            .map(|prediction| PredictedInputView {
-                item_id: SharedString::from(prediction.item_id),
-                text: SharedString::from(prediction.text),
-            });
+            let timeline_incomplete = self.timeline_unverified.get()
+                || self.active_has_live_gap.get()
+                || model.needs_authoritative_refetch
+                || self.conversation.get_untracked() == ConversationState::Loading;
+            let predicted_input = (!timeline_incomplete)
+                .then(|| vibex_desktop_model::predicted_session_input_from_items(&model.items))
+                .flatten()
+                .map(|prediction| PredictedInputView {
+                    item_id: SharedString::from(prediction.item_id),
+                    text: SharedString::from(prediction.text),
+                });
             drop(model_guard);
             self.commit_published_timeline(active, entries, None, None, predicted_input, false, 0);
             return;
@@ -9703,9 +9895,11 @@ impl SessionService {
             }
         }
         let latest_ended_normally = vibex_core::latest_timeline_turn_ended_normally(&model.items);
-        let needs_continue = if self.conversation.get_untracked() == ConversationState::Loading
-            && model.items.is_empty()
-        {
+        let timeline_incomplete = self.timeline_unverified.get()
+            || self.active_has_live_gap.get()
+            || model.needs_authoritative_refetch
+            || self.conversation.get_untracked() == ConversationState::Loading;
+        let needs_continue = if timeline_incomplete {
             false
         } else {
             effective_state.is_some_and(|state| {
@@ -9714,7 +9908,9 @@ impl SessionService {
         };
         let plan = plan_view(&model.items);
         let goal = goal_view(&model.items);
-        let predicted_input = vibex_desktop_model::predicted_session_input_from_items(&model.items)
+        let predicted_input = (!timeline_incomplete)
+            .then(|| vibex_desktop_model::predicted_session_input_from_items(&model.items))
+            .flatten()
             .map(|prediction| PredictedInputView {
                 item_id: SharedString::from(prediction.item_id),
                 text: SharedString::from(prediction.text),
@@ -9826,6 +10022,8 @@ impl SessionService {
                 if service.active.get_untracked().as_deref() == Some(armed_session.as_str())
                     && service.needs_continue.get_untracked()
                     && service.auto_continue.get_untracked()
+                    && !service.timeline_unverified.get()
+                    && !service.timeline_syncing.get_untracked()
                     && !service.auto_continue_blocked_for_session(&armed_session)
                 {
                     service.continue_turn();
@@ -19100,6 +19298,26 @@ impl SessionService {
         build_mobile_timeline_resume_plan(&model, session_id, session_is_live)
     }
 
+    fn update_timeline_syncing(&self) {
+        let syncing = self.active.get_untracked().is_some_and(|active| {
+            !self.is_terminal_session(&active)
+                && self.timeline_unverified.get()
+                && self.connection.get_untracked() != ConnectionState::Offline
+                && !self.model.borrow().items.is_empty()
+                && self
+                    .pending_turn
+                    .get_untracked()
+                    .as_ref()
+                    .is_none_or(|pending| pending.session_id != active)
+                && (self.reload_in_flight.borrow().as_deref() == Some(active.as_str())
+                    || self.opened_from_cache.get()
+                    || self.connection.get_untracked() == ConnectionState::Connecting)
+        });
+        if self.timeline_syncing.get_untracked() != syncing {
+            self.timeline_syncing.set(syncing);
+        }
+    }
+
     fn reload_with_mode(&self, session_id: &VibexSessionId, mode: TimelineReloadMode) {
         // A lagged stream may name a session the reader is not on; its page
         // must not replace the open transcript.
@@ -19119,11 +19337,13 @@ impl SessionService {
             if mode == TimelineReloadMode::Full {
                 self.reload_full_pending.set(true);
             }
+            self.update_timeline_syncing();
             return;
         }
         *self.reload_in_flight.borrow_mut() = Some(session_id.as_str().to_owned());
         self.reload_dirty.set(false);
         self.reload_full_pending.set(false);
+        self.update_timeline_syncing();
         let has_cached = !self.model.borrow().items.is_empty();
         let has_pending_turn = self
             .pending_turn
@@ -19141,6 +19361,7 @@ impl SessionService {
         // `Loading`, and the page would wait on a fetch that never started.
         detach(async move {
             struct ClearReloadInFlight {
+                service: SessionService,
                 slot: Rc<RefCell<Option<String>>>,
                 id: String,
             }
@@ -19150,9 +19371,14 @@ impl SessionService {
                     if slot.as_deref() == Some(self.id.as_str()) {
                         *slot = None;
                     }
+                    drop(slot);
+                    if self.service.alive.get() {
+                        self.service.update_timeline_syncing();
+                    }
                 }
             }
             let _guard = ClearReloadInFlight {
+                service: service.clone(),
                 slot: service.reload_in_flight.clone(),
                 id: session_id.as_str().to_owned(),
             };
@@ -19379,13 +19605,28 @@ impl SessionService {
                 }
                 // Promote a fresh on-disk window directly into memory without
                 // spending a remote RPC when the session has not changed.
-                if let Some(disk_cached) = service
-                    .remote_cache
-                    .as_ref()
-                    .and_then(|cache| cache.load_timeline::<CachedTimeline>(session_id.as_str()))
-                    .filter(|cached| {
-                        cached.saved_at_ms >= updated_at_ms && !cached.items.is_empty()
-                    })
+                let session_settled = service.session_records.with_untracked(|sessions| {
+                    sessions
+                        .iter()
+                        .find(|session| session.id == session_id)
+                        .is_some_and(|session| {
+                            !matches!(
+                                session.state,
+                                AgentSessionState::Running | AgentSessionState::Initializing
+                            ) && session.updated_at_ms == updated_at_ms
+                        })
+                });
+                if session_settled
+                    && let Some(disk_cached) = service
+                        .remote_cache
+                        .as_ref()
+                        .and_then(|cache| {
+                            cache.load_timeline::<CachedTimeline>(session_id.as_str())
+                        })
+                        .filter(|cached| {
+                            cached.synced_updated_at_ms == Some(updated_at_ms)
+                                && !cached.items.is_empty()
+                        })
                 {
                     service.store_prefetched_timeline(
                         &session_id,
@@ -19438,18 +19679,31 @@ impl SessionService {
         items: Vec<vibex_core::TimelineItem>,
         persist_to_disk: bool,
     ) {
+        let settled_at_ts = self.session_records.with_untracked(|sessions| {
+            sessions
+                .iter()
+                .find(|session| session.id == *session_id)
+                .is_some_and(|session| {
+                    !matches!(
+                        session.state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    ) && session.updated_at_ms == updated_at_ms
+                })
+        });
+        let synced_updated_at_ms = settled_at_ts.then_some(updated_at_ms);
         if persist_to_disk
             && let Some(last_seq) = items.last().map(|item| item.sequence)
             && let Some(disk) = self.remote_cache.as_ref()
         {
             let key = self.cache_key(session_id);
-            let fingerprint = (last_seq, items.len(), has_older);
+            let fingerprint = (last_seq, items.len(), has_older, synced_updated_at_ms);
             if self.disk_timeline_fingerprints.borrow().get(&key).copied() != Some(fingerprint)
                 && disk
                     .save_timeline(
                         session_id.as_str(),
                         &CachedTimeline {
                             saved_at_ms: unix_timestamp_ms().max(updated_at_ms),
+                            synced_updated_at_ms,
                             has_older,
                             leading_turn_start,
                             items: items.clone(),
@@ -19470,9 +19724,9 @@ impl SessionService {
                 has_older,
                 leading_turn_start,
                 items: Vec::new(),
-                needs_authoritative_refetch: false,
+                needs_authoritative_refetch: !settled_at_ts,
                 has_live_gap: false,
-                synced_updated_at_ms: Some(updated_at_ms),
+                synced_updated_at_ms,
                 row_details: BTreeMap::new(),
                 expanded_rows: BTreeSet::new(),
                 turn_disclosures: BTreeMap::new(),
@@ -19484,9 +19738,9 @@ impl SessionService {
         entry.has_older = has_older;
         entry.leading_turn_start = leading_turn_start;
         entry.items = items;
-        entry.needs_authoritative_refetch = false;
+        entry.needs_authoritative_refetch = !settled_at_ts;
         entry.has_live_gap = false;
-        entry.synced_updated_at_ms = Some(updated_at_ms);
+        entry.synced_updated_at_ms = synced_updated_at_ms;
         evict_oldest_entries(&mut cache, SESSION_MEMORY_CACHE_LIMIT, |e| e.touched_at_ms);
     }
 
@@ -19653,6 +19907,7 @@ where
 fn timeline_item_is_in_progress(item: &vibex_core::TimelineItem) -> bool {
     match &item.payload {
         TimelinePayload::AgentMessage(message) => !message.is_final,
+        TimelinePayload::Reasoning(reasoning) => !reasoning.is_final,
         TimelinePayload::ToolCall(tool) => matches!(
             tool.status,
             vibex_core::ToolCallStatus::Started | vibex_core::ToolCallStatus::Progress
@@ -29096,6 +29351,7 @@ mod background_send_reconciliation_tests {
         execute_command_results: Vec<BackendResult<AgentCommandExecuteResult>>,
         sent_texts: Vec<String>,
         fetch_results: Vec<BackendResult<TimelinePage>>,
+        fetch_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         submission_results: Vec<BackendResult<MessageSubmissionState>>,
         submission_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         create_results: Vec<BackendResult<AgentSession>>,
@@ -29243,13 +29499,22 @@ mod background_send_reconciliation_tests {
         fn fetch_timeline(&self, request: FetchTimelineRequest) -> BackendFuture<'_, TimelinePage> {
             let state = self.state.clone();
             Box::pin(async move {
-                let mut guard = state.lock().unwrap();
-                guard.fetch_calls += 1;
-                if !guard.fetch_results.is_empty() {
-                    guard.fetch_results.remove(0)
-                } else {
-                    Ok(empty_timeline_page(request.session_id))
+                let (gate, result) = {
+                    let mut guard = state.lock().unwrap();
+                    guard.fetch_calls += 1;
+                    let gate = guard.fetch_gate.take();
+                    let result = if !guard.fetch_results.is_empty() {
+                        guard.fetch_results.remove(0)
+                    } else {
+                        Ok(empty_timeline_page(request.session_id))
+                    };
+                    (gate, result)
+                };
+                if let Some((started, release)) = gate {
+                    started.notify_waiters();
+                    release.notified().await;
                 }
+                result
             })
         }
 
@@ -30874,6 +31139,7 @@ mod background_send_reconciliation_tests {
                 session_id.as_str(),
                 &super::CachedTimeline {
                     saved_at_ms: 1,
+                    synced_updated_at_ms: None,
                     has_older: false,
                     leading_turn_start: None,
                     items,
@@ -33079,6 +33345,212 @@ mod background_send_reconciliation_tests {
         ))
         .unwrap();
         app.wait_for("prefetch-ok").unwrap();
+    }
+
+    #[component]
+    fn CachedPartialHistorySyncProbe() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let backend_state = backend.state.clone();
+        let (mut service, session_a, workspace) = build_service_with_session(Arc::new(backend));
+        let session_b = VibexSessionId::new();
+        let mut record_a = make_session(
+            session_a.clone(),
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        record_a.updated_at_ms = 5_000;
+        let mut record_b = make_session(
+            session_b.clone(),
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        record_b.updated_at_ms = 6_000;
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::remote_cache::RemoteCache::at(
+            directory.path().join("host"),
+        ));
+        service.remote_cache = Some(cache.clone());
+        service.active.set(None);
+        service.session_records.set(vec![record_a, record_b]);
+        service
+            .session_states
+            .borrow_mut()
+            .insert(session_a.as_str().to_owned(), AgentSessionState::Idle);
+        service
+            .session_states
+            .borrow_mut()
+            .insert(session_b.as_str().to_owned(), AgentSessionState::Idle);
+        service.connection.set(ConnectionState::Online);
+        service.set_auto_continue(true);
+
+        let make_agent_item =
+            |session_id: &VibexSessionId, sequence: i64, text: &str, is_final: bool| {
+                let payload = TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: text.to_owned(),
+                    is_final,
+                });
+                TimelineItem {
+                    id: TimelineItemId::new(),
+                    session_id: session_id.clone(),
+                    sequence,
+                    timestamp_ms: 2_000,
+                    source: TimelineSource::Agent,
+                    kind: payload.kind(),
+                    correlation_id: None,
+                    provider_correlation_id: None,
+                    redaction_state: vibex_core::TimelineRedactionState::None,
+                    execution_attribution: None,
+                    payload_depth: Default::default(),
+                    payload,
+                }
+            };
+        let page_for = |session_id: &VibexSessionId, items: Vec<TimelineItem>| TimelinePage {
+            start_sequence: items.first().map(|item| item.sequence),
+            end_sequence: items.last().map(|item| item.sequence),
+            items,
+            ..empty_timeline_page(session_id.clone())
+        };
+
+        let user_item = make_user_timeline_item(&session_a, 1, "Start task");
+        let partial_agent = make_agent_item(&session_a, 2, "Partial cached reply", false);
+        let final_agent = make_agent_item(&session_a, 2, "Complete answer", true);
+        let paused_b_item = make_user_timeline_item(&session_b, 1, "Truly paused turn");
+
+        cache
+            .save_timeline(
+                session_a.as_str(),
+                &super::CachedTimeline {
+                    saved_at_ms: 2_000,
+                    synced_updated_at_ms: Some(2_000),
+                    has_older: false,
+                    leading_turn_start: None,
+                    items: vec![user_item.clone(), partial_agent],
+                },
+            )
+            .unwrap();
+        cache
+            .save_timeline(
+                session_b.as_str(),
+                &super::CachedTimeline {
+                    saved_at_ms: 3_000,
+                    synced_updated_at_ms: Some(3_000),
+                    has_older: false,
+                    leading_turn_start: None,
+                    items: vec![paused_b_item],
+                },
+            )
+            .unwrap();
+
+        let started_a = Arc::new(tokio::sync::Notify::new());
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut guard = backend_state.lock().unwrap();
+            guard.fetch_gate = Some((started_a.clone(), release_a.clone()));
+            guard
+                .fetch_results
+                .push(Ok(page_for(&session_a, vec![user_item, final_agent])));
+            guard
+                .fetch_results
+                .push(Ok(empty_timeline_page(session_b.clone())));
+        }
+
+        let check = service.clone();
+        spawn(async move {
+            let _directory = directory;
+            check.open(session_a.as_str());
+            started_a.notified().await;
+            let mid_sync_ok = check.conversation.get_untracked() == super::ConversationState::Ready
+                && check.timeline.with_untracked(|entries| {
+                    entries.iter().any(|e| e.body.contains("Start task"))
+                })
+                && check.timeline_syncing.get_untracked()
+                && !check.needs_continue.get_untracked()
+                && !check.auto_continue_armed.get();
+
+            release_a.notify_one();
+            for _ in 0..200 {
+                if check.reload_in_flight.borrow().is_none() {
+                    break;
+                }
+                timer(Duration::from_millis(10)).await;
+            }
+            let settled_ok = !check.timeline_syncing.get_untracked()
+                && !check.needs_continue.get_untracked()
+                && check.timeline.with_untracked(|entries| {
+                    entries.iter().any(|e| e.body.contains("Complete answer"))
+                });
+
+            // Switching to session B must persist session A's authoritative
+            // timeline to disk (with synced_updated_at_ms = 5_000) via
+            // `stash_active_session` even after `active` moves to B, and
+            // suppress session B's paused banner until session B finishes syncing.
+            cache.remove_timeline(session_a.as_str());
+            check
+                .disk_timeline_fingerprints
+                .borrow_mut()
+                .remove(&check.cache_key(&session_a));
+            let started_b = Arc::new(tokio::sync::Notify::new());
+            let release_b = Arc::new(tokio::sync::Notify::new());
+            backend_state.lock().unwrap().fetch_gate = Some((started_b.clone(), release_b.clone()));
+            check.open(session_b.as_str());
+            started_b.notified().await;
+            let b_mid_sync_ok = check.timeline_syncing.get_untracked()
+                && !check.needs_continue.get_untracked()
+                && !check.auto_continue_armed.get();
+
+            release_b.notify_one();
+            for _ in 0..200 {
+                if check.reload_in_flight.borrow().is_none() {
+                    break;
+                }
+                timer(Duration::from_millis(10)).await;
+            }
+            let mut persisted_a_ok = false;
+            for _ in 0..200 {
+                if let Some(saved) =
+                    cache.load_timeline::<super::CachedTimeline>(session_a.as_str())
+                    && saved.synced_updated_at_ms == Some(5_000)
+                    && saved.items.len() == 2
+                {
+                    persisted_a_ok = true;
+                    break;
+                }
+                timer(Duration::from_millis(10)).await;
+            }
+            let b_settled_paused_ok =
+                !check.timeline_syncing.get_untracked() && check.needs_continue.get_untracked();
+
+            check.shutdown();
+            status.set(
+                if mid_sync_ok
+                    && settled_ok
+                    && b_mid_sync_ok
+                    && persisted_a_ok
+                    && b_settled_paused_ok
+                {
+                    "cached-partial-sync-ok".to_owned()
+                } else {
+                    format!(
+                        "cached-partial-sync-failed mid={mid_sync_ok} settled={settled_ok} \
+                         b_mid={b_mid_sync_ok} persisted_a={persisted_a_ok} \
+                         b_paused={b_settled_paused_ok}"
+                    )
+                },
+            );
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn cached_partial_history_shows_syncing_and_suppresses_false_continue_until_settled() {
+        let mut app = Headless::start(EngineConfig::new(
+            Root::of::<CachedPartialHistorySyncProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("cached-partial-sync-ok").unwrap();
     }
 
     #[test]

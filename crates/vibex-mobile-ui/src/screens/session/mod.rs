@@ -830,6 +830,8 @@ pub struct SessionHost {
     /// Whether the transcript has older history, and a read of it is running.
     pub has_older: Signal<bool>,
     pub loading_older: Signal<bool>,
+    /// Whether cached transcript rows are shown while newer authoritative history is still loading.
+    pub timeline_syncing: Signal<bool>,
     /// Where the connection to the runtime stands.
     pub connection: Signal<ConnectionState>,
     /// Why the last connection attempt failed, when it did.
@@ -8466,6 +8468,27 @@ fn composer_notice(
         .child(action::link(action_label, on_press))
 }
 
+fn composer_loading_notice(message: &'static str) -> impl IntoElement {
+    view()
+        .test_id("composer-loading-notice")
+        .w_full()
+        .min_h(px(theme::ROUND_CONTROL))
+        .px(px(surface::ROW_INSET))
+        .flex_row()
+        .items_center()
+        .gap(px(theme::SPACING_SM))
+        .rounded(px(theme::RADIUS_BUTTON))
+        .bg(theme::fill)
+        .child(crate::ui::activity::spinner(14.0, theme::text_muted))
+        .child(
+            text(message)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(theme::font_caption()))
+                .text_color(theme::text_secondary),
+        )
+}
+
 fn is_wide_glyph(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -8923,6 +8946,9 @@ fn composer(
             .collect::<Vec<_>>()
     });
     let sending = host.sending;
+    let timeline = host.timeline;
+    let connection = host.connection;
+    let timeline_syncing = host.timeline_syncing;
     let send = host.on_send.clone();
     let commands = host.commands;
     let commands_status = host.commands_status;
@@ -9122,6 +9148,23 @@ fn composer(
     };
     let voice_for_overlay = voice.clone();
     let voice_for_button = voice.clone();
+    let has_visible_cached_rows = computed(move || {
+        let is_bot = bot_chat_active.get();
+        timeline.with(|entries| {
+            if is_bot {
+                has_visible_bot_timeline(entries)
+            } else {
+                !visible_timeline(entries).is_empty()
+            }
+        })
+    });
+    let show_syncing_notice = computed(move || {
+        active.with(Option::is_some)
+            && timeline_syncing.get()
+            && connection.get() != ConnectionState::Offline
+            && !sending.get()
+            && has_visible_cached_rows.get()
+    });
     // The notices, the cards and the prompt card stand in one column. The
     // sheets the card raises are kept out of it: they take no room, and a gap
     // beside one would still be a gap.
@@ -9141,7 +9184,16 @@ fn composer(
                 voice_listening_overlay(v, voice_holding, voice_zone)
             },
         ))
-        .child(when(move || !bot_chat_active.get() && needs_continue.get(), {
+        .child(when(move || show_syncing_notice.get(), move || {
+            composer_loading_notice(copy::text(
+                "Loading conversation data…",
+                "正在加载会话数据…",
+                "正在載入工作階段資料…",
+            ))
+        }))
+        .child(when(
+            move || !bot_chat_active.get() && !show_syncing_notice.get() && needs_continue.get(),
+            {
             let on_continue_turn = on_continue_turn.clone();
             move || {
                 let on_continue_turn = on_continue_turn.clone();
@@ -9262,6 +9314,7 @@ fn composer(
                     && !editing.get()
                     && editing_queued_in_composer.with(Option::is_none)
                     && !needs_continue.get()
+                    && !timeline_syncing.get()
                     && draft.with(String::is_empty)
                     && attachments.with(Vec::is_empty)
                     && predicted_input.with(|current| {

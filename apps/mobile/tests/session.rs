@@ -1499,6 +1499,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         connection_error,
         has_older,
         loading_older,
+        timeline_syncing: signal(false),
         runtime_summary,
         runtime_options,
         agent_readiness: signal(std::collections::BTreeMap::new()),
@@ -8952,4 +8953,59 @@ fn viewed_image_activity_renders_ready_loading_failed_cards_and_opens_full_previ
         .unwrap();
     app.wait_for("text:file:///cache/full-abc.png").unwrap();
     app.wait_for("Attachment").unwrap();
+}
+
+#[component]
+fn TimelineSyncingNoticeShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let syncing = signal(true);
+    let needs_continue = signal(true);
+    host.timeline_syncing = syncing;
+    host.needs_continue = needs_continue;
+    host.timeline = signal(vec![TimelineEntry {
+        id: "cached-user-1".to_owned(),
+        kind: EntryKind::User,
+        body: "Cached message".to_owned(),
+        turn_id: "turn-1".to_owned(),
+        last_sequence: 1,
+        ..TimelineEntry::default()
+    }]);
+    view()
+        .flex_1()
+        .flex_col()
+        .child(
+            nsh_base::button()
+                .test_id("finish-sync")
+                .on_press(move || {
+                    syncing.set(false);
+                    needs_continue.set(false);
+                })
+                .child(text("Finish sync")),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn timeline_syncing_shows_loading_notice_and_hides_paused_continue_banner() {
+    let mut config = EngineConfig::new(Root::of::<TimelineSyncingNoticeShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+    let mut app = Headless::start(config).unwrap();
+
+    app.wait_for("Cached message").unwrap();
+    app.wait_for("id:composer-loading-notice").unwrap();
+    app.wait_for("Loading conversation data…").unwrap();
+    assert!(
+        !app.screen().shows("The last turn was paused."),
+        "paused continue banner must stay hidden while syncing cached history"
+    );
+
+    app.press("id:finish-sync").unwrap();
+    assert!(
+        !app.screen().shows("Loading conversation data…"),
+        "loading notice must clear once sync completes"
+    );
+    assert!(
+        !app.screen().shows("The last turn was paused."),
+        "paused continue banner stays hidden after settled sync"
+    );
 }
